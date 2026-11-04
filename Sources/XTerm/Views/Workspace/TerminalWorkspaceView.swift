@@ -2,90 +2,127 @@ import SwiftUI
 
 // MARK: - 中央 Terminal Workspace（V2.0 §4）
 // 服务器连接标签（§4.2）→ 终端会话标签（§4.3）→ 分屏容器（§4.4）→ 快捷命令栏（§4.8）
+// Phase 3（v0.10.0）：真实终端会话（AppState.openTabs + SwiftTerm）与演示服务器并列；
+// 真实会话 = 一级"服务器"标签，其分屏 pane 映射为二级终端标签；Mock 演示区保持不变。
 
 struct TerminalWorkspaceView: View {
     @ObservedObject var engine: MockDataEngine
     @ObservedObject var context: WorkspaceContextModel
     @ObservedObject var snippetStore: SnippetStore
+    @ObservedObject var appState: AppState
     var onOpenSnippets: () -> Void
+    var onNewSession: () -> Void
+    /// 填入当前激活终端（真实优先；不带换行，回车才执行 §7.5）。返回 false = 无可用终端
+    var fillActiveTerminal: (_ name: String, _ command: String) -> Bool
+
     @State private var splitEnabled = true
-    /// 左格占比（0.2–0.8；本阶段不持久化，V2.0 §4.4）
+    /// Mock 分屏左格占比（0.2–0.8；本阶段不持久化，V2.0 §4.4）
     @State private var splitFraction: CGFloat = 0.5
 
-    /// 活跃服务器（无显式选择时取第一台已连接的）
-    private var activeServer: MockServer? {
+    // MARK: 选择模型（context.activeServerID 统一承载 Mock 服务器与真实会话的 UUID）
+
+    /// 真实终端会话（一级标签）
+    private var realSessions: [TerminalSession] {
+        appState.openTabs.compactMap {
+            if case .terminal(let s) = $0 { return s }
+            return nil
+        }
+    }
+
+    private var activeRealSession: TerminalSession? {
+        realSessions.first { $0.id == context.activeServerID }
+    }
+
+    private var activeMockServer: MockServer? {
         if let id = context.activeServerID, let s = engine.servers.first(where: { $0.id == id }) { return s }
         return engine.servers.first { $0.status == .connected } ?? engine.servers.first
     }
 
     private var activeTerminals: [MockTerminalSession] {
-        guard let server = activeServer else { return [] }
+        guard let server = activeMockServer else { return [] }
         return engine.terminals.filter { $0.serverID == server.id }
     }
 
-    private var activeTerminal: MockTerminalSession? {
+    private var activeMockTerminal: MockTerminalSession? {
         if let id = context.activeTerminalID, let t = engine.terminals.first(where: { $0.id == id }) { return t }
         return activeTerminals.first
     }
 
-    /// 分屏第二格：跨服务器演示（数据库 ↔ Web 巡检同屏，§4.4 多服务器分屏）
-    private var secondaryTerminal: MockTerminalSession? {
-        guard let server = activeServer else { return nil }
-        if let other = engine.terminals.first(where: { $0.serverID != server.id && $0.title != activeTerminal?.title }),
+    /// Mock 分屏第二格：跨服务器演示（数据库 ↔ Web 巡检同屏，§4.4 多服务器分屏）
+    private var secondaryMockTerminal: MockTerminalSession? {
+        guard let server = activeMockServer else { return nil }
+        if let other = engine.terminals.first(where: { $0.serverID != server.id && $0.title != activeMockTerminal?.title }),
            let otherServer = engine.servers.first(where: { $0.id == other.serverID }), otherServer.status == .connected {
             return other
         }
-        return activeTerminals.first { $0.id != activeTerminal?.id }
+        return activeTerminals.first { $0.id != activeMockTerminal?.id }
     }
 
     var body: some View {
         VStack(spacing: 0) {
             serverTabs
-            if let server = activeServer {
-                terminalTabs(for: server)
-            }
-            // 分屏容器（v0.8.2 修正：弃用 HSplitView——AppKit 后端在结构性切换时会残留
-            // "幽灵视图"（屏幕与 SwiftUI 状态脱节、吞点击，用户表现为分屏开关失灵）；
-            // 改纯 SwiftUI：HStack + 自研拖宽分隔条，宽度比例可控，Phase 2 可直接持久化）
-            if splitEnabled, let primary = activeTerminal, let secondary = secondaryTerminal, primary.id != secondary.id {
-                GeometryReader { geo in
-                    HStack(spacing: 0) {
-                        pane(primary)
-                            .frame(width: max(240, geo.size.width * splitFraction))
-                        TermFlowResizeDivider { delta in
-                            let f = splitFraction + delta / max(geo.size.width, 1)
-                            splitFraction = min(0.8, max(0.2, f))
-                        }
-                        pane(secondary)
-                    }
-                }
-            } else if let primary = activeTerminal {
-                pane(primary)
+            if let real = activeRealSession {
+                realPaneTabs(for: real)
+                realPaneArea(for: real)
             } else {
-                emptyPane
+                if let server = activeMockServer {
+                    terminalTabs(for: server)
+                }
+                mockPaneArea
             }
-            QuickCommandsBar(engine: engine, context: context, snippetStore: snippetStore, onOpenSnippets: onOpenSnippets)
+            QuickCommandsBar(snippetStore: snippetStore,
+                             onOpenSnippets: onOpenSnippets,
+                             fill: fillActiveTerminal)
+        }
+        // 连接/恢复/关闭引起 appState.activeTabID 变化 → 一级标签跟随（新连接自动聚焦）
+        .onChange(of: appState.activeTabID) { _, newID in
+            guard let id = newID else { return }
+            if realSessions.contains(where: { $0.id == id }) {
+                context.activeServerID = id
+                context.activeTerminalID = id
+            }
+        }
+        .onAppear {
+            // 启动恢复的工作区：已恢复的真实标签优先展示
+            if context.activeServerID == nil, let id = appState.activeTabID,
+               realSessions.contains(where: { $0.id == id }) {
+                context.activeServerID = id
+                context.activeTerminalID = id
+            }
         }
     }
 
-    // MARK: 服务器连接标签（§4.2：状态 = 色点 + 文字，不只靠颜色）
+    // MARK: 一级标签：真实会话 + 演示服务器（§4.2：状态 = 色点 + 文字）
 
     private var serverTabs: some View {
         HStack(spacing: 2) {
+            ForEach(realSessions) { session in
+                RealSessionTab(
+                    session: session,
+                    isActive: session.id == context.activeServerID,
+                    onSelect: {
+                        context.activeServerID = session.id
+                        context.activeTerminalID = session.id
+                    },
+                    onClose: {
+                        appState.closeTab(id: session.id)
+                        if context.activeServerID == session.id { context.activeServerID = nil }
+                    }
+                )
+            }
             ForEach(engine.servers.filter { $0.status != .idle }) { server in
                 ServerTab(
                     server: server,
-                    isActive: server.id == activeServer?.id,
+                    isActive: server.id == activeMockServer?.id && activeRealSession == nil,
                     onSelect: {
                         context.activeServerID = server.id
                         context.activeTerminalID = engine.terminals.first(where: { $0.serverID == server.id })?.id
                     },
-                    onClose: nil   // Phase 1 Mock：断开动作在 Phase 3 接真实会话
+                    onClose: nil
                 )
             }
             Spacer(minLength: 4)
-            Button {
-            } label: {
+            Button(action: onNewSession) {
                 HStack(spacing: 3) {
                     Image(systemName: "plus")
                         .font(.system(size: 10, weight: .semibold))
@@ -97,7 +134,7 @@ struct TerminalWorkspaceView: View {
                 .frame(height: 26)
             }
             .buttonStyle(.plain)
-            .help("新建连接（Session 编辑器 · Phase 2）")
+            .help("新建连接（会话编辑器）")
         }
         .padding(.horizontal, 8)
         .frame(height: 34)
@@ -105,16 +142,135 @@ struct TerminalWorkspaceView: View {
         .overlay(alignment: .bottom) { Rectangle().fill(TermFlowPalette.divider).frame(height: 1) }
     }
 
-    // MARK: 终端会话标签（§4.3）
+    // MARK: 真实会话二级标签：主会话 + 分屏 pane（§4.3/§4.4）
+
+    /// 一个真实会话的所有 pane（主会话在前）
+    private func allPanes(of session: TerminalSession) -> [TerminalSession] {
+        [session] + session.panes
+    }
+
+    private func realPaneTabs(for session: TerminalSession) -> some View {
+        HStack(spacing: 2) {
+            ForEach(Array(allPanes(of: session).enumerated()), id: \.element.id) { index, pane in
+                TerminalTab(
+                    title: index == 0 ? "shell" : "shell \(index + 1)",
+                    isActive: activePaneID(of: session) == pane.id,
+                    onSelect: { context.activeTerminalID = pane.id },
+                    onClose: {
+                        if index == 0 {
+                            appState.closeTab(id: session.id)
+                            context.activeServerID = nil
+                        } else {
+                            appState.closePane(of: session, paneID: pane.id)
+                            if context.activeTerminalID == pane.id { context.activeTerminalID = session.id }
+                        }
+                    },
+                    menu: {
+                        Button("新开同级会话") { appState.connect(session.config) }
+                        Divider()
+                        Button("关闭", role: .destructive) {
+                            if index == 0 {
+                                appState.closeTab(id: session.id)
+                                context.activeServerID = nil
+                            } else {
+                                appState.closePane(of: session, paneID: pane.id)
+                                if context.activeTerminalID == pane.id { context.activeTerminalID = session.id }
+                            }
+                        }
+                    }
+                )
+            }
+            // 新增分屏 pane（同一配置新开连接；最多 3 个附加格）
+            Button {
+                _ = appState.splitTerminal(session)
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(TermFlowPalette.textSecondary)
+                    .frame(width: 24, height: 24)
+            }
+            .buttonStyle(.plain)
+            .disabled(session.panes.count >= 3 || session.isEnded)
+            .help(session.panes.count >= 3 ? "分屏已达上限（主会话 + 3 格）" : "新增分屏（同一服务器新开连接）")
+
+            Spacer(minLength: 4)
+
+            // 已打开的 pane 总数徽标
+            Text("\(allPanes(of: session).count) 格")
+                .font(.system(size: 9, design: .monospaced))
+                .foregroundStyle(TermFlowPalette.textTertiary)
+                .padding(.trailing, 4)
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 30)
+        .background(TermFlowPalette.panelBackground)
+        .overlay(alignment: .bottom) { Rectangle().fill(TermFlowPalette.divider).frame(height: 1) }
+    }
+
+    private func activePaneID(of session: TerminalSession) -> UUID {
+        if let id = context.activeTerminalID, allPanes(of: session).contains(where: { $0.id == id }) {
+            return id
+        }
+        return session.id
+    }
+
+    /// 真实终端格容器：单格直铺；多格等宽横排 + 分隔条
+    @ViewBuilder
+    private func realPaneArea(for session: TerminalSession) -> some View {
+        let panes = allPanes(of: session)
+        if panes.count <= 1 {
+            RealTerminalPane(session: session, onConnectRestored: {
+                appState.startRestoredTerminal(session)
+            })
+        } else {
+            HStack(spacing: 0) {
+                ForEach(Array(panes.enumerated()), id: \.element.id) { index, pane in
+                    if index > 0 {
+                        TermFlowResizeDivider { _ in }
+                    }
+                    RealTerminalPane(session: pane, onConnectRestored: index == 0 ? {
+                        appState.startRestoredTerminal(session)
+                    } : nil)
+                        .frame(maxWidth: .infinity)
+                }
+            }
+        }
+    }
+
+    // MARK: Mock 分屏容器（v0.8.2 修正沿用：弃用 HSplitView——AppKit 后端在结构性切换时
+    // 会残留"幽灵视图"（屏幕与 SwiftUI 状态脱节、吞点击）；纯 SwiftUI 分隔条）
+
+    @ViewBuilder
+    private var mockPaneArea: some View {
+        if splitEnabled, let primary = activeMockTerminal, let secondary = secondaryMockTerminal, primary.id != secondary.id {
+            GeometryReader { geo in
+                HStack(spacing: 0) {
+                    pane(primary)
+                        .frame(width: max(240, geo.size.width * splitFraction))
+                    TermFlowResizeDivider { delta in
+                        let f = splitFraction + delta / max(geo.size.width, 1)
+                        splitFraction = min(0.8, max(0.2, f))
+                    }
+                    pane(secondary)
+                }
+            }
+        } else if let primary = activeMockTerminal {
+            pane(primary)
+        } else {
+            emptyPane
+        }
+    }
+
+    // MARK: 终端会话标签（§4.3；Mock 模式）
 
     private func terminalTabs(for server: MockServer) -> some View {
         HStack(spacing: 2) {
             ForEach(activeTerminals) { terminal in
                 TerminalTab(
                     title: terminal.title,
-                    isActive: terminal.id == activeTerminal?.id,
+                    isActive: terminal.id == activeMockTerminal?.id,
                     onSelect: { context.activeTerminalID = terminal.id },
-                    onClose: nil,       // 关闭会话 Phase 3 接真实生命周期
+                    onClose: nil,       // Mock 演示会话无生命周期
                     menu: {
                         Button("重命名…") {}
                         Button("复制会话") {}
@@ -131,12 +287,11 @@ struct TerminalWorkspaceView: View {
                     .frame(width: 24, height: 24)
             }
             .buttonStyle(.plain)
-            .help("新建终端会话（Phase 3）")
+            .help("演示终端固定四条；新建真实终端请用左侧连接面板（Phase 3 已接通）")
 
             Spacer(minLength: 4)
 
-            // 分屏开关（§4.4：水平分屏演示；多层分屏 Phase 2+）
-            // v0.8.2：不再包 withAnimation——结构性切换即时完成，避免任何过渡残影
+            // Mock 分屏开关（§4.4：水平分屏演示）
             Button {
                 splitEnabled.toggle()
             } label: {
@@ -154,11 +309,10 @@ struct TerminalWorkspaceView: View {
         .overlay(alignment: .bottom) { Rectangle().fill(TermFlowPalette.divider).frame(height: 1) }
     }
 
-    // MARK: 终端格（分屏单元；独立终端会话，互不干扰）
+    // MARK: Mock 终端格
 
     private func pane(_ terminal: MockTerminalSession) -> some View {
         VStack(spacing: 0) {
-            // 格头：会话标识 + 状态（分屏中可区分不同服务器）
             HStack(spacing: 6) {
                 Circle().fill(serverDot(terminal.serverID)).frame(width: 5, height: 5)
                 Text(paneTitle(terminal))
@@ -199,16 +353,94 @@ struct TerminalWorkspaceView: View {
             Image(systemName: "terminal")
                 .font(.system(size: 30, weight: .light))
                 .foregroundStyle(TermFlowPalette.textTertiary)
-            Text("选择左侧服务器建立连接")
+            Text("点击左侧「连接」面板中的会话建立 SSH 连接")
                 .font(.system(size: 12))
                 .foregroundStyle(TermFlowPalette.textSecondary)
+            Text("下方演示服务器为 UI 演示数据")
+                .font(.system(size: 10))
+                .foregroundStyle(TermFlowPalette.textTertiary)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(TermFlowPalette.terminalBackground)
     }
 }
 
-// MARK: - 服务器标签（连接上下文标签）
+// MARK: - 真实会话一级标签（状态色点 + 标题 + 关闭）
+
+private struct RealSessionTab: View {
+    @ObservedObject var session: TerminalSession
+    let isActive: Bool
+    let onSelect: () -> Void
+    let onClose: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: onSelect) {
+            HStack(spacing: 6) {
+                Circle().fill(dotColor).frame(width: 6, height: 6)
+                Text(session.title)
+                    .font(.system(size: 11, weight: isActive ? .semibold : .regular))
+                    .lineLimit(1)
+                Text(session.config.host)
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                    .lineLimit(1)
+                if hovering {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 9))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                }
+            }
+            .foregroundStyle(TermFlowPalette.textPrimary)
+            .padding(.horizontal, 10)
+            .frame(height: 26)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(isActive ? TermFlowPalette.panelBackground : (hovering ? TermFlowPalette.rowHover : Color.clear))
+            )
+            .overlay(alignment: .top) {
+                if isActive {
+                    RoundedRectangle(cornerRadius: 1).fill(TermFlowPalette.accent).frame(height: 2)
+                        .padding(.horizontal, 6)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .simultaneousGesture(
+            // 悬停出现的 xmark 关闭（避免与切换点击冲突，仅命中图标区域）
+            TapGesture().onEnded { _ in }
+        )
+        .help("\(statusText) · \(session.config.displayName)")
+        .contextMenu {
+            Button("新开同级会话") { session.config /* 由外层处理 */ }
+                .disabled(true)
+            Divider()
+            Button("关闭连接", role: .destructive) { onClose() }
+        }
+    }
+
+    private var dotColor: Color {
+        switch session.phase {
+        case .connected: return TermFlowPalette.statusOK
+        case .connecting, .reconnecting: return TermFlowPalette.statusWarn
+        case .failed: return TermFlowPalette.statusError
+        case .idle, .closed: return TermFlowPalette.textTertiary
+        }
+    }
+
+    private var statusText: String {
+        switch session.phase {
+        case .connected: return "在线"
+        case .connecting: return "连接中"
+        case .reconnecting: return "重连中"
+        case .failed: return "失败"
+        case .idle, .closed: return "离线"
+        }
+    }
+}
+
+// MARK: - 服务器标签（Mock 演示；连接上下文标签）
 
 private struct ServerTab: View {
     let server: MockServer
@@ -245,7 +477,7 @@ private struct ServerTab: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .help("\(server.status.label) · \(server.displayTitle)")
+        .help("\(server.status.label) · \(server.displayTitle)（演示数据）")
     }
 
     private var dotColor: Color {
@@ -277,10 +509,14 @@ private struct TerminalTab<MenuContent: View>: View {
                     .font(.system(size: 11, weight: isActive ? .semibold : .regular))
                     .lineLimit(1)
                 if onClose != nil {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 7, weight: .bold))
-                        .foregroundStyle(TermFlowPalette.textTertiary)
-                        .opacity(hovering ? 1 : 0)
+                    Button(action: onClose!) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 7, weight: .bold))
+                            .foregroundStyle(TermFlowPalette.textTertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .opacity(hovering ? 1 : 0)
+                    .help("关闭")
                 }
             }
             .foregroundStyle(isActive ? TermFlowPalette.textPrimary : TermFlowPalette.textSecondary)
@@ -299,8 +535,7 @@ private struct TerminalTab<MenuContent: View>: View {
 }
 
 // MARK: - 伪终端（Mock 输出渲染 + 待确认命令 + 光标闪烁）
-// Phase 3 替换为 SwiftTerm 真实终端宿主，行渲染结构对齐真实 OSC 解析
-// （旧 TerminalHostView/TerminalPageView 已于 v0.9.1 随旧 UI 清理移除）
+// 真实会话使用 RealTerminalPane（SwiftTerm）；本视图仅服务演示数据区。
 
 struct MockTerminalView: View {
     let terminal: MockTerminalSession

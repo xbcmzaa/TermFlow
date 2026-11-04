@@ -1,11 +1,14 @@
 import SwiftUI
 
-// MARK: - 右侧 Server Monitor（V2.0 §5：常驻监控面板，UI Phase 1 / Mock 数据）
+// MARK: - 右侧 Server Monitor（V2.0 §5：常驻监控面板）
 // 服务器概览卡（§5.3）→ 采集控制（§5.2）→ 三个一级 Tab：性能 / 进程 / 磁盘（§5.4）
+// Phase 3（v0.10.0）：活跃真实终端会话 → 绑定真实 MonitorSession（SSH exec 采集）；
+// 演示服务器维持 Mock。无数据字段如实显示未知（§11.3 不伪造）。
 
 struct MonitorWorkspaceView: View {
     @ObservedObject var engine: MockDataEngine
     @ObservedObject var context: WorkspaceContextModel
+    @ObservedObject var appState: AppState
     @State private var monitorTab: MonitorTab = .performance
 
     enum MonitorTab: String, CaseIterable, Identifiable {
@@ -20,6 +23,12 @@ struct MonitorWorkspaceView: View {
         return engine.servers.first { $0.status == .connected } ?? engine.servers.first
     }
 
+    /// 活跃真实终端会话（Phase 3：优先于 Mock）
+    private var activeRealSession: TerminalSession? {
+        appState.openTabs.compactMap { if case .terminal(let s) = $0 { return s } else { return nil } }
+            .first { $0.id == context.activeServerID }
+    }
+
     private var latestFrame: MockMetricFrame? {
         guard let server = activeServer else { return nil }
         return engine.histories[server.id]?.last
@@ -27,29 +36,33 @@ struct MonitorWorkspaceView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            header
-            if let server = activeServer {
-                overviewCard(server)
-                tabRow
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
-                        switch monitorTab {
-                        case .performance:
-                            PerformanceTab(engine: engine, server: server)
-                        case .processes:
-                            ProcessTopTab(engine: engine, server: server)
-                        case .disks:
-                            DiskTab(engine: engine, server: server)
-                        }
-                    }
-                    .padding(10)
-                }
+            if let real = activeRealSession {
+                RealMonitorContent(appState: appState, session: real, monitorTab: $monitorTab)
             } else {
-                Spacer()
-                Text("暂无服务器")
-                    .font(.system(size: 12))
-                    .foregroundStyle(TermFlowPalette.textSecondary)
-                Spacer()
+                header
+                if let server = activeServer {
+                    overviewCard(server)
+                    tabRow
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 10) {
+                            switch monitorTab {
+                            case .performance:
+                                PerformanceTab(engine: engine, server: server)
+                            case .processes:
+                                ProcessTopTab(engine: engine, server: server)
+                            case .disks:
+                                DiskTab(engine: engine, server: server)
+                            }
+                        }
+                        .padding(10)
+                    }
+                } else {
+                    Spacer()
+                    Text("暂无服务器")
+                        .font(.system(size: 12))
+                        .foregroundStyle(TermFlowPalette.textSecondary)
+                    Spacer()
+                }
             }
         }
     }
@@ -464,6 +477,424 @@ struct UsageRow: View {
                 }
             }
             .frame(height: 6)
+        }
+    }
+}
+
+// MARK: - 真实监控（Phase 3）：绑定活跃会话的 MonitorSession（SSH exec 采集）
+
+/// 真实会话的监控绑定器：活跃会话切换时重建 MonitorSession（凭据经 makeMonitorSession
+/// 异步解析，Touch ID 不阻塞 UI）；离开/销毁时停止采集。
+@MainActor
+final class RealMonitorBinder: ObservableObject {
+    @Published private(set) var monitor: MonitorSession?
+    @Published var interval: TimeInterval = 5
+    @Published private(set) var isPaused = false
+    private var bindingSessionID: UUID?
+
+    func bind(to session: TerminalSession, via appState: AppState) async {
+        stop()
+        guard session.phase == .connected || session.phase == .connecting else {
+            // 恢复占位/失败会话不采集，避免无意义连接
+            return
+        }
+        bindingSessionID = session.id
+        let m = await appState.makeMonitorSession(session.config)
+        guard bindingSessionID == session.id else {
+            m.stop()
+            return
+        }
+        m.interval = interval
+        monitor = m
+        if !isPaused { m.start() }
+    }
+
+    func stop() {
+        monitor?.stop()
+        monitor = nil
+        bindingSessionID = nil
+    }
+
+    func pauseOrResume() {
+        isPaused.toggle()
+        guard let m = monitor else { return }
+        if isPaused { m.stop() } else { m.start() }
+    }
+
+    func setInterval(_ value: TimeInterval) {
+        interval = value
+        monitor?.interval = value
+    }
+
+    func refreshNow() {
+        monitor?.start()   // start 幂等（已连接则立即采一轮）
+    }
+}
+
+/// 真实监控内容：头部（标题/更新时间/间隔/暂停）+ 概览卡 + 三 Tab
+struct RealMonitorContent: View {
+    @ObservedObject var appState: AppState
+    @ObservedObject var session: TerminalSession
+    @Binding var monitorTab: MonitorWorkspaceView.MonitorTab
+    @StateObject private var binder = RealMonitorBinder()
+
+    var body: some View {
+        VStack(spacing: 0) {
+            realHeader
+            overviewCard
+            realTabRow
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    if let m = binder.monitor {
+                        switch monitorTab {
+                        case .performance:
+                            RealPerformanceTab(monitor: m)
+                        case .processes:
+                            RealProcessTab(monitor: m)
+                        case .disks:
+                            RealDiskTab(monitor: m)
+                        }
+                    } else {
+                        HStack(spacing: 6) {
+                            Image(systemName: "hourglass")
+                                .font(.system(size: 11))
+                                .foregroundStyle(TermFlowPalette.textTertiary)
+                            Text(monitorUnavailableText)
+                                .font(.system(size: 10))
+                                .foregroundStyle(TermFlowPalette.textSecondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 14)
+                    }
+                }
+                .padding(10)
+            }
+        }
+        .task(id: session.id) {
+            await binder.bind(to: session, via: appState)
+        }
+        .onDisappear {
+            binder.stop()
+        }
+    }
+
+    private var monitorUnavailableText: String {
+        switch session.phase {
+        case .connected: return "监控连接建立中…"
+        case .connecting, .reconnecting: return "等待 SSH 连接完成…"
+        default: return "会话未连接，暂不采集"
+        }
+    }
+
+    private var realHeader: some View {
+        HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text("服务器监控")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(TermFlowPalette.textPrimary)
+                if let updated = binder.monitor?.lastUpdated {
+                    Text("更新于 \(updated, style: .time)")
+                        .font(.system(size: 9))
+                        .foregroundStyle(TermFlowPalette.textSecondary)
+                } else {
+                    Text("未采集")
+                        .font(.system(size: 9))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                }
+            }
+            Spacer()
+            Menu {
+                ForEach([2.0, 5.0, 10.0, 30.0], id: \.self) { seconds in
+                    Button("\(Int(seconds)) 秒") { binder.setInterval(seconds) }
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Text("\(Int(binder.interval))s")
+                        .font(.system(size: 10, design: .monospaced))
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 7, weight: .bold))
+                }
+                .foregroundStyle(TermFlowPalette.textSecondary)
+                .padding(.horizontal, 6)
+                .frame(height: 22)
+                .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(TermFlowPalette.divider))
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("采集间隔（真实 exec）")
+
+            Button {
+                binder.pauseOrResume()
+            } label: {
+                Image(systemName: binder.isPaused ? "play.fill" : "pause.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(TermFlowPalette.textSecondary)
+                    .frame(width: 24, height: 22)
+                    .background(RoundedRectangle(cornerRadius: 5).fill(TermFlowPalette.cardBackground))
+                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(TermFlowPalette.divider, lineWidth: 0.5))
+            }
+            .buttonStyle(.plain)
+            .help(binder.isPaused ? "恢复采集" : "暂停采集")
+
+            Button {
+                binder.refreshNow()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 10))
+                    .foregroundStyle(TermFlowPalette.textSecondary)
+                    .frame(width: 24, height: 22)
+                    .background(RoundedRectangle(cornerRadius: 5).fill(TermFlowPalette.cardBackground))
+                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(TermFlowPalette.divider, lineWidth: 0.5))
+            }
+            .buttonStyle(.plain)
+            .help("立即刷新")
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 44)
+        .background(TermFlowPalette.panelSubBackground)
+    }
+
+    /// 概览卡（真实：已知字段如实显示；未知字段标“未知”，不用模拟数据代替 §11.3）
+    private var overviewCard: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Circle().fill(TermFlowPalette.statusOK).frame(width: 6, height: 6)
+                Text(session.config.displayName)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(TermFlowPalette.textPrimary)
+                Spacer()
+                Text(realStatusLabel)
+                    .font(.system(size: 9))
+                    .foregroundStyle(TermFlowPalette.textSecondary)
+            }
+            infoRow("账号", "\(session.config.username)@\(session.config.host):\(String(session.config.port))")
+            infoRow("系统", "未知（Phase 4 接 uname 采集）")
+            if let up = binder.monitor?.metrics.uptimeSeconds {
+                infoRow("运行", MonitorFormatting.uptimeText(up))
+            } else {
+                infoRow("运行", "未知（非 Linux 或未上报）")
+            }
+            infoRow("分屏", "\(session.panes.count + 1) 格终端")
+        }
+        .padding(10)
+        .background(TermFlowPalette.cardBackground)
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(TermFlowPalette.divider))
+        .padding(.horizontal, 10)
+        .padding(.top, 8)
+    }
+
+    private var realStatusLabel: String {
+        switch session.phase {
+        case .connected: return "在线"
+        case .connecting: return "连接中"
+        case .reconnecting: return "重连中"
+        case .failed: return "失败"
+        case .idle, .closed: return "离线"
+        }
+    }
+
+    private func infoRow(_ label: String, _ value: String) -> some View {
+        HStack {
+            Text(label)
+                .font(.system(size: 10))
+                .foregroundStyle(TermFlowPalette.textSecondary)
+                .frame(width: 44, alignment: .leading)
+            Text(value)
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(TermFlowPalette.textPrimary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var realTabRow: some View {
+        HStack(spacing: 0) {
+            ForEach(MonitorWorkspaceView.MonitorTab.allCases) { tab in
+                Button {
+                    monitorTab = tab
+                } label: {
+                    VStack(spacing: 3) {
+                        Text(tab.rawValue)
+                            .font(.system(size: 11, weight: monitorTab == tab ? .semibold : .regular))
+                            .foregroundStyle(monitorTab == tab ? TermFlowPalette.accent : TermFlowPalette.textSecondary)
+                        RoundedRectangle(cornerRadius: 1)
+                            .fill(monitorTab == tab ? TermFlowPalette.accent : Color.clear)
+                            .frame(height: 2)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 6)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.top, 8)
+        .padding(.horizontal, 10)
+    }
+}
+
+// MARK: 真实监控三 Tab（数据源 MonitorSession.metrics；无值如实显示未知）
+
+private struct RealPerformanceTab: View {
+    @ObservedObject var monitor: MonitorSession
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            cpuCard
+            memoryCard
+            networkCard
+        }
+    }
+
+    private var cpuCard: some View {
+        MonitorCard(title: "CPU") {
+            if let cpu = monitor.metrics.cpuPercent {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(String(format: "%.1f", cpu))
+                        .font(.system(size: 26, weight: .semibold, design: .rounded))
+                        .foregroundStyle(cpuColor(cpu))
+                    Text("%")
+                        .font(.system(size: 12))
+                        .foregroundStyle(TermFlowPalette.textSecondary)
+                    Spacer()
+                    if let cores = monitor.metrics.cpuCount {
+                        Text("\(cores) 核")
+                            .font(.system(size: 9))
+                            .foregroundStyle(TermFlowPalette.textTertiary)
+                    }
+                }
+                MetricChart(values: monitor.loadHistory, color: cpuColor(cpu))
+                    .frame(height: 44)
+                if let l1 = monitor.metrics.load1 {
+                    Text("Load \(String(format: "%.2f", l1)) · \(String(format: "%.2f", monitor.metrics.load5 ?? 0)) · \(String(format: "%.2f", monitor.metrics.load15 ?? 0))")
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(TermFlowPalette.textSecondary)
+                }
+            } else {
+                Text("CPU 差分待第二轮采集（Linux /proc/stat）")
+                    .font(.system(size: 10))
+                    .foregroundStyle(TermFlowPalette.textSecondary)
+            }
+        }
+    }
+
+    private func cpuColor(_ value: Double) -> Color {
+        if value >= 80 { return TermFlowPalette.statusError }
+        if value >= 60 { return TermFlowPalette.statusWarn }
+        return TermFlowPalette.chartBlue
+    }
+
+    private var memoryCard: some View {
+        MonitorCard(title: "内存") {
+            if let total = monitor.metrics.memTotalBytes {
+                let used = monitor.metrics.memUsedBytes ?? 0
+                UsageRow(label: "物理内存",
+                         used: Double(used),
+                         total: Double(total),
+                         detail: "已用 \(MonitorFormatting.bytesText(used)) / 共 \(MonitorFormatting.bytesText(total))")
+                if let sw = monitor.metrics.swapTotalBytes, sw > 0 {
+                    UsageRow(label: "Swap",
+                            used: Double(monitor.metrics.swapUsedBytes ?? 0),
+                            total: Double(sw),
+                            detail: "已用 \(MonitorFormatting.bytesText(monitor.metrics.swapUsedBytes ?? 0)) / 共 \(MonitorFormatting.bytesText(sw))",
+                            barColor: TermFlowPalette.chartPurple)
+                }
+            } else {
+                Text("未知（非 Linux 无 /proc/meminfo）")
+                    .font(.system(size: 10))
+                    .foregroundStyle(TermFlowPalette.textSecondary)
+            }
+        }
+    }
+
+    private var networkCard: some View {
+        MonitorCard(title: "网络") {
+            if let rxRate = monitor.metrics.netRxRate {
+                HStack(spacing: 14) {
+                    statBadge(icon: "arrowshape.down.fill", label: "RX", value: MonitorFormatting.rateText(rxRate), color: TermFlowPalette.chartBlue)
+                    statBadge(icon: "arrowshape.up.fill", label: "TX", value: MonitorFormatting.rateText(monitor.metrics.netTxRate ?? 0), color: TermFlowPalette.chartRed)
+                }
+                if let rx = monitor.metrics.netRxBytes {
+                    Text("累计 ↓ \(MonitorFormatting.bytesText(rx)) · ↑ \(MonitorFormatting.bytesText(monitor.metrics.netTxBytes ?? 0))")
+                        .font(.system(size: 9))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                }
+            } else {
+                Text("速率待第二轮采集（排除 lo）")
+                    .font(.system(size: 10))
+                    .foregroundStyle(TermFlowPalette.textSecondary)
+            }
+        }
+    }
+
+    private func statBadge(icon: String, label: String, value: String, color: Color) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.system(size: 9))
+                .foregroundStyle(color)
+            Text(label)
+                .font(.system(size: 10))
+                .foregroundStyle(TermFlowPalette.textSecondary)
+            Text(value)
+                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                .foregroundStyle(TermFlowPalette.textPrimary)
+        }
+    }
+}
+
+private struct RealProcessTab: View {
+    @ObservedObject var monitor: MonitorSession
+
+    var body: some View {
+        MonitorCard(title: "进程 TOP（按 CPU）") {
+            if monitor.metrics.top.isEmpty {
+                Text("暂无数据（等待采集）")
+                    .font(.system(size: 10))
+                    .foregroundStyle(TermFlowPalette.textSecondary)
+            } else {
+                VStack(spacing: 4) {
+                    ForEach(monitor.metrics.top) { p in
+                        HStack(spacing: 8) {
+                            Text(String(p.pid))
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundStyle(TermFlowPalette.textTertiary)
+                                .frame(width: 48, alignment: .leading)
+                            Text(String(format: "%.1f%%", p.cpu))
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(p.cpu >= 80 ? TermFlowPalette.statusError : TermFlowPalette.textPrimary)
+                                .frame(width: 52, alignment: .trailing)
+                            Text(String(format: "%.1f%%", p.mem))
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(TermFlowPalette.textSecondary)
+                                .frame(width: 52, alignment: .trailing)
+                            Text(p.command)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(TermFlowPalette.textPrimary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct RealDiskTab: View {
+    @ObservedObject var monitor: MonitorSession
+
+    var body: some View {
+        MonitorCard(title: "磁盘容量（根分区）") {
+            if let used = monitor.metrics.diskUsedPercent {
+                UsageRow(label: "/",
+                         used: used,
+                         total: 100,
+                         detail: "已用 \(String(format: "%.0f", used))%")
+            } else {
+                Text("未知（df 解析失败或未采集）")
+                    .font(.system(size: 10))
+                    .foregroundStyle(TermFlowPalette.textSecondary)
+            }
         }
     }
 }

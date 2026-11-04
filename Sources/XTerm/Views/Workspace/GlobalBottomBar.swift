@@ -5,6 +5,7 @@ import SwiftUI
 struct GlobalBottomBar: View {
     @ObservedObject var context: WorkspaceContextModel
     @ObservedObject var engine: MockDataEngine
+    @ObservedObject var appState: AppState
     @State private var showTransfers = false
 
     var body: some View {
@@ -41,15 +42,17 @@ struct GlobalBottomBar: View {
 
             Rectangle().fill(TermFlowPalette.divider).frame(width: 1, height: 14)
 
-            // 连接状态（当前服务器上下文）
+            // 连接状态（Phase 3：真实会话优先，无则回退 Mock 演示）
             HStack(spacing: 6) {
                 Circle().fill(statusColor).frame(width: 6, height: 6)
                 Text(connectionText)
                     .font(.system(size: 11))
                     .foregroundStyle(TermFlowPalette.textSecondary)
-                Text("12ms")
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(TermFlowPalette.textTertiary)
+                if activeRealSession == nil {
+                    Text("12ms")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                }
             }
             .padding(.horizontal, 10)
             .frame(height: TermFlowPalette.bottomBarHeight)
@@ -57,7 +60,7 @@ struct GlobalBottomBar: View {
 
             Spacer()
 
-            Text("TermFlow UI Phase 1 · Mock 数据")
+            Text("TermFlow UI Phase 1–3 · 终端/监控已接真实层")
                 .font(.system(size: 10))
                 .foregroundStyle(TermFlowPalette.textTertiary)
                 .padding(.horizontal, 10)
@@ -86,12 +89,39 @@ struct GlobalBottomBar: View {
 
     // MARK: 数据摘要
 
+    /// 活跃真实终端会话（Phase 3：状态条优先显示真实连接；无则回退 Mock）
+    private var activeRealSession: TerminalSession? {
+        appState.openTabs.compactMap { if case .terminal(let s) = $0 { return s } else { return nil } }
+            .first { $0.id == context.activeServerID }
+    }
+
     private var activeServer: MockServer? {
+        guard activeRealSession == nil else { return nil }
         guard let id = context.activeServerID ?? engine.servers.first?.id else { return nil }
         return engine.servers.first { $0.id == id }
     }
 
+    private var realPhaseLabel: String {
+        guard let s = activeRealSession else { return "" }
+        switch s.phase {
+        case .connected: return "已连接"
+        case .connecting: return "连接中…"
+        case .reconnecting(let n): return "重连中（第 \(n) 次）"
+        case .failed: return "连接失败"
+        case .idle: return s.isRestored ? "待连接（恢复）" : "未连接"
+        case .closed: return "已断开"
+        }
+    }
+
     private var statusColor: Color {
+        if let real = activeRealSession {
+            switch real.phase {
+            case .connected: return TermFlowPalette.statusOK
+            case .connecting, .reconnecting: return TermFlowPalette.statusWarn
+            case .failed: return TermFlowPalette.statusError
+            case .idle, .closed: return TermFlowPalette.textTertiary
+            }
+        }
         switch activeServer?.status {
         case .connected: return TermFlowPalette.statusOK
         case .connecting: return TermFlowPalette.statusWarn
@@ -101,7 +131,10 @@ struct GlobalBottomBar: View {
     }
 
     private var connectionText: String {
-        guard let s = activeServer else { return "未连接" }
+        if let real = activeRealSession {
+            return "\(real.config.displayName) · \(real.config.username)@\(real.config.host) · \(realPhaseLabel)"
+        }
+        guard let s = activeServer else { return "未连接（演示模式）" }
         return "\(s.name) · \(s.username)@\(s.host) · \(s.status.label)"
     }
 

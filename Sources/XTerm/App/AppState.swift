@@ -513,6 +513,23 @@ final class AppState: ObservableObject {
         return true
     }
 
+    /// 给指定终端会话添加分屏 pane（Phase 3 工作台二级标签"+"入口；作用于指定会话而非激活标签）
+    /// 仅已连接会话可分屏（恢复占位/失败会话先重连）；凭据与跳板计划复用主会话已解析的
+    @discardableResult
+    func splitTerminal(_ session: TerminalSession) -> Bool {
+        guard session.phase == .connected,
+              session.panes.count < 3 else { return false }
+        let pane = TerminalSession(
+            config: session.config,
+            credentials: session.credentials,
+            hostKeyDecider: makeHostKeyDecider(config: session.config),
+            jumpPlan: session.jumpPlan
+        )
+        session.panes.append(pane)
+        pane.start()
+        return true
+    }
+
     /// 关闭指定分屏 pane（关闭整个标签走 close(tab:)）
     func closePane(of owner: TerminalSession, paneID: UUID) {
         if let idx = owner.panes.firstIndex(where: { $0.id == paneID }) {

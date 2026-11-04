@@ -1,0 +1,223 @@
+import SwiftUI
+import SwiftTerm
+
+// MARK: - 真实终端宿主（Phase 3 / v0.10.0）
+// SwiftTerm TerminalView ⇄ TerminalSession（v0.7 服务层复用）：
+// - 输出：session.attachOutputSink → terminalView.feed（连接先于视图挂载时由 backlog 一次性 flush）
+// - 输入：TerminalViewDelegate.send → session.send
+// - 尺寸：delegate.sizeChanged → session.resize（PTY 侧同步）
+// - OSC 0/2：SwiftTerm 解析 → setTerminalTitle → session.setTitle（标签标题随远端变化）
+// - OSC 7：SwiftTerm 解析 → hostCurrentDirectoryUpdate → session.setCurrentDirectory（SFTP/文件栏跟随）
+
+/// 真实终端格：格头（会话/状态/OSC 7 目录）+ SwiftTerm 宿主 + 连接状态浮层
+struct RealTerminalPane: View {
+    @ObservedObject var session: TerminalSession
+    /// 恢复态主会话点击"连接"（startRestoredTerminal 原位重连；pane 不需要）
+    var onConnectRestored: (() -> Void)?
+    @ObservedObject private var settings = TerminalSettings.shared
+
+    var body: some View {
+        VStack(spacing: 0) {
+            paneHeader
+            ZStack {
+                RealTerminalSurface(session: session, settings: settings)
+                stateOverlay
+            }
+        }
+        .frame(minWidth: 240, minHeight: 120)
+        .background(TermFlowPalette.terminalBackground)
+    }
+
+    // MARK: 格头（与 Mock pane 同构：色点 + 标识 + 目录）
+
+    private var paneHeader: some View {
+        HStack(spacing: 6) {
+            Circle().fill(phaseColor).frame(width: 5, height: 5)
+            Text(paneTitle)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(TermFlowPalette.textSecondary)
+                .lineLimit(1)
+            Spacer()
+            Text(session.currentDirectory ?? "")
+                .font(.system(size: 9, design: .monospaced))
+                .foregroundStyle(TermFlowPalette.textTertiary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Text("\(session.columns)×\(session.rows)")
+                .font(.system(size: 8, design: .monospaced))
+                .foregroundStyle(TermFlowPalette.textTertiary)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 22)
+        .background(TermFlowPalette.panelSubBackground)
+        .help("\(session.config.displayName) · \(session.config.authSummary)")
+    }
+
+    private var paneTitle: String {
+        let base = session.isRestored ? "\(session.title)（恢复）" : session.title
+        return base
+    }
+
+    private var phaseColor: SwiftUI.Color {
+        switch session.phase {
+        case .connected: return TermFlowPalette.statusOK
+        case .connecting, .reconnecting: return TermFlowPalette.statusWarn
+        case .failed: return TermFlowPalette.statusError
+        case .idle, .closed: return TermFlowPalette.textTertiary
+        }
+    }
+
+    // MARK: 连接状态浮层（连接中/失败/恢复待连/已结束）
+
+    @ViewBuilder
+    private var stateOverlay: some View {
+        switch session.phase {
+        case .connected:
+            EmptyView()
+        case .connecting:
+            stateCard(icon: "hourglass", tint: TermFlowPalette.statusWarn,
+                      title: "连接中", detail: "\(session.config.host):\(String(session.config.port))")
+        case .reconnecting(let attempt):
+            stateCard(icon: "arrow.triangle.2.circlepath", tint: TermFlowPalette.statusWarn,
+                      title: "重连中（第 \(attempt) 次）", detail: "\(session.config.host):\(String(session.config.port))")
+        case .failed(let message):
+            VStack(spacing: 10) {
+                stateCard(icon: "exclamationmark.triangle", tint: TermFlowPalette.statusError,
+                          title: "连接失败", detail: message)
+                Button {
+                    session.restart()
+                } label: {
+                    Text("重连")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 4)
+                        .background(TermFlowPalette.accent.clipShape(Capsule()))
+                }
+                .buttonStyle(.plain)
+            }
+        case .idle:
+            if session.isRestored {
+                VStack(spacing: 10) {
+                    stateCard(icon: "clock.arrow.circlepath", tint: TermFlowPalette.textTertiary,
+                              title: "会话已恢复（未连接）", detail: "点击连接重新建立 SSH 通道")
+                    if let onConnectRestored {
+                        Button(action: onConnectRestored) {
+                            Text("连接")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 4)
+                                .background(TermFlowPalette.accent.clipShape(Capsule()))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            } else {
+                EmptyView()
+            }
+        case .closed:
+            stateCard(icon: "checkmark.circle", tint: TermFlowPalette.textTertiary,
+                      title: "会话已结束", detail: "远端 shell 已退出")
+        }
+    }
+
+    private func stateCard(icon: String, tint: SwiftUI.Color, title: String, detail: String) -> some View {
+        VStack(spacing: 6) {
+            Image(systemName: icon)
+                .font(.system(size: 20, weight: .light))
+                .foregroundStyle(tint)
+            Text(title)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(TermFlowPalette.textPrimary)
+            Text(detail)
+                .font(.system(size: 10))
+                .foregroundStyle(TermFlowPalette.textSecondary)
+                .multilineTextAlignment(.center)
+        }
+        .padding(16)
+        .background(TermFlowPalette.panelBackground.opacity(0.92).clipShape(RoundedRectangle(cornerRadius: 10)))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(TermFlowPalette.divider))
+        .padding(10)
+    }
+}
+
+// MARK: - SwiftTerm NSView 桥
+
+struct RealTerminalSurface: NSViewRepresentable {
+    let session: TerminalSession
+    @ObservedObject var settings: TerminalSettings
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(session: session)
+    }
+
+    func makeNSView(context: Context) -> TerminalView {
+        let view = TerminalView(frame: .zero)
+        context.coordinator.view = view
+        view.terminalDelegate = context.coordinator
+        applyAppearance(to: view)
+        // 输出桥：挂载 sink（backlog flush 由 TerminalSession 负责）
+        session.attachOutputSink { [weak view] bytes in
+            view?.feed(byteArray: bytes)
+        }
+        return view
+    }
+
+    func updateNSView(_ view: TerminalView, context: Context) {
+        applyAppearance(to: view)
+    }
+
+    static func dismantleNSView(_ view: TerminalView, coordinator: Coordinator) {
+        coordinator.view = nil
+        coordinator.session.detachOutputSink()
+    }
+
+    private func applyAppearance(to view: TerminalView) {
+        let font = NSFont(name: settings.fontName, size: settings.fontSize)
+            ?? NSFont.monospacedSystemFont(ofSize: settings.fontSize, weight: .regular)
+        view.font = font
+        view.nativeBackgroundColor = NSColor(TermFlowPalette.terminalBackground)
+        view.nativeForegroundColor = NSColor(TermFlowPalette.textPrimary)
+    }
+
+    // MARK: 委托桥
+
+    @MainActor
+    final class Coordinator: NSObject, TerminalViewDelegate {
+        weak var view: TerminalView?
+        let session: TerminalSession
+
+        init(session: TerminalSession) {
+            self.session = session
+        }
+
+        nonisolated func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
+            Task { @MainActor in
+                self.session.resize(cols: newCols, rows: newRows)
+            }
+        }
+
+        nonisolated func setTerminalTitle(source: TerminalView, title: String) {
+            Task { @MainActor in
+                self.session.setTitle(title)
+            }
+        }
+
+        nonisolated func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {
+            Task { @MainActor in
+                self.session.setCurrentDirectory(directory)
+            }
+        }
+
+        nonisolated func send(source: TerminalView, data: ArraySlice<UInt8>) {
+            Task { @MainActor in
+                self.session.send(Array(data))
+            }
+        }
+
+        nonisolated func scrolled(source: TerminalView, position: Double) {}
+
+        nonisolated func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
+    }
+}

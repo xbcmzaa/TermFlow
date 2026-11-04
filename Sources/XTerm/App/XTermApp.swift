@@ -67,6 +67,7 @@ struct XTermApp: App {
         // 左栏连接/片段已接真实 SQLite 库；服务层（Session/SFTP/Monitor/Tunnel）全部保留复用
         WindowGroup("TermFlow") {
             MainWorkspaceView(
+                appState: appState,
                 sessionStore: appState.store,
                 snippetStore: snippetStore,
                 onNewSession: { appState.createSession() },

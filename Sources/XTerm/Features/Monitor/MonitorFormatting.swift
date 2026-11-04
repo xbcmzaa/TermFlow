@@ -28,4 +28,12 @@ enum MonitorFormatting {
         }
         return String(format: "%.0fB/s", bytesPerSecond)
     }
+
+    /// 累计字节：123456789 → "117.7MB"（v0.10.0 自旧 UI 的 UInt64.displaySize 迁入）
+    static func bytesText(_ bytes: UInt64) -> String {
+        if bytes >= 1 << 30 { return String(format: "%.1fGB", Double(bytes) / Double(1 << 30)) }
+        if bytes >= 1 << 20 { return String(format: "%.1fMB", Double(bytes) / Double(1 << 20)) }
+        if bytes >= 1 << 10 { return String(format: "%.1fKB", Double(bytes) / Double(1 << 10)) }
+        return "\(bytes)B"
+    }
 }

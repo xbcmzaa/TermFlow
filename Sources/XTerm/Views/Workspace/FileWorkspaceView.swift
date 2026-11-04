@@ -7,6 +7,7 @@ import SwiftUI
 struct FileWorkspaceView: View {
     @ObservedObject var engine: MockDataEngine
     @ObservedObject var context: WorkspaceContextModel
+    @ObservedObject var appState: AppState
 
     @State private var expanded: Set<UUID> = []
     @State private var selectedNodeID: UUID?
@@ -14,14 +15,26 @@ struct FileWorkspaceView: View {
     @State private var searchText = ""
     @State private var hint: String?
 
-    /// 面包屑跟随的终端：活跃服务器的 shell 会话
+    /// 活跃真实终端会话（OSC 7 真实目录跟随；Phase 3）
+    private var activeRealSession: TerminalSession? {
+        appState.openTabs.compactMap { if case .terminal(let s) = $0 { return s } else { return nil } }
+            .first { $0.id == context.activeServerID }
+    }
+
+    /// 面包屑跟随的终端：真实会话优先（OSC 7），否则 Mock 演示 shell
     private var followedTerminal: MockTerminalSession? {
+        guard activeRealSession == nil else { return nil }
         let serverID = context.activeServerID ?? engine.servers.first?.id
         let candidates = engine.terminals.filter { $0.serverID == serverID }
         return candidates.first { $0.title == "shell 1" } ?? candidates.first
     }
 
-    private var followedCWD: String { followedTerminal?.cwd ?? "/home/user" }
+    private var followedCWD: String {
+        if let real = activeRealSession {
+            return real.currentDirectory ?? "（等待远端 OSC 7 上报…）"
+        }
+        return followedTerminal?.cwd ?? "/home/user"
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -49,7 +62,11 @@ struct FileWorkspaceView: View {
                 Text("文件")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(TermFlowPalette.textPrimary)
-                if let server = activeServer {
+                if let real = activeRealSession {
+                    Text("\(real.config.username)@\(real.config.host)（OSC 7 目录跟随）")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(TermFlowPalette.textSecondary)
+                } else if let server = activeServer {
                     Text("\(server.username)@\(server.host)")
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(TermFlowPalette.textSecondary)
@@ -130,8 +147,8 @@ struct FileWorkspaceView: View {
         return segs
     }
 
-    /// cwd 是否落在当前 Mock 树内（/home/...）
-    private var cwdInTree: Bool { followedCWD.hasPrefix("/home") }
+    /// cwd 是否落在当前 Mock 树内（/home/...）；真实会话目录始终视为“树外”（不伪造高亮）
+    private var cwdInTree: Bool { activeRealSession == nil && followedCWD.hasPrefix("/home") }
 
     // MARK: SFTP 入口
 
@@ -177,11 +194,27 @@ struct FileWorkspaceView: View {
         .padding(.horizontal, 10)
     }
 
-    // MARK: 文件树
+    // MARK: 文件树（真实会话时附说明条：远程真实树在 Phase 4 经 SFTP 接入）
 
     private var fileTree: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
+                if activeRealSession != nil {
+                    HStack(spacing: 5) {
+                        Image(systemName: "info.circle")
+                            .font(.system(size: 10))
+                            .foregroundStyle(TermFlowPalette.statusInfo)
+                        Text("路径已跟随真实终端（OSC 7）；远程文件树在 Phase 4 经 SFTP 接入，下树为演示数据")
+                            .font(.system(size: 9))
+                            .foregroundStyle(TermFlowPalette.textTertiary)
+                            .lineLimit(2)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(TermFlowPalette.panelSubBackground.opacity(0.7))
+                    .padding(.bottom, 4)
+                }
                 ForEach(filteredRoots) { node in
                     FileTreeRow(
                         node: node,

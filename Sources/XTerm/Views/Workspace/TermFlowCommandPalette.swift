@@ -3,14 +3,18 @@ import SwiftUI
 // MARK: - TermFlow 命令面板（V2.0 §8）
 // Phase 2（v0.9.0）：↑↓ 完整键盘导航、真实会话（编辑/新建）与片段（填入终端）命令组、
 // 分组索引全局化（修复 Phase 1 组内局部索引与全局选中错位）
+// Phase 3（v0.10.0）：会话「连接」直连 SSH；片段填入真实终端优先；新建终端=活跃会话分屏
 
 struct TermFlowCommandPalette: View {
     @ObservedObject var context: WorkspaceContextModel
     @ObservedObject var engine: MockDataEngine
     @ObservedObject var sessionStore: SessionStore
     @ObservedObject var snippetStore: SnippetStore
+    @ObservedObject var appState: AppState
     var onNewSession: () -> Void
     var onEditSession: (SessionConfig) -> Void
+    /// 填入当前激活终端（真实优先，回车才执行 §7.5）
+    var fillSnippet: (_ name: String, _ command: String) -> Bool
     @Binding var railSelection: RailItem
     @Binding var isPresented: Bool
 
@@ -43,12 +47,21 @@ struct TermFlowCommandPalette: View {
     private var entries: [PaletteEntry] {
         var list: [PaletteEntry] = []
 
-        // 会话（真实库；点击=打开编辑器，连接动作 Phase 3）
+        // 会话（真实库；Phase 3：点击连接/编辑均可直接操作）
         list.append(PaletteEntry(
             group: "会话", icon: "plus.circle",
             title: "新建连接", subtitle: "名称/主机/认证/跳板机",
             shortcut: nil, disabledNote: nil, action: onNewSession
         ))
+        for config in sessionStore.sessions {
+            list.append(PaletteEntry(
+                group: "会话", icon: "terminal",
+                title: "连接「\(config.displayName)」",
+                subtitle: config.authSummary,
+                shortcut: nil, disabledNote: nil,
+                action: { appState.connect(config) }
+            ))
+        }
         for config in sessionStore.sessions {
             list.append(PaletteEntry(
                 group: "会话", icon: "pencil.circle",
@@ -60,28 +73,18 @@ struct TermFlowCommandPalette: View {
             ))
         }
 
-        // 片段（真实库；填入当前终端，回车执行）
+        // 片段（真实库；填入当前终端——真实会话优先，回车执行 §7.5）
         for snippet in snippetStore.snippets.prefix(10) {
             list.append(PaletteEntry(
                 group: "片段", icon: "text.badge.star",
                 title: "填入「\(snippet.name)」",
                 subtitle: snippet.content,
                 shortcut: nil, disabledNote: nil,
-                action: {
-                    let target: UUID?
-                    if let id = context.activeTerminalID, engine.terminals.contains(where: { $0.id == id }) {
-                        target = id
-                    } else {
-                        target = engine.terminals.first?.id
-                    }
-                    if let id = target {
-                        engine.typeRaw(into: id, name: snippet.name, command: snippet.content)
-                    }
-                }
+                action: { _ = fillSnippet(snippet.name, snippet.content) }
             ))
         }
 
-        // 服务器（Mock 演示；Phase 3 接真实连接）
+        // 服务器（Mock 演示；真实连接见「会话」组）
         for server in engine.servers {
             list.append(PaletteEntry(
                 group: "服务器", icon: "server.rack",
@@ -122,21 +125,33 @@ struct TermFlowCommandPalette: View {
             ))
         }
 
-        // 工作区
-        list.append(contentsOf: [
-            PaletteEntry(group: "工作区", icon: "terminal",
-                         title: "新建终端会话", subtitle: "New Terminal",
-                         shortcut: "⌘T", disabledNote: "Phase 3（SSH 通道）", action: nil),
-            PaletteEntry(group: "工作区", icon: "externaldrive",
-                         title: "打开 SFTP 浏览器", subtitle: "Open SFTP",
-                         shortcut: nil, disabledNote: "Phase 3", action: nil),
-            PaletteEntry(group: "工作区", icon: "chart.line.uptrend.xyaxis",
-                         title: "打开监控", subtitle: "已常驻右侧（当前阶段）",
-                         shortcut: nil, disabledNote: nil, action: { railSelection = .files }),
-            PaletteEntry(group: "工作区", icon: "text.badge.star",
-                         title: "管理片段", subtitle: "左栏片段面板",
-                         shortcut: nil, disabledNote: nil, action: { railSelection = .snippets }),
-        ])
+        // 工作区（Phase 3：新建终端=活跃会话分屏；SFTP 待 Phase 4）
+        var hasActiveTerminal = false
+        if case .terminal(let s)? = appState.activeTab, s.phase == .connected {
+            hasActiveTerminal = true
+        }
+        list.append(PaletteEntry(
+            group: "工作区", icon: "terminal",
+            title: "新建终端会话（分屏）", subtitle: "当前会话新开一格",
+            shortcut: "⌘T",
+            disabledNote: hasActiveTerminal ? nil : "连接一个真实会话后可用（分屏）",
+            action: hasActiveTerminal ? { _ = appState.splitActiveTerminal() } : nil
+        ))
+        list.append(PaletteEntry(
+            group: "工作区", icon: "externaldrive",
+            title: "打开 SFTP 浏览器", subtitle: "Open SFTP",
+            shortcut: nil, disabledNote: "Phase 4（传输接入）", action: nil
+        ))
+        list.append(PaletteEntry(
+            group: "工作区", icon: "chart.line.uptrend.xyaxis",
+            title: "打开监控", subtitle: "已常驻右侧（当前阶段）",
+            shortcut: nil, disabledNote: nil, action: { railSelection = .files }
+        ))
+        list.append(PaletteEntry(
+            group: "工作区", icon: "text.badge.star",
+            title: "管理片段", subtitle: "左栏片段面板",
+            shortcut: nil, disabledNote: nil, action: { railSelection = .snippets }
+        ))
 
         // 搜索过滤
         let keyword = searchText.trimmingCharacters(in: .whitespaces)

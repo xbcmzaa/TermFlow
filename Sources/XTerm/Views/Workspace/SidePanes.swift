@@ -11,6 +11,8 @@ struct ConnectionsPane: View {
     @ObservedObject var sessionStore: SessionStore
     var onNewSession: () -> Void
     var onEditSession: (SessionConfig) -> Void
+    /// Phase 3：发起真实 SSH 连接（凭据缺失会弹输入框，TOFU 首连弹确认）
+    var onConnect: (SessionConfig) -> Void
 
     @State private var hint: String?
     @State private var searchText = ""
@@ -72,7 +74,8 @@ struct ConnectionsPane: View {
     }
 
     private func select(_ config: SessionConfig) {
-        hint = "「\(config.displayName)」已选中——真实连接在 Phase 3 接入；当前中央区为演示数据"
+        onConnect(config)
+        hint = "「\(config.displayName)」发起连接——凭据/主机密钥确认后自动建立终端标签"
         Task {
             try? await Task.sleep(for: .seconds(5))
             withAnimation { hint = nil }
@@ -140,10 +143,10 @@ struct ConnectionsPane: View {
         .padding(.vertical, 18)
     }
 
-    /// 演示服务器区（Mock 三栏联动的驱动源；Phase 3 由真实终端会话替代）
+    /// 演示服务器区（Mock 三栏联动的驱动源；真实连接见上方会话列表）
     private var demoSection: some View {
         VStack(spacing: 2) {
-            Text("演示数据 · Phase 3 接真实连接")
+            Text("演示数据 · 点击选中演示服务器")
                 .font(.system(size: 9, weight: .semibold))
                 .foregroundStyle(TermFlowPalette.textTertiary)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -299,9 +302,9 @@ struct ServerRow: View {
 // MARK: 片段面板（Phase 2：真实片段库 CRUD；点击填入当前终端不执行）
 
 struct SnippetsPane: View {
-    @ObservedObject var engine: MockDataEngine
-    @ObservedObject var context: WorkspaceContextModel
     @ObservedObject var snippetStore: SnippetStore
+    /// 填入当前激活终端（真实优先，不带换行 §7.5）；返回 false = 无可用终端
+    var fillSnippet: (_ name: String, _ command: String) -> Bool
 
     @State private var searchText = ""
     @State private var editing: Snippet?
@@ -390,19 +393,9 @@ struct SnippetsPane: View {
         }
     }
 
-    /// 填入当前激活的 Mock 终端（§7.5 默认不自动执行）
+    /// 填入当前激活终端（§7.5 默认不自动执行；真实会话优先，无真实会话时上层回退 Mock）
     private func fill(_ snippet: Snippet) {
-        let target: UUID?
-        if let id = context.activeTerminalID, engine.terminals.contains(where: { $0.id == id }) {
-            target = id
-        } else if let serverID = context.activeServerID {
-            target = engine.terminals.first(where: { $0.serverID == serverID })?.id
-                ?? engine.terminals.first?.id
-        } else {
-            target = engine.terminals.first?.id
-        }
-        guard let id = target else { return }
-        engine.typeRaw(into: id, name: snippet.name, command: snippet.content)
+        _ = fillSnippet(snippet.name, snippet.content)
     }
 }
 

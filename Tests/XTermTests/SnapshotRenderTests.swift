@@ -71,6 +71,7 @@ struct SnapshotRenderTests {
 
         let hosting = NSHostingView(
             rootView: MainWorkspaceView(
+                appState: AppState(store: sessionStore),
                 sessionStore: sessionStore,
                 snippetStore: snippetStore,
                 onNewSession: {},

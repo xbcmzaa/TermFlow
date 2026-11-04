@@ -1,13 +1,15 @@
 import SwiftUI
 
 // MARK: - 底部快捷命令栏（V2.0 §4.8 / §7.6）
-// Phase 2：chips 来自真实片段库（SQLite）；点击"填入当前激活终端，不自动回车"（§7.5）
+// Phase 2：chips 来自真实片段库（SQLite）
+// Phase 3：fill 由上层统一调度（真实终端优先——发送不带换行，回车才执行 §7.5；
+//          无真实会话时回退 Mock 演示终端）
 
 struct QuickCommandsBar: View {
-    @ObservedObject var engine: MockDataEngine
-    @ObservedObject var context: WorkspaceContextModel
     @ObservedObject var snippetStore: SnippetStore
     var onOpenSnippets: () -> Void
+    /// 填入当前激活终端；返回 false = 无可用终端（真实与 Mock 都没有）
+    var fill: (_ name: String, _ command: String) -> Bool
 
     /// 快捷栏最多展示条数（全部片段可在左栏"片段"面板管理）
     private let maxChips = 8
@@ -16,20 +18,13 @@ struct QuickCommandsBar: View {
         Array(snippetStore.snippets.prefix(maxChips))
     }
 
-    private var activeTerminalID: UUID? {
-        if let id = context.activeTerminalID, engine.terminals.contains(where: { $0.id == id }) { return id }
-        return engine.terminals.first(where: { t in
-            t.serverID == (context.activeServerID ?? engine.servers.first?.id)
-        })?.id ?? engine.terminals.first?.id
-    }
-
     var body: some View {
         HStack(spacing: 0) {
             Label("快捷命令", systemImage: "bolt.fill")
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(TermFlowPalette.accent)
                 .padding(.horizontal, 10)
-                .help("片段库前 \(maxChips) 条；点击填入当前终端，回车后才执行")
+                .help("片段库前 \(maxChips) 条；点击填入当前终端（真实会话优先），回车后才执行")
 
             if quickSnippets.isEmpty {
                 Text("还没有片段——点右侧按钮管理")
@@ -42,8 +37,7 @@ struct QuickCommandsBar: View {
                     HStack(spacing: 6) {
                         ForEach(quickSnippets) { snippet in
                             QuickChip(snippet: snippet) {
-                                guard let id = activeTerminalID else { return }
-                                engine.typeRaw(into: id, name: snippet.name, command: snippet.content)
+                                _ = fill(snippet.name, snippet.content)
                             }
                         }
                     }

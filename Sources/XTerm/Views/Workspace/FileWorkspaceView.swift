@@ -2,12 +2,15 @@ import SwiftUI
 
 // MARK: - 左侧 File Workspace（V2.0 §3：常驻远程文件导航，非完整 SFTP）
 // 顶部：标题/服务器/刷新/更多 → 面包屑（跟随终端 cwd）→ SFTP 入口 → 文件树
-// Phase 1 由 Mock cwd 驱动目录跟随演示；Phase 3 接 OSC 7 真实现
+// Phase 3 接 OSC 7 真实目录跟随；Phase 4（v0.11.0）：「打开 SFTP 浏览器」在中央区
+// 打开真实 SFTP 标签（起始目录自动取同配置终端 OSC 7 目录）；下树仍为演示数据
 
 struct FileWorkspaceView: View {
     @ObservedObject var engine: MockDataEngine
     @ObservedObject var context: WorkspaceContextModel
     @ObservedObject var appState: AppState
+    /// 打开 SFTP 浏览器（活跃终端配置）；返回 false = 无可用会话
+    var onOpenSFTP: () -> Bool
 
     @State private var expanded: Set<UUID> = []
     @State private var selectedNodeID: UUID?
@@ -74,7 +77,7 @@ struct FileWorkspaceView: View {
             }
             Spacer()
             Button {
-                hint = "已刷新（Mock：真实刷新经 SFTP 通道，Backend Phase 4）"
+                hint = "已刷新（下树为演示数据；真实目录在中央区 SFTP 浏览器刷新）"
                 dismissHintSoon()
             } label: {
                 Image(systemName: "arrow.clockwise")
@@ -154,8 +157,10 @@ struct FileWorkspaceView: View {
 
     private var sftpEntry: some View {
         Button {
-            hint = "完整 SFTP 双栏管理器在 Backend Phase 4 接入中央工作区"
-            dismissHintSoon()
+            if !onOpenSFTP() {
+                hint = "先连接一台服务器（左侧「连接」面板），才能打开它的 SFTP 浏览器"
+                dismissHintSoon()
+            }
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: "externaldrive.badge.timemachine")
@@ -174,6 +179,7 @@ struct FileWorkspaceView: View {
             .padding(.horizontal, 10)
         }
         .buttonStyle(.plain)
+        .help("在中央区打开活跃服务器的 SFTP 文件管理（Phase 4）")
         .padding(.vertical, 8)
     }
 
@@ -204,7 +210,7 @@ struct FileWorkspaceView: View {
                         Image(systemName: "info.circle")
                             .font(.system(size: 10))
                             .foregroundStyle(TermFlowPalette.statusInfo)
-                        Text("路径已跟随真实终端（OSC 7）；远程文件树在 Phase 4 经 SFTP 接入，下树为演示数据")
+                        Text("路径已跟随真实终端（OSC 7）；远程文件经中央区「SFTP 浏览器」管理，下树为演示数据")
                             .font(.system(size: 9))
                             .foregroundStyle(TermFlowPalette.textTertiary)
                             .lineLimit(2)
@@ -224,6 +230,7 @@ struct FileWorkspaceView: View {
                         showHidden: showHidden,
                         searchText: searchText,
                         followedName: followedTerminalName,
+                        onOpenSFTP: { _ = onOpenSFTP() },
                         onHint: { text in
                             hint = text
                             dismissHintSoon()
@@ -301,6 +308,8 @@ private struct FileTreeRow: View {
     let searchText: String
     /// 目录跟随高亮名（智能目录跟随演示）
     let followedName: String?
+    /// 在中央区打开 SFTP 浏览器（真实会话）
+    let onOpenSFTP: () -> Void
     let onHint: (String) -> Void
     @State private var hovering = false
 
@@ -321,6 +330,7 @@ private struct FileTreeRow: View {
                                 showHidden: showHidden,
                                 searchText: searchText,
                                 followedName: followedName,
+                                onOpenSFTP: onOpenSFTP,
                                 onHint: onHint
                             )
                         }
@@ -420,12 +430,12 @@ private struct FileTreeRow: View {
     private var contextMenuItems: some View {
         if node.isDirectory {
             Button("在终端打开") { onHint("cd \(pathGuess())（真实 cd 经 OSC 7，Phase 3）") }
-            Button("在 SFTP 中打开") { onHint("SFTP 定位在 Phase 4 接入") }
+            Button("在 SFTP 中打开") { onOpenSFTP() }
             Divider()
         } else {
             Button("打开 / 远程编辑") { onHint("远程编辑在 Phase 4 接入") }
         }
-        Button("下载") { onHint("下载任务在 Phase 4 接入传输队列") }
+        Button("下载") { onHint("真实文件在中央区 SFTP 浏览器选中后下载（目录递归）") }
         Button("复制路径") {
             let pb = NSPasteboard.general
             pb.clearContents()
@@ -433,10 +443,10 @@ private struct FileTreeRow: View {
             onHint("已复制路径（Mock）")
         }
         Divider()
-        Button("重命名…") { onHint("重命名在 Phase 4 接入") }
-        Button("删除…", role: .destructive) { onHint("删除需二次确认（Phase 4 实现确认流程）") }
+        Button("重命名…") { onHint("真实重命名在中央区 SFTP 浏览器（右键菜单）") }
+        Button("删除…", role: .destructive) { onHint("真实删除在中央区 SFTP 浏览器（右键菜单，需二次确认）") }
         Divider()
-        Button("查看属性") { onHint("属性面板在 Phase 4 接入（权限/时间戳/大小）") }
+        Button("查看属性") { onHint("真实属性（权限/时间戳/大小）在中央区 SFTP 浏览器列表内展示") }
     }
 
     /// Mock 路径：/home/… 前缀 + 展开层级名（演示用）

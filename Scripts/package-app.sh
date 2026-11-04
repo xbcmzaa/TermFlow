@@ -17,8 +17,9 @@ BIN="$(swift build -c "$CONFIG" --show-bin-path)/XTerm"
 APP="$ROOT/build/TermFlow.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$BIN" "$APP/Contents/MacOS/XTerm"
-chmod +x "$APP/Contents/MacOS/XTerm"
+# v0.11.0：可执行文件统一名 TermFlow（Swift 模块/产品名仍为 XTerm，仅打包层改名）
+cp "$BIN" "$APP/Contents/MacOS/TermFlow"
+chmod +x "$APP/Contents/MacOS/TermFlow"
 
 cat > "$APP/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -32,13 +33,13 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 	<key>CFBundleIdentifier</key>
 	<string>com.xterm.mac</string>
 	<key>CFBundleExecutable</key>
-	<string>XTerm</string>
+	<string>TermFlow</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleVersion</key>
-	<string>14</string>
+	<string>15</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.10.1</string>
+	<string>0.11.0</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>15.0</string>
 	<key>NSHighResolutionCapable</key>

@@ -218,4 +218,76 @@ struct Phase3ConnectFlowTests {
         nonisolated(unsafe) let unsafeServer2 = server
         try? await unsafeServer2.close()
     }
+
+    // MARK: - 广播输入（v0.11.0：二级标签栏开关 → appState.broadcast 编排）
+
+    @Test("广播输入：排除源会话，同步发送到其他已连接终端（含分屏 pane）")
+    func broadcastSendsToAllConnectedTerminals() async throws {
+        let original = KeychainStore.touchIDEnabled
+        KeychainStore.touchIDEnabled = false
+        defer { KeychainStore.touchIDEnabled = original }
+
+        let fixture = try makeFixture()
+        defer { teardown(fixture) }
+        let (server, port) = try await startServer(username: "u", password: "pw")
+
+        let appState = AppState(store: fixture.store, knownHosts: fixture.knownHosts)
+        var configA = SessionConfig()
+        configA.name = "广播源"
+        configA.host = "127.0.0.1"; configA.port = port; configA.username = "u"; configA.auth = .password
+        var configB = SessionConfig()
+        configB.name = "广播目标"
+        configB.host = "127.0.0.1"; configB.port = port; configB.username = "u"; configB.auth = .password
+        fixture.store.upsert(configA)
+        fixture.store.upsert(configB)
+
+        await appState.connectFlow(configA, intent: .terminal, overridePassword: "pw")
+        await appState.connectFlow(configB, intent: .terminal, overridePassword: "pw")
+
+        guard case .terminal(let a)? = appState.openTabs.first,
+              case .terminal(let b)? = appState.openTabs.last,
+              a.id != b.id else {
+            Issue.record("两个配置应各开一个终端标签")
+            nonisolated(unsafe) let s = server
+            try? await s.close()
+            return
+        }
+        let aConnected = await awaitConnected(appState, session: a)
+        let bConnected = await awaitConnected(appState, session: b)
+        #expect(aConnected && bConnected, "两台都应连上（含 TOFU 信任）")
+
+        var sinkA = "", sinkB = ""
+        a.attachOutputSink { bytes in sinkA += String(decoding: bytes, as: UTF8.self) }
+        b.attachOutputSink { bytes in sinkB += String(decoding: bytes, as: UTF8.self) }
+
+        // 全量广播（源 = nil）：两台都收到
+        appState.broadcast(Array("SOLO".utf8), excluding: nil)
+        let bothSolo = await waitUntil { sinkA.contains("ECHO[SOLO]") && sinkB.contains("ECHO[SOLO]") }
+        #expect(bothSolo, "全量广播应两台都收到，a: \(sinkA) b: \(sinkB)")
+
+        // 排除源会话的广播：只有 b 收到（真实路径 = 在 a 中输入时 Coordinator 桥：
+        // session.send(a) + broadcast(excluding: a)；此处直测 broadcast 的排除语义）
+        let input = Array("XCLU".utf8)
+        appState.broadcast(input, excluding: a.id)
+        let gotExcl = await waitUntil { sinkB.contains("ECHO[XCLU]") }
+        #expect(gotExcl, "广播应同步到 b，b 已收到: \(sinkB)")
+        #expect(!sinkA.contains("ECHO[XCLU]"), "源会话 a 不应经广播收到 XCLU，a: \(sinkA)")
+
+        // 分屏 pane 同样是广播目标（主会话已收过 XCLU 的排除验证如上；pane 通道由 broadcast 汇入）
+        #expect(appState.splitTerminal(a) == true)
+        let paneConnected = await waitUntil {
+            a.panes.first?.phase == .connected
+        }
+        #expect(paneConnected, "分屏 pane 应独立连上")
+        var sinkPane = ""
+        a.panes.first?.attachOutputSink { bytes in sinkPane += String(decoding: bytes, as: UTF8.self) }
+        appState.broadcast(Array("PANE".utf8), excluding: b.id)
+        let paneGot = await waitUntil { sinkPane.contains("ECHO[PANE]") }
+        #expect(paneGot, "广播应覆盖主会话与全部 pane（b 被排除不影响 a 的 pane），pane: \(sinkPane)")
+
+        appState.close(appState.openTabs[0])
+        appState.close(appState.openTabs[0])
+        nonisolated(unsafe) let unsafeServer3 = server
+        try? await unsafeServer3.close()
+    }
 }

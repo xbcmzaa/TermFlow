@@ -4,6 +4,7 @@ import SwiftUI
 // Phase 2（v0.9.0）：↑↓ 完整键盘导航、真实会话（编辑/新建）与片段（填入终端）命令组、
 // 分组索引全局化（修复 Phase 1 组内局部索引与全局选中错位）
 // Phase 3（v0.10.0）：会话「连接」直连 SSH；片段填入真实终端优先；新建终端=活跃会话分屏
+// v0.11.0：打开即自动聚焦搜索框（@FocusState）；SFTP 浏览器/多层分屏接真实动作（Phase 4）
 
 struct TermFlowCommandPalette: View {
     @ObservedObject var context: WorkspaceContextModel
@@ -15,11 +16,14 @@ struct TermFlowCommandPalette: View {
     var onEditSession: (SessionConfig) -> Void
     /// 填入当前激活终端（真实优先，回车才执行 §7.5）
     var fillSnippet: (_ name: String, _ command: String) -> Bool
+    /// 打开 SFTP 浏览器（活跃终端配置）；返回 false = 无可用会话
+    var onOpenSFTP: () -> Bool
     @Binding var railSelection: RailItem
     @Binding var isPresented: Bool
 
     @State private var searchText = ""
     @State private var selectedIndex = 0
+    @FocusState private var searchFocused: Bool
     @StateObject private var settings = TerminalSettings.shared
 
     private struct PaletteEntry: Identifiable {
@@ -98,7 +102,11 @@ struct TermFlowCommandPalette: View {
             ))
         }
 
-        // 视图操作
+        // 视图操作（hasActiveTerminal 提前声明：视图/工作区两组共用）
+        var hasActiveTerminal = false
+        if case .terminal(let s)? = appState.activeTab, s.phase == .connected {
+            hasActiveTerminal = true
+        }
         list.append(contentsOf: [
             PaletteEntry(group: "视图", icon: "sidebar.leading",
                          title: context.layout.leftPanelVisible ? "折叠左侧文件面板" : "展开左侧文件面板",
@@ -112,8 +120,10 @@ struct TermFlowCommandPalette: View {
                          title: "重置布局", subtitle: "恢复默认面板宽度与可见性",
                          shortcut: nil, disabledNote: nil, action: { context.resetLayout() }),
             PaletteEntry(group: "视图", icon: "rectangle.split.2x1",
-                         title: "多层分屏", subtitle: nil,
-                         shortcut: nil, disabledNote: "Phase 3（与真实终端一起接入）", action: nil),
+                         title: "新增分屏格", subtitle: "≥3 格自动切换多层网格布局",
+                         shortcut: nil,
+                         disabledNote: hasActiveTerminal ? nil : "连接一个真实会话后可用",
+                         action: hasActiveTerminal ? { _ = appState.splitActiveTerminal() } : nil),
         ])
 
         // 外观（写入 TerminalSettings.appearance，与设置页同源持久化）
@@ -125,11 +135,7 @@ struct TermFlowCommandPalette: View {
             ))
         }
 
-        // 工作区（Phase 3：新建终端=活跃会话分屏；SFTP 待 Phase 4）
-        var hasActiveTerminal = false
-        if case .terminal(let s)? = appState.activeTab, s.phase == .connected {
-            hasActiveTerminal = true
-        }
+        // 工作区（Phase 3：新建终端=活跃会话分屏；Phase 4：SFTP 中央区浏览器）
         list.append(PaletteEntry(
             group: "工作区", icon: "terminal",
             title: "新建终端会话（分屏）", subtitle: "当前会话新开一格",
@@ -139,8 +145,10 @@ struct TermFlowCommandPalette: View {
         ))
         list.append(PaletteEntry(
             group: "工作区", icon: "externaldrive",
-            title: "打开 SFTP 浏览器", subtitle: "Open SFTP",
-            shortcut: nil, disabledNote: "Phase 4（传输接入）", action: nil
+            title: "打开 SFTP 浏览器", subtitle: "活跃服务器文件管理（中央区，可上传/下载）",
+            shortcut: nil,
+            disabledNote: hasActiveTerminal ? nil : "先连接一个会话（或从文件栏入口打开）",
+            action: hasActiveTerminal ? { _ = onOpenSFTP() } : nil
         ))
         list.append(PaletteEntry(
             group: "工作区", icon: "chart.line.uptrend.xyaxis",
@@ -178,6 +186,7 @@ struct TermFlowCommandPalette: View {
                     TextField("搜索：会话、片段、操作、外观…", text: $searchText)
                         .textFieldStyle(.plain)
                         .font(.system(size: 13))
+                        .focused($searchFocused)
                 }
                 .padding(.horizontal, 14)
                 .frame(height: 44)
@@ -250,7 +259,10 @@ struct TermFlowCommandPalette: View {
                     .opacity(0).frame(width: 0, height: 0).accessibilityHidden(true)
             }
         )
-        .onAppear { selectedIndex = 0 }
+        .onAppear {
+            selectedIndex = 0
+            searchFocused = true   // v0.11.0：打开即聚焦，直接打字即可搜索
+        }
         .onChange(of: searchText) { _, _ in selectedIndex = 0 }
     }
 

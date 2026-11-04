@@ -111,6 +111,43 @@ struct SnapshotRenderTests {
         return rep.representation(using: .png, properties: [:])
     }
 
+    // MARK: - Phase 4 新视图冒烟（SFTP 浏览器）
+
+    /// Phase 4（v0.11.0）：中央区 SFTP 浏览器（SFTPBrowserView）离屏渲染——
+    /// 恢复态（idle + isRestored）渲染"文件会话已恢复"卡片 + 连接按钮，
+    /// 覆盖路径栏/操作栏依赖的环境与状态分支，防接线回归。
+    @Test("SFTP 浏览器离屏渲染（恢复态卡片 + 工具栏）")
+    func renderSFTPBrowser() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("termflow-sftp-snap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dbPath = dir.appendingPathComponent("snap.sqlite").path
+        let db = try #require(try? AppDatabase.openDatabase(at: dbPath), "测试库打开失败")
+        let appState = AppState(store: SessionStore(database: db))
+
+        var config = SessionConfig()
+        config.name = "渲染机"
+        config.host = "192.0.2.10"
+        config.port = 22
+        config.username = "deploy"
+        config.auth = .password
+        let session = SFTPSession(
+            config: config,
+            credentials: .password(""),
+            hostKeyDecider: { _ in false }
+        )
+        session.isRestored = true
+
+        let png = try #require(
+            renderViewPNG(
+                SFTPBrowserView(session: session, onConnectRestored: {}, onFollowTerminalCWD: { nil }),
+                size: CGSize(width: 720, height: 480)
+            ),
+            "SFTP 浏览器离屏渲染失败"
+        )
+        #expect(png.count > 10_000, "SFTP 浏览器渲染应有实际内容（当前 \(png.count) 字节）")
+    }
+
     // MARK: - 渲染
 
     /// 离屏渲染主工作台；返回 PNG 字节。

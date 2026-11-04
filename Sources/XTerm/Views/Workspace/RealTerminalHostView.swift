@@ -5,6 +5,7 @@ import SwiftTerm
 // SwiftTerm TerminalView ⇄ TerminalSession（v0.7 服务层复用）：
 // - 输出：session.attachOutputSink → terminalView.feed（连接先于视图挂载时由 backlog 一次性 flush）
 // - 输入：TerminalViewDelegate.send → session.send
+// - 广播（v0.11.0）：广播开启时输入同步发到所有已连接终端（appState.broadcast）
 // - 尺寸：delegate.sizeChanged → session.resize（PTY 侧同步）
 // - OSC 0/2：SwiftTerm 解析 → setTerminalTitle → session.setTitle（标签标题随远端变化）
 // - OSC 7：SwiftTerm 解析 → hostCurrentDirectoryUpdate → session.setCurrentDirectory（SFTP/文件栏跟随）
@@ -12,6 +13,8 @@ import SwiftTerm
 /// 真实终端格：格头（会话/状态/OSC 7 目录）+ SwiftTerm 宿主 + 连接状态浮层
 struct RealTerminalPane: View {
     @ObservedObject var session: TerminalSession
+    /// 广播调度（v0.11.0：输入同步）
+    @ObservedObject var appState: AppState
     /// 恢复态主会话点击"连接"（startRestoredTerminal 原位重连；pane 不需要）
     var onConnectRestored: (() -> Void)?
     @ObservedObject private var settings = TerminalSettings.shared
@@ -20,7 +23,7 @@ struct RealTerminalPane: View {
         VStack(spacing: 0) {
             paneHeader
             ZStack {
-                RealTerminalSurface(session: session, settings: settings)
+                RealTerminalSurface(session: session, appState: appState, settings: settings)
                 stateOverlay
             }
         }
@@ -146,10 +149,11 @@ struct RealTerminalPane: View {
 
 struct RealTerminalSurface: NSViewRepresentable {
     let session: TerminalSession
+    let appState: AppState
     @ObservedObject var settings: TerminalSettings
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(session: session)
+        Coordinator(session: session, appState: appState)
     }
 
     func makeNSView(context: Context) -> TerminalView {
@@ -187,9 +191,11 @@ struct RealTerminalSurface: NSViewRepresentable {
     final class Coordinator: NSObject, TerminalViewDelegate {
         weak var view: TerminalView?
         let session: TerminalSession
+        let appState: AppState
 
-        init(session: TerminalSession) {
+        init(session: TerminalSession, appState: AppState) {
             self.session = session
+            self.appState = appState
         }
 
         nonisolated func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
@@ -211,8 +217,13 @@ struct RealTerminalSurface: NSViewRepresentable {
         }
 
         nonisolated func send(source: TerminalView, data: ArraySlice<UInt8>) {
+            let bytes = Array(data)
             Task { @MainActor in
-                self.session.send(Array(data))
+                self.session.send(bytes)
+                // 广播模式：输入同步到除本会话外所有已连接终端（含各标签分屏 pane）
+                if self.appState.broadcastEnabled, !bytes.isEmpty {
+                    self.appState.broadcast(bytes, excluding: self.session.id)
+                }
             }
         }
 

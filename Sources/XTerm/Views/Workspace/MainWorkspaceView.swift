@@ -74,6 +74,7 @@ struct MainWorkspaceView: View {
                     appState: appState,
                     onNewSession: onNewSession, onEditSession: onEditSession,
                     fillSnippet: fillActiveTerminal,
+                    onOpenSFTP: openSFTPForActiveSession,
                     railSelection: $railSelection, isPresented: $showCommandPalette
                 )
             }
@@ -99,8 +100,8 @@ struct MainWorkspaceView: View {
                 ConnectionsPane(engine: engine, context: context, sessionStore: sessionStore,
                                 onNewSession: onNewSession, onEditSession: onEditSession,
                                 onConnect: { config in appState.connect(config) })
-            case .files:
-                FileWorkspaceView(engine: engine, context: context, appState: appState)
+                case .files:
+                    FileWorkspaceView(engine: engine, context: context, appState: appState, onOpenSFTP: openSFTPForActiveSession)
             case .snippets:
                 SnippetsPane(snippetStore: snippetStore, fillSnippet: fillActiveTerminal)
             case .settings:
@@ -133,6 +134,17 @@ struct MainWorkspaceView: View {
         guard let session = activeRealSessionForFill, session.phase == .connected else { return false }
         let target = activeRealPane(in: session) ?? session
         target.send(Array(command.utf8))   // 不带换行：填入不执行
+        return true
+    }
+
+    // MARK: SFTP 入口（Phase 4：文件栏按钮/命令面板共用；活跃终端配置 → SFTP 标签）
+
+    /// 返回 false = 无可打开的会话（调用方提示）
+    private func openSFTPForActiveSession() -> Bool {
+        guard let real = activeRealSessionForFill ?? realSessions.first(where: { $0.phase == .connected }) else {
+            return false
+        }
+        appState.openFileBrowser(real.config)
         return true
     }
 
@@ -190,21 +202,23 @@ enum RailItem: String, CaseIterable, Identifiable {
     }
 }
 
-// MARK: - 可拖宽分隔条（与旧 UI ResizeDivider 同交互模式；三栏布局共用）
-
+// MARK: - 可拖宽分隔条（与旧 UI ResizeDivider 同交互模式；三栏布局/分屏网格共用）
+// vertical = true 时为行分隔条（上下拖拽），否则为列分隔条（左右拖拽）
 struct TermFlowResizeDivider: View {
+    /// 纵向（上下拖）还是横向（左右拖）；声明在前以支持尾随闭包初始化
+    var vertical = false
     let onDelta: (CGFloat) -> Void
     @State private var lastTranslation: CGFloat? = nil
 
     var body: some View {
         Rectangle()
             .fill(Color.clear)
-            .frame(width: 4)
+            .frame(width: vertical ? nil : 4, height: vertical ? 4 : nil)
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 1)
                     .onChanged { value in
-                        let t = value.translation.width
+                        let t = vertical ? value.translation.height : value.translation.width
                         if let last = lastTranslation {
                             onDelta(t - last)
                         }
@@ -214,11 +228,15 @@ struct TermFlowResizeDivider: View {
             )
             .onHover { hovering in
                 if hovering {
-                    NSCursor.resizeLeftRight.push()
+                    (vertical ? NSCursor.resizeUpDown : NSCursor.resizeLeftRight).push()
                 } else {
                     NSCursor.pop()
                 }
             }
-            .background(TermFlowPalette.divider.frame(width: 1))
+            .background(
+                vertical
+                    ? TermFlowPalette.divider.frame(width: nil, height: 1)
+                    : TermFlowPalette.divider.frame(width: 1)
+            )
     }
 }

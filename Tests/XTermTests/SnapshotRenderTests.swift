@@ -35,6 +35,82 @@ struct SnapshotRenderTests {
         try darkData.write(to: dir.appendingPathComponent("render-dark.png"))
     }
 
+    // MARK: - Sheet 工厂回归护栏（v0.10.1「新建连接」闪退修复）
+
+    /// v0.10.1 前置：XTermApp 的 sheet 内容未注入 AppState，SessionEditorView 读取
+    /// @EnvironmentObject 以 EnvironmentObject.error() 断言直接闪退（EXC_BREAKPOINT）。
+    /// 现由 AppSheetFactory 统一构造并在每个分支显式注入；本测试离屏渲染工厂产物——
+    /// 任一分支漏注入会以同一断言让测试进程崩溃暴露，而非等用户点按钮。
+    /// （hostKey 分支需 CheckedContinuation 难以离线构造，注入语句与另两分支同型，未单列。）
+    @Test("AppSheetFactory sheet 内容离屏渲染（漏注入 AppState 即崩溃暴露）")
+    func renderSheetFactoryContent() throws {
+        // 隔离库注入（同 renderPNG；不触真实用户数据）
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("termflow-sheet-snap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dbPath = dir.appendingPathComponent("snap.sqlite").path
+        let db = try #require(try? AppDatabase.openDatabase(at: dbPath), "测试库打开失败")
+        let appState = AppState(store: SessionStore(database: db))
+
+        let editorPNG = try #require(
+            renderViewPNG(
+                AppSheetFactory.content(
+                    .editor(SessionEditorModel(config: SessionConfig(), isNew: true)),
+                    appState: appState
+                ),
+                size: CGSize(width: 520, height: 560)
+            ),
+            "editor sheet 离屏渲染失败"
+        )
+        #expect(editorPNG.count > 10_000, "editor sheet 渲染应有实际内容（当前 \(editorPNG.count) 字节）")
+
+        let credentialsPNG = try #require(
+            renderViewPNG(
+                AppSheetFactory.content(
+                    .credentials(CredentialPromptModel(config: SessionConfig(), intent: .terminal)),
+                    appState: appState
+                ),
+                size: CGSize(width: 520, height: 420)
+            ),
+            "credentials sheet 离屏渲染失败"
+        )
+        #expect(credentialsPNG.count > 10_000, "credentials sheet 渲染应有实际内容（当前 \(credentialsPNG.count) 字节）")
+    }
+
+    /// 任意 SwiftUI 视图离屏渲染（复用真实 AppKit 管线；锁屏/无窗口环境可用）
+    private func renderViewPNG<V: View>(_ view: V, size: CGSize) -> Data? {
+        _ = NSApplication.shared
+
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+
+        let hosting = NSHostingView(rootView: view.frame(width: size.width, height: size.height))
+        window.contentView = hosting
+        window.setFrame(NSRect(origin: .zero, size: size), display: true)
+
+        window.display()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+        window.displayIfNeeded()
+
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: Int(size.width), pixelsHigh: Int(size.height),
+            bitsPerSample: 8, samplesPerPixel: 4,
+            hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0, bitsPerPixel: 0
+        ) else { return nil }
+        rep.size = size
+        hosting.cacheDisplay(in: hosting.bounds, to: rep)
+        Self.windowKeepAlive.append(window)   // 不 close：进程退出统一销毁，避免析构 SIGSEGV
+        return rep.representation(using: .png, properties: [:])
+    }
+
     // MARK: - 渲染
 
     /// 离屏渲染主工作台；返回 PNG 字节。

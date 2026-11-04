@@ -37,7 +37,7 @@ struct MainWorkspaceView: View {
                 }
 
                 // 中央终端工作区：窗口宽度不足时优先保证此区域（V2.0 §2.2）
-                TerminalWorkspaceView(engine: engine, context: context, snippetStore: snippetStore,
+                TerminalWorkspaceView(context: context, snippetStore: snippetStore,
                                       appState: appState,
                                       onOpenSnippets: { railSelection = .snippets },
                                       onNewSession: onNewSession,
@@ -126,21 +126,14 @@ struct MainWorkspaceView: View {
             .background(TermFlowPalette.panelBackground)
     }
 
-    // MARK: 统一填入调度（§7.5：真实终端优先且不带换行；无真实会话回退 Mock 演示）
+    // MARK: 统一填入调度（§7.5：真实终端且不带换行，回车才执行）
+    // v0.10.1：中央区已移除 Mock 演示终端，无真实会话时如实返回 false（快捷命令/片段静默不动作）
 
     private func fillActiveTerminal(_ name: String, _ command: String) -> Bool {
-        // 1) 真实终端：当前激活 pane → 活跃会话主 pane
-        if let session = activeRealSessionForFill, session.phase == .connected {
-            let target = activeRealPane(in: session) ?? session
-            target.send(Array(command.utf8))   // 不带换行：填入不执行
-            return true
-        }
-        // 2) Mock 演示终端回退
-        if let id = mockFillTargetID {
-            engine.typeRaw(into: id, name: name, command: command)
-            return true
-        }
-        return false
+        guard let session = activeRealSessionForFill, session.phase == .connected else { return false }
+        let target = activeRealPane(in: session) ?? session
+        target.send(Array(command.utf8))   // 不带换行：填入不执行
+        return true
     }
 
     private var realSessions: [TerminalSession] {
@@ -162,15 +155,6 @@ struct MainWorkspaceView: View {
             return pane
         }
         return nil
-    }
-
-    /// Mock 回退目标：演示终端
-    private var mockFillTargetID: UUID? {
-        if let id = context.activeTerminalID, engine.terminals.contains(where: { $0.id == id }) {
-            return id
-        }
-        let serverID = context.activeServerID ?? engine.servers.first?.id
-        return engine.terminals.first(where: { $0.serverID == serverID })?.id ?? engine.terminals.first?.id
     }
 }
 

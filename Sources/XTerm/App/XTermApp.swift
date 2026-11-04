@@ -76,16 +76,11 @@ struct XTermApp: App {
                 .environmentObject(appState)   // 真实会话层（Phase 3 终端接入用）
                 .frame(minWidth: 1080, minHeight: 640)
                 // 单一 sheet 入口（编辑器/凭据/主机密钥；多 sheet 修饰符在 macOS 会互卡）
+                // v0.10.1：内容经 AppSheetFactory 构造。此前直接内联构造，sheet 继承不到
+                // 上面那行 environmentObject（挂载点在其内侧之外），三个 sheet 视图读取
+                // @EnvironmentObject 即断言闪退——"新建连接"必崩即此因
                 .sheet(item: $appState.activeSheet) { sheet in
-                    switch sheet {
-                    case .editor(let model):
-                        SessionEditorView(model: model)
-                            .frame(minWidth: 460, minHeight: 420)
-                    case .credentials(let model):
-                        CredentialPromptView(model: model)
-                    case .hostKey(let model):
-                        HostKeyPromptView(model: model)
-                    }
+                    AppSheetFactory.content(sheet, appState: appState)
                 }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
                     appState.saveWorkspaceSnapshot()

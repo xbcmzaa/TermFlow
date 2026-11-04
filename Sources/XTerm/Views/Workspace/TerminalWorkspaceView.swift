@@ -2,11 +2,15 @@ import SwiftUI
 
 // MARK: - 中央 Terminal Workspace（V2.0 §4）
 // 服务器连接标签（§4.2）→ 终端会话标签（§4.3）→ 分屏容器（§4.4）→ 快捷命令栏（§4.8）
-// Phase 3（v0.10.0）：真实终端会话（AppState.openTabs + SwiftTerm）与演示服务器并列；
-// 真实会话 = 一级"服务器"标签，其分屏 pane 映射为二级终端标签；Mock 演示区保持不变。
+// Phase 3（v0.10.0）：真实终端会话（AppState.openTabs + SwiftTerm）；
+//   真实会话 = 一级"服务器"标签，其分屏 pane 映射为二级终端标签。
+// v0.10.1：
+//   1) 移除中央区 Mock 演示服务器标签与演示终端——用户实测反馈"伪造连接实例无法关闭、
+//      与真实会话混淆"；无真实会话时只显示空态引导（监控/文件栏演示数据不受影响）；
+//   2) 修复标签关闭按钮：原 xmark 放在选择按钮 label 内部（点击只会切换标签，永远关不掉），
+//      且挂过空操作手势占位；现关闭按钮独立于切换按钮，右键"新开同级会话"也已接真实动作。
 
 struct TerminalWorkspaceView: View {
-    @ObservedObject var engine: MockDataEngine
     @ObservedObject var context: WorkspaceContextModel
     @ObservedObject var snippetStore: SnippetStore
     @ObservedObject var appState: AppState
@@ -15,11 +19,7 @@ struct TerminalWorkspaceView: View {
     /// 填入当前激活终端（真实优先；不带换行，回车才执行 §7.5）。返回 false = 无可用终端
     var fillActiveTerminal: (_ name: String, _ command: String) -> Bool
 
-    @State private var splitEnabled = true
-    /// Mock 分屏左格占比（0.2–0.8；本阶段不持久化，V2.0 §4.4）
-    @State private var splitFraction: CGFloat = 0.5
-
-    // MARK: 选择模型（context.activeServerID 统一承载 Mock 服务器与真实会话的 UUID）
+    // MARK: 选择模型（context.activeServerID 承载真实会话的 UUID）
 
     /// 真实终端会话（一级标签）
     private var realSessions: [TerminalSession] {
@@ -33,31 +33,6 @@ struct TerminalWorkspaceView: View {
         realSessions.first { $0.id == context.activeServerID }
     }
 
-    private var activeMockServer: MockServer? {
-        if let id = context.activeServerID, let s = engine.servers.first(where: { $0.id == id }) { return s }
-        return engine.servers.first { $0.status == .connected } ?? engine.servers.first
-    }
-
-    private var activeTerminals: [MockTerminalSession] {
-        guard let server = activeMockServer else { return [] }
-        return engine.terminals.filter { $0.serverID == server.id }
-    }
-
-    private var activeMockTerminal: MockTerminalSession? {
-        if let id = context.activeTerminalID, let t = engine.terminals.first(where: { $0.id == id }) { return t }
-        return activeTerminals.first
-    }
-
-    /// Mock 分屏第二格：跨服务器演示（数据库 ↔ Web 巡检同屏，§4.4 多服务器分屏）
-    private var secondaryMockTerminal: MockTerminalSession? {
-        guard let server = activeMockServer else { return nil }
-        if let other = engine.terminals.first(where: { $0.serverID != server.id && $0.title != activeMockTerminal?.title }),
-           let otherServer = engine.servers.first(where: { $0.id == other.serverID }), otherServer.status == .connected {
-            return other
-        }
-        return activeTerminals.first { $0.id != activeMockTerminal?.id }
-    }
-
     var body: some View {
         VStack(spacing: 0) {
             serverTabs
@@ -65,10 +40,7 @@ struct TerminalWorkspaceView: View {
                 realPaneTabs(for: real)
                 realPaneArea(for: real)
             } else {
-                if let server = activeMockServer {
-                    terminalTabs(for: server)
-                }
-                mockPaneArea
+                emptyPane
             }
             QuickCommandsBar(snippetStore: snippetStore,
                              onOpenSnippets: onOpenSnippets,
@@ -92,7 +64,7 @@ struct TerminalWorkspaceView: View {
         }
     }
 
-    // MARK: 一级标签：真实会话 + 演示服务器（§4.2：状态 = 色点 + 文字）
+    // MARK: 一级标签：真实会话（§4.2：状态 = 色点 + 文字 + 关闭）
 
     private var serverTabs: some View {
         HStack(spacing: 2) {
@@ -107,18 +79,8 @@ struct TerminalWorkspaceView: View {
                     onClose: {
                         appState.closeTab(id: session.id)
                         if context.activeServerID == session.id { context.activeServerID = nil }
-                    }
-                )
-            }
-            ForEach(engine.servers.filter { $0.status != .idle }) { server in
-                ServerTab(
-                    server: server,
-                    isActive: server.id == activeMockServer?.id && activeRealSession == nil,
-                    onSelect: {
-                        context.activeServerID = server.id
-                        context.activeTerminalID = engine.terminals.first(where: { $0.serverID == server.id })?.id
                     },
-                    onClose: nil
+                    onNewSameLevel: { appState.connect(session.config) }
                 )
             }
             Spacer(minLength: 4)
@@ -237,126 +199,17 @@ struct TerminalWorkspaceView: View {
         }
     }
 
-    // MARK: Mock 分屏容器（v0.8.2 修正沿用：弃用 HSplitView——AppKit 后端在结构性切换时
-    // 会残留"幽灵视图"（屏幕与 SwiftUI 状态脱节、吞点击）；纯 SwiftUI 分隔条）
-
-    @ViewBuilder
-    private var mockPaneArea: some View {
-        if splitEnabled, let primary = activeMockTerminal, let secondary = secondaryMockTerminal, primary.id != secondary.id {
-            GeometryReader { geo in
-                HStack(spacing: 0) {
-                    pane(primary)
-                        .frame(width: max(240, geo.size.width * splitFraction))
-                    TermFlowResizeDivider { delta in
-                        let f = splitFraction + delta / max(geo.size.width, 1)
-                        splitFraction = min(0.8, max(0.2, f))
-                    }
-                    pane(secondary)
-                }
-            }
-        } else if let primary = activeMockTerminal {
-            pane(primary)
-        } else {
-            emptyPane
-        }
-    }
-
-    // MARK: 终端会话标签（§4.3；Mock 模式）
-
-    private func terminalTabs(for server: MockServer) -> some View {
-        HStack(spacing: 2) {
-            ForEach(activeTerminals) { terminal in
-                TerminalTab(
-                    title: terminal.title,
-                    isActive: terminal.id == activeMockTerminal?.id,
-                    onSelect: { context.activeTerminalID = terminal.id },
-                    onClose: nil,       // Mock 演示会话无生命周期
-                    menu: {
-                        Button("重命名…") {}
-                        Button("复制会话") {}
-                        Divider()
-                        Button("关闭", role: .destructive) {}
-                    }
-                )
-            }
-            Button {
-            } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(TermFlowPalette.textSecondary)
-                    .frame(width: 24, height: 24)
-            }
-            .buttonStyle(.plain)
-            .help("演示终端固定四条；新建真实终端请用左侧连接面板（Phase 3 已接通）")
-
-            Spacer(minLength: 4)
-
-            // Mock 分屏开关（§4.4：水平分屏演示）
-            Button {
-                splitEnabled.toggle()
-            } label: {
-                Image(systemName: splitEnabled ? "rectangle.split.2x1.fill" : "rectangle.split.2x1")
-                    .font(.system(size: 11))
-                    .foregroundStyle(splitEnabled ? TermFlowPalette.accent : TermFlowPalette.textSecondary)
-                    .frame(width: 26, height: 24)
-            }
-            .buttonStyle(.plain)
-            .help(splitEnabled ? "关闭分屏" : "水平分屏")
-        }
-        .padding(.horizontal, 8)
-        .frame(height: 30)
-        .background(TermFlowPalette.panelBackground)
-        .overlay(alignment: .bottom) { Rectangle().fill(TermFlowPalette.divider).frame(height: 1) }
-    }
-
-    // MARK: Mock 终端格
-
-    private func pane(_ terminal: MockTerminalSession) -> some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                Circle().fill(serverDot(terminal.serverID)).frame(width: 5, height: 5)
-                Text(paneTitle(terminal))
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(TermFlowPalette.textSecondary)
-                Spacer()
-                Text(terminal.cwd)
-                    .font(.system(size: 9, design: .monospaced))
-                    .foregroundStyle(TermFlowPalette.textTertiary)
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 10)
-            .frame(height: 22)
-            .background(TermFlowPalette.panelSubBackground)
-
-            MockTerminalView(terminal: terminal, engine: engine)
-        }
-        .frame(minWidth: 240, minHeight: 120)
-        .background(TermFlowPalette.terminalBackground)
-    }
-
-    private func paneTitle(_ terminal: MockTerminalSession) -> String {
-        guard let server = engine.servers.first(where: { $0.id == terminal.serverID }) else { return terminal.title }
-        return "\(server.name) · \(terminal.title)"
-    }
-
-    private func serverDot(_ id: UUID) -> Color {
-        switch engine.servers.first(where: { $0.id == id })?.status {
-        case .connected: return TermFlowPalette.statusOK
-        case .connecting: return TermFlowPalette.statusWarn
-        case .failed: return TermFlowPalette.statusError
-        default: return TermFlowPalette.textTertiary
-        }
-    }
+    // MARK: 空态（无任何真实会话）
 
     private var emptyPane: some View {
         VStack(spacing: 10) {
             Image(systemName: "terminal")
                 .font(.system(size: 30, weight: .light))
                 .foregroundStyle(TermFlowPalette.textTertiary)
-            Text("点击左侧「连接」面板中的会话建立 SSH 连接")
+            Text("暂无终端会话")
                 .font(.system(size: 12))
                 .foregroundStyle(TermFlowPalette.textSecondary)
-            Text("下方演示服务器为 UI 演示数据")
+            Text("在左侧「连接」面板点击会话建立 SSH 连接，或点上方「新建连接」")
                 .font(.system(size: 10))
                 .foregroundStyle(TermFlowPalette.textTertiary)
         }
@@ -365,58 +218,65 @@ struct TerminalWorkspaceView: View {
     }
 }
 
-// MARK: - 真实会话一级标签（状态色点 + 标题 + 关闭）
+// MARK: - 真实会话一级标签（状态色点 + 标题 + 独立关闭按钮）
+// v0.10.1 修正：xmark 关闭按钮必须独立于切换按钮。原实现把 xmark 画在选择按钮 label 内，
+// 点击永远命中"切换标签"；曾以 simultaneousGesture 空操作占位假装支持，实为死代码。
 
 private struct RealSessionTab: View {
     @ObservedObject var session: TerminalSession
     let isActive: Bool
     let onSelect: () -> Void
     let onClose: () -> Void
+    let onNewSameLevel: () -> Void
     @State private var hovering = false
 
     var body: some View {
-        Button(action: onSelect) {
-            HStack(spacing: 6) {
-                Circle().fill(dotColor).frame(width: 6, height: 6)
-                Text(session.title)
-                    .font(.system(size: 11, weight: isActive ? .semibold : .regular))
-                    .lineLimit(1)
-                Text(session.config.host)
-                    .font(.system(size: 9, design: .monospaced))
-                    .foregroundStyle(TermFlowPalette.textTertiary)
-                    .lineLimit(1)
-                if hovering {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 9))
+        HStack(spacing: 4) {
+            Button(action: onSelect) {
+                HStack(spacing: 6) {
+                    Circle().fill(dotColor).frame(width: 6, height: 6)
+                    Text(session.title)
+                        .font(.system(size: 11, weight: isActive ? .semibold : .regular))
+                        .lineLimit(1)
+                    Text(session.config.host)
+                        .font(.system(size: 9, design: .monospaced))
                         .foregroundStyle(TermFlowPalette.textTertiary)
+                        .lineLimit(1)
                 }
+                .foregroundStyle(TermFlowPalette.textPrimary)
+                .padding(.leading, 10)
+                .frame(height: 26)
             }
-            .foregroundStyle(TermFlowPalette.textPrimary)
-            .padding(.horizontal, 10)
-            .frame(height: 26)
-            .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(isActive ? TermFlowPalette.panelBackground : (hovering ? TermFlowPalette.rowHover : Color.clear))
-            )
-            .overlay(alignment: .top) {
-                if isActive {
-                    RoundedRectangle(cornerRadius: 1).fill(TermFlowPalette.accent).frame(height: 2)
-                        .padding(.horizontal, 6)
-                }
+            .buttonStyle(.plain)
+
+            // 独立关闭按钮：悬停显示，点击即关（与切换互不吞事件）
+            Button(action: onClose) {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+            }
+            .buttonStyle(.plain)
+            .opacity(hovering ? 1 : 0)
+            .disabled(!hovering)
+            .padding(.trailing, 8)
+            .help("关闭连接")
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(isActive ? TermFlowPalette.panelBackground : (hovering ? TermFlowPalette.rowHover : Color.clear))
+        )
+        .overlay(alignment: .top) {
+            if isActive {
+                RoundedRectangle(cornerRadius: 1).fill(TermFlowPalette.accent).frame(height: 2)
+                    .padding(.horizontal, 6)
             }
         }
-        .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .simultaneousGesture(
-            // 悬停出现的 xmark 关闭（避免与切换点击冲突，仅命中图标区域）
-            TapGesture().onEnded { _ in }
-        )
         .help("\(statusText) · \(session.config.displayName)")
         .contextMenu {
-            Button("新开同级会话") { session.config /* 由外层处理 */ }
-                .disabled(true)
+            Button("新开同级会话", action: onNewSameLevel)
             Divider()
-            Button("关闭连接", role: .destructive) { onClose() }
+            Button("关闭连接", role: .destructive, action: onClose)
         }
     }
 
@@ -440,59 +300,9 @@ private struct RealSessionTab: View {
     }
 }
 
-// MARK: - 服务器标签（Mock 演示；连接上下文标签）
-
-private struct ServerTab: View {
-    let server: MockServer
-    let isActive: Bool
-    let onSelect: () -> Void
-    let onClose: (() -> Void)?
-    @State private var hovering = false
-
-    var body: some View {
-        Button(action: onSelect) {
-            HStack(spacing: 6) {
-                Circle().fill(dotColor).frame(width: 6, height: 6)
-                Text(server.name)
-                    .font(.system(size: 11, weight: isActive ? .semibold : .regular))
-                    .lineLimit(1)
-                Text(server.host)
-                    .font(.system(size: 9, design: .monospaced))
-                    .foregroundStyle(TermFlowPalette.textTertiary)
-                    .lineLimit(1)
-            }
-            .foregroundStyle(TermFlowPalette.textPrimary)
-            .padding(.horizontal, 10)
-            .frame(height: 26)
-            .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(isActive ? TermFlowPalette.panelBackground : (hovering ? TermFlowPalette.rowHover : Color.clear))
-            )
-            .overlay(alignment: .top) {
-                if isActive {
-                    RoundedRectangle(cornerRadius: 1).fill(TermFlowPalette.accent).frame(height: 2)
-                        .padding(.horizontal, 6)
-                }
-            }
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering = $0 }
-        .help("\(server.status.label) · \(server.displayTitle)（演示数据）")
-    }
-
-    private var dotColor: Color {
-        switch server.status {
-        case .connected: return TermFlowPalette.statusOK
-        case .connecting: return TermFlowPalette.statusWarn
-        case .failed: return TermFlowPalette.statusError
-        case .idle: return TermFlowPalette.textTertiary
-        }
-    }
-}
-
-// MARK: - 终端会话标签（点击切换会话；右键菜单：重命名/复制/关闭）
-// v0.8.1 修正：原实现用 Menu+onTapGesture——点击标签会弹出菜单并进入菜单跟踪态，
-// 跟踪态会吞掉后续点击（极端时卡死=整窗点不动）。改为 Button 切换 + contextMenu 右键操作。
+// MARK: - 终端会话标签（点击切换会话；右键菜单：新开/关闭）
+// v0.8.1 修正沿用：Menu+onTapGesture 会进入菜单跟踪态吞点击，故 Button 切换 + contextMenu 右键。
+// v0.10.1 修正：关闭按钮从选择按钮 label 内部移出（嵌套 Button 命中不可靠），独立成按钮。
 
 private struct TerminalTab<MenuContent: View>: View {
     let title: String
@@ -503,162 +313,36 @@ private struct TerminalTab<MenuContent: View>: View {
     @State private var hovering = false
 
     var body: some View {
-        Button(action: onSelect) {
-            HStack(spacing: 5) {
+        HStack(spacing: 2) {
+            Button(action: onSelect) {
                 Text(title)
                     .font(.system(size: 11, weight: isActive ? .semibold : .regular))
                     .lineLimit(1)
-                if onClose != nil {
-                    Button(action: onClose!) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 7, weight: .bold))
-                            .foregroundStyle(TermFlowPalette.textTertiary)
-                    }
-                    .buttonStyle(.plain)
-                    .opacity(hovering ? 1 : 0)
-                    .help("关闭")
-                }
+                    .foregroundStyle(isActive ? TermFlowPalette.textPrimary : TermFlowPalette.textSecondary)
+                    .padding(.leading, 10)
+                    .frame(height: 24)
             }
-            .foregroundStyle(isActive ? TermFlowPalette.textPrimary : TermFlowPalette.textSecondary)
-            .padding(.horizontal, 10)
-            .frame(height: 24)
-            .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(isActive ? TermFlowPalette.rowSelected : (hovering ? TermFlowPalette.rowHover : Color.clear))
-            )
+            .buttonStyle(.plain)
+
+            if let onClose {
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 7, weight: .bold))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                }
+                .buttonStyle(.plain)
+                .opacity(hovering ? 1 : 0)
+                .disabled(!hovering)
+                .padding(.trailing, 6)
+                .help("关闭")
+            }
         }
-        .buttonStyle(.plain)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(isActive ? TermFlowPalette.rowSelected : (hovering ? TermFlowPalette.rowHover : Color.clear))
+        )
         .contextMenu { menu() }
         .onHover { hovering = $0 }
         .help(title)
-    }
-}
-
-// MARK: - 伪终端（Mock 输出渲染 + 待确认命令 + 光标闪烁）
-// 真实会话使用 RealTerminalPane（SwiftTerm）；本视图仅服务演示数据区。
-
-struct MockTerminalView: View {
-    let terminal: MockTerminalSession
-    @ObservedObject var engine: MockDataEngine
-    @State private var cursorVisible = true
-
-    var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 2) {
-                    ForEach(terminal.lines) { line in
-                        lineView(line)
-                            .id(line.id)
-                    }
-                    // 待确认命令（§4.8/§7.5：默认填入不执行，用户检查后回车）
-                    if let pending = terminal.pendingCommand {
-                        HStack(spacing: 0) {
-                            Text("$ ")
-                                .foregroundStyle(TermFlowPalette.statusOK)
-                            Text(pending)
-                                .foregroundStyle(TermFlowPalette.textPrimary)
-                            cursor
-                        }
-                        .font(.system(size: 12, design: .monospaced))
-                        .id("pending")
-                    }
-                    Color.clear.frame(height: 8).id("tail")
-                }
-                .padding(10)
-            }
-            .onChange(of: terminal.lines.count) { _, _ in
-                withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo("tail", anchor: .bottom) }
-            }
-            .onAppear {
-                proxy.scrollTo("tail", anchor: .bottom)
-            }
-        }
-        .background(TermFlowPalette.terminalBackground)
-        .overlay(alignment: .bottom) {
-            if terminal.pendingCommand != nil {
-                pendingBar
-            }
-        }
-        .onReceive(Timer.publish(every: 0.6, on: .main, in: .common).autoconnect()) { _ in
-            cursorVisible.toggle()
-        }
-    }
-
-    private var cursor: some View {
-        RoundedRectangle(cornerRadius: 1)
-            .fill(TermFlowPalette.textPrimary)
-            .frame(width: 7, height: 14)
-            .opacity(cursorVisible ? 1 : 0)
-            .padding(.leading, 1)
-    }
-
-    /// 待确认提示条：说明行为 + 执行按钮（§4.8：默认不自动回车）
-    private var pendingBar: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "text.cursor.insertion")
-                .font(.system(size: 10))
-                .foregroundStyle(TermFlowPalette.accent)
-            Text("已填入命令（未执行）— 检查参数后按 ⏎ 或点“执行”")
-                .font(.system(size: 10))
-                .foregroundStyle(TermFlowPalette.textSecondary)
-            Spacer()
-            Button {
-                engine.confirmPendingCommand(into: terminal.id)
-            } label: {
-                Text("执行 ⏎")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 3)
-                    .background(TermFlowPalette.accent.clipShape(Capsule()))
-            }
-            .buttonStyle(.plain)
-            .keyboardShortcut(.return, modifiers: [])
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(TermFlowPalette.panelSubBackground.opacity(0.95))
-        .overlay(alignment: .top) { Rectangle().fill(TermFlowPalette.divider).frame(height: 1) }
-    }
-
-    @ViewBuilder
-    private func lineView(_ line: MockLine) -> some View {
-        switch line.kind {
-        case .url:
-            // §4.7：URL 染色可点（系统浏览器打开）
-            HStack(spacing: 0) {
-                Text(line.text.components(separatedBy: "https://").first ?? "")
-                if let url = URL(string: line.text.components(separatedBy: " ").last ?? ""),
-                   line.text.contains("https://") {
-                    Button {
-                        NSWorkspace.shared.open(url)
-                    } label: {
-                        Text("https://" + (url.host ?? "") + (url.path == "/" ? "" : url.path))
-                            .underline()
-                            .foregroundStyle(TermFlowPalette.accent)
-                    }
-                    .buttonStyle(.plain)
-                    .help("在浏览器打开")
-                }
-            }
-            .font(.system(size: 12, design: .monospaced))
-        default:
-            Text(line.text)
-                .font(.system(size: 12, design: .monospaced))
-                .foregroundStyle(lineColor(line.kind))
-        }
-    }
-
-    private func lineColor(_ kind: MockLineKind) -> Color {
-        switch kind {
-        case .plain: return TermFlowPalette.textPrimary.opacity(0.88)
-        case .prompt: return TermFlowPalette.statusOK
-        case .command: return TermFlowPalette.accent
-        case .error: return TermFlowPalette.statusError
-        case .url: return TermFlowPalette.accent
-        case .path: return TermFlowPalette.statusInfo
-        case .comment: return TermFlowPalette.textTertiary
-        case .success: return TermFlowPalette.statusOK
-        }
     }
 }

@@ -1,0 +1,110 @@
+import Foundation
+
+/// 应用数据库：session / known_host / workspace 三表 + schema 版本 + 旧 JSON 数据自动导入
+///
+/// 设计：
+/// - 生产路径 `AppDatabase.shared()` → ~/Library/Application Support/XTerm/xterm.sqlite，
+///   并在该目录发现旧版 JSON（sessions.json / known_hosts.json / workspace.json）时自动导入、归档原文件
+/// - 测试路径 `openDatabase(at:legacyJSONDir:)` 显式注入，绝不触碰真实用户数据
+enum AppDatabase {
+
+    private static let schemaVersion: Int64 = 3
+
+    /// 惰性单例（生产路径）
+    nonisolated(unsafe) private static var cached: SQLiteDatabase?
+
+    static func shared() throws -> SQLiteDatabase {
+        if let cached { return cached }
+        let path = URL.applicationSupportDir.appendingPathComponent("xterm.sqlite").path
+        let db = try openDatabase(at: path, legacyJSONDir: URL.applicationSupportDir)
+        cached = db
+        return db
+    }
+
+    /// 打开（或新建）数据库：建 schema → 可选导入旧 JSON → 损坏时备份重建
+    static func openDatabase(at path: String, legacyJSONDir: URL? = nil) throws -> SQLiteDatabase {
+        do {
+            let db = try openAndMigrate(at: path)
+            if let legacyJSONDir {
+                SessionStore.importLegacyJSON(db: db, dir: legacyJSONDir)
+                KnownHostsStore.importLegacyJSON(db: db, dir: legacyJSONDir)
+                WorkspaceService.importLegacyJSON(db: db, dir: legacyJSONDir)
+            }
+            return db
+        } catch {
+            // 打开/建库失败（多半文件损坏）：备份后重建空库
+            let fm = FileManager.default
+            if fm.fileExists(atPath: path) {
+                let backup = "\(path).corrupted-\(Int(Date().timeIntervalSince1970)).bak"
+                try? fm.moveItem(atPath: path, toPath: backup)
+                NSLog("XTerm: 数据库打开失败，已备份到 \(backup)，错误: \(error)")
+            }
+            let fresh = try SQLiteDatabase(path: path)
+            try migrate(fresh)
+            return fresh
+        }
+    }
+
+    private static func openAndMigrate(at path: String) throws -> SQLiteDatabase {
+        let db = try SQLiteDatabase(path: path)
+        try migrate(db)
+        return db
+    }
+
+    // MARK: - Schema
+
+    /// 逐版本迁移（user_version 驱动，向后兼容）
+    private static func migrate(_ db: SQLiteDatabase) throws {
+        let current = try db.scalarInt("PRAGMA user_version")
+
+        if current < 1 {
+            try db.exec("""
+            CREATE TABLE IF NOT EXISTS session (
+                id          TEXT PRIMARY KEY,
+                name        TEXT NOT NULL,
+                host        TEXT NOT NULL,
+                port        INTEGER NOT NULL,
+                username    TEXT NOT NULL,
+                auth        TEXT NOT NULL,
+                keyPath     TEXT NOT NULL DEFAULT '',
+                groupName   TEXT NOT NULL DEFAULT '',
+                lastUsed    REAL,
+                sortKey     INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS known_host (
+                host          TEXT NOT NULL,
+                port          INTEGER NOT NULL,
+                keyType       TEXT NOT NULL,
+                blobBase64    TEXT NOT NULL,
+                fingerprint   TEXT NOT NULL,
+                firstTrustedAt REAL NOT NULL,
+                PRIMARY KEY (host, port)
+            );
+            CREATE TABLE IF NOT EXISTS workspace (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            """)
+        }
+
+        if current < 2 {
+            // v0.4.0：会话收藏标记
+            try? db.exec("ALTER TABLE session ADD COLUMN isFavorite INTEGER NOT NULL DEFAULT 0")
+        }
+
+        if current < 3 {
+            // v0.4.0：命令片段库
+            try db.exec("""
+            CREATE TABLE IF NOT EXISTS snippet (
+                id          TEXT PRIMARY KEY,
+                name        TEXT NOT NULL,
+                content     TEXT NOT NULL,
+                note        TEXT NOT NULL DEFAULT '',
+                sortKey     INTEGER NOT NULL DEFAULT 0
+            );
+            """)
+        }
+
+        try db.run("PRAGMA user_version = \(schemaVersion)")
+    }
+}

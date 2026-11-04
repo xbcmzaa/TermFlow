@@ -1,0 +1,619 @@
+import SwiftUI
+import Combine
+
+/// 打开的标签：终端 or 文件管理
+enum OpenTab: Identifiable {
+    case terminal(TerminalSession)
+    case files(SFTPSession)
+
+    var id: UUID {
+        switch self {
+        case .terminal(let s): return s.id
+        case .files(let s): return s.id
+        }
+    }
+
+    @MainActor
+    var title: String {
+        switch self {
+        case .terminal(let s): return s.title
+        case .files(let s): return "文件 · \(s.config.displayName)"
+        }
+    }
+
+    var configID: UUID {
+        switch self {
+        case .terminal(let s): return s.config.id
+        case .files(let s): return s.config.id
+        }
+    }
+}
+
+/// App 全局状态
+@MainActor
+final class AppState: ObservableObject {
+
+    let store: SessionStore
+    let knownHosts: KnownHostsStore
+
+    @Published var openTabs: [OpenTab] = [] { didSet { saveWorkspaceSnapshot() } }
+    @Published var activeTabID: UUID? { didSet { saveWorkspaceSnapshot() } }
+    /// 当前活跃 Sheet（单一枚举，避免多 sheet 修饰符冲突）
+    @Published var activeSheet: ActiveSheet? { didSet { handleSheetDismiss(oldValue) } }
+
+    init(store: SessionStore = SessionStore(), knownHosts: KnownHostsStore = KnownHostsStore()) {
+        self.store = store
+        self.knownHosts = knownHosts
+    }
+
+    var activeTab: OpenTab? {
+        openTabs.first { $0.id == activeTabID }
+    }
+
+    // MARK: - 连接管理
+
+    /// 从侧栏发起终端连接（凭据读取可能触发 Touch ID → 异步连接流）
+    func connect(_ config: SessionConfig) {
+        Task { await connectFlow(config, intent: .terminal, overridePassword: nil) }
+    }
+
+    /// 打开文件管理（SFTP）
+    func openFileBrowser(_ config: SessionConfig) {
+        Task { await connectFlow(config, intent: .files, overridePassword: nil) }
+    }
+
+    /// 恢复标签点击"连接"：占位标签原位替换为真实会话（凭据此时才解析，避免启动时弹 Touch ID）
+    /// 分屏 pane 数随占位会话带入，重连时统一重建（凭据一次解析复用）
+    func startRestoredTerminal(_ restored: TerminalSession) {
+        Task { await connectFlow(restored.config, intent: .terminal, overridePassword: nil,
+                                 replaceID: restored.id, paneCount: min(restored.panes.count, 3)) }
+    }
+
+    /// 恢复的 SFTP 标签点击"连接"（同 startRestoredTerminal）
+    func startRestoredFileBrowser(_ restored: SFTPSession) {
+        Task { await connectFlow(restored.config, intent: .files, overridePassword: nil, replaceID: restored.id) }
+    }
+
+    /// 凭据弹窗确认：保存密码（失败也用刚输入的密码连本次）→ 异步连接流
+    func confirmCredential() {
+        guard case .credentials(let model)? = activeSheet else { return }
+        let password = model.password
+        let persist = model.saveToKeychain
+        activeSheet = nil
+
+        var savedToKeychain = false
+        if persist {
+            do {
+                try KeychainStore.saveSessionPassword(password, sessionID: model.config.id)
+                savedToKeychain = true
+            } catch {
+                NSLog("XTerm：密码写入钥匙串失败（账号 session:%@）：%@",
+                      model.config.id.uuidString, String(describing: error))
+            }
+        }
+
+        // 未保存（不勾选 / 写入失败）→ 本次用刚输入的密码直连，不依赖钥匙串
+        let override = savedToKeychain ? nil : password
+        Task { await connectFlow(model.config, intent: model.intent, overridePassword: override) }
+    }
+
+    /// 统一异步连接流（侧栏 / 恢复标签 / 凭据弹窗共用；测试直调用）：
+    /// 1. 恢复标签原位重连：先移除占位标签并记下原位置
+    /// 2. 终端意图：已有活跃同配置标签 → 直接激活（await 后再查一次，防并发重复开）
+    /// 3. 凭据缺失 → 弹凭据框（hasCredential 静默探测，不触发授权 UI）
+    /// 4. 解析凭据（Touch ID 开启时在此处后台验证）→ 必填凭据为空（Touch ID 取消等）→ 转手动输入
+    /// 5. 安装标签并启动
+    func connectFlow(_ config: SessionConfig, intent: CredentialPromptModel.Intent,
+                     overridePassword: String?, replaceID: UUID? = nil, paneCount: Int = 0) async {
+        var insertIndex: Int? = nil
+        if let replaceID {
+            if let at = openTabs.firstIndex(where: { $0.id == replaceID }) {
+                insertIndex = at
+                openTabs.remove(at: at)
+            }
+        }
+        if intent == .terminal, replaceID == nil, activateExistingTerminal(of: config) { return }
+
+        if overridePassword == nil {
+            let missing = config.auth == .password
+                ? !KeychainStore.hasSessionCredential(sessionID: config.id)
+                : needsKeyPassphrase(config)
+            if missing {
+                activeSheet = .credentials(CredentialPromptModel(config: config, intent: intent, kind: credentialKind(for: config)))
+                return
+            }
+        }
+
+        let credentials = await resolveCredentials(config, overridePassword: overridePassword)
+        if intent == .terminal, replaceID == nil, activateExistingTerminal(of: config) { return }
+        if isEmptyRequiredCredential(config, credentials) {
+            // Touch ID 被取消 / 钥匙串读取失败 → 转手动输入而不是拿空密码硬连
+            activeSheet = .credentials(CredentialPromptModel(config: config, intent: intent, kind: credentialKind(for: config)))
+            return
+        }
+        let jumpPlan = await resolveJumpPlanAsync(for: config)
+
+        switch intent {
+        case .terminal:
+            let session = installTerminal(config, credentials: credentials, restored: false, insertAt: insertIndex, jumpPlan: jumpPlan)
+            attachPanes(to: session, count: paneCount, credentials: credentials, jumpPlan: jumpPlan)
+            session.start()
+        case .files:
+            installFileBrowser(config, credentials: credentials, restored: false, insertAt: insertIndex, jumpPlan: jumpPlan).connect()
+        }
+    }
+
+    /// 给终端标签附加分屏 pane 并启动（重连/分屏共用；凭据与跳板计划复用主会话已解析的）
+    private func attachPanes(to session: TerminalSession, count: Int,
+                             credentials: TerminalSession.Credentials, jumpPlan: SSHJumpPlan) {
+        guard count > 0 else { return }
+        for _ in 0..<min(count, 3) {
+            let pane = TerminalSession(
+                config: session.config,
+                credentials: credentials,
+                hostKeyDecider: makeHostKeyDecider(config: session.config),
+                jumpPlan: jumpPlan
+            )
+            session.panes.append(pane)
+            pane.start()
+        }
+    }
+
+    /// 已打开且未结束的同配置终端标签 → 激活它（返回 true 表示已激活，调用方应终止流程）
+    private func activateExistingTerminal(of config: SessionConfig) -> Bool {
+        if let existing = openTabs.first(where: {
+            $0.configID == config.id && !$0.isEnded
+        }), case .terminal = existing {
+            activeTabID = existing.id
+            return true
+        }
+        return false
+    }
+
+    /// 密钥认证会话：私钥文件带口令加密且钥匙串无记录 → 需先取口令
+    private func needsKeyPassphrase(_ config: SessionConfig) -> Bool {
+        guard config.auth == .key,
+              OpenSSHKeyParser.isEncryptedFile(at: config.keyPath) == true,
+              !KeychainStore.hasSessionCredential(sessionID: config.id) else { return false }
+        return true
+    }
+
+    /// 解析出的凭据缺"必填项"（Touch ID 被取消 / 钥匙串读取失败）→ 转手动输入
+    private func isEmptyRequiredCredential(_ config: SessionConfig, _ credentials: TerminalSession.Credentials) -> Bool {
+        switch (config.auth, credentials) {
+        case (.password, .password(let pw)):
+            return pw.isEmpty
+        case (.key, .keyFile(_, let passphrase)):
+            // 未加密私钥本来就不需要口令
+            guard OpenSSHKeyParser.isEncryptedFile(at: config.keyPath) == true else { return false }
+            return (passphrase ?? "").isEmpty
+        default:
+            return false
+        }
+    }
+
+    /// 凭据弹窗类型：密钥认证会话缺的是私钥口令，其余是密码
+    private func credentialKind(for config: SessionConfig) -> CredentialPromptModel.Kind {
+        config.auth == .key ? .keyPassphrase : .password
+    }
+
+    // MARK: - 标签安装（入列 / 激活 / touch）
+
+    /// 创建终端会话并入列（insertAt 用于恢复标签原位重连）
+    @discardableResult
+    private func installTerminal(_ config: SessionConfig, credentials: TerminalSession.Credentials,
+                                 restored: Bool, insertAt: Int? = nil,
+                                 jumpPlan: SSHJumpPlan = .direct) -> TerminalSession {
+        let session = TerminalSession(config: config, credentials: credentials, hostKeyDecider: makeHostKeyDecider(config: config), jumpPlan: jumpPlan)
+        session.isRestored = restored
+        if let idx = insertAt, openTabs.indices.contains(idx) {
+            openTabs.insert(.terminal(session), at: idx)
+        } else {
+            openTabs.append(.terminal(session))
+        }
+        activeTabID = session.id
+        store.touch(config.id)
+        return session
+    }
+
+    /// 创建 SFTP 会话并入列（起始目录优先取同配置活跃终端的 OSC 7 目录）
+    @discardableResult
+    private func installFileBrowser(_ config: SessionConfig, credentials: TerminalSession.Credentials,
+                                    restored: Bool, insertAt: Int? = nil,
+                                    jumpPlan: SSHJumpPlan = .direct) -> SFTPSession {
+        let session = SFTPSession(config: config, credentials: credentials, hostKeyDecider: makeHostKeyDecider(config: config), jumpPlan: jumpPlan)
+        session.isRestored = restored
+        // 若同配置有活跃终端，用它的 OSC 7 目录作起始目录
+        for tab in openTabs {
+            if case .terminal(let term) = tab, term.config.id == config.id,
+               let cwd = term.currentDirectory, !cwd.isEmpty {
+                session.preferredInitialPath = cwd
+                break
+            }
+        }
+        if let idx = insertAt, openTabs.indices.contains(idx) {
+            openTabs.insert(.files(session), at: idx)
+        } else {
+            openTabs.append(.files(session))
+        }
+        activeTabID = session.id
+        store.touch(config.id)
+        return session
+    }
+
+    /// 打开新终端标签（同步凭据解析，不触发 Touch ID）。
+    /// 用户连接流程走 connectFlow（含 Touch ID 与缺凭据防护）；
+    /// 本方法保留给测试与工作区恢复（restored:true → 占位凭据，点击连接时再解析）。
+    func openNewTerminal(_ config: SessionConfig, overridePassword: String? = nil,
+                         restored: Bool = false, restoredPaneCount: Int = 0) {
+        let credentials = restored
+            ? placeholderCredentials(for: config)
+            : resolveCredentialsSync(config, overridePassword: overridePassword)
+        let session = installTerminal(config, credentials: credentials, restored: restored,
+                                       jumpPlan: resolveJumpPlanSync(for: config))
+        if restored {
+            // 恢复的分屏 pane：占位态不连接，点击"连接"时与主会话一起重建
+            for _ in 0..<min(restoredPaneCount, 3) {
+                let pane = TerminalSession(
+                    config: config,
+                    credentials: placeholderCredentials(for: config),
+                    hostKeyDecider: makeHostKeyDecider(config: config)
+                )
+                pane.isRestored = true
+                session.panes.append(pane)
+            }
+        }
+        if !restored { session.start() }
+    }
+
+    /// 打开新 SFTP 标签（同步凭据解析；语义同 openNewTerminal）
+    func openNewFileBrowser(_ config: SessionConfig, overridePassword: String? = nil, restored: Bool = false) {
+        let credentials = restored
+            ? placeholderCredentials(for: config)
+            : resolveCredentialsSync(config, overridePassword: overridePassword)
+        let session = installFileBrowser(config, credentials: credentials, restored: restored,
+                                          jumpPlan: resolveJumpPlanSync(for: config))
+        if !restored { session.connect() }
+    }
+
+    /// 工作区恢复标签的占位凭据（真实凭据在点击"连接"时解析，避免启动时弹 Touch ID）
+    private func placeholderCredentials(for config: SessionConfig) -> TerminalSession.Credentials {
+        switch config.auth {
+        case .password: return .password("")
+        case .key: return .keyFile(config.keyPath, passphrase: nil)
+        }
+    }
+
+    func close(_ tab: OpenTab) {
+        switch tab {
+        case .terminal(let s): s.disconnect()
+        case .files(let s): s.disconnect()
+        }
+        if activeTabID == tab.id {
+            activeTabID = openTabs.last(where: { $0.id != tab.id })?.id
+        }
+        openTabs.removeAll { $0.id == tab.id }
+    }
+
+    func closeTab(id: UUID) {
+        guard let tab = openTabs.first(where: { $0.id == id }) else { return }
+        close(tab)
+    }
+
+    // MARK: - 工作区（Phase 1 骨架：恢复标签结构，不自动重连）
+
+    private var didRestoreWorkspace = false
+    /// 恢复过程中暂停自动保存，避免逐标签反复写盘
+    private var isRestoringWorkspace = false
+
+    /// 保存工作区快照（标签变化时自动触发；进后台/退出时兜底）
+    func saveWorkspaceSnapshot() {
+        guard !isRestoringWorkspace else { return }
+        // 已结束的标签不写入快照，避免下次恢复带出失效会话
+        WorkspaceService.save(
+            tabs: openTabs.filter { !$0.isEnded },
+            activeConfigID: activeTab?.configID
+        )
+    }
+
+    /// 启动时恢复上次工作区：仅恢复标签结构，不自动重连（由用户逐个点击“连接”）
+    func restoreWorkspaceIfAvailable() {
+        guard !didRestoreWorkspace else { return }
+        didRestoreWorkspace = true
+        guard let snapshot = WorkspaceService.load(), !snapshot.tabs.isEmpty else { return }
+
+        isRestoringWorkspace = true
+        for tab in snapshot.tabs {
+            // 会话库中已删除的配置不再恢复
+            guard let config = store.sessions.first(where: { $0.id == tab.configID }) else { continue }
+            switch tab.kind {
+            case "terminal": openNewTerminal(config, restored: true, restoredPaneCount: tab.paneCount)
+            case "files": openNewFileBrowser(config, restored: true)
+            default: break
+            }
+        }
+        if let activeID = snapshot.activeConfigID,
+           let tab = openTabs.last(where: { $0.configID == activeID }) {
+            activeTabID = tab.id
+        }
+        isRestoringWorkspace = false
+        // 恢复后立即规范化快照（清理引用已删除会话的失效条目）
+        saveWorkspaceSnapshot()
+    }
+
+    /// 异步凭据解析（用户连接流程）：Touch ID 开启时在后台验证读取，不阻塞 UI
+    private func resolveCredentials(_ config: SessionConfig, overridePassword: String?) async -> TerminalSession.Credentials {
+        // override 优先（弹窗刚输入 / 测试注入），否则读钥匙串
+        if let overridePassword {
+            switch config.auth {
+            case .password: return .password(overridePassword)
+            case .key: return .keyFile(config.keyPath, passphrase: overridePassword)
+            }
+        }
+        let secret = await KeychainStore.readSessionSecret(sessionID: config.id)
+        switch config.auth {
+        case .password:
+            return .password(secret ?? "")
+        case .key:
+            // 钥匙串里的"会话凭据"对密钥认证会话即私钥口令
+            return .keyFile(config.keyPath, passphrase: secret)
+        }
+    }
+
+    /// 同步凭据解析（legacy 快速路径，不触发 Touch ID；测试与占位标签用）
+    private func resolveCredentialsSync(_ config: SessionConfig, overridePassword: String?) -> TerminalSession.Credentials {
+        switch config.auth {
+        case .password:
+            return .password(overridePassword ?? KeychainStore.sessionPassword(sessionID: config.id) ?? "")
+        case .key:
+            // override 覆盖：凭据弹窗刚输入但未保存的口令也要生效
+            return .keyFile(config.keyPath, passphrase: overridePassword ?? KeychainStore.sessionPassword(sessionID: config.id))
+        }
+    }
+
+    // MARK: - 主机密钥信任（TOFU）
+
+    private struct PendingHostKey {
+        let host: String
+        let port: Int
+        let challenge: HostKeyChallenge
+        let continuation: CheckedContinuation<Bool, Never>
+    }
+
+    /// 排队中的主机密钥确认（多个标签并发连接时依次弹窗）
+    private var hostKeyPending: [PendingHostKey] = []
+
+    /// 为某个会话生成主机密钥决策闭包（绑定该会话的 host:port）
+    private func makeHostKeyDecider(config: SessionConfig) -> @Sendable (HostKeyChallenge) async -> Bool {
+        let host = config.host
+        let port = config.port
+        return { [weak self] challenge in
+            guard let self else { return false }
+            return await self.decideHostKey(host: host, port: port, challenge: challenge)
+        }
+    }
+
+    /// 主机密钥决策：已信任且匹配 → 静默放行；否则弹确认（首次信任/变更警告）
+    func decideHostKey(host: String, port: Int, challenge: HostKeyChallenge) async -> Bool {
+        if let record = knownHosts.known(host: host, port: port),
+           knownHosts.matches(record: record, challenge: challenge) {
+            return true
+        }
+        return await withCheckedContinuation { continuation in
+            hostKeyPending.append(
+                PendingHostKey(host: host, port: port, challenge: challenge, continuation: continuation)
+            )
+            pumpHostKeyQueue()
+        }
+    }
+
+    /// 弹下一个待确认的主机密钥（已有主机密钥弹窗时等待）
+    private func pumpHostKeyQueue() {
+        if case .hostKey? = activeSheet { return }
+        guard let pending = hostKeyPending.first else { return }
+        hostKeyPending.removeFirst()
+
+        let model = HostKeyPromptModel(
+            host: pending.host,
+            port: pending.port,
+            challenge: pending.challenge,
+            existing: knownHosts.known(host: pending.host, port: pending.port),
+            continuation: pending.continuation
+        ) { [weak self] accepted in
+            guard let self else { return }
+            if accepted {
+                self.knownHosts.trust(host: pending.host, port: pending.port, challenge: pending.challenge)
+            }
+            self.activeSheet = nil
+            self.pumpHostKeyQueue()
+        }
+        activeSheet = .hostKey(model)
+    }
+
+    /// 弹窗被关闭而未决策（ESC 等）→ 默认拒绝（安全）；并继续处理队列
+    private func handleSheetDismiss(_ oldSheet: ActiveSheet?) {
+        guard let old = oldSheet else { return }
+        guard case .hostKey(let model) = old else { return }
+        model.resolve(false)
+        pumpHostKeyQueue()
+    }
+
+    // MARK: - 跳板计划解析（MainActor：凭据与 TOFU 决策在此解析，SSHHop Sendable 传入会话）
+
+    /// 解析目标的跳板连接计划（异步凭据解析：Touch ID 场景不阻塞 UI；连接流用）
+    private func resolveJumpPlanAsync(for config: SessionConfig) async -> SSHJumpPlan {
+        guard let chain = SSHHopChain.resolve(allSessions: store.sessions, target: config) else {
+            return .broken("跳板链成环，或引用的跳板会话已被删除")
+        }
+        guard !chain.isEmpty else { return .direct }
+        var hops: [SSHHop] = []
+        for bastion in chain {
+            hops.append(SSHHop(
+                config: bastion,
+                credentials: await resolveCredentials(bastion, overridePassword: nil),
+                hostKeyDecider: makeHostKeyDecider(config: bastion)
+            ))
+        }
+        return .via(hops)
+    }
+
+    /// 同步版（测试 / 调试直连路径；不触发 Touch ID）
+    private func resolveJumpPlanSync(for config: SessionConfig) -> SSHJumpPlan {
+        guard let chain = SSHHopChain.resolve(allSessions: store.sessions, target: config) else {
+            return .broken("跳板链成环，或引用的跳板会话已被删除")
+        }
+        guard !chain.isEmpty else { return .direct }
+        let hops = chain.map { bastion in
+            SSHHop(
+                config: bastion,
+                credentials: resolveCredentialsSync(bastion, overridePassword: nil),
+                hostKeyDecider: makeHostKeyDecider(config: bastion)
+            )
+        }
+        return .via(hops)
+    }
+
+    /// 编辑器过滤：candidate 能否作为 target 的跳板（排除自身 + 经 candidate 链路回到 target 的环）
+    func canJump(via candidate: SessionConfig, to target: SessionConfig) -> Bool {
+        SSHHopChain.canJump(via: candidate, to: target, allSessions: store.sessions)
+    }
+
+    /// 广播模式：开启后终端输入同步发送到所有已连接的终端标签
+    @Published var broadcastEnabled = false
+
+    /// 广播：把输入字节发送到除 source 外所有已连接的终端（含各标签的分屏 pane）
+    func broadcast(_ data: [UInt8], excluding source: UUID?) {
+        var targets: [TerminalSession] = []
+        for tab in openTabs {
+            guard case .terminal(let session) = tab else { continue }
+            targets.append(session)
+            targets.append(contentsOf: session.panes)
+        }
+        for session in targets
+        where session.id != source && session.phase == .connected {
+            session.send(data)
+        }
+    }
+
+    /// 当前激活终端标签添加分屏（同一配置新开连接，最多 3 个附加格）
+    /// 返回 false = 当前标签不是终端 / 已达上限
+    @discardableResult
+    func splitActiveTerminal() -> Bool {
+        guard case .terminal(let session)? = activeTab,
+              session.panes.count < 3,
+              !session.isEnded else { return false }
+        let pane = TerminalSession(
+            config: session.config,
+            credentials: session.credentials,
+            hostKeyDecider: makeHostKeyDecider(config: session.config),
+            jumpPlan: session.jumpPlan
+        )
+        session.panes.append(pane)
+        pane.start()
+        return true
+    }
+
+    /// 关闭指定分屏 pane（关闭整个标签走 close(tab:)）
+    func closePane(of owner: TerminalSession, paneID: UUID) {
+        if let idx = owner.panes.firstIndex(where: { $0.id == paneID }) {
+            owner.panes[idx].disconnect()
+            owner.panes.remove(at: idx)
+        }
+    }
+
+    /// 把命令文本发送到当前激活的终端标签（片段面板用）；无终端标签返回 false
+    @discardableResult
+    func sendToActiveTerminal(_ text: String) -> Bool {
+        guard case .terminal(let session)? = activeTab,
+              session.phase == .connected else { return false }
+        session.send(Array((text + "\n").utf8))
+        return true
+    }
+
+    /// 构造监控会话（异步凭据解析：Touch ID 开启时先验证，不阻塞 UI）
+    func makeMonitorSession(_ config: SessionConfig) async -> MonitorSession {
+        MonitorSession(
+            config: config,
+            credentials: await resolveCredentials(config, overridePassword: nil),
+            hostKeyDecider: makeHostKeyDecider(config: config),
+            jumpPlan: await resolveJumpPlanAsync(for: config)
+        )
+    }
+
+    /// 构造端口转发会话（异步凭据解析：Touch ID 开启时先验证，不阻塞 UI）
+    func makeTunnelSession(_ config: SessionConfig) async -> TunnelSession {
+        TunnelSession(
+            config: config,
+            credentials: await resolveCredentials(config, overridePassword: nil),
+            hostKeyDecider: makeHostKeyDecider(config: config),
+            jumpPlan: await resolveJumpPlanAsync(for: config)
+        )
+    }
+
+    // MARK: - 调试：环境变量自动连接（XTERM_AUTOCONNECT="host|port|user|password"）
+
+    private var didAutoConnect = false
+
+    func autoConnectForDebugIfRequested() {
+        guard !didAutoConnect else { return }
+        didAutoConnect = true
+        guard let spec = ProcessInfo.processInfo.environment["XTERM_AUTOCONNECT"] else { return }
+        let parts = spec.split(separator: "|").map(String.init)
+        guard parts.count == 4, let port = Int(parts[1]) else {
+            NSLog("XTerm 调试：XTERM_AUTOCONNECT 格式应为 host|port|user|password")
+            return
+        }
+        var config = SessionConfig()
+        config.host = parts[0]
+        config.port = port
+        config.username = parts[2]
+        config.name = "调试自动连接"
+        config.group = "调试"
+        config.auth = .password
+        store.upsert(config)
+        try? KeychainStore.saveSessionPassword(parts[3], sessionID: config.id)
+        connect(config)
+    }
+
+    // MARK: - 会话库操作（侧栏调用）
+
+    func createSession() {
+        activeSheet = .editor(SessionEditorModel(config: SessionConfig(), isNew: true))
+    }
+
+    func editSession(_ config: SessionConfig) {
+        activeSheet = .editor(SessionEditorModel(config: config, isNew: false))
+    }
+
+    /// 编辑器"保存并连接"
+    func saveAndConnect(_ model: SessionEditorModel) {
+        let saved = model.save(store: store)
+        activeSheet = nil
+        connect(saved)
+    }
+
+    /// 编辑器"保存"
+    func saveEditor(_ model: SessionEditorModel) {
+        model.save(store: store)
+        activeSheet = nil
+    }
+}
+
+extension OpenTab {
+    @MainActor
+    var isEnded: Bool {
+        switch self {
+        case .terminal(let s): return s.isEnded
+        case .files(let s): return s.isEnded
+        }
+    }
+
+    /// 真实在线（connected 态）——恢复态标签（idle 未连接）不得显示为已连接
+    @MainActor
+    var isConnected: Bool {
+        switch self {
+        case .terminal(let s): return s.phase == .connected
+        case .files(let s): return s.phase == .connected
+        }
+    }
+}

@@ -1,0 +1,92 @@
+import Foundation
+
+/// 认证方式
+enum AuthMethod: String, Codable, CaseIterable, Hashable {
+    case password
+    case key
+
+    var label: String {
+        switch self {
+        case .password: return "密码"
+        case .key: return "私钥"
+        }
+    }
+}
+
+/// 端口转发规则（SSH -L 本地转发；存 SessionConfig，v0.7.0）
+struct ForwardRule: Codable, Identifiable, Equatable, Hashable, Sendable {
+    var id = UUID()
+    /// 本地监听端口（127.0.0.1）
+    var localPort: Int
+    /// 远端目标主机（从 SSH 服务器视角访问）
+    var remoteHost: String
+    /// 远端目标端口
+    var remotePort: Int
+}
+
+/// 一个 SSH 会话的配置（SQLite session 表，密码/口令存钥匙串）
+struct SessionConfig: Codable, Identifiable, Hashable {
+    var id: UUID = UUID()
+    var name: String = ""
+    var host: String = ""
+    var port: Int = 22
+    var username: String = "root"
+    var auth: AuthMethod = .password
+    /// 私钥文件路径（auth == .key 时有效），支持 ~ 展开
+    var keyPath: String = "~/.ssh/id_ed25519"
+    /// 分组名（空 = 未分组）
+    var group: String = ""
+    var lastUsed: Date?
+    /// 收藏（v0.4.0；旧 JSON 无此字段 → 解码时默认 false）
+    var isFavorite: Bool = false
+    /// 端口转发规则（v0.7.0；旧数据无此字段 → 解码时默认空）
+    var forwards: [ForwardRule] = []
+    /// 跳板会话 ID（v0.7.0；连接经该会话跳转，nil = 直连；旧数据无此字段 → 解码时默认 nil）
+    var jumpSessionID: UUID? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, host, port, username, auth, keyPath, group, lastUsed, isFavorite, forwards, jumpSessionID
+    }
+
+    /// 默认构造（自定义 init(from:) 会抑制默认构造器，须显式补回）
+    init() {}
+
+    /// 自定义解码：新字段 decodeIfPresent，保证 v0.3.x 的 sessions.json 可导入
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        host = try c.decodeIfPresent(String.self, forKey: .host) ?? ""
+        port = try c.decodeIfPresent(Int.self, forKey: .port) ?? 22
+        username = try c.decodeIfPresent(String.self, forKey: .username) ?? "root"
+        auth = try c.decodeIfPresent(AuthMethod.self, forKey: .auth) ?? .password
+        keyPath = try c.decodeIfPresent(String.self, forKey: .keyPath) ?? ""
+        group = try c.decodeIfPresent(String.self, forKey: .group) ?? ""
+        lastUsed = try c.decodeIfPresent(Date.self, forKey: .lastUsed)
+        isFavorite = try c.decodeIfPresent(Bool.self, forKey: .isFavorite) ?? false
+        forwards = try c.decodeIfPresent([ForwardRule].self, forKey: .forwards) ?? []
+        jumpSessionID = try c.decodeIfPresent(UUID.self, forKey: .jumpSessionID) ?? nil
+    }
+
+    var displayName: String {
+        name.isEmpty ? "\(username)@\(host)" : name
+    }
+
+    var endpoint: String {
+        port == 22 ? host : "\(host):\(port)"
+    }
+
+    /// 连接面板行摘要（Phase 2 新工作台）：user@endpoint · 认证方式
+    var authSummary: String {
+        let base = "\(username)@\(endpoint)"
+        return auth == .password ? base : "\(base) · \(auth.label)"
+    }
+
+    static func == (lhs: SessionConfig, rhs: SessionConfig) -> Bool {
+        lhs.id == rhs.id
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(id)
+    }
+}

@@ -1,0 +1,366 @@
+import Foundation
+import Citadel
+import Crypto
+import NIO
+import NIOSSH
+import os
+
+/// 一个打开的终端会话实例（同一份配置可以开多个实例 = 多个标签页）
+/// 状态机：idle → connecting → connected ⇄ reconnecting → closed / failed
+///
+/// 并发模型：
+/// - UI 状态（phase/title/directory）在 MainActor
+/// - SSH 连接与 PTY 泵循环在 nonisolated（run），避免每包 hop MainActor
+/// - 跨域共享的 writer/尺寸/暂存输入由 PumpState 用 NSLock 保护
+@MainActor
+final class TerminalSession: ObservableObject, Identifiable {
+
+    enum Credentials: Sendable {
+        case password(String)
+        /// - Parameters:
+        ///   - path: 私钥文件路径
+        ///   - passphrase: 加密私钥的口令（未加密私钥忽略；nil = 未提供）
+        case keyFile(String, passphrase: String?)
+    }
+
+    enum Phase: Equatable {
+        case idle
+        case connecting
+        case connected
+        case reconnecting(attempt: Int)
+        case failed(String)
+        case closed
+    }
+
+    nonisolated let id = UUID()
+    nonisolated let config: SessionConfig
+    nonisolated let credentials: Credentials
+    /// 主机密钥决策（TOFU）：必传，查 known_hosts/弹确认在闭包内完成
+    nonisolated let hostKeyDecider: @Sendable (HostKeyChallenge) async -> Bool
+    /// 跳板连接计划（v0.7.0；默认直连，兼容既有调用方与测试）
+    nonisolated let jumpPlan: SSHJumpPlan
+    nonisolated private let pump = PumpState()
+
+    /// 工作区恢复的会话：不自动连接，等待用户点击连接
+    var isRestored = false
+
+    /// 分屏附加 pane（主会话即本实例，最多 3 个附加格，共 4 格）
+    /// 生命周期随主会话：主会话断开/关闭时全部 pane 一并断开
+    @Published var panes: [TerminalSession] = []
+
+    @Published private(set) var phase: Phase = .idle
+    @Published private(set) var title: String
+    @Published private(set) var currentDirectory: String?
+    /// 当前终端尺寸（状态栏显示用）
+    @Published private(set) var columns = 100
+    @Published private(set) var rows = 30
+
+    /// 连接诊断日志（notice 级别落盘，Console.app 搜 "com.xterm.mac" 可见）
+    nonisolated static let log = Logger(subsystem: "com.xterm.mac", category: "terminal")
+
+    /// 终端输出接收器（MainActor；未挂载时输出进入 backlog，挂载时一次性 flush）
+    private var outputSink: ((ArraySlice<UInt8>) -> Void)?
+    /// 连接先于终端视图挂载时，head 输出缓存（避免黑屏）
+    private var outputBacklog: [[UInt8]] = []
+    /// 会话彻底结束（正常退出/失败且不重连）
+    var onEnded: ((TerminalSession) -> Void)?
+
+    /// SSHClient 的生命周期完全由 run() 循环管理（局部变量，所有退出路径统一 close），
+    /// 避免 non-Sendable 类型跨隔离域传递
+    private var userClosed = false
+    private var runTask: Task<Void, Never>?
+
+    init(config: SessionConfig, credentials: Credentials,
+         hostKeyDecider: @Sendable @escaping (HostKeyChallenge) async -> Bool,
+         jumpPlan: SSHJumpPlan = .direct) {
+        self.config = config
+        self.credentials = credentials
+        self.hostKeyDecider = hostKeyDecider
+        self.jumpPlan = jumpPlan
+        self.title = config.displayName
+    }
+
+    var isEnded: Bool {
+        switch phase {
+        case .closed, .failed: return true
+        default: return false
+        }
+    }
+
+    /// 终端视图挂载后接住输出，并 flush 缓存的 head
+    func attachOutputSink(_ sink: @escaping (ArraySlice<UInt8>) -> Void) {
+        outputSink = sink
+        let pending = outputBacklog
+        outputBacklog = []
+        guard !pending.isEmpty else { return }
+        Self.log.notice("flush \(pending.count, privacy: .public) 段缓存输出到终端视图")
+        for chunk in pending {
+            sink(chunk[...])
+        }
+    }
+
+    /// 终端视图销毁时断开
+    func detachOutputSink() {
+        outputSink = nil
+    }
+
+    // MARK: - 生命周期（MainActor）
+
+    func start() {
+        guard runTask == nil, !userClosed else { return }
+        runTask = Task { await run() }
+    }
+
+    /// 失败后手动重连
+    func restart() {
+        guard runTask == nil, !userClosed else { return }
+        phase = .idle
+        runTask = Task { await run() }
+    }
+
+    /// 用户主动关闭标签（连同全部分屏 pane）
+    func disconnect() {
+        userClosed = true
+        runTask?.cancel()
+        pump.clearWriter()
+        phase = .closed
+        for pane in panes {
+            pane.disconnect()
+        }
+        panes.removeAll()
+    }
+
+    // MARK: - 终端交互（MainActor 入口）
+
+    func send(_ data: [UInt8]) {
+        guard !data.isEmpty else { return }
+        Task { await pump.write(data) }
+    }
+
+    func resize(cols: Int, rows: Int) {
+        columns = cols
+        self.rows = rows
+        Task { await pump.resize(cols: cols, rows: rows) }
+    }
+
+    /// 远端通过 OSC 0/2 设置窗口标题
+    func setTitle(_ newTitle: String) {
+        guard !newTitle.isEmpty, newTitle != title else { return }
+        title = newTitle
+    }
+
+    /// 远端通过 OSC 7 上报当前目录（SFTP 目录跟随用）
+    func setCurrentDirectory(_ dir: String?) {
+        currentDirectory = dir
+    }
+
+    // MARK: - 主流程（nonisolated，SSH 网络域）
+
+    // 外层负责统一关闭连接（含跳板链联动；defer 不能 await，所以拆两层）
+    nonisolated private func run() async {
+        let leftoverConnection = await runLoop()
+        try? await leftoverConnection?.close()
+    }
+
+    nonisolated private func runLoop() async -> SSHConnection? {
+        var attempt = 0
+        var activeConnection: SSHConnection?
+        while await shouldContinue() {
+            do {
+                await setPhase(attempt == 0 ? .connecting : .reconnecting(attempt: attempt))
+                Self.log.notice("连接开始 → \(self.config.host, privacy: .public):\(self.config.port)")
+
+                let targetHop = SSHHop(config: config, credentials: credentials, hostKeyDecider: hostKeyDecider)
+                let conn = try await SSHConnectionFactory.connect(target: targetHop, plan: jumpPlan)
+                activeConnection = conn
+                Self.log.notice("TCP+认证成功，请求 PTY")
+
+                guard await shouldContinue() else {
+                    try? await conn.close()
+                    return conn
+                }
+
+                let size = pump.size
+                let request = SSHChannelRequestEvent.PseudoTerminalRequest(
+                    wantReply: true,
+                    term: "xterm-256color",
+                    terminalCharacterWidth: size.cols,
+                    terminalRowHeight: size.rows,
+                    terminalPixelWidth: 0,
+                    terminalPixelHeight: 0,
+                    terminalModes: SSHTerminalModes([:])
+                )
+
+                await setPhase(.connected)
+                attempt = 0
+
+                try await conn.client.withPTY(request) { inbound, outbound in
+                    // attach writer 并 flush 连接期间暂存的输入/尺寸
+                    let (cols, rows, pending) = self.pump.attach(outbound)
+                    if cols != size.cols || rows != size.rows {
+                        try? await outbound.changeSize(cols: cols, rows: rows, pixelWidth: 0, pixelHeight: 0)
+                    }
+                    if !pending.isEmpty {
+                        try? await outbound.write(ByteBuffer(bytes: pending))
+                    }
+                    Self.log.notice("PTY 已建立，进入输出泵")
+                    var receivedBytes = 0
+                    for try await output in inbound {
+                        switch output {
+                        case .stdout(let buffer), .stderr(let buffer):
+                            let bytes = [UInt8](buffer.readableBytesView)
+                            guard !bytes.isEmpty else { continue }
+                            if receivedBytes == 0 {
+                                Self.log.notice("收到首包输出 \(bytes.count, privacy: .public) 字节")
+                            }
+                            receivedBytes += bytes.count
+                            await self.emit(bytes)
+                        }
+                    }
+                    Self.log.notice("输出泵结束，共 \(receivedBytes, privacy: .public) 字节")
+                }
+
+                // withPTY 正常返回 = 远端 shell 退出（exit/logout）
+                pump.clearWriter()
+                try? await conn.close()
+                await setPhase(.closed)
+                await fireEnded()
+                return nil
+            } catch {
+                pump.clearWriter()
+                Self.log.error("连接失败: \(String(describing: error), privacy: .public)")
+
+                // PTY/shell 被服务器明确拒绝（审计代理、PermitTTY no 等）：不重连，直接报明确错误
+                if let citadelError = error as? CitadelError, case .channelFailure = citadelError {
+                    await setPhase(.failed("服务器拒绝了 PTY/shell 请求（可能启用了命令审计或禁用 PTY）"))
+                    await fireEnded()
+                    return activeConnection
+                }
+
+                // 主机密钥被拒（用户拒绝确认 / 不支持类型）：不重连，直接报明确错误
+                if error is HostKeyRejected {
+                    await setPhase(.failed("主机密钥校验失败：连接被拒绝"))
+                    await fireEnded()
+                    return activeConnection
+                }
+
+                if await isUserClosed() || Task.isCancelled {
+                    await setPhase(.closed)
+                    await fireEnded()
+                    return activeConnection
+                }
+
+                guard shouldRetry(error) else {
+                    await setPhase(.failed(error.localizedDescription))
+                    await fireEnded()
+                    return activeConnection
+                }
+
+                attempt += 1
+                let delay = min(pow(2.0, Double(attempt)), 30.0) // 2s,4s,8s,16s,30s 封顶
+                await setPhase(.reconnecting(attempt: attempt))
+                do {
+                    try await Task.sleep(for: .seconds(delay))
+                } catch {
+                    await setPhase(.closed)
+                    await fireEnded()
+                    return activeConnection
+                }
+            }
+        }
+        await setPhase(.closed)
+        return activeConnection
+    }
+
+    /// 认证类错误不重试（重试也没用），网络类错误重试；跳板包装错误先解包再判定
+    /// （internal：SSHConnectionFactory 的重试判定扩展复用）
+    nonisolated func shouldRetry(_ error: Error) -> Bool {
+        if error is CancellationError { return false }
+        if error is HostKeyRejected { return false }
+        if let jumpVerdict = shouldRetryJumpError(error) { return jumpVerdict }
+        if let sshError = error as? SSHClientError {
+            switch sshError {
+            case .allAuthenticationOptionsFailed,
+                 .unsupportedPasswordAuthentication,
+                 .unsupportedPrivateKeyAuthentication,
+                 .unsupportedHostBasedAuthentication:
+                return false
+            default:
+                break
+            }
+        }
+        return true
+    }
+
+    // MARK: - MainActor 桥（后台流程 → UI 状态）
+
+    private func setPhase(_ newPhase: Phase) { phase = newPhase }
+    private func shouldContinue() -> Bool { !userClosed }
+    private func isUserClosed() -> Bool { userClosed }
+    private func emit(_ bytes: [UInt8]) {
+        if let outputSink {
+            outputSink(bytes[...])
+        } else {
+            // 视图未挂载：缓存 head 输出（上限 2000 段防内存失控）
+            if outputBacklog.count > 2000 { outputBacklog.removeFirst(outputBacklog.count - 2000) }
+            outputBacklog.append(bytes)
+        }
+    }
+    private func fireEnded() {
+        runTask = nil
+        onEnded?(self)
+    }
+}
+
+// MARK: - 跨隔离共享的泵状态（NSLock 保护；TTYStdinWriter 底层是 NIO channel，线程安全）
+
+private final class PumpState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var writer: TTYStdinWriter?
+    private var cols = 100
+    private var rows = 30
+    private var pending = [UInt8]()
+
+    var size: (cols: Int, rows: Int) {
+        lock.lock(); defer { lock.unlock() }
+        return (cols, rows)
+    }
+
+    /// attach writer，取回连接期间暂存的尺寸与输入
+    func attach(_ newWriter: TTYStdinWriter) -> (cols: Int, rows: Int, pending: [UInt8]) {
+        lock.lock(); defer { lock.unlock() }
+        writer = newWriter
+        let flushed = pending
+        pending = []
+        return (cols, rows, flushed)
+    }
+
+    func write(_ data: [UInt8]) async {
+        let target = lock.withLock { () -> TTYStdinWriter? in
+            if let writer { return writer }
+            if pending.count + data.count <= 64 * 1024 {
+                pending += data
+            }
+            return nil
+        }
+        if let target {
+            try? await target.write(ByteBuffer(bytes: data))
+        }
+    }
+
+    func resize(cols newCols: Int, rows newRows: Int) async {
+        let target = lock.withLock { () -> TTYStdinWriter? in
+            cols = newCols
+            rows = newRows
+            return writer
+        }
+        if let target {
+            try? await target.changeSize(cols: newCols, rows: newRows, pixelWidth: 0, pixelHeight: 0)
+        }
+    }
+
+    func clearWriter() {
+        lock.lock(); defer { lock.unlock() }
+        writer = nil
+    }
+}

@@ -1,0 +1,252 @@
+import Testing
+import Foundation
+@testable import XTerm
+
+/// 会话库（SQLite session 表）
+@MainActor
+struct SessionStoreTests {
+
+    private struct Fixture {
+        let dir: URL
+        let dbPath: String
+    }
+
+    private func makeFixture() throws -> Fixture {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("xt-sessionstore-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return Fixture(dir: dir, dbPath: dir.appendingPathComponent("test.sqlite").path)
+    }
+
+    private func teardown(_ f: Fixture) {
+        try? FileManager.default.removeItem(at: f.dir)
+        for suffix in ["-wal", "-shm"] {
+            try? FileManager.default.removeItem(atPath: f.dbPath + suffix)
+        }
+    }
+
+    private func makeStore(_ f: Fixture) throws -> SessionStore {
+        SessionStore(database: try AppDatabase.openDatabase(at: f.dbPath))
+    }
+
+    @Test func 新建会话持久化并可重载() throws {
+        let f = try makeFixture()
+        defer { teardown(f) }
+
+        let store = try makeStore(f)
+        var config = SessionConfig()
+        config.host = "10.0.0.1"
+        config.port = 2222
+        config.username = "ops"
+        config.name = "测试机"
+        config.group = "生产"
+        store.upsert(config)
+
+        // 重新加载（新连接同库）
+        let reloaded = try makeStore(f)
+        #expect(reloaded.sessions.count == 1)
+        let loaded = reloaded.sessions.first
+        #expect(loaded?.host == "10.0.0.1")
+        #expect(loaded?.port == 2222)
+        #expect(loaded?.username == "ops")
+        #expect(loaded?.name == "测试机")
+        #expect(loaded?.group == "生产")
+    }
+
+    @Test func 编辑会话原地更新且保持顺序() throws {
+        let f = try makeFixture()
+        defer { teardown(f) }
+
+        let store = try makeStore(f)
+        var a = SessionConfig(host: "a.example.com")
+        var b = SessionConfig(host: "b.example.com")
+        store.upsert(a)
+        store.upsert(b)
+
+        a.host = "new.example.com"
+        a.name = "改名了"
+        store.upsert(a)
+
+        #expect(store.sessions.count == 2)
+        // 原地更新：顺序不变
+        #expect(store.sessions.first?.host == "new.example.com")
+        #expect(store.sessions.last?.host == "b.example.com")
+
+        // 重载验证持久化
+        let reloaded = try makeStore(f)
+        #expect(reloaded.sessions.map(\.host) == ["new.example.com", "b.example.com"])
+    }
+
+    @Test func 删除会话() throws {
+        let f = try makeFixture()
+        defer { teardown(f) }
+
+        let store = try makeStore(f)
+        let a = SessionConfig(host: "a")
+        let b = SessionConfig(host: "b")
+        store.upsert(a)
+        store.upsert(b)
+        store.delete(id: a.id)
+
+        #expect(store.sessions.count == 1)
+        #expect(store.sessions.first?.host == "b")
+
+        let reloaded = try makeStore(f)
+        #expect(reloaded.sessions.count == 1)
+    }
+
+    @Test func 复制会话生成新ID并追加() throws {
+        let f = try makeFixture()
+        defer { teardown(f) }
+
+        let store = try makeStore(f)
+        var src = SessionConfig()
+        src.name = "生产库"
+        src.host = "db.prod"
+        store.upsert(src)
+
+        let copy = store.duplicate(src.id)
+        #expect(copy?.id != src.id)
+        #expect(store.sessions.count == 2)
+        #expect(store.sessions.last?.host == "db.prod")
+        #expect(store.sessions.last?.name == "生产库 副本")
+
+        let reloaded = try makeStore(f)
+        #expect(reloaded.sessions.count == 2)
+        #expect(reloaded.sessions.last?.name == "生产库 副本")
+    }
+
+    @Test func touch更新最近使用且持久化() throws {
+        let f = try makeFixture()
+        defer { teardown(f) }
+
+        let store = try makeStore(f)
+        let a = SessionConfig(host: "a")
+        store.upsert(a)
+        #expect(store.sessions.first?.lastUsed == nil)
+
+        store.touch(a.id)
+        #expect(store.sessions.first?.lastUsed != nil)
+
+        let reloaded = try makeStore(f)
+        #expect(reloaded.sessions.first?.lastUsed != nil)
+    }
+
+    @Test func 损坏数据库被备份且从空库启动() throws {
+        let f = try makeFixture()
+        defer { teardown(f) }
+
+        // 写入损坏的数据库文件
+        try "{ 这不是合法sqlite [[[ ".data(using: .utf8)!.write(to: URL(fileURLWithPath: f.dbPath))
+
+        let db = try AppDatabase.openDatabase(at: f.dbPath)
+        let store = SessionStore(database: db)
+        #expect(store.sessions.isEmpty)
+
+        // 备份文件存在
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: f.dir.path)) ?? []
+        #expect(names.contains {
+            $0.hasPrefix("test.sqlite") && $0.contains(".bak")
+        }, "损坏数据库应被备份，实际文件: \(names)")
+
+        // 重建后的库可正常写入
+        store.upsert(SessionConfig(host: "fresh"))
+        let reloaded = try makeStore(f)
+        #expect(reloaded.sessions.count == 1)
+    }
+
+    @Test func 收藏切换与分组重命名持久化() throws {
+        let f = try makeFixture()
+        defer { teardown(f) }
+
+        let store = try makeStore(f)
+        var a = SessionConfig(host: "a"); a.group = "生产"
+        var b = SessionConfig(host: "b"); b.group = "生产"
+        store.upsert(a)
+        store.upsert(b)
+
+        // 收藏
+        #expect(store.sessions.allSatisfy { !$0.isFavorite })
+        store.toggleFavorite(a.id)
+        #expect(store.sessions.first?.isFavorite == true)
+        #expect(store.groups == ["生产"])
+
+        // 重命名分组
+        store.renameGroup("生产", to: "生产环境")
+        #expect(store.groups == ["生产环境"])
+        #expect(store.sessions.allSatisfy { $0.group == "生产环境" })
+
+        // 重载验证两项均持久化
+        let reloaded = try makeStore(f)
+        #expect(reloaded.sessions.first?.isFavorite == true)
+        #expect(reloaded.groups == ["生产环境"])
+
+        // 收藏星标导入旧 JSON 时缺字段默认 false
+        let legacyData = try JSONEncoder().encode([a])
+        let legacy = try JSONDecoder().decode([SessionConfig].self, from: legacyData)
+        #expect(legacy.first?.isFavorite == false)
+    }
+
+    @Test func 分组列表排序与查询() throws {
+        let f = try makeFixture()
+        defer { teardown(f) }
+
+        let store = try makeStore(f)
+        var a = SessionConfig(host: "1"); a.group = "生产"
+        var b = SessionConfig(host: "2"); b.group = "测试"
+        var c = SessionConfig(host: "3"); c.group = "生产"
+        var d = SessionConfig(host: "4"); d.group = ""
+        store.upsert(a); store.upsert(b); store.upsert(c); store.upsert(d)
+
+        #expect(Set(store.groups) == ["测试", "生产"])
+        #expect(store.groups.count == 2)
+        #expect(store.sessions(inGroup: "生产").count == 2)
+        #expect(store.sessions(inGroup: "未分组").isEmpty)
+    }
+
+    @Test func 旧版JSON数据自动导入SQLite() throws {
+        let f = try makeFixture()
+        defer { teardown(f) }
+
+        // 预置旧版 sessions.json（v0.3.x 格式）
+        var legacy1 = SessionConfig(host: "legacy-a")
+        legacy1.name = "旧会话A"
+        var legacy2 = SessionConfig(host: "legacy-b")
+        legacy2.group = "旧分组"
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode([legacy1, legacy2])
+        try data.write(to: f.dir.appendingPathComponent("sessions.json"))
+
+        // 打开库：触发导入
+        let db = try AppDatabase.openDatabase(at: f.dbPath, legacyJSONDir: f.dir)
+        let store = SessionStore(database: db)
+        #expect(store.sessions.count == 2)
+        #expect(store.sessions.map(\.host).contains("legacy-a"))
+        #expect(store.groups == ["旧分组"])
+
+        // 原文件已归档（改名），不再存在原路径
+        #expect(!FileManager.default.fileExists(atPath: f.dir.appendingPathComponent("sessions.json").path))
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: f.dir.path)) ?? []
+        #expect(names.contains { $0.hasPrefix("sessions.json.migrated") })
+
+        // 已有数据时不重复导入：第二个旧文件原样保留
+        var legacy3 = SessionConfig(host: "legacy-c")
+        legacy3.name = "第三次"
+        try encoder.encode([legacy3]).write(to: f.dir.appendingPathComponent("sessions.json"))
+        _ = try AppDatabase.openDatabase(at: f.dbPath, legacyJSONDir: f.dir)
+        let db2 = try AppDatabase.openDatabase(at: f.dbPath)
+        #expect(try db2.scalarInt("SELECT COUNT(*) FROM session") == 2)
+        #expect(FileManager.default.fileExists(atPath: f.dir.appendingPathComponent("sessions.json").path),
+               "表非空时不应再次导入归档")
+    }
+}
+
+/// 便捷构造
+private extension SessionConfig {
+    init(host: String) {
+        self.init()
+        self.host = host
+    }
+}

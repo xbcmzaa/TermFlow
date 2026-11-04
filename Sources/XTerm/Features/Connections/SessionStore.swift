@@ -1,0 +1,216 @@
+import Foundation
+
+/// 会话库：SQLite `session` 表读写（Phase 2 自 JSON 迁移；密码仍在钥匙串）
+@MainActor
+final class SessionStore: ObservableObject {
+    @Published private(set) var sessions: [SessionConfig] = []
+
+    private let db: SQLiteDatabase
+    private var nextSortKey: Int64 = 0
+
+    init(database: SQLiteDatabase? = nil) {
+        if let database {
+            self.db = database
+        } else if let shared = try? AppDatabase.shared() {
+            self.db = shared
+        } else if let memory = try? SQLiteDatabase(path: ":memory:") {
+            // 数据库彻底不可用（磁盘满等）：退化为内存库，应用仍可运行
+            self.db = memory
+        } else {
+            fatalError("SQLite 内存库无法初始化")
+        }
+        load()
+    }
+
+    // MARK: - CRUD
+
+    func upsert(_ session: SessionConfig) {
+        var updated = session
+        if let idx = sessions.firstIndex(where: { $0.id == session.id }) {
+            updated.lastUsed = sessions[idx].lastUsed
+            sessions[idx] = updated
+            write(updated, sortKey: sortKey(of: session.id))
+        } else {
+            sessions.append(updated)
+            write(updated, sortKey: nextSortKey)
+            nextSortKey += 1
+        }
+    }
+
+    func touch(_ id: UUID) {
+        guard let idx = sessions.firstIndex(where: { $0.id == id }) else { return }
+        sessions[idx].lastUsed = Date()
+        let config = sessions[idx]
+        try? db.run(
+            "UPDATE session SET lastUsed = ? WHERE id = ?",
+            [.real(config.lastUsed!.timeIntervalSince1970), .text(config.id.uuidString)]
+        )
+    }
+
+    func delete(id: UUID) {
+        sessions.removeAll { $0.id == id }
+        try? db.run("DELETE FROM session WHERE id = ?", [.text(id.uuidString)])
+    }
+
+    func duplicate(_ id: UUID) -> SessionConfig? {
+        guard let src = sessions.first(where: { $0.id == id }) else { return nil }
+        var copy = src
+        copy.id = UUID()
+        copy.name = src.name.isEmpty ? "" : "\(src.name) 副本"
+        sessions.append(copy)
+        write(copy, sortKey: nextSortKey)
+        nextSortKey += 1
+        return copy
+    }
+
+    func sessions(inGroup group: String) -> [SessionConfig] {
+        sessions.filter { $0.group == group }
+    }
+
+    /// 收藏/取消收藏（立即落库）
+    func toggleFavorite(_ id: UUID) {
+        guard let idx = sessions.firstIndex(where: { $0.id == id }) else { return }
+        sessions[idx].isFavorite.toggle()
+        let value = sessions[idx].isFavorite
+        try? db.run(
+            "UPDATE session SET isFavorite = ? WHERE id = ?",
+            [.int(value ? 1 : 0), .text(id.uuidString)]
+        )
+    }
+
+    /// 重命名分组：批量改写该组所有会话
+    func renameGroup(_ oldName: String, to newName: String) {
+        guard !newName.isEmpty, oldName != newName else { return }
+        for idx in sessions.indices where sessions[idx].group == oldName {
+            sessions[idx].group = newName
+        }
+        try? db.run(
+            "UPDATE session SET groupName = ? WHERE groupName = ?",
+            [.text(newName), .text(oldName)]
+        )
+    }
+
+    /// 分组名列表（去重、稳定排序；空分组不计入）
+    var groups: [String] {
+        Array(Set(sessions.map(\.group))).filter { !$0.isEmpty }.sorted { $0.localizedCompare($1) == .orderedAscending }
+    }
+
+    // MARK: - SQLite 读写
+
+    private func load() {
+        sessions = (try? db.query(
+            "SELECT id, name, host, port, username, auth, keyPath, groupName, lastUsed, sortKey, isFavorite FROM session ORDER BY sortKey",
+            map: SessionStore.rowToConfig
+        )) ?? []
+        nextSortKey = ((try? db.scalarInt("SELECT COALESCE(MAX(sortKey), -1) + 1 FROM session")) ?? 0)
+    }
+
+    private func write(_ config: SessionConfig, sortKey: Int64) {
+        try? db.run(
+            """
+            INSERT INTO session (id, name, host, port, username, auth, keyPath, groupName, lastUsed, sortKey, isFavorite)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name, host = excluded.host, port = excluded.port,
+                username = excluded.username, auth = excluded.auth, keyPath = excluded.keyPath,
+                groupName = excluded.groupName, lastUsed = excluded.lastUsed,
+                isFavorite = excluded.isFavorite
+            """,
+            [
+                .text(config.id.uuidString),
+                .text(config.name),
+                .text(config.host),
+                .int(Int64(config.port)),
+                .text(config.username),
+                .text(config.auth.rawValue),
+                .text(config.keyPath),
+                .text(config.group),
+                config.lastUsed.map { .real($0.timeIntervalSince1970) } ?? .null,
+                .int(sortKey),
+                .int(config.isFavorite ? 1 : 0),
+            ]
+        )
+    }
+
+    private func sortKey(of id: UUID) -> Int64 {
+        let rows = (try? db.query(
+            "SELECT sortKey FROM session WHERE id = ?",
+            [.text(id.uuidString)],
+            map: { $0.int(0) }
+        )) ?? []
+        return rows.first ?? nextSortKey
+    }
+
+    // MARK: - 行映射（AppDatabase 旧数据导入共用）
+
+    nonisolated static func rowToConfig(_ row: SQLRow) -> SessionConfig {
+        var config = SessionConfig()
+        config.id = UUID(uuidString: row.text(0)) ?? UUID()
+        config.name = row.text(1)
+        config.host = row.text(2)
+        config.port = Int(row.int(3))
+        config.username = row.text(4)
+        config.auth = AuthMethod(rawValue: row.text(5)) ?? .password
+        config.keyPath = row.text(6)
+        config.group = row.text(7)
+        config.lastUsed = Date(timeIntervalSince1970: row.double(8))
+        config.isFavorite = row.int(10) != 0
+        return config
+    }
+
+    nonisolated static func insertRow(db: SQLiteDatabase, config: SessionConfig, sortKey: Int64) {
+        try? db.run(
+            """
+            INSERT INTO session (id, name, host, port, username, auth, keyPath, groupName, lastUsed, sortKey, isFavorite)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO NOTHING
+            """,
+            [
+                .text(config.id.uuidString),
+                .text(config.name),
+                .text(config.host),
+                .int(Int64(config.port)),
+                .text(config.username),
+                .text(config.auth.rawValue),
+                .text(config.keyPath),
+                .text(config.group),
+                config.lastUsed.map { .real($0.timeIntervalSince1970) } ?? .null,
+                .int(sortKey),
+                .int(config.isFavorite ? 1 : 0),
+            ]
+        )
+    }
+
+    // MARK: - 旧 JSON 数据导入（v0.3.x → v0.4.0 自动迁移）
+
+    /// session 表为空且 dir 下存在旧 sessions.json 时导入，并把原文件改名归档
+    nonisolated static func importLegacyJSON(db: SQLiteDatabase, dir: URL) {
+        let legacy = dir.appendingPathComponent("sessions.json")
+        guard let count = try? db.scalarInt("SELECT COUNT(*) FROM session"), count == 0,
+              let data = try? Data(contentsOf: legacy) else { return }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let imported = try? decoder.decode([SessionConfig].self, from: data) else { return }
+        for (offset, config) in imported.enumerated() {
+            insertRow(db: db, config: config, sortKey: Int64(offset))
+        }
+        archiveLegacyFile(legacy, imported: imported.count, label: "会话")
+    }
+}
+
+/// 归档已导入的旧 JSON 文件（不删除用户数据）
+func archiveLegacyFile(_ url: URL, imported: Int, label: String) {
+    let archived = url.appendingPathExtension("migrated-\(Int(Date().timeIntervalSince1970)).bak")
+    try? FileManager.default.moveItem(at: url, to: archived)
+    NSLog("XTerm: 已导入 \(imported) 条\(label)（JSON → SQLite），原文件归档为 \(archived.lastPathComponent)")
+}
+
+extension URL {
+    /// ~/Library/Application Support/XTerm（不存在则创建）
+    static var applicationSupportDir: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let dir = base.appendingPathComponent("XTerm", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+}

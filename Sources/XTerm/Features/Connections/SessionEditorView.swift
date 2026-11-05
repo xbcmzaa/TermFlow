@@ -1,7 +1,7 @@
 import SwiftUI
 import AppKit
 
-// MARK: - 新建/编辑连接（v0.18.1 重排版）
+// MARK: - 新建/编辑连接（v0.18.1 重排版；v0.19.3 输入框可辨识性）
 // 设计依据（Apple HIG）：
 //  - 按重要性排序（Layout: order content by importance）：必填三项放最前；
 //  - 分组传达归属（Layout: group related items）：「服务器·必填」/「认证」/「选填」三组，
@@ -9,7 +9,11 @@ import AppKit
 //  - 占位符是用途提示而非预置值（Text fields: placeholder "helps communicate its purpose"，
 //    输入即消失）：新建不预填端口，改占位提示「22（留空默认）」，空值保存时按默认 22；
 //  - 对齐即秩序（Layout: alignment makes an interface look organized）：
-//    全部行统一 LabeledContent 标签列，Picker 宽度统一，footer 只在需要解释行为处出现。
+//    全部行统一 LabeledContent 标签列，Picker 宽度统一，footer 只在需要解释行为处出现；
+//  - v0.19.3（用户反馈“分不清哪里能输入”）：文本输入一律系统 roundedBorder 样式——
+//    与 macOS 26/27 系统设置同款带边框圆角输入框，可编辑区域一眼可辨；
+//    此前 grouped Form 默认渲染成无边框裸区域，浅灰占位符与行背景融合，
+//    用户无法区分“提示文字”与“输入框”。
 
 struct SessionEditorView: View {
     @EnvironmentObject var appState: AppState
@@ -57,12 +61,15 @@ struct SessionEditorView: View {
         Section {
             LabeledContent("主机") {
                 TextField("IP 或域名", text: $model.config.host)
+                    .textFieldStyle(.roundedBorder)
             }
             LabeledContent("端口") {
                 TextField("22（默认）", text: $model.portText)
+                    .textFieldStyle(.roundedBorder)
             }
             LabeledContent("用户名") {
                 TextField("登录账号", text: $model.config.username)
+                    .textFieldStyle(.roundedBorder)
             }
         } header: {
             Text("服务器（必填）")
@@ -90,11 +97,13 @@ struct SessionEditorView: View {
                 LabeledContent("密码") {
                     SecureField(model.isNew ? "输入密码，可留空" : "留空保持原密码",
                                 text: $model.passwordInput)
+                        .textFieldStyle(.roundedBorder)
                 }
             } else {
                 LabeledContent("私钥") {
                     HStack(spacing: 8) {
                         TextField("~/.ssh/id_ed25519", text: $model.config.keyPath)
+                            .textFieldStyle(.roundedBorder)
                         Button("选择…") { chooseKeyFile() }
                     }
                 }
@@ -114,9 +123,11 @@ struct SessionEditorView: View {
         Section {
             LabeledContent("名称") {
                 TextField("留空显示主机名", text: $model.config.name)
+                    .textFieldStyle(.roundedBorder)
             }
             LabeledContent("分组") {
                 TextField("如：生产环境", text: $model.config.group)
+                    .textFieldStyle(.roundedBorder)
             }
             Toggle("收藏", isOn: $model.config.isFavorite)
             LabeledContent("跳板机") {

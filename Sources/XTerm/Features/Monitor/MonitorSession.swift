@@ -67,6 +67,16 @@ final class MonitorSession: ObservableObject, Identifiable {
         var id: String { "\(pid)-\(command)" }
     }
 
+    /// 单挂载点磁盘用量（v0.19.0：多挂载点）
+    struct DiskUsage: Equatable, Sendable, Identifiable {
+        let mount: String
+        let device: String
+        let usedBytes: UInt64
+        let totalBytes: UInt64
+        let percent: Double
+        var id: String { mount }
+    }
+
     struct Metrics: Equatable, Sendable {
         var load1: Double?
         var load5: Double?
@@ -85,11 +95,17 @@ final class MonitorSession: ObservableObject, Identifiable {
         /// 网络速率（字节/秒；首轮预热无值）
         var netRxRate: Double?
         var netTxRate: Double?
-        var top: [ProcessSample] = []
+        /// 磁盘用量（v0.19.0：df -kP 多挂载点；根目录优先，伪文件系统过滤，上限 8）
+        var disks: [DiskUsage] = []
+        /// CPU 占用榜（前 8）
+        var topByCPU: [ProcessSample] = []
+        /// 内存占用榜（前 8）
+        var topByMem: [ProcessSample] = []
 
         static func == (lhs: Metrics, rhs: Metrics) -> Bool {
             lhs.load1 == rhs.load1 && lhs.memTotalBytes == rhs.memTotalBytes
-                && lhs.diskUsedPercent == rhs.diskUsedPercent && lhs.top.count == rhs.top.count
+                && lhs.diskUsedPercent == rhs.diskUsedPercent && lhs.disks == rhs.disks
+                && lhs.topByCPU.count == rhs.topByCPU.count && lhs.topByMem.count == rhs.topByMem.count
                 && lhs.cpuPercent == rhs.cpuPercent && lhs.cpuCount == rhs.cpuCount
                 && lhs.swapTotalBytes == rhs.swapTotalBytes
                 && lhs.netRxBytes == rhs.netRxBytes && lhs.netRxRate == rhs.netRxRate
@@ -339,9 +355,10 @@ final class MonitorSession: ObservableObject, Identifiable {
             m.swapUsedBytes = sUsed; m.swapTotalBytes = sTotal
         }
 
-        // 4：df -k /
-        if let text = sections[4] {
-            m.diskUsedPercent = Self.parseDisk(text)
+        // 4：df -kP 全量 → 多挂载点磁盘（本地过滤伪文件系统，根目录优先）
+        if let text = sections[4], !text.isEmpty {
+            m.disks = Self.parseDisks(text)
+            m.diskUsedPercent = m.disks.first(where: { $0.mount == "/" })?.percent
         }
 
         // 5：/proc/net/dev → 差分速率（首轮仅记基线，无值不伪造）
@@ -370,12 +387,17 @@ final class MonitorSession: ObservableObject, Identifiable {
             m.cpuCount = candidates.last
         }
 
-        // 7：Top 进程（远程已按 CPU 排序；无排序时本地兜底排序）
-        if let text = sections[7] {
-            m.top = Self.parseTopProcesses(text, limit: 8)
+        // 7：CPU 占用榜（远程 --sort=-pcpu 已排序；受限环境 fallback 全量由本地再排）
+        if let text = sections[7], !text.isEmpty {
+            m.topByCPU = Self.parseTopProcesses(text, limit: 8)
         }
 
-        Self.log.notice("单轮采集完成 load1=\(m.load1.map { String($0) } ?? "nil") cpu=\(m.cpuPercent.map { String(format: "%.1f", $0) } ?? "nil") top=\(m.top.count)")
+        // 8：内存占用榜（远程 --sort=-pmem；fallback 全量由本地按内存再排）
+        if let text = sections[8], !text.isEmpty {
+            m.topByMem = Self.parseTopProcesses(text, limit: 8, sortByMem: true)
+        }
+
+        Self.log.notice("单轮采集完成 load1=\(m.load1.map { String($0) } ?? "nil") cpu=\(m.cpuPercent.map { String(format: "%.1f", $0) } ?? "nil") disks=\(m.disks.count) cpuTop=\(m.topByCPU.count) memTop=\(m.topByMem.count)")
         return m
     }
 
@@ -410,14 +432,15 @@ final class MonitorSession: ObservableObject, Identifiable {
         }
     }
 
-    /// 合并探测脚本（v0.18.3）：
+    /// 合并探测脚本（v0.18.3，v0.19.0 扩展）：
     /// 1. 整体包在 `sh -c '...'`：探测脚本与用户登录 shell 无关（fish/csh 等非 POSIX
     ///    登录 shell 会让裸脚本的 if/fi、$() 直接语法错误→永久拿不到数据）；
     /// 2. 尾部 `|| true`：无论内部如何失败，退出码恒为 0——Citadel 的 executeCommand
     ///    对非零退出码抛 CommandFailed，裸脚本任何一段非零退出都会丢弃整轮数据；
     ///    真实失败改由“分段标记为空”判定。
     /// 各段：0=/proc/stat 聚合行；1=uptime；2=/proc/uptime；3=meminfo(内存+Swap)；
-    /// 4=df；5=/proc/net/dev；6=CPU 核心数；7=Top 进程
+    /// 4=全量 df -kP（多挂载点，本地过滤伪文件系统）；5=/proc/net/dev；6=CPU 核心数；
+    /// 7=CPU 进程榜（--sort=-pcpu，受限环境回退全量本地排）；8=内存进程榜（--sort=-pmem）
     nonisolated static let probeScript = "sh -c '" + """
     echo ___XT_0___
     head -1 /proc/stat 2>/dev/null
@@ -428,14 +451,16 @@ final class MonitorSession: ObservableObject, Identifiable {
     echo ___XT_3___
     grep -E "MemTotal|MemAvailable|SwapTotal|SwapFree" /proc/meminfo 2>/dev/null
     echo ___XT_4___
-    df -k / 2>/dev/null
+    df -kP 2>/dev/null || df -k 2>/dev/null
     echo ___XT_5___
     cat /proc/net/dev 2>/dev/null
     echo ___XT_6___
     grep -c ^processor /proc/cpuinfo 2>/dev/null || true
     nproc 2>/dev/null || true
     echo ___XT_7___
-    out=$(ps -Ao pid,pcpu,pmem,comm --sort=-pcpu 2>/dev/null | head -12); if [ -n "$out" ]; then echo "$out"; else ps -Ao pid,pcpu,pmem,comm 2>/dev/null | head -60; fi
+    out=$(ps -Ao pid,pcpu,pmem,comm --sort=-pcpu 2>/dev/null | head -10); if [ -n "$out" ]; then echo "$out"; else ps -Ao pid,pcpu,pmem,comm 2>/dev/null | head -100; fi
+    echo ___XT_8___
+    out=$(ps -Ao pid,pcpu,pmem,comm --sort=-pmem 2>/dev/null | head -10); if [ -n "$out" ]; then echo "$out"; else ps -Ao pid,pcpu,pmem,comm 2>/dev/null | head -100; fi
     true
     """ + "' || true"
 
@@ -556,19 +581,42 @@ final class MonitorSession: ObservableObject, Identifiable {
         return (total - min(available, total), total)
     }
 
-    /// df -k /：最后一行第 5 列为容量百分比
-    nonisolated static func parseDisk(_ text: String) -> Double? {
-        let lines = text.split(separator: "\n")
-        guard lines.count >= 2 else { return nil }
-        let fields = lines.last!.split(separator: " ").map(String.init)
-        guard fields.count >= 5 else { return nil }
-        let percent = fields[4]
-        guard percent.hasSuffix("%"), let value = Double(percent.dropLast()) else { return nil }
-        return value
+    /// df -kP 输出 → 多挂载点用量列表（v0.19.0）：
+    /// - 过滤伪文件系统（tmpfs/overlay/squashfs/map 等——容器宿主 df 常见几十行 overlay 噪音）；
+    /// - 根目录优先展示，其余按挂载点路径排序，上限 8 个；
+    /// - 输出格式（-P POSIX 保证单行）：Filesystem 1024-blocks Used Available Capacity Mounted on；
+    ///   挂载点可能含空格，取末字段后的全部内容合并。
+    nonisolated static func parseDisks(_ text: String) -> [DiskUsage] {
+        let pseudoFilesystems: Set<String> = [
+            "tmpfs", "devtmpfs", "overlay", "squashfs", "shm", "udev", "devfs", "lxcfs",
+            "nsfs", "tracefs", "debugfs", "securityfs", "configfs", "pstorefs", "bpf",
+            "autofs", "mqueue", "hugetlbfs", "none"
+        ]
+        var result: [DiskUsage] = []
+        for line in text.split(separator: "\n").dropFirst() {   // 去头行
+            let fields = line.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+            guard fields.count >= 6,
+                  let totalKB = UInt64(fields[1]), let usedKB = UInt64(fields[2]) else { continue }
+            let device = fields[0]
+            // 伪文件系统过滤（fs 名单 + macOS autofs “map …”）
+            if pseudoFilesystems.contains(device) || device.hasPrefix("map ") { continue }
+            // 容量列带 %（“50%”）；异常时按 used/total 兜底计算
+            var percent = Double(fields[4].dropLast(fields[4].hasSuffix("%") ? 1 : 0)) ?? 0
+            if percent <= 0, totalKB > 0 { percent = Double(usedKB) * 100 / Double(totalKB) }
+            let mount = fields[5...].joined(separator: " ")
+            guard !mount.isEmpty else { continue }
+            result.append(DiskUsage(mount: mount, device: device,
+                                    usedBytes: usedKB * 1024, totalBytes: totalKB * 1024,
+                                    percent: percent))
+        }
+        let root = result.filter { $0.mount == "/" }
+        let others = result.filter { $0.mount != "/" }.sorted { $0.mount < $1.mount }
+        return Array((root + others).prefix(8))
     }
 
-    /// ps 输出：表头 + 行（PID %CPU %MEM COMMAND），本地按 CPU 排序取前 N
-    nonisolated static func parseTopProcesses(_ text: String, limit: Int) -> [ProcessSample] {
+    /// ps 输出：表头 + 行（PID %CPU %MEM COMMAND），本地排序取前 N
+    /// （v0.19.0：sortByMem 内存榜；远程 --sort 不可用时回退全量由本地排序）
+    nonisolated static func parseTopProcesses(_ text: String, limit: Int, sortByMem: Bool = false) -> [ProcessSample] {
         var samples: [ProcessSample] = []
         for line in text.split(separator: "\n").dropFirst() {
             let fields = line.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
@@ -579,7 +627,8 @@ final class MonitorSession: ObservableObject, Identifiable {
             let command = fields[3...].joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
             samples.append(ProcessSample(pid: pid, cpu: cpu, mem: mem, command: command))
         }
-        return Array(samples.sorted { $0.cpu > $1.cpu }.prefix(limit))
+        let sorted = samples.sorted { sortByMem ? $0.mem > $1.mem : $0.cpu > $1.cpu }
+        return Array(sorted.prefix(limit))
     }
 
     private nonisolated static func firstNumber<S: StringProtocol>(_ line: S) -> UInt64? {

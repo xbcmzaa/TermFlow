@@ -14,6 +14,13 @@ struct MonitorWorkspaceView: View {
         case processes = "进程"
         case disks = "磁盘"
         var id: String { rawValue }
+        var icon: String {
+            switch self {
+            case .performance: return "chart.xyaxis"
+            case .processes: return "list.bullet.rectangle"
+            case .disks: return "internaldrive"
+            }
+        }
     }
 
     /// 活跃真实终端会话（无则不显示任何监控内容）
@@ -67,17 +74,26 @@ struct MonitorWorkspaceView: View {
     }
 }
 
-// MARK: - 卡片容器
+// MARK: - 卡片容器（v0.19.0：标题图标化——数据类型一眼可辨）
 
 struct MonitorCard<Content: View>: View {
     let title: String
+    var systemImage: String? = nil
+    var tint: Color = TermFlowPalette.textSecondary
     @ViewBuilder let content: () -> Content
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(title)
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(TermFlowPalette.textSecondary)
+            HStack(spacing: 4) {
+                if let systemImage {
+                    Image(systemName: systemImage)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(tint)
+                }
+                Text(title)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(TermFlowPalette.textSecondary)
+            }
             content()
         }
         .padding(10)
@@ -125,6 +141,8 @@ struct CpuSegmentBar: View {
 
 struct UsageRow: View {
     let label: String
+    var icon: String? = nil
+    var iconTint: Color = TermFlowPalette.textTertiary
     let used: Double
     let total: Double
     let detail: String
@@ -134,7 +152,12 @@ struct UsageRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
-            HStack {
+            HStack(spacing: 4) {
+                if let icon {
+                    Image(systemName: icon)
+                        .font(.system(size: 9))
+                        .foregroundStyle(iconTint)
+                }
                 Text(label)
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(TermFlowPalette.textPrimary)
@@ -348,14 +371,14 @@ struct RealMonitorContent: View {
                     .font(.system(size: 9))
                     .foregroundStyle(TermFlowPalette.textSecondary)
             }
-            infoRow("账号", "\(session.config.username)@\(session.config.host):\(String(session.config.port))")
-            infoRow("系统", "未知（Phase 4 接 uname 采集）")
+            infoRow("账号", "\(session.config.username)@\(session.config.host):\(String(session.config.port))", icon: "person.crop.circle")
+            infoRow("系统", "未知（Phase 4 接 uname 采集）", icon: "desktopcomputer")
             if let up = binder.monitor?.metrics.uptimeSeconds {
-                infoRow("运行", MonitorFormatting.uptimeText(up))
+                infoRow("运行", MonitorFormatting.uptimeText(up), icon: "clock")
             } else {
-                infoRow("运行", "未知（非 Linux 或未上报）")
+                infoRow("运行", "未知（非 Linux 或未上报）", icon: "clock")
             }
-            infoRow("分屏", "\(session.panes.count + 1) 格终端")
+            infoRow("分屏", "\(session.panes.count + 1) 格终端", icon: "rectangle.split.2x1")
         }
         .padding(10)
         .background(TermFlowPalette.cardBackground)
@@ -422,8 +445,14 @@ struct RealMonitorContent: View {
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(TermFlowPalette.divider))
     }
 
-    private func infoRow(_ label: String, _ value: String) -> some View {
-        HStack {
+    private func infoRow(_ label: String, _ value: String, icon: String? = nil) -> some View {
+        HStack(spacing: 6) {
+            if let icon {
+                Image(systemName: icon)
+                    .font(.system(size: 9))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                    .frame(width: 14, alignment: .center)
+            }
             Text(label)
                 .font(.system(size: 10))
                 .foregroundStyle(TermFlowPalette.textSecondary)
@@ -444,9 +473,13 @@ struct RealMonitorContent: View {
                     monitorTab = tab
                 } label: {
                     VStack(spacing: 3) {
-                        Text(tab.rawValue)
-                            .font(.system(size: 11, weight: monitorTab == tab ? .semibold : .regular))
-                            .foregroundStyle(monitorTab == tab ? TermFlowPalette.accent : TermFlowPalette.textSecondary)
+                        HStack(spacing: 3) {
+                            Image(systemName: tab.icon)
+                                .font(.system(size: 9))
+                            Text(tab.rawValue)
+                                .font(.system(size: 11, weight: monitorTab == tab ? .semibold : .regular))
+                        }
+                        .foregroundStyle(monitorTab == tab ? TermFlowPalette.accent : TermFlowPalette.textSecondary)
                         RoundedRectangle(cornerRadius: 1)
                             .fill(monitorTab == tab ? TermFlowPalette.accent : Color.clear)
                             .frame(height: 2)
@@ -476,7 +509,7 @@ private struct RealPerformanceTab: View {
     }
 
     private var cpuCard: some View {
-        MonitorCard(title: "CPU") {
+        MonitorCard(title: "CPU", systemImage: "cpu.fill", tint: TermFlowPalette.chartBlue) {
             if let cpu = monitor.metrics.cpuPercent {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(String(format: "%.1f", cpu))
@@ -495,15 +528,32 @@ private struct RealPerformanceTab: View {
                 MetricChart(values: monitor.loadHistory, color: cpuColor(cpu))
                     .frame(height: 44)
                 if let l1 = monitor.metrics.load1 {
-                    Text("Load \(String(format: "%.2f", l1)) · \(String(format: "%.2f", monitor.metrics.load5 ?? 0)) · \(String(format: "%.2f", monitor.metrics.load15 ?? 0))")
-                        .font(.system(size: 9, design: .monospaced))
-                        .foregroundStyle(TermFlowPalette.textSecondary)
+                    HStack(spacing: 4) {
+                        Image(systemName: loadGaugeIcon(l1, cores: monitor.metrics.cpuCount))
+                            .font(.system(size: 10))
+                            .foregroundStyle(cpuColor(cpu))
+                        Text("Load \(String(format: "%.2f", l1)) · \(String(format: "%.2f", monitor.metrics.load5 ?? 0)) · \(String(format: "%.2f", monitor.metrics.load15 ?? 0))")
+                            .font(.system(size: 9, design: .monospaced))
+                            .foregroundStyle(TermFlowPalette.textSecondary)
+                    }
                 }
             } else {
                 Text("CPU 差分待第二轮采集（Linux /proc/stat）")
                     .font(.system(size: 10))
                     .foregroundStyle(TermFlowPalette.textSecondary)
             }
+        }
+    }
+
+    /// 负载仪表图标：按 load1 / 核数分档（相对核数的负载强度）
+    private func loadGaugeIcon(_ load1: Double, cores: Int?) -> String {
+        let ratio = load1 / Double(max(cores ?? 4, 1))
+        switch ratio {
+        case ..<0.5: return "gauge.with.needle.0percent"
+        case ..<1.0: return "gauge.with.needle.25percent"
+        case ..<2.0: return "gauge.with.needle.50percent"
+        case ..<4.0: return "gauge.with.needle.75percent"
+        default: return "gauge.with.needle.100percent"
         }
     }
 
@@ -514,19 +564,23 @@ private struct RealPerformanceTab: View {
     }
 
     private var memoryCard: some View {
-        MonitorCard(title: "内存") {
+        MonitorCard(title: "内存", systemImage: "memorychip.fill", tint: TermFlowPalette.chartPurple) {
             if let total = monitor.metrics.memTotalBytes {
                 let used = monitor.metrics.memUsedBytes ?? 0
                 UsageRow(label: "物理内存",
+                         icon: "memorychip.fill",
+                         iconTint: TermFlowPalette.chartBlue,
                          used: Double(used),
                          total: Double(total),
                          detail: "已用 \(MonitorFormatting.bytesText(used)) / 共 \(MonitorFormatting.bytesText(total))")
                 if let sw = monitor.metrics.swapTotalBytes, sw > 0 {
                     UsageRow(label: "Swap",
-                            used: Double(monitor.metrics.swapUsedBytes ?? 0),
-                            total: Double(sw),
-                            detail: "已用 \(MonitorFormatting.bytesText(monitor.metrics.swapUsedBytes ?? 0)) / 共 \(MonitorFormatting.bytesText(sw))",
-                            barColor: TermFlowPalette.chartPurple)
+                             icon: "arrow.triangle.2.circlepath",
+                             iconTint: TermFlowPalette.chartPurple,
+                             used: Double(monitor.metrics.swapUsedBytes ?? 0),
+                             total: Double(sw),
+                             detail: "已用 \(MonitorFormatting.bytesText(monitor.metrics.swapUsedBytes ?? 0)) / 共 \(MonitorFormatting.bytesText(sw))",
+                             barColor: TermFlowPalette.chartPurple)
                 }
             } else {
                 Text("未知（非 Linux 无 /proc/meminfo）")
@@ -537,7 +591,7 @@ private struct RealPerformanceTab: View {
     }
 
     private var networkCard: some View {
-        MonitorCard(title: "网络") {
+        MonitorCard(title: "网络", systemImage: "network", tint: TermFlowPalette.chartBlue) {
             if let rxRate = monitor.metrics.netRxRate {
                 HStack(spacing: 14) {
                     statBadge(icon: "arrowshape.down.fill", label: "RX", value: MonitorFormatting.rateText(rxRate), color: TermFlowPalette.chartBlue)
@@ -574,34 +628,55 @@ private struct RealPerformanceTab: View {
 private struct RealProcessTab: View {
     @ObservedObject var monitor: MonitorSession
 
+    /// v0.19.0：CPU / 内存双榜分别展示，各自排版（PID + 命令 + 数值 + 相对榜首比例条）
     var body: some View {
-        MonitorCard(title: "进程 TOP（按 CPU）") {
-            if monitor.metrics.top.isEmpty {
+        VStack(alignment: .leading, spacing: 10) {
+            processCard(title: "CPU 占用 TOP 8",
+                        systemImage: "flame.fill",
+                        tint: TermFlowPalette.statusWarn,
+                        items: monitor.metrics.topByCPU,
+                        value: \.cpu,
+                        valueColor: cpuValueColor)
+            processCard(title: "内存占用 TOP 8",
+                        systemImage: "memorychip.fill",
+                        tint: TermFlowPalette.chartPurple,
+                        items: monitor.metrics.topByMem,
+                        value: \.mem,
+                        valueColor: memValueColor)
+        }
+    }
+
+    private func cpuValueColor(_ value: Double) -> Color {
+        if value >= 80 { return TermFlowPalette.statusError }
+        if value >= 50 { return TermFlowPalette.statusWarn }
+        return TermFlowPalette.chartBlue
+    }
+
+    private func memValueColor(_ value: Double) -> Color {
+        if value >= 50 { return TermFlowPalette.statusError }
+        if value >= 25 { return TermFlowPalette.statusWarn }
+        return TermFlowPalette.chartPurple
+    }
+
+    private func processCard(title: String,
+                             systemImage: String,
+                             tint: Color,
+                             items: [MonitorSession.ProcessSample],
+                             value: KeyPath<MonitorSession.ProcessSample, Double>,
+                             valueColor: @escaping (Double) -> Color) -> some View {
+        MonitorCard(title: title, systemImage: systemImage, tint: tint) {
+            if items.isEmpty {
                 Text("暂无数据（等待采集）")
                     .font(.system(size: 10))
                     .foregroundStyle(TermFlowPalette.textSecondary)
             } else {
-                VStack(spacing: 4) {
-                    ForEach(monitor.metrics.top) { p in
-                        HStack(spacing: 8) {
-                            Text(String(p.pid))
-                                .font(.system(size: 9, design: .monospaced))
-                                .foregroundStyle(TermFlowPalette.textTertiary)
-                                .frame(width: 48, alignment: .leading)
-                            Text(String(format: "%.1f%%", p.cpu))
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundStyle(p.cpu >= 80 ? TermFlowPalette.statusError : TermFlowPalette.textPrimary)
-                                .frame(width: 52, alignment: .trailing)
-                            Text(String(format: "%.1f%%", p.mem))
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundStyle(TermFlowPalette.textSecondary)
-                                .frame(width: 52, alignment: .trailing)
-                            Text(p.command)
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundStyle(TermFlowPalette.textPrimary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
+                let first = max(items.map { $0[keyPath: value] }.max() ?? 0, 0.1)
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(items) { p in
+                        ProcessRankRow(sample: p,
+                                       value: p[keyPath: value],
+                                       fraction: min(p[keyPath: value] / first, 1),
+                                       color: valueColor(p[keyPath: value]))
                     }
                 }
             }
@@ -609,21 +684,117 @@ private struct RealProcessTab: View {
     }
 }
 
+/// 进程排行行：PID + 命令 + 数值，下方细比例条（相对榜首长度），层次清晰不再挤在一堆
+private struct ProcessRankRow: View {
+    let sample: MonitorSession.ProcessSample
+    let value: Double
+    let fraction: Double
+    let color: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 8) {
+                Text(String(sample.pid))
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                    .frame(width: 44, alignment: .leading)
+                Text(sample.command)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(TermFlowPalette.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 4)
+                Text(String(format: "%.1f%%", value))
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(color)
+                    .frame(width: 56, alignment: .trailing)
+            }
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(TermFlowPalette.textTertiary.opacity(0.15))
+                    Capsule().fill(color)
+                        .frame(width: geo.size.width * CGFloat(fraction))
+                }
+            }
+            .frame(height: 3)
+        }
+    }
+}
+
 private struct RealDiskTab: View {
     @ObservedObject var monitor: MonitorSession
 
+    /// v0.19.0：多挂载点展示（根目录优先，伪文件系统已过滤），单行卡不再只看根分区
     var body: some View {
-        MonitorCard(title: "磁盘容量（根分区）") {
-            if let used = monitor.metrics.diskUsedPercent {
-                UsageRow(label: "/",
-                         used: used,
-                         total: 100,
-                         detail: "已用 \(String(format: "%.0f", used))%")
-            } else {
+        MonitorCard(title: "磁盘容量", systemImage: "internaldrive.fill", tint: TermFlowPalette.chartGreen) {
+            if monitor.metrics.disks.isEmpty {
                 Text("未知（df 解析失败或未采集）")
                     .font(.system(size: 10))
                     .foregroundStyle(TermFlowPalette.textSecondary)
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(monitor.metrics.disks) { disk in
+                        DiskUsageRow(disk: disk)
+                    }
+                }
             }
+        }
+    }
+}
+
+/// 单挂载点行：图标 + 挂载点/设备名 + 用量明细 + 百分比 + 用量比例条
+private struct DiskUsageRow: View {
+    let disk: MonitorSession.DiskUsage
+
+    private var tint: Color {
+        if disk.percent >= 85 { return TermFlowPalette.statusError }
+        if disk.percent >= 70 { return TermFlowPalette.statusWarn }
+        return TermFlowPalette.chartGreen
+    }
+
+    private var fraction: Double {
+        disk.totalBytes > 0 ? min(Double(disk.usedBytes) / Double(disk.totalBytes), 1) : 0
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .top, spacing: 5) {
+                Image(systemName: "internaldrive.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(tint)
+                    .padding(.top, 1)
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack {
+                        Text(disk.mount)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(TermFlowPalette.textPrimary)
+                        Spacer()
+                        Text("\(String(format: "%.0f", disk.percent))%")
+                            .font(.system(size: 10, weight: .semibold, design: .rounded))
+                            .foregroundStyle(tint)
+                    }
+                    HStack {
+                        Text(disk.device)
+                            .font(.system(size: 8, design: .monospaced))
+                            .foregroundStyle(TermFlowPalette.textTertiary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 6)
+                        Text("已用 \(MonitorFormatting.bytesText(disk.usedBytes)) / 共 \(MonitorFormatting.bytesText(disk.totalBytes))")
+                            .font(.system(size: 8, design: .monospaced))
+                            .foregroundStyle(TermFlowPalette.textTertiary)
+                            .lineLimit(1)
+                    }
+                }
+            }
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(TermFlowPalette.textTertiary.opacity(0.15))
+                    Capsule().fill(tint)
+                        .frame(width: geo.size.width * CGFloat(fraction))
+                }
+            }
+            .frame(height: 5)
         }
     }
 }

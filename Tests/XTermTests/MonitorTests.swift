@@ -48,13 +48,34 @@ struct MonitorTests {
         #expect(MonitorSession.parseMeminfo("").total == nil)
     }
 
-    @Test func 解析df磁盘占用() {
+    @Test func 解析多挂载点磁盘用量() {
         let df = """
-        Filesystem     1024-blocks      Used Available Capacity  Mounted on
-        /dev/disk1s1   488245288 240111524 243044564    50%   /
+        Filesystem     1024-blocks      Used Available Capacity Mounted on
+        /dev/sda1        51474912  24011152  24810240      50% /
+        tmpfs              1024000        64   1023936       1% /dev/shm
+        /dev/sdb1       103219312  53219312  44739200      55% /data
+        overlay           20971520  20971520        0     100% /var/lib/docker/overlay2/abc/merged
+        /dev/sdc1         51474900   4011152  44739200       9% /var
+        map auto_home            0         0         0     100% /home
         """
-        #expect(MonitorSession.parseDisk(df) == 50)
-        #expect(MonitorSession.parseDisk("bad") == nil)
+        let disks = MonitorSession.parseDisks(df)
+        #expect(disks.count == 3, "伪文件系统（tmpfs/overlay/map）应过滤，实际: \(disks.map(\.mount))")
+        #expect(disks.first?.mount == "/", "根目录应优先展示")
+        #expect(disks.first?.percent == 50)
+        #expect(disks.first?.device == "/dev/sda1")
+        #expect(disks.first?.totalBytes == 51_474_912 * 1024)
+        #expect(disks.first?.usedBytes == 24_011_152 * 1024)
+        #expect(disks[1].mount == "/data" && disks[1].device == "/dev/sdb1", "其余按挂载点路径排序")
+        #expect(disks[2].mount == "/var")
+        // 挂载点含空格（-P 保证单行，挂载点在末字段）
+        let spaces = """
+        Filesystem 1024-blocks Used Available Capacity Mounted on
+        /dev/sdd1 1000 500 500 50% /mnt/my data
+        """
+        #expect(MonitorSession.parseDisks(spaces).first?.mount == "/mnt/my data")
+        // 空输出 / 纯坏行：不伪造
+        #expect(MonitorSession.parseDisks("").isEmpty)
+        #expect(MonitorSession.parseDisks("bad").isEmpty)
     }
 
     @Test func 解析Top进程并按CPU排序() {
@@ -69,6 +90,12 @@ struct MonitorTests {
         #expect(top.first?.command.contains("kernel_task") == true)
         #expect(top.first?.cpu == 99.0)
         #expect(top.last?.pid == 101)
+
+        // v0.19.0：内存榜——按 %MEM 排序
+        let byMem = MonitorSession.parseTopProcesses(ps, limit: 2, sortByMem: true)
+        #expect(byMem.count == 2)
+        #expect(byMem.first?.pid == 312 && byMem.first?.mem == 2.2)
+        #expect(byMem.last?.pid == 101)
     }
 
     // MARK: - v0.7.1 新增解析器：CPU 差分 / Swap / 网络 / 分段
@@ -173,8 +200,8 @@ struct MonitorTests {
         // 包裹部分不得含单引号（否则会提前闭合引号破坏脚本）
         let inner = script.dropFirst("sh -c '".count).dropLast("' || true".count)
         #expect(!inner.contains("'"), "内部脚本不得含单引号：\(script)")
-        // 八个分段标记齐全
-        for n in 0...7 {
+        // 九个分段标记齐全
+        for n in 0...8 {
             #expect(inner.contains("___XT_\(n)___"), "缺少分段标记 \(n)")
         }
         // 内部变量/参数展开（$out、$(...)）被外层单引号保护，由内层 sh 求值
@@ -325,12 +352,16 @@ struct MonitorTests {
         // 连接成功 + 采集到第一轮
         let connected = await waitUntil { session.phase == .connected }
         #expect(connected, "监控应连上 mock 服务器，实际: \(session.phase)")
-        let sampled = await waitUntil(timeout: 15) { session.metrics.load1 != nil && !session.metrics.top.isEmpty }
+        let sampled = await waitUntil(timeout: 15) { session.metrics.load1 != nil && !session.metrics.topByCPU.isEmpty }
         #expect(sampled, "应采集到负载与进程，实际: \(session.metrics)")
+        // v0.19.0：CPU/内存双榜 + 多挂载点磁盘
+        #expect(!session.metrics.topByMem.isEmpty, "内存榜应有数据")
+        #expect(!session.metrics.disks.isEmpty, "磁盘列表应有数据")
+        #expect(session.metrics.disks.contains { $0.mount == "/" }, "根目录应在磁盘列表首位")
 
         // macOS 开发主机：uptime 可解析；/proc/* 不存在 → 不伪造（nil）
         #expect(session.metrics.load1 != nil)
-        #expect(session.metrics.diskUsedPercent != nil)   // df -k / 在 macOS 同样可用
+        #expect(session.metrics.diskUsedPercent != nil)   // df -kP 根目录行在 macOS 同样可用
         #expect(session.metrics.memTotalBytes == nil)      // 非 Linux 无 /proc/meminfo
         #expect(session.metrics.uptimeSeconds == nil)      // 非 Linux 无 /proc/uptime
         // v0.7.1：CPU 差分 / Swap / 网络同样不伪造

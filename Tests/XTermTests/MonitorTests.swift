@@ -203,6 +203,29 @@ struct MonitorTests {
         return condition()
     }
 
+    /// 不可达主机：连接不得永远停在 .connecting（watchdog 超时 → failed）
+    @Test func 监控连接不可达不会永久连接中() async throws {
+        var config = SessionConfig()
+        config.host = "192.0.2.1"      // TEST-NET-1，保证不可达
+        config.port = 22
+        config.username = "nobody"
+
+        let session = MonitorSession(
+            config: config,
+            credentials: .password("x"),
+            hostKeyDecider: { _ in false },
+            connectTimeout: 0.4
+        )
+        session.start()
+
+        let settled = await waitUntil(timeout: 5) {
+            if case .failed = session.phase { return true }
+            return false
+        }
+        #expect(settled, "连接不可达时应转 failed（超时或网络错误），实际: \(session.phase)")
+        session.stop()
+    }
+
     @Test func 监控采集一轮并停止() async throws {
         let hostKey = Curve25519.Signing.PrivateKey()
         let port = 28000 + Int.random(in: 0...1500)  // 避开其他套件的端口段

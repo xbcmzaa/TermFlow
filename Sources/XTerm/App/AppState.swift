@@ -612,10 +612,21 @@ final class AppState: ObservableObject {
     }
 
     /// 构造监控会话（异步凭据解析：Touch ID 开启时先验证，不阻塞 UI）
-    func makeMonitorSession(_ config: SessionConfig) async -> MonitorSession {
-        MonitorSession(
+    /// 构造监控会话。优先复用终端会话已解析好的凭据（避免再次读钥匙串 / Touch ID，
+    /// 也避免“终端用本次输入密码连上、监控却拿不到密码”导致永久连接中）。
+    func makeMonitorSession(
+        _ config: SessionConfig,
+        credentials: TerminalSession.Credentials? = nil
+    ) async -> MonitorSession {
+        let resolved: TerminalSession.Credentials
+        if let credentials {
+            resolved = credentials
+        } else {
+            resolved = await resolveCredentials(config, overridePassword: nil)
+        }
+        return MonitorSession(
             config: config,
-            credentials: await resolveCredentials(config, overridePassword: nil),
+            credentials: resolved,
             hostKeyDecider: makeHostKeyDecider(config: config),
             jumpPlan: await resolveJumpPlanAsync(for: config)
         )

@@ -75,10 +75,14 @@ final class MonitorSession: ObservableObject, Identifiable {
 
     /// 采集间隔（秒）
     var interval: TimeInterval = 5
+    /// 连接超时（秒）；超时后转 failed，UI 不再无限等待
+    nonisolated let connectTimeout: TimeInterval
 
     nonisolated static let log = Logger(subsystem: "com.xterm.mac", category: "monitor")
 
     private var samplingTask: Task<Void, Never>?
+    /// 连接看门狗：12 秒仍未 connected 就转为失败，避免界面永远停在“连接中”
+    private var connectTimeoutTask: Task<Void, Never>?
     /// NIO 线程安全实例：nonisolated(unsafe)（与 TerminalSession 同论证：仅在采集任务域内访问，关闭由 stop 统一路径处理）
     nonisolated(unsafe) private var sshClient: SSHClient?
     /// 跳板链（关闭联动；空 = 直连）
@@ -92,11 +96,13 @@ final class MonitorSession: ObservableObject, Identifiable {
 
     init(config: SessionConfig, credentials: TerminalSession.Credentials,
          hostKeyDecider: @Sendable @escaping (HostKeyChallenge) async -> Bool,
-         jumpPlan: SSHJumpPlan = .direct) {
+         jumpPlan: SSHJumpPlan = .direct,
+         connectTimeout: TimeInterval = 12) {
         self.config = config
         self.credentials = credentials
         self.hostKeyDecider = hostKeyDecider
         self.jumpPlan = jumpPlan
+        self.connectTimeout = connectTimeout
     }
 
     var isEnded: Bool {
@@ -114,6 +120,15 @@ final class MonitorSession: ObservableObject, Identifiable {
         let interval = self.interval
         samplingTask = Task {
             await self.runLoop(interval: interval)
+        }
+        connectTimeoutTask?.cancel()
+        connectTimeoutTask = Task { [weak self] in
+            guard let self else { return }
+            try? await Task.sleep(for: .seconds(self.connectTimeout))
+            guard !Task.isCancelled, self.phase == .connecting else { return }
+            self.phase = .failed("连接超时（\(Int(self.connectTimeout)) 秒）：请检查网络、凭据或跳板配置")
+            self.samplingTask?.cancel()
+            self.samplingTask = nil
         }
     }
 
@@ -150,13 +165,21 @@ final class MonitorSession: ObservableObject, Identifiable {
         }
     }
 
-    @MainActor private func setPhase(_ newPhase: Phase) { phase = newPhase }
+    @MainActor private func setPhase(_ newPhase: Phase) {
+        phase = newPhase
+        if newPhase == .connected {
+            connectTimeoutTask?.cancel()
+            connectTimeoutTask = nil
+        }
+    }
     @MainActor private func isUserStopped() -> Bool { userStopped }
 
     func stop() {
         userStopped = true
         samplingTask?.cancel()
         samplingTask = nil
+        connectTimeoutTask?.cancel()
+        connectTimeoutTask = nil
         phase = .closed
         // 连接由 runLoop 统一退出路径关闭（不在 MainActor 捕获 SSHClient）
     }

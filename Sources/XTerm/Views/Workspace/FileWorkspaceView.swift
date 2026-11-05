@@ -38,8 +38,7 @@ struct FileWorkspaceView: View {
     var body: some View {
         VStack(spacing: 0) {
             header
-            breadcrumb
-            sftpEntry
+            pathBar
             if let hint {
                 hintBar(hint)
             }
@@ -62,11 +61,11 @@ struct FileWorkspaceView: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(TermFlowPalette.textPrimary)
                 if let files = activeFilesSession {
-                    Text("\(files.config.username)@\(files.config.host)（SFTP 目录）")
+                    Text("\(files.config.username)@\(files.config.host) · SFTP")
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(TermFlowPalette.textSecondary)
                 } else if let term = activeTerminal {
-                    Text("\(term.config.username)@\(term.config.host)（OSC 7 跟随）")
+                    Text("\(term.config.username)@\(term.config.host) · OSC 7")
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(TermFlowPalette.textSecondary)
                 } else {
@@ -99,7 +98,8 @@ struct FileWorkspaceView: View {
                 Image(systemName: "ellipsis")
                     .font(.system(size: 12))
                     .foregroundStyle(TermFlowPalette.textSecondary)
-                    .frame(width: 26, height: 24)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
@@ -112,64 +112,60 @@ struct FileWorkspaceView: View {
         .overlay(alignment: .bottom) { Rectangle().fill(TermFlowPalette.divider).frame(height: 1) }
     }
 
-    // MARK: 面包屑（真实路径，分段展示）
+    // MARK: 路径栏（单行；过长中间截断，不换行、不挤压）
 
-    private var breadcrumb: some View {
-        let segments = breadcrumbSegments
-        return HStack(spacing: 2) {
-            ForEach(Array(segments.enumerated()), id: \.offset) { index, seg in
-                if index > 0 {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 8, weight: .semibold))
-                        .foregroundStyle(TermFlowPalette.textTertiary)
-                }
-                Text(seg)
-                    .font(.system(size: 11))
-                    .foregroundStyle(index == segments.count - 1 ? TermFlowPalette.textPrimary : TermFlowPalette.textSecondary)
-                    .lineLimit(1)
+    private var pathBar: some View {
+        HStack(spacing: 6) {
+            Button {
+                activeFilesSession?.goUp()
+            } label: {
+                Image(systemName: "chevron.up")
+                    .font(.system(size: 10, weight: .semibold))
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
             }
-            Spacer(minLength: 0)
+            .buttonStyle(.plain)
+            .disabled(activeFilesSession == nil)
+            .help("上一级")
+
+            Image(systemName: "folder")
+                .font(.system(size: 10))
+                .foregroundStyle(activeFilesSession?.phase == .connected
+                                 ? TermFlowPalette.accent : TermFlowPalette.textTertiary)
+
+            Text(displayPath ?? "—")
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(displayPath == nil ? TermFlowPalette.textTertiary : TermFlowPalette.textPrimary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(displayPath ?? "终端 cd 后自动跟随（OSC 7）")
+
+            Spacer(minLength: 4)
+
+            if let files = activeFilesSession, files.listing {
+                ProgressView().controlSize(.small)
+            }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .foregroundStyle(TermFlowPalette.textSecondary)
+        .padding(.horizontal, 8)
+        .frame(height: 30)
         .background(TermFlowPalette.panelSubBackground)
-        .help(displayPath ?? "终端 cd 后自动跟随（OSC 7）")
-    }
-
-    private var breadcrumbSegments: [String] {
-        guard let path = displayPath else { return ["—"] }
-        let parts = path.split(separator: "/").map(String.init)
-        return ["/"] + parts
-    }
-
-    // MARK: SFTP 入口
-
-    private var sftpEntry: some View {
-        Button {
-            if !onOpenSFTP() {
-                hint = "先连接一台服务器（左侧「连接」面板），才能打开它的 SFTP 浏览器"
-                dismissHintSoon()
+        .contextMenu {
+            if let path = displayPath {
+                Button("复制路径") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(path, forType: .string)
+                    hint = "已复制路径"
+                    dismissHintSoon()
+                }
             }
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "arrow.left.arrow.right.square")
-                    .font(.system(size: 12))
-                Text("打开 SFTP 浏览器")
-                    .font(.system(size: 11, weight: .medium))
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .semibold))
+            Button("在 SFTP 双栏中打开") {
+                if !onOpenSFTP() {
+                    hint = "先连接一台服务器"
+                    dismissHintSoon()
+                }
             }
-            .foregroundStyle(TermFlowPalette.accent)
-            .padding(.horizontal, 10)
-            .frame(height: 30)
-            .background(TermFlowPalette.panelSubBackground)
-            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(TermFlowPalette.divider))
-            .padding(.horizontal, 10)
         }
-        .buttonStyle(.plain)
-        .help("在中央区打开活跃服务器的 SFTP 文件管理（浏览/上传/下载/传输队列）")
-        .padding(.vertical, 8)
     }
 
     // MARK: 目录内容（真实数据）

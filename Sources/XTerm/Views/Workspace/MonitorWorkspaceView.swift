@@ -173,7 +173,7 @@ final class RealMonitorBinder: ObservableObject {
             return
         }
         bindingSessionID = session.id
-        let m = await appState.makeMonitorSession(session.config)
+        let m = await appState.makeMonitorSession(session.config, credentials: session.credentials)
         guard bindingSessionID == session.id else {
             m.stop()
             return
@@ -220,32 +220,39 @@ struct RealMonitorContent: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     if let m = binder.monitor {
-                        switch monitorTab {
-                        case .performance:
-                            RealPerformanceTab(monitor: m)
-                        case .processes:
-                            RealProcessTab(monitor: m)
-                        case .disks:
-                            RealDiskTab(monitor: m)
+                        switch m.phase {
+                        case .connected:
+                            switch monitorTab {
+                            case .performance:
+                                RealPerformanceTab(monitor: m)
+                            case .processes:
+                                RealProcessTab(monitor: m)
+                            case .disks:
+                                RealDiskTab(monitor: m)
+                            }
+                        case .failed(let message):
+                            monitorFailureCard(message)
+                        case .connecting, .idle:
+                            monitorLoadingRow("正在建立监控连接…")
+                        case .closed:
+                            monitorLoadingRow("监控已停止")
                         }
                     } else {
-                        HStack(spacing: 6) {
-                            Image(systemName: "hourglass")
-                                .font(.system(size: 11))
-                                .foregroundStyle(TermFlowPalette.textTertiary)
-                            Text(monitorUnavailableText)
-                                .font(.system(size: 10))
-                                .foregroundStyle(TermFlowPalette.textSecondary)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 14)
+                        monitorLoadingRow(monitorUnavailableText)
                     }
                 }
                 .padding(10)
             }
         }
-        .task(id: session.id) {
-            await binder.bind(to: session, via: appState)
+        // 绑定时机：会话真正 connected 后才建监控连接。
+        // 旧实现只在 session.id 变化时绑定一次——恢复的占位会话/连接中的会话会被 guard 拒绝，
+        // 之后连接成功也不会重绑，监控就永远停在“连接建立中”。
+        .task(id: "\(session.id)-\(session.phase == .connected)") {
+            if session.phase == .connected {
+                await binder.bind(to: session, via: appState)
+            } else {
+                binder.stop()
+            }
         }
         .onDisappear {
             binder.stop()
@@ -332,7 +339,7 @@ struct RealMonitorContent: View {
     private var overviewCard: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
-                Circle().fill(TermFlowPalette.statusOK).frame(width: 6, height: 6)
+                Circle().fill(monitorStatusColor).frame(width: 6, height: 6)
                 Text(session.config.displayName)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(TermFlowPalette.textPrimary)
@@ -357,14 +364,62 @@ struct RealMonitorContent: View {
         .padding(.top, 8)
     }
 
+    /// 状态取自监控会话本身（而非终端会话）——采集失败/超时要如实显示
     private var realStatusLabel: String {
-        switch session.phase {
-        case .connected: return "在线"
-        case .connecting: return "连接中"
-        case .reconnecting: return "重连中"
-        case .failed: return "失败"
-        case .idle, .closed: return "离线"
+        guard let m = binder.monitor else {
+            return session.phase == .connected ? "监控准备中" : "离线"
         }
+        switch m.phase {
+        case .connected: return "采集正常"
+        case .connecting: return "连接中"
+        case .failed: return "采集失败"
+        case .closed: return "已停止"
+        case .idle: return "未启动"
+        }
+    }
+
+    private var monitorStatusColor: Color {
+        guard let m = binder.monitor else {
+            return session.phase == .connected ? TermFlowPalette.statusWarn : TermFlowPalette.textTertiary
+        }
+        switch m.phase {
+        case .connected: return TermFlowPalette.statusOK
+        case .connecting: return TermFlowPalette.statusWarn
+        case .failed: return TermFlowPalette.statusError
+        case .closed, .idle: return TermFlowPalette.textTertiary
+        }
+    }
+
+    private func monitorLoadingRow(_ text: String) -> some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.small)
+            Text(text)
+                .font(.system(size: 10))
+                .foregroundStyle(TermFlowPalette.textSecondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .center)
+        .padding(.vertical, 16)
+    }
+
+    private func monitorFailureCard(_ message: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("监控采集未建立", systemImage: "exclamationmark.triangle")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(TermFlowPalette.statusError)
+            Text(message)
+                .font(.system(size: 10))
+                .foregroundStyle(TermFlowPalette.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("重试") {
+                Task { await binder.bind(to: session, via: appState) }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(TermFlowPalette.cardBackground)
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(TermFlowPalette.divider))
     }
 
     private func infoRow(_ label: String, _ value: String) -> some View {

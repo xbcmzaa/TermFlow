@@ -7,6 +7,7 @@ import SwiftUI
 struct GlobalNavigationRail: View {
     @Binding var selection: RailItem
     @ObservedObject var context: WorkspaceContextModel
+    @Environment(\.openSettings) private var openSettings
     private let primaryItems: [RailItem] = [.overview, .connections, .files, .snippets]
 
     var body: some View {
@@ -15,6 +16,7 @@ struct GlobalNavigationRail: View {
                 railButton(item)
             }
             Spacer()
+            settingsButton
         }
         .padding(.top, 4)
         .frame(width: TermFlowPalette.railWidth)
@@ -23,6 +25,26 @@ struct GlobalNavigationRail: View {
         .overlay(alignment: .trailing) {
             Rectangle().fill(TermFlowPalette.divider).frame(width: 1)
         }
+    }
+
+    /// 左下角设置：打开独立设置窗口（非导航项，永不选中）
+    private var settingsButton: some View {
+        Button(action: { openSettings() }) {
+            VStack(spacing: 3) {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 16, weight: .regular))
+                Text("设置")
+                    .font(.system(size: 9))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .foregroundStyle(TermFlowPalette.textSecondary)
+            .frame(maxWidth: .infinity)
+            .frame(height: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("设置（⌘,）")
     }
 
     private func railButton(_ item: RailItem, atBottom: Bool = false) -> some View {

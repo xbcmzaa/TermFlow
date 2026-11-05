@@ -4,7 +4,7 @@ import SwiftUI
 // v0.14.0（设计重构，依据 Apple HIG）：
 //  - 取消“工作台/Workspace”选择器（原下拉只有“默认工作台”+ 两个未实现的 Phase 2 占位项）；
 //  - 顶部由“红绿灯占位 + 40 工具条 + 34 重复留白 + 各列二次 padding”压成单行 44pt；
-//  - HIG 三区：leading（红绿灯让位 + 品牌 + 当前会话）/ trailing（搜索 + 外观 + 设置）；
+//  - HIG 三区：leading（红绿灯让位 + 品牌 + 当前会话）/ trailing（外观 + 搜索，搜索贴右）；
 //  - 图标按钮命中区 28×28（HIG macOS 默认控制尺寸），文字 11–12pt（macOS 默认 13pt 的紧凑层级）。
 
 struct GlobalToolbar: View {
@@ -14,7 +14,6 @@ struct GlobalToolbar: View {
     var contextSubtitle: String?
     var onOpenPalette: () -> Void
 
-    @Environment(\.openSettings) private var openSettings
     @ObservedObject private var settings = TerminalSettings.shared
     @State private var showThemeMenu = false
 
@@ -34,22 +33,15 @@ struct GlobalToolbar: View {
 
             Spacer(minLength: 16)
 
+            toolbarIcon(system: themeIcon, active: false, help: "外观") {
+                showThemeMenu.toggle()
+            }
+            .popover(isPresented: $showThemeMenu, arrowEdge: .bottom) {
+                ThemeMenuPopover()
+            }
+
             searchButton
                 .frame(width: 200)
-
-            Spacer(minLength: 16)
-
-            HStack(spacing: 2) {
-                toolbarIcon(system: themeIcon, active: false, help: "外观") {
-                    showThemeMenu.toggle()
-                }
-                .popover(isPresented: $showThemeMenu, arrowEdge: .bottom) {
-                    ThemeMenuPopover()
-                }
-                toolbarIcon(system: "gearshape", active: false, help: "设置（⌘,）") {
-                    openSettings()
-                }
-            }
         }
         .padding(.trailing, 12)
         .frame(height: TermFlowPalette.toolbarHeight)

@@ -1,13 +1,15 @@
 import SwiftUI
 import AppKit
 
-// MARK: - 新建/编辑连接（v0.14.1 HIG 重设计）
+// MARK: - 新建/编辑连接（v0.18.1 重排版）
 // 设计依据（Apple HIG）：
-//  - macOS 表单用系统 grouped Form + LabeledContent：标签列统一对齐，控件统一左缘，
-//    不再混用「竖排标签 + 无标签控件 + 隐藏标签 Picker」三种排版；
-//  - 按任务分组：连接 / 认证 / 跳板机；只有真正的高级项才单列一组；
-//  - 必填校验在底部给明确原因（不是只把按钮变灰）；
-//  - 操作区：取消在左，主操作“保存”在右下（default action），"保存并连接"为次要操作。
+//  - 按重要性排序（Layout: order content by importance）：必填三项放最前；
+//  - 分组传达归属（Layout: group related items）：「服务器·必填」/「认证」/「选填」三组，
+//    分组标题直接回答“哪些要填、哪些不用填”；
+//  - 占位符是用途提示而非预置值（Text fields: placeholder "helps communicate its purpose"，
+//    输入即消失）：新建不预填端口，改占位提示「22（留空默认）」，空值保存时按默认 22；
+//  - 对齐即秩序（Layout: alignment makes an interface look organized）：
+//    全部行统一 LabeledContent 标签列，Picker 宽度统一，footer 只在需要解释行为处出现。
 
 struct SessionEditorView: View {
     @EnvironmentObject var appState: AppState
@@ -18,10 +20,9 @@ struct SessionEditorView: View {
             header
 
             Form {
-                connectionSection
+                serverSection
                 authSection
-                jumpSection
-                appearanceSection
+                optionalSection
             }
             .formStyle(.grouped)
 
@@ -39,7 +40,7 @@ struct SessionEditorView: View {
                 Text(model.isNew ? "新建连接" : "编辑连接")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(TermFlowPalette.textPrimary)
-                Text("填写 SSH 服务器地址与登录方式")
+                Text("填好必填三项即可保存，其余全部可选")
                     .font(.system(size: 11))
                     .foregroundStyle(TermFlowPalette.textSecondary)
             }
@@ -50,32 +51,23 @@ struct SessionEditorView: View {
         .padding(.bottom, 12)
     }
 
-    // MARK: 连接
+    // MARK: 服务器（必填）
 
-    private var connectionSection: some View {
+    private var serverSection: some View {
         Section {
-            LabeledContent("名称") {
-                TextField("可选，如：生产-数据库", text: $model.config.name)
-            }
             LabeledContent("主机") {
                 TextField("IP 或域名", text: $model.config.host)
             }
             LabeledContent("端口") {
-                HStack {
-                    TextField("22", text: $model.portText)
-                        .frame(width: 80)
-                    Spacer()
-                }
+                TextField("22（默认）", text: $model.portText)
             }
             LabeledContent("用户名") {
-                TextField("root", text: $model.config.username)
+                TextField("登录账号", text: $model.config.username)
             }
-            LabeledContent("分组") {
-                TextField("可选，如：生产环境", text: $model.config.group)
-            }
-            Toggle("收藏（在连接列表中置顶）", isOn: $model.config.isFavorite)
         } header: {
-            Text("连接")
+            Text("服务器（必填）")
+        } footer: {
+            Text("主机与用户名必填；端口留空按 22 处理。")
         }
     }
 
@@ -83,8 +75,8 @@ struct SessionEditorView: View {
 
     private var authSection: some View {
         Section {
-            LabeledContent("方式") {
-                Picker("认证方式", selection: $model.config.auth) {
+            LabeledContent("登录方式") {
+                Picker("登录方式", selection: $model.config.auth) {
                     ForEach(AuthMethod.allCases, id: \.self) { method in
                         Text(method.label).tag(method)
                     }
@@ -96,7 +88,8 @@ struct SessionEditorView: View {
 
             if model.config.auth == .password {
                 LabeledContent("密码") {
-                    SecureField(model.isNew ? "输入密码" : "留空则保持原密码", text: $model.passwordInput)
+                    SecureField(model.isNew ? "输入密码，可留空" : "留空保持原密码",
+                                text: $model.passwordInput)
                 }
             } else {
                 LabeledContent("私钥") {
@@ -110,15 +103,22 @@ struct SessionEditorView: View {
             Text("认证")
         } footer: {
             Text(model.config.auth == .password
-                 ? "密码保存在系统钥匙串，不会写入配置文件。"
-                 : "支持无口令的 OpenSSH ed25519 私钥。")
+                 ? "密码经本地 AES-GCM 加密保存，不写入配置文件；留空则在连接时再输入。"
+                 : "支持 OpenSSH 格式私钥（ed25519 等），加密私钥的口令可留空。")
         }
     }
 
-    // MARK: 跳板机（高级）
+    // MARK: 选填
 
-    private var jumpSection: some View {
+    private var optionalSection: some View {
         Section {
+            LabeledContent("名称") {
+                TextField("留空显示主机名", text: $model.config.name)
+            }
+            LabeledContent("分组") {
+                TextField("如：生产环境", text: $model.config.group)
+            }
+            Toggle("收藏", isOn: $model.config.isFavorite)
             LabeledContent("跳板机") {
                 Picker("跳板机", selection: $model.config.jumpSessionID) {
                     Text("无（直连）").tag(UUID?.none)
@@ -129,18 +129,7 @@ struct SessionEditorView: View {
                 .labelsHidden()
                 .frame(maxWidth: 280)
             }
-        } header: {
-            Text("跳板机")
-        } footer: {
-            Text("连接将先登录跳板会话，再经其转发抵达本会话；两段凭据与主机密钥分别校验。")
-        }
-    }
-
-    // MARK: 终端外观（单服务器主题）
-
-    private var appearanceSection: some View {
-        Section {
-            LabeledContent("主题") {
+            LabeledContent("终端主题") {
                 Picker("终端主题", selection: $model.config.themeID) {
                     Text("跟随全局").tag("")
                     ForEach(TerminalTheme.builtins) { theme in
@@ -148,12 +137,12 @@ struct SessionEditorView: View {
                     }
                 }
                 .labelsHidden()
-                .frame(maxWidth: 240)
+                .frame(maxWidth: 280)
             }
         } header: {
-            Text("终端外观")
+            Text("选填")
         } footer: {
-            Text("仅影响该服务器的终端配色；会话格头的调色板按钮可做本次会话的临时覆盖。")
+            Text("全部可留空；收藏的会话在列表中置顶；跳板机为先登录中转服务器再转发到本目标。")
         }
     }
 
@@ -198,8 +187,9 @@ struct SessionEditorView: View {
             || model.config.username.trimmingCharacters(in: .whitespaces).isEmpty {
             return ("主机与用户名为必填项", false)
         }
-        if Int(model.portText).map({ (1...65535).contains($0) }) != true {
-            return ("端口需为 1–65535", true)
+        let trimmed = model.portText.trimmingCharacters(in: .whitespaces)
+        if !trimmed.isEmpty, Int(trimmed).map({ (1...65535).contains($0) }) != true {
+            return ("端口需为 1–65535，或留空用默认 22", true)
         }
         return nil
     }

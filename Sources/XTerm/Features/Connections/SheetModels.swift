@@ -23,9 +23,9 @@ enum ActiveSheet: Identifiable {
 final class SessionEditorModel: ObservableObject, Identifiable {
 
     @Published var config: SessionConfig
-    /// 端口用自由文本输入，保存时校验（避免输入过程中非数字字符被 Binding 逻辑吞掉）
+    /// 端口用自由文本输入：新建时留空（不预填），保存时空=默认 22；填了则校验 1–65535
     @Published var portText: String
-    /// 新密码：编辑时留空 = 不改；密码存钥匙串
+    /// 新密码：编辑时留空 = 不改；密码存本地加密库
     @Published var passwordInput: String = ""
 
     let isNew: Bool
@@ -36,7 +36,8 @@ final class SessionEditorModel: ObservableObject, Identifiable {
     init(config: SessionConfig, isNew: Bool) {
         self.config = config
         self.isNew = isNew
-        self.portText = String(config.port)
+        // 新建不预填端口：占位提示代替默认值，避免“预置值”误导；空值保存时按默认 22
+        self.portText = isNew ? "" : String(config.port)
         self.id = config.id
     }
 
@@ -44,8 +45,15 @@ final class SessionEditorModel: ObservableObject, Identifiable {
         let host = config.host.trimmingCharacters(in: .whitespaces)
         let user = config.username.trimmingCharacters(in: .whitespaces)
         guard !host.isEmpty, !user.isEmpty else { return false }
-        guard let port = Int(portText), (1...65535).contains(port) else { return false }
-        return true
+        return isPortValid
+    }
+
+    /// 端口可留空（默认 22）；填了必须是 1–65535
+    private var isPortValid: Bool {
+        let trimmed = portText.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return true }
+        guard let port = Int(trimmed) else { return false }
+        return (1...65535).contains(port)
     }
 
     /// 清理 + 保存到会话库（含密码写加密库），返回整理后的配置
@@ -56,8 +64,9 @@ final class SessionEditorModel: ObservableObject, Identifiable {
         config.group = config.group.trimmingCharacters(in: .whitespaces)
         config.username = config.username.trimmingCharacters(in: .whitespaces)
         config.keyPath = config.keyPath.trimmingCharacters(in: .whitespaces)
-        if let port = Int(portText), (1...65535).contains(port) {
-            config.port = port
+        if let port = Int(portText.trimmingCharacters(in: .whitespaces)),
+           (1...65535).contains(port) {
+            config.port = port   // 留空则保持默认 22
         }
 
         if config.auth == .password, !passwordInput.isEmpty {

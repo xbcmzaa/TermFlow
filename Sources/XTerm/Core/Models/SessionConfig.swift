@@ -30,7 +30,8 @@ struct SessionConfig: Codable, Identifiable, Hashable {
     var name: String = ""
     var host: String = ""
     var port: Int = 22
-    var username: String = "root"
+    // 新建不预填用户名（v0.18.1：预置 root 让人分不清"该填还是要改"）；旧数据解码回退仍为 root
+    var username: String = ""
     var auth: AuthMethod = .password
     /// 私钥文件路径（auth == .key 时有效），支持 ~ 展开
     var keyPath: String = "~/.ssh/id_ed25519"

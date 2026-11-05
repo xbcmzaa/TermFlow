@@ -12,15 +12,19 @@ struct SheetModelsTests {
         return try AppDatabase.openDatabase(at: dir.appendingPathComponent("test.sqlite").path)
     }
 
-    @Test func 端口自由输入校验() {
+    @Test func 端口自由输入校验() throws {
         let model = SessionEditorModel(config: SessionConfig(), isNew: true)
 
         // 空主机无效
         #expect(!model.isValid)
 
-        // 主机对但端口非法
+        // 主机/用户名对：端口留空也合法（不预填值，空=默认 22）
         model.config.host = "10.0.0.1"
         model.config.username = "root"
+        model.portText = ""
+        #expect(model.isValid)
+
+        // 端口非法
         model.portText = "abc"
         #expect(!model.isValid)
 
@@ -31,6 +35,11 @@ struct SheetModelsTests {
         // 合法
         model.portText = "8022"
         #expect(model.isValid)
+
+        // 留空（含纯空格）保存 → 保持默认 22
+        model.portText = "  "
+        let saved = model.save(store: SessionStore(database: try tempStoreFile()))
+        #expect(saved.port == 22)
     }
 
     @Test func 保存落库并整理字段() throws {

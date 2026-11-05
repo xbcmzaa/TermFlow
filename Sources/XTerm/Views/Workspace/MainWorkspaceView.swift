@@ -55,7 +55,7 @@ struct MainWorkspaceView: View {
             }
             .frame(maxHeight: .infinity)
 
-            GlobalBottomBar(context: context, engine: engine, appState: appState)
+            GlobalBottomBar(context: context, appState: appState)
         }
         // 裸 ignoresSafeArea（v0.8.1 修正：带 .container 参数时布局不扩展进标题栏，
         // 顶部会留 28pt 系统底色带；裸调用 + 顺序前置让工具栏真正从 y=0 铺满）

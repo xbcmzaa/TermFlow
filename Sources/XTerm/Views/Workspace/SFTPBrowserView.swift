@@ -466,20 +466,3 @@ struct SFTPBrowserView: View {
     }
 }
 
-// MARK: - 传输状态文案
-
-private extension TransferJob.State {
-    var label: String {
-        switch self {
-        case .queued: return "排队中"
-        case .running: return "传输中"
-        case .done: return "完成"
-        case .failed: return "失败"
-        }
-    }
-
-    var isFailed: Bool {
-        if case .failed = self { return true }
-        return false
-    }
-}

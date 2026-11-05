@@ -98,6 +98,23 @@ struct TransferJob: Identifiable, Sendable, Equatable {
     }
 }
 
+extension TransferJob.State {
+    /// 展示文案（底栏传输队列 / SFTP 浏览器共用）
+    var label: String {
+        switch self {
+        case .queued: return "排队中"
+        case .running: return "传输中"
+        case .done: return "完成"
+        case .failed: return "失败"
+        }
+    }
+
+    var isFailed: Bool {
+        if case .failed = self { return true }
+        return false
+    }
+}
+
 /// 一个 SFTP 文件管理会话（独立 SSH 连接，与终端标签互不干扰）
 @MainActor
 final class SFTPSession: ObservableObject, Identifiable {

@@ -3,7 +3,7 @@ import SwiftUI
 // MARK: - 底部快捷命令栏（V2.0 §4.8 / §7.6）
 // Phase 2：chips 来自真实片段库（SQLite）
 // Phase 3：fill 由上层统一调度（真实终端优先——发送不带换行，回车才执行 §7.5；
-//          无真实会话时回退 Mock 演示终端）
+//          v0.12.0 起演示终端已清除：无真实会话时如实返回 false）
 
 struct QuickCommandsBar: View {
     @ObservedObject var snippetStore: SnippetStore

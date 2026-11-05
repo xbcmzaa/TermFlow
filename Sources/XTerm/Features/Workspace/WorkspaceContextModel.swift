@@ -15,7 +15,7 @@ struct WorkspaceLayoutState: Codable, Equatable {
 @MainActor
 final class WorkspaceContextModel: ObservableObject {
 
-    // MARK: 服务器上下文（Mock 阶段由 MockDataEngine 持有服务器，这里只存激活关系）
+    // MARK: 服务器上下文（v0.12.0 起演示引擎已删除：activeServerID 仅承载真实会话 UUID）
 
     @Published var activeServerID: UUID?
     @Published var activeTerminalID: UUID?

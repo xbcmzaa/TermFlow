@@ -8,7 +8,6 @@ import SwiftUI
 
 struct TermFlowCommandPalette: View {
     @ObservedObject var context: WorkspaceContextModel
-    @ObservedObject var engine: MockDataEngine
     @ObservedObject var sessionStore: SessionStore
     @ObservedObject var snippetStore: SnippetStore
     @ObservedObject var appState: AppState
@@ -88,20 +87,6 @@ struct TermFlowCommandPalette: View {
             ))
         }
 
-        // 服务器（Mock 演示；真实连接见「会话」组）
-        for server in engine.servers {
-            list.append(PaletteEntry(
-                group: "服务器", icon: "server.rack",
-                title: "切换演示服务器 \(server.name)",
-                subtitle: server.displayTitle,
-                shortcut: nil, disabledNote: nil,
-                action: {
-                    context.activeServerID = server.id
-                    context.activeTerminalID = engine.terminals.first(where: { $0.serverID == server.id })?.id
-                }
-            ))
-        }
-
         // 视图操作（hasActiveTerminal 提前声明：视图/工作区两组共用）
         var hasActiveTerminal = false
         if case .terminal(let s)? = appState.activeTab, s.phase == .connected {
@@ -152,13 +137,20 @@ struct TermFlowCommandPalette: View {
         ))
         list.append(PaletteEntry(
             group: "工作区", icon: "chart.line.uptrend.xyaxis",
-            title: "打开监控", subtitle: "已常驻右侧（当前阶段）",
-            shortcut: nil, disabledNote: nil, action: { railSelection = .files }
+            title: "打开监控面板", subtitle: "右侧常驻；未展开时自动展开",
+            shortcut: nil, disabledNote: nil,
+            action: {
+                if !context.layout.rightPanelVisible { context.toggleRightPanel() }
+            }
         ))
         list.append(PaletteEntry(
             group: "工作区", icon: "text.badge.star",
-            title: "管理片段", subtitle: "左栏片段面板",
-            shortcut: nil, disabledNote: nil, action: { railSelection = .snippets }
+            title: "管理片段", subtitle: "左栏片段面板（未展开时自动展开）",
+            shortcut: nil, disabledNote: nil,
+            action: {
+                railSelection = .snippets
+                if !context.layout.leftPanelVisible { context.toggleLeftPanel() }
+            }
         ))
 
         // 搜索过滤

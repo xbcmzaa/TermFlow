@@ -15,7 +15,6 @@ struct MainWorkspaceView: View {
     var onEditSession: (SessionConfig) -> Void
 
     @StateObject private var context = WorkspaceContextModel()
-    @StateObject private var engine = MockDataEngine()
     @StateObject private var settings = TerminalSettings.shared
     @State private var railSelection: RailItem = .files
     @State private var showCommandPalette = false
@@ -65,7 +64,7 @@ struct MainWorkspaceView: View {
         .overlay {
             if showCommandPalette {
                 TermFlowCommandPalette(
-                    context: context, engine: engine,
+                    context: context,
                     sessionStore: sessionStore, snippetStore: snippetStore,
                     appState: appState,
                     onNewSession: onNewSession, onEditSession: onEditSession,
@@ -99,13 +98,13 @@ struct MainWorkspaceView: View {
         Group {
             switch railSelection {
             case .workspace:
-                WorkspaceOverviewPane(engine: engine, sessionStore: sessionStore, snippetStore: snippetStore)
+                WorkspaceOverviewPane(sessionStore: sessionStore, snippetStore: snippetStore, appState: appState)
             case .connections:
-                ConnectionsPane(engine: engine, context: context, sessionStore: sessionStore,
+                ConnectionsPane(context: context, sessionStore: sessionStore,
                                 onNewSession: onNewSession, onEditSession: onEditSession,
                                 onConnect: { config in appState.connect(config) })
                 case .files:
-                    FileWorkspaceView(engine: engine, context: context, appState: appState, onOpenSFTP: openSFTPForActiveSession)
+                    FileWorkspaceView(context: context, appState: appState, onOpenSFTP: openSFTPForActiveSession)
             case .snippets:
                 SnippetsPane(snippetStore: snippetStore, fillSnippet: fillActiveTerminal)
             }
@@ -123,7 +122,7 @@ struct MainWorkspaceView: View {
     // MARK: 右栏监控
 
     private var monitorColumn: some View {
-        MonitorWorkspaceView(engine: engine, context: context, appState: appState)
+        MonitorWorkspaceView(context: context, appState: appState)
             .padding(.top, TermFlowPalette.titleBarReserve)
             .frame(width: CGFloat(context.layout.rightPanelWidth))
             .background(TermFlowPalette.panelBackground)

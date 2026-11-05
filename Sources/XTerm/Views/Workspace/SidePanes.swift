@@ -3,10 +3,9 @@ import SwiftUI
 // MARK: - 左栏备选内容（全局导航切换）：连接列表 / 片段管理 / Workspace 概览 / 设置
 // Phase 2（v0.9.0）：连接与片段面板接真实 SQLite 库；终端/监控仍为 Mock（Phase 3 接真实会话）
 
-// MARK: 连接面板（Phase 2：真实会话库 CRUD + 演示服务器区）
+// MARK: 连接面板（真实会话库 CRUD；v0.12.0 起无演示区）
 
 struct ConnectionsPane: View {
-    @ObservedObject var engine: MockDataEngine
     @ObservedObject var context: WorkspaceContextModel
     @ObservedObject var sessionStore: SessionStore
     var onNewSession: () -> Void
@@ -62,7 +61,6 @@ struct ConnectionsPane: View {
                         }
                     }
 
-                    demoSection
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 6)
@@ -143,28 +141,6 @@ struct ConnectionsPane: View {
         .padding(.vertical, 18)
     }
 
-    /// 演示服务器区（Mock 三栏联动的驱动源；真实连接见上方会话列表）
-    private var demoSection: some View {
-        VStack(spacing: 2) {
-            Text("演示数据 · 点击选中演示服务器")
-                .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(TermFlowPalette.textTertiary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 2)
-                .padding(.top, 10)
-                .padding(.bottom, 4)
-            ForEach(engine.servers) { server in
-                ServerRow(
-                    server: server,
-                    isActive: (context.activeServerID ?? engine.servers.first?.id) == server.id,
-                    onSelect: {
-                        context.activeServerID = server.id
-                        context.activeTerminalID = engine.terminals.first(where: { $0.serverID == server.id })?.id
-                    }
-                )
-            }
-        }
-    }
 }
 
 // MARK: 真实会话行（SQLite 持久化；点击选中，右键/菜单操作库）
@@ -227,75 +203,6 @@ struct SessionConfigRow: View {
             Button("删除", role: .destructive) { onDelete() }
         }
         .help("\(config.displayName) · \(config.authSummary)\n点击选中；右键编辑/收藏/复制/删除")
-    }
-}
-
-// MARK: 演示服务器行（Mock；Phase 3 由真实会话行替代）
-
-struct ServerRow: View {
-    let server: MockServer
-    let isActive: Bool
-    let onSelect: () -> Void
-    @State private var hovering = false
-
-    var body: some View {
-        HStack(spacing: 8) {
-            statusIcon
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 4) {
-                    Text(server.name)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(TermFlowPalette.textPrimary)
-                        .lineLimit(1)
-                }
-                Text("\(server.username)@\(server.host)")
-                    .font(.system(size: 9, design: .monospaced))
-                    .foregroundStyle(TermFlowPalette.textSecondary)
-                    .lineLimit(1)
-            }
-            Spacer(minLength: 0)
-            if isActive {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 10))
-                    .foregroundStyle(TermFlowPalette.statusOK)
-            }
-        }
-        .padding(.horizontal, 8)
-        .frame(height: 40)
-        .background(RoundedRectangle(cornerRadius: 6).fill(isActive ? TermFlowPalette.rowSelected : (hovering ? TermFlowPalette.rowHover : Color.clear)))
-        .contentShape(Rectangle())
-        .onTapGesture { onSelect() }
-        .onHover { hovering = $0 }
-        .help("\(server.status.label) · \(server.displayTitle)")
-    }
-
-    /// 状态不只靠颜色（V2.0 §11.3）：色点 + 文字
-    private var statusIcon: some View {
-        HStack(spacing: 4) {
-            Circle().fill(dotColor).frame(width: 6, height: 6)
-            Text(statusText)
-                .font(.system(size: 9))
-                .foregroundStyle(TermFlowPalette.textSecondary)
-                .frame(width: 32, alignment: .leading)
-        }
-    }
-
-    private var dotColor: Color {
-        switch server.status {
-        case .connected: return TermFlowPalette.statusOK
-        case .connecting: return TermFlowPalette.statusWarn
-        case .failed: return TermFlowPalette.statusError
-        case .idle: return TermFlowPalette.textTertiary
-        }
-    }
-
-    private var statusText: String {
-        switch server.status {
-        case .connected: return "在线"
-        case .connecting: return "连接"
-        case .failed: return "失败"
-        case .idle: return "离线"
-        }
     }
 }
 
@@ -509,9 +416,9 @@ struct TermFlowSnippetEditor: View {
 // MARK: Workspace 概览（Phase 2：汇总真实库与演示数据）
 
 struct WorkspaceOverviewPane: View {
-    @ObservedObject var engine: MockDataEngine
     @ObservedObject var sessionStore: SessionStore
     @ObservedObject var snippetStore: SnippetStore
+    @ObservedObject var appState: AppState
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -531,7 +438,7 @@ struct WorkspaceOverviewPane: View {
             VStack(alignment: .leading, spacing: 10) {
                 overviewCard
                 Spacer()
-                Text("多 Workspace 切换与快照恢复按 V2.0 计划在后续阶段提供。")
+                Text("多 Workspace 切换按 V2.0 计划在后续阶段提供。")
                     .font(.system(size: 10))
                     .foregroundStyle(TermFlowPalette.textTertiary)
                     .padding(10)
@@ -540,19 +447,24 @@ struct WorkspaceOverviewPane: View {
         }
     }
 
+    /// v0.12.0：全部为真实统计（原演示服务器/终端/传输计数已移除）
     private var overviewCard: some View {
         VStack(alignment: .leading, spacing: 6) {
-            statLine(icon: "person.crop.circle.badge.checkmark", label: "真实会话", value: "\(sessionStore.sessions.count) 个已保存")
-            statLine(icon: "text.badge.star", label: "片段库", value: "\(snippetStore.snippets.count) 条")
-            Divider()
-            statLine(icon: "server.rack", label: "演示服务器", value: "\(engine.servers.count) 台 · \(engine.servers.filter { $0.status == .connected }.count) 台在线")
-            statLine(icon: "terminal", label: "演示终端", value: "\(engine.terminals.count) 个")
-            statLine(icon: "bolt.horizontal", label: "演示传输", value: "\(engine.transfers.filter { $0.state != .done }.count) 项进行中")
+            statLine(icon: "person.crop.circle.badge.checkmark", label: "已保存会话",
+                     value: "\(sessionStore.sessions.count) 个 · \(sessionStore.sessions.filter(\.isFavorite).count) 收藏")
+            statLine(icon: "terminal", label: "打开标签",
+                     value: "\(appState.openTabs.count) 个 · \(connectedCount) 在线")
+            statLine(icon: "text.badge.star", label: "片段库",
+                     value: "\(snippetStore.snippets.count) 条")
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(TermFlowPalette.cardBackground)
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(TermFlowPalette.divider))
+    }
+
+    private var connectedCount: Int {
+        appState.openTabs.filter(\.isConnected).count
     }
 
     private func statLine(icon: String, label: String, value: String) -> some View {

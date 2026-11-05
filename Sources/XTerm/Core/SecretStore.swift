@@ -20,6 +20,12 @@ import LocalAuthentication
 // - Touch ID：读取前的显式 LAContext 验证（不依赖钥匙串 ACL，签名变化完全不影响）；
 //   验证通过后 5 分钟内免重复（分屏/重连/多跳板不连环弹）；无生物识别硬件不阻断。
 // - 迁移：首次连接前一次性把旧钥匙串条目搬入加密库；读不到的保留原条目，绝不删数据。
+//
+// v0.19.1（弹窗战役终章）：**任何路径都不触发系统钥匙串授权框**——
+// 旧条目（legacy ACL / v1 主密钥）读取一律 kSecUseAuthenticationUISkip 静默尝试，
+// 读不了就按“该密码需重录一次”处理（远好于吓人的系统授权框）；迁移被用户拒绝
+// 即置标记终局（不再每次连接重弹 Touch ID）。连接一台服务器的弹窗上限：
+// Touch ID 开=一次 Touch ID；关=零；库缺密码时再加一次服务器密码输入框。
 
 /// Touch ID 开关的 UserDefaults 键（TerminalSettings 的 UI 绑定与此处共用，避免两处字符串漂移）
 enum SecretStore {
@@ -281,6 +287,9 @@ final class SecretVault: @unchecked Sendable {
             case .bypassed:
                 break
             case .denied:
+                // v0.19.1：拒绝即终局——置迁移标记，不再每次连接重弹 Touch ID。
+                // 旧条目原样保留（绝不删）；用户需要时对该服务器重录一次即可
+                defaults.set(true, forKey: Self.migratedDefaultsKey)
                 return
             }
         }
@@ -353,9 +362,9 @@ final class SecretVault: @unchecked Sendable {
             cachedKey = key
             return key
         }
-        // 2) 旧 v1 条目：一次性采纳（可能弹最后一次“始终允许”授权）——
-        //    用同一把密钥字节写入 v2 宽松条目，旧密码无需重录；
-        //    读不到（用户取消等）不报错，走全新密钥路径（旧库按空库处理，重录一次即可）
+        // 2) 旧 v1 条目：一次性采纳（v0.19.1 起静默尝试——默认 ACL 条目换签名后
+        //    读不了也不弹系统授权框，直接走全新密钥，旧密码重录一次即可）；
+        //    读得到则用同一把密钥字节写入 v2 宽松条目，旧密码无需重录
         if let v1 = readMasterItemLocked(account: Self.legacyMasterAccount) {
             if v1.count == 32 {
                 do {
@@ -379,7 +388,8 @@ final class SecretVault: @unchecked Sendable {
         return key
     }
 
-    /// 读取主密钥条目原始字节（未找到 / 被拒时返回 nil）
+    /// 读取主密钥条目原始字节（未找到 / 需授权时返回 nil，**绝不弹系统授权框**：
+    /// v0.19.1 起 v1 采纳读取静默化——默认 ACL 条目换签名后读不了就走全新密钥路径）
     private func readMasterItemLocked(account: String) -> Data? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -387,6 +397,7 @@ final class SecretVault: @unchecked Sendable {
             kSecAttrAccount as String: account,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecUseAuthenticationUI as String: kSecUseAuthenticationUISkip,
         ]
         var out: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &out)
@@ -409,8 +420,9 @@ final class SecretVault: @unchecked Sendable {
         SecItemDelete(delete as CFDictionary)
     }
 
-    /// 写入主密钥条目：优先「任何应用可读」的宽松授权（与签名脱钩，任何构建零弹窗），
-    /// 创建失败回退普通条目（行为同旧版）
+    /// 写入主密钥条目：优先「任何应用可读」的宽松授权（与签名脱钩，任何构建零弹窗）。
+    /// v0.19.1：宽松条目创建失败时【真正回退】普通条目（此前只打日志仍 throw，
+    /// 导致 v2 永远写不进去 → 每次启动重读 v1 → 反复弹系统授权框）
     private func addMasterItemLocked(data: Data, account: String) throws {
         if let access = Self.anyApplicationAccess() {
             let add: [String: Any] = [
@@ -422,13 +434,11 @@ final class SecretVault: @unchecked Sendable {
                 kSecAttrAccess as String: access,
             ]
             let status = SecItemAdd(add as CFDictionary, nil)
-            guard status == errSecSuccess else {
-                NSLog("TermFlow 凭据库：宽松授权条目创建失败 OSStatus=%d，回退普通条目", status)
-                throw VaultError.keychain(status)
-            }
-            return
+            if status == errSecSuccess { return }
+            NSLog("TermFlow 凭据库：宽松授权条目创建失败 OSStatus=%d，改用普通条目", status)
+        } else {
+            NSLog("TermFlow 凭据库：无法构造宽松授权（SecAccess），使用普通条目")
         }
-        NSLog("TermFlow 凭据库：无法构造宽松授权（SecAccess），回退普通条目")
         let add: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: keychainService,

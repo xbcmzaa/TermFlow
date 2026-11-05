@@ -161,26 +161,31 @@ struct SecretStoreTests {
         #expect(reads.withLock { $0 } == 1)
     }
 
-    @Test func migrationDeniedLeavesFlagUnsetAndRetries() async throws {
+    /// v0.19.1：拒绝即终局——置标记避免"每次连接重弹 Touch ID + 系统授权框"的连环弹；
+    /// 旧条目原样保留（绝不删），用户需要时对该服务器重录一次
+    @Test func migrationDeniedSetsFlagAndNeverRetries() async throws {
         let (vault, suite) = vaultWithSuite()
         defer { cleanup(vault, suite: suite) }
         vault.defaults.set(true, forKey: SecretStore.touchIDDefaultsKey)
+        let id = UUID()
         vault.overrideAuthenticatorForTesting { .denied }
 
-        await vault.migrateIfNeeded(sessionIDs: [UUID()]) { _, _ in
-            Issue.record("验证被拒时不应触碰旧钥匙串")
-            return nil
+        let reads = Locked(0)
+        await vault.migrateIfNeeded(sessionIDs: [id]) { _, _ in
+            reads.withLock { $0 += 1 }
+            return "should-not-be-read"
         }
-        #expect(!vault.isMigrated)
+        #expect(vault.isMigrated, "被拒应置标记（终局），不再每次连接重弹")
+        #expect(reads.withLock { $0 } == 0, "验证被拒时不应触碰旧钥匙串")
 
-        // 下次验证通过 → 正常迁移
+        // 之后即使能通过验证也不再重试（标记已置）
         vault.overrideAuthenticatorForTesting { .bypassed }
-        let id = UUID()
-        await vault.migrateIfNeeded(sessionIDs: [id]) { account, _ in
-            account == SecretStore.sessionAccount(id) ? "after-retry" : nil
+        await vault.migrateIfNeeded(sessionIDs: [id]) { _, _ in
+            reads.withLock { $0 += 1 }
+            return "should-not-be-read"
         }
-        #expect(vault.read(account: SecretStore.sessionAccount(id)) == "after-retry")
-        #expect(vault.isMigrated)
+        #expect(reads.withLock { $0 } == 0)
+        #expect(!vault.has(account: SecretStore.sessionAccount(id)))
     }
 
     @Test func ensureMigratedSingleFlight() async throws {

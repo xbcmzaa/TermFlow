@@ -162,14 +162,27 @@ enum KeychainStore {
 
     // MARK: - 迁移专用读取（SecretStore 旧条目搬迁；绝不删数据）
 
-    /// 迁移读取：有已验证 LAContext 时先读旧 DP 条目（Touch ID 条目，不触发系统弹窗），
-    /// 再尝试 legacy 原始读取（旧 ACL 条目可能弹一次"始终允许"授权——这正是迁移批准）。
-    /// **与 read() 不同：任何失败都不删除条目**（迁移绝不破坏旧数据）。
+    /// 迁移专用读取（SecretStore 旧条目搬迁；绝不删数据）。
+    /// v0.19.1：全部路径【静默】——DP 用已验证 context（本就静默）；legacy 读取加
+    /// kSecUseAuthenticationUISkip，旧 ACL 条目读不了就返回 nil，
+    /// **绝不触发系统钥匙串授权弹窗**：迁移值得搬就静默搬，搬不动就让用户
+    /// 对该服务器重录一次，远好于吓人的系统授权框。
     static func readForMigration(account: String, context: LAContext?) -> String? {
         if let context, let secret = queryDataProtection(account: account, context: context) {
             return secret
         }
-        return readDetailed(account: account).secret
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecUseAuthenticationUI as String: kSecUseAuthenticationUISkip,
+        ]
+        var out: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &out)
+        guard status == errSecSuccess, let data = out as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
     }
 
     // MARK: - 写入 / 删除

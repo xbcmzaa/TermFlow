@@ -8,24 +8,18 @@ import LocalAuthentication
 /// 测试模块共用的隔离凭据库工厂：独立 UserDefaults suite + 独立钥匙串 service，
 /// 不污染真实加密库与用户钥匙串。
 @MainActor
-func makeIsolatedSecretVault(
-    authenticator: SecretVault.Authenticator? = nil
-) -> SecretVault {
+func makeIsolatedSecretVault() -> SecretVault {
     let suite = "termflow.tests.vault.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suite)!
     defaults.removePersistentDomain(forName: suite)
     let service = "com.xterm.mac.tests.\(UUID().uuidString)"
     let file = FileManager.default.temporaryDirectory
         .appendingPathComponent("master-\(UUID().uuidString).key", isDirectory: false)
-    if let authenticator {
-        return SecretVault(defaults: defaults, keychainService: service,
-                           masterKeyFileURL: file, authenticator: authenticator)
-    }
     return SecretVault(defaults: defaults, keychainService: service, masterKeyFileURL: file)
 }
 
 /// 自管加密凭据库（SecretVault / SecretStore）：
-/// 加解密往返、账号名单、开关语义、Touch ID 门控、迁移与单飞
+/// 加解密往返、账号名单、主密钥文件、迁移与单飞（v0.21.0：Touch ID 门控已退役）
 @MainActor
 struct SecretStoreTests {
 
@@ -83,15 +77,14 @@ struct SecretStoreTests {
         #expect(vault.allAccounts.isEmpty)
     }
 
-    @Test func readAsyncWithoutTouchIDReturnsDirectly() async throws {
+    @Test func readAsyncReturnsDirectlyWithoutAnyGate() async throws {
         let (vault, suite) = vaultWithSuite()
         defer { cleanup(vault, suite: suite) }
-        // 默认开关关闭 → 不触发任何验证
-        #expect(!vault.touchIDEnabled)
+        // v0.21.0：读取直通，零验证零弹窗
         let account = "session:\(UUID().uuidString)"
-        try await vault.saveAsync("no-touch", account: account)
+        try await vault.saveAsync("direct", account: account)
         let secret = await vault.readSecretAsync(account: account)
-        #expect(secret == "no-touch")
+        #expect(secret == "direct")
     }
 
     @Test func syncReadUsesOnlyCachedMasterKey() async throws {
@@ -104,43 +97,6 @@ struct SecretStoreTests {
         #expect(vault.read(account: account, allowKeychainLoad: false) == "cached-key-可见")
     }
 
-    // MARK: - Touch ID 门控（注入式验证器，不碰真实硬件）
-
-    @Test func touchIDGateDeniedBlocksRead() async throws {
-        let (vault, suite) = vaultWithSuite()
-        defer { cleanup(vault, suite: suite) }
-        vault.defaults.set(true, forKey: SecretStore.touchIDDefaultsKey)
-        let account = "session:\(UUID().uuidString)"
-        try vault.save("locked", account: account)
-
-        // 验证被拒 → 读取返回 nil（上层应转手动输入）
-        let denied: SecretVault.Authenticator = { .denied }
-        vault.overrideAuthenticatorForTesting(denied)
-        #expect(await vault.readSecretAsync(account: account) == nil)
-
-        // 验证通过 → 读取成功，且 5 分钟窗口内不再调用验证器
-        let calls = Locked(0)
-        let granted: SecretVault.Authenticator = {
-            calls.withLock { $0 += 1 }
-            return .authenticated(LAContext())
-        }
-        vault.overrideAuthenticatorForTesting(granted)
-        #expect(await vault.readSecretAsync(account: account) == "locked")
-        #expect(await vault.readSecretAsync(account: account) == "locked")
-        #expect(calls.withLock { $0 } == 1)
-    }
-
-    @Test func touchIDGateBypassedWithoutHardware() async throws {
-        let (vault, suite) = vaultWithSuite()
-        defer { cleanup(vault, suite: suite) }
-        vault.defaults.set(true, forKey: SecretStore.touchIDDefaultsKey)
-        let account = "session:\(UUID().uuidString)"
-        try vault.save("bypass", account: account)
-
-        // 无生物识别硬件 → 放行（与旧版行为一致）
-        vault.overrideAuthenticatorForTesting { .bypassed }
-        #expect(await vault.readSecretAsync(account: account) == "bypass")
-    }
 
     // MARK: - 迁移
 
@@ -167,32 +123,6 @@ struct SecretStoreTests {
         #expect(reads.withLock { $0 } == 1)
     }
 
-    /// v0.19.1：拒绝即终局——置标记避免"每次连接重弹 Touch ID + 系统授权框"的连环弹；
-    /// 旧条目原样保留（绝不删），用户需要时对该服务器重录一次
-    @Test func migrationDeniedSetsFlagAndNeverRetries() async throws {
-        let (vault, suite) = vaultWithSuite()
-        defer { cleanup(vault, suite: suite) }
-        vault.defaults.set(true, forKey: SecretStore.touchIDDefaultsKey)
-        let id = UUID()
-        vault.overrideAuthenticatorForTesting { .denied }
-
-        let reads = Locked(0)
-        await vault.migrateIfNeeded(sessionIDs: [id]) { _, _ in
-            reads.withLock { $0 += 1 }
-            return "should-not-be-read"
-        }
-        #expect(vault.isMigrated, "被拒应置标记（终局），不再每次连接重弹")
-        #expect(reads.withLock { $0 } == 0, "验证被拒时不应触碰旧钥匙串")
-
-        // 之后即使能通过验证也不再重试（标记已置）
-        vault.overrideAuthenticatorForTesting { .bypassed }
-        await vault.migrateIfNeeded(sessionIDs: [id]) { _, _ in
-            reads.withLock { $0 += 1 }
-            return "should-not-be-read"
-        }
-        #expect(reads.withLock { $0 } == 0)
-        #expect(!vault.has(account: SecretStore.sessionAccount(id)))
-    }
 
     @Test func ensureMigratedSingleFlight() async throws {
         let (vault, suite) = vaultWithSuite()

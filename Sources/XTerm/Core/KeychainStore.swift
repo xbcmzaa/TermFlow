@@ -8,23 +8,14 @@ import LocalAuthentication
 ///
 /// 账号规则："session:<uuid>" 存会话凭据（密码认证=密码，密钥认证=私钥口令）。
 ///
-/// 历史实现（legacy 文件钥匙串 / DP + userPresence ACL 两套存储）保留供迁移与测试使用。
+/// v0.21.0：Touch ID（DP + userPresence ACL）读写路径整体退役——生产连接流程
+/// 不再触碰这些条目；本文件只保留迁移读取与测试所需的 legacy 读写/删除。
 enum KeychainStore {
     static let service = "com.xterm.mac"
-
-    /// Touch ID 开关的 UserDefaults 键
-    /// （TerminalSettings 的 UI 绑定与本处路由共用同一常量，避免两处字符串漂移）
-    static let touchIDDefaultsKey = "security.useTouchID"
 
     enum KeychainError: Error {
         case unexpectedStatus(OSStatus)
         case aclCreationFailed(CFError?)
-    }
-
-    /// 是否启用 Touch ID 保护（UserDefaults 持久化；写入路由到 DP+ACL，读取走 LAContext 异步验证）
-    static var touchIDEnabled: Bool {
-        get { UserDefaults.standard.bool(forKey: touchIDDefaultsKey) }
-        set { UserDefaults.standard.set(newValue, forKey: touchIDDefaultsKey) }
     }
 
     // MARK: - 基础查询
@@ -96,81 +87,15 @@ enum KeychainStore {
         return false
     }
 
-    // MARK: - 连接流程读取（异步：Touch ID 验证在后台线程，不阻塞 UI）
-
-    /// 按当前设置路由的异步读取（连接流程唯一入口）：
-    /// - Touch ID 开 → LAContext 异步验证 + DP 条目读取
-    /// - Touch ID 关 → legacy 读取（含 ACL 自愈）
-    /// 本函数为 nonisolated async：方法体运行在全局并发执行器，SecItem 调用不占主线程
-    static func readSecretAsync(account: String) async -> String? {
-        if touchIDEnabled {
-            return await readAuthenticating(account: account)
-        }
-        return read(account: account)
-    }
-
-    /// Touch ID 条目读取：先 LAContext 验证，再用已验证上下文查 DP 条目（不二次弹窗）
-    /// DP 条目不存在时回退 legacy（开关切换前保存的旧条目 / ACL 创建失败的回退条目），
-    /// 并自动迁移为 Touch ID 条目（迁移失败不丢数据，保留 legacy）
-    static func readAuthenticating(account: String) async -> String? {
-        let context = LAContext()
-        var evaluated = false
-        if context.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) {
-            do {
-                guard try await context.evaluatePolicy(
-                    .deviceOwnerAuthentication,
-                    localizedReason: "验证以读取 XTerm 保存的服务器密码"
-                ) else {
-                    return nil   // 验证未通过 → 上层转手动输入
-                }
-                evaluated = true
-            } catch {
-                // 用户取消 / 多次失败锁定等 → 上层转手动输入，不视为钥匙串故障
-                return nil
-            }
-        }
-        if let secret = queryDataProtection(account: account, context: evaluated ? context : nil) {
-            return secret
-        }
-        // 旧条目在 legacy store：读取 + 自动迁移
-        guard let secret = read(account: account) else { return nil }
-        migrateToTouchID(secret: secret, account: account)
-        return secret
-    }
-
-    /// DP 钥匙串查询（context 已验证则不再弹验证）
-    private static func queryDataProtection(account: String, context: LAContext?) -> String? {
-        var query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-            kSecUseDataProtectionKeychain as String: true,
-        ]
-        if let context { query[kSecUseAuthenticationContext as String] = context }
-        var out: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &out)
-        guard status == errSecSuccess, let data = out as? Data else {
-            if status != errSecItemNotFound {
-                NSLog("XTerm 钥匙串：DP 条目 %@ 读取失败 OSStatus=%d", account, status)
-            }
-            return nil
-        }
-        return String(data: data, encoding: .utf8)
-    }
-
     // MARK: - 迁移专用读取（SecretStore 旧条目搬迁；绝不删数据）
 
     /// 迁移专用读取（SecretStore 旧条目搬迁；绝不删数据）。
-    /// v0.19.1：全部路径【静默】——DP 用已验证 context（本就静默）；legacy 读取加
-    /// kSecUseAuthenticationUISkip，旧 ACL 条目读不了就返回 nil，
-    /// **绝不触发系统钥匙串授权弹窗**：迁移值得搬就静默搬，搬不动就让用户
-    /// 对该服务器重录一次，远好于吓人的系统授权框。
+    /// v0.21.0：不再有 Touch ID context 场景，legacy 静默读取（kSecUseAuthenticationUISkip），
+    /// 旧 ACL 条目读不了就返回 nil，**绝不触发系统钥匙串授权弹窗**——搬不动就让用户
+    /// 对该服务器重录一次，远好于吓人的系统授权框。保留 LAContext 参数兼容注入签名。
     static func readForMigration(account: String, context: LAContext?) -> String? {
-        if let context, let secret = queryDataProtection(account: account, context: context) {
-            return secret
-        }
+        _ = context   // v0.21.0 起恒为 nil（Touch ID 体系退役）
+
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -187,20 +112,10 @@ enum KeychainStore {
 
     // MARK: - 写入 / 删除
 
-    /// 保存（先删后建）：
-    /// - Touch ID 开 → DP + userPresence ACL；创建失败自动回退 legacy（不丢密码）
-    /// - Touch ID 关 → legacy 条目
+    /// 保存（先删后建，legacy 条目；v0.21.0 起仅测试/迁移自检用——
+    /// 生产路径密码统一走 SecretStore 加密库）
     static func save(_ secret: String, account: String) throws {
-        delete(account: account)   // 两套存储都清，避免开关切换后两处不同步
-        if touchIDEnabled {
-            do {
-                try addTouchIDItem(secret, account: account)
-            } catch {
-                NSLog("XTerm 钥匙串：创建 Touch ID 条目失败（%@），已回退为普通条目", String(describing: error))
-                try addLegacyItem(secret, account: account)
-            }
-            return
-        }
+        delete(account: account)   // legacy + DP 两套存储都清
         try addLegacyItem(secret, account: account)
     }
 
@@ -214,40 +129,6 @@ enum KeychainStore {
         ]
         let status = SecItemAdd(add as CFDictionary, nil)
         guard status == errSecSuccess else { throw KeychainError.unexpectedStatus(status) }
-    }
-
-    /// DP 条目 + userPresence（Touch ID / 开机密码）访问控制
-    private static func addTouchIDItem(_ secret: String, account: String) throws {
-        var creationError: Unmanaged<CFError>?
-        guard let acl = SecAccessControlCreateWithFlags(
-            kCFAllocatorDefault,
-            kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-            [.userPresence],
-            &creationError
-        ) else {
-            throw KeychainError.aclCreationFailed(creationError?.takeRetainedValue())
-        }
-        let add: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecValueData as String: Data(secret.utf8),
-            kSecAttrAccessControl as String: acl,
-            kSecUseDataProtectionKeychain as String: true,
-        ]
-        let status = SecItemAdd(add as CFDictionary, nil)
-        guard status == errSecSuccess else { throw KeychainError.unexpectedStatus(status) }
-    }
-
-    /// legacy 条目 → Touch ID 条目自动迁移；迁移失败保留 legacy（不丢密码）
-    private static func migrateToTouchID(secret: String, account: String) {
-        do {
-            try addTouchIDItem(secret, account: account)
-            deleteLegacy(account: account)
-            NSLog("XTerm 钥匙串：已把 %@ 迁移为 Touch ID 条目", account)
-        } catch {
-            NSLog("XTerm 钥匙串：迁移 Touch ID 条目失败（%@），保留普通条目", String(describing: error))
-        }
     }
 
     /// 删除（两套存储都清）
@@ -282,12 +163,7 @@ enum KeychainStore {
         hasCredential(account: "session:\(sessionID.uuidString)")
     }
 
-    /// 异步读取会话凭据（连接流程用；Touch ID 开启时先验证）
-    static func readSessionSecret(sessionID: UUID) async -> String? {
-        await readSecretAsync(account: "session:\(sessionID.uuidString)")
-    }
-
-    /// 同步读取会话凭据（legacy；测试与诊断用，不触发 Touch ID）
+    /// 同步读取会话凭据（legacy；测试与诊断用）
     static func sessionPassword(sessionID: UUID) -> String? {
         read(account: "session:\(sessionID.uuidString)")
     }

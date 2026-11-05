@@ -15,7 +15,10 @@ import LocalAuthentication
 // v0.20.0 终章：主密钥不再依赖钥匙串条目——存 Application Support/TermFlow/master.key
 //（目录 0700 / 文件 0600 / 原子写）。文件没有 ACL 概念，任何构建零授权直读，
 // 签名绑定问题从根上消失；旧 v2/v1 条目仅作一次性静默迁移源（迁移成功即清理）。
-// Touch ID 门控语义不变：开=每次连接一次指纹；关=零弹窗。
+//
+// v0.21.0（用户决定）：Touch ID 验证体系整体退役——保存的密码直接加密存储，
+// 连接时零验证直读；不再有 Touch ID / Mac 密码验证环节，也不碰任何系统钥匙串授权。
+// 连接一台服务器的全部弹窗：库缺密码时一次性密码输入框（勾选保存后以后零弹窗）。
 //
 // 安全性权衡（如实）：钥匙串条目可防“同机同用户其他进程”读取（代价是授权弹窗）；
 // 0600 文件防其他用户/物理访问，不防同用户进程。个人开发工具下可接受，
@@ -25,9 +28,8 @@ import LocalAuthentication
 // 账号名单（非机密）明文随库存放——hasCredential 判断零 IO、零弹窗。
 // 迁移：首次连接前一次性把旧 KeychainStore 条目搬入加密库；读不到的保留原条目，绝不删数据。
 
-/// Touch ID 开关的 UserDefaults 键（TerminalSettings 的 UI 绑定与此处共用，避免两处字符串漂移）
+/// 密码加密存储入口（v0.21.0：不再有 Touch ID 开关）
 enum SecretStore {
-    static let touchIDDefaultsKey = "security.useTouchID"
 
     /// App 全局实例（主密钥在 App Support 密钥文件；库与迁移标记在 UserDefaults.standard）
     static let shared = SecretVault(
@@ -86,54 +88,20 @@ final class SecretVault: @unchecked Sendable {
         case keychain(OSStatus)
     }
 
-    /// Touch ID 门控结果（注入式，测试可替换）
-    enum AuthOutcome {
-        /// 验证通过（携带可复用的已验证 LAContext，用于旧 DP 条目迁移）
-        case authenticated(LAContext)
-        /// 无法验证（无生物识别硬件 / 策略不可用）→ 放行，与旧版行为一致
-        case bypassed
-        /// 用户取消 / 验证失败 → 拒绝（上层转手动输入）
-        case denied
-    }
-
-    typealias Authenticator = @Sendable () async -> AuthOutcome
-
-    /// 默认门控：Touch ID / 开机密码（biometry 不可用时放行）
-    static let systemAuthenticator: Authenticator = {
-        let context = LAContext()
-        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) else {
-            return .bypassed
-        }
-        do {
-            guard try await context.evaluatePolicy(
-                .deviceOwnerAuthentication,
-                localizedReason: "验证以读取 TermFlow 保存的服务器密码") else {
-                return .denied
-            }
-            return .authenticated(context)
-        } catch {
-            return .denied
-        }
-    }
-
     /// 旧版主密钥钥匙串条目（v0.18.0–0.19.3）：仅作 v0.20.0 的一次性静默迁移源；
     /// 迁移成功即清理，此后不再触碰（macOS 26/27 不认宽松 ACL，读取会弹系统授权框）
     static let masterAccount = "termflow.master-key.v2"
     static let legacyMasterAccount = "termflow.master-key.v1"
     private static let vaultDefaultsKey = "termflow.secrets.v2"
     private static let migratedDefaultsKey = "termflow.secrets.migrated.v1"
-    /// Touch ID 验证有效期（窗口内分屏/重连免重复验证）
-    private static let biometricWindow: TimeInterval = 300
 
     let defaults: UserDefaults
     private let keychainService: String
     /// 主密钥文件位置（v0.20.0：测试注入临时路径，生产为 App Support 标准路径）
     let masterKeyFileURL: URL
-    private var authenticator: Authenticator
 
     private let lock = NSLock()
     private var cachedKey: SymmetricKey?
-    private var biometricValidUntil: Date?
     nonisolated(unsafe) private var migrationTask: Task<Void, Never>?
 
     /// 密码库信封：账号名单（明文，判断"是否已存"用）+ AES-GCM 封装数据
@@ -144,12 +112,10 @@ final class SecretVault: @unchecked Sendable {
 
     init(defaults: UserDefaults,
          keychainService: String,
-         masterKeyFileURL: URL,
-         authenticator: @escaping Authenticator = SecretVault.systemAuthenticator) {
+         masterKeyFileURL: URL) {
         self.defaults = defaults
         self.keychainService = keychainService
         self.masterKeyFileURL = masterKeyFileURL
-        self.authenticator = authenticator
     }
 
     // MARK: 锁封装（Swift 6 禁止 async 上下文直接调用 NSLock，统一走同步包装）
@@ -158,20 +124,6 @@ final class SecretVault: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return try body()
-    }
-
-    private func lockedAuthenticatorAndValidity() -> (authenticator: Authenticator, validUntil: Date?) {
-        withLock { (authenticator, biometricValidUntil) }
-    }
-
-    private func lockedMarkBiometricValidated() {
-        withLock { biometricValidUntil = Date().addingTimeInterval(Self.biometricWindow) }
-    }
-
-    // MARK: Touch ID 开关
-
-    var touchIDEnabled: Bool {
-        defaults.bool(forKey: SecretStore.touchIDDefaultsKey)
     }
 
     // MARK: 查询
@@ -238,14 +190,10 @@ final class SecretVault: @unchecked Sendable {
         }
     }
 
-    /// 连接流程唯一读取入口：Touch ID 开启时先验证（5 分钟窗口），再解密。
-    /// nonisolated async → 全局执行器运行，钥匙串与解密不占主线程。
+    /// 连接流程唯一读取入口：直接解密（v0.21.0：零验证零弹窗）。
+    /// nonisolated async → 全局执行器运行，密钥加载与解密不占主线程。
     nonisolated func readSecretAsync(account: String) async -> String? {
-        if touchIDEnabled {
-            let authenticated = await authenticateIfNeeded()
-            if !authenticated { return nil }
-        }
-        return read(account: account)
+        read(account: account)
     }
 
     /// 后台加载/创建主密钥（预热用）
@@ -255,28 +203,11 @@ final class SecretVault: @unchecked Sendable {
         }
     }
 
-    // MARK: Touch ID 门控
-
-    private func authenticateIfNeeded() async -> Bool {
-        let (authenticator, validUntil) = lockedAuthenticatorAndValidity()
-        if let validUntil, Date() < validUntil { return true }
-        switch await authenticator() {
-        case .authenticated:
-            lockedMarkBiometricValidated()
-            return true
-        case .bypassed:
-            return true
-        case .denied:
-            return false
-        }
-    }
-
     // MARK: 旧钥匙串迁移（一次性）
 
     /// 把旧 KeychainStore 条目搬入加密库（幂等；`legacyReader` 可注入以便测试）。
-    /// - Touch ID 开启且有待迁移条目：先验证一次，用已验证 context 读旧 DP 条目（不逐条弹）；
-    ///   用户取消验证 → 本次跳过（条目保留），下次连接再试
-    /// - 读取失败的条目**原样保留**（绝不删数据）；迁移成功后尽力清理旧条目
+    /// v0.21.0：不再有验证环节——纯静默尝试（读不了就跳过，用户按需重录）。
+    /// 读取失败的条目**原样保留**（绝不删数据）；迁移成功后尽力清理旧条目。
     func migrateIfNeeded(sessionIDs: [UUID],
                          legacyReader: @escaping @Sendable (String, LAContext?) -> String? = KeychainStore.readForMigration) async {
         if isMigrated { return }
@@ -287,25 +218,9 @@ final class SecretVault: @unchecked Sendable {
             defaults.set(true, forKey: Self.migratedDefaultsKey)
             return
         }
-        var context: LAContext? = nil
-        if touchIDEnabled {
-            let (authenticator, _) = lockedAuthenticatorAndValidity()
-            switch await authenticator() {
-            case .authenticated(let ctx):
-                context = ctx
-                lockedMarkBiometricValidated()
-            case .bypassed:
-                break
-            case .denied:
-                // v0.19.1：拒绝即终局——置迁移标记，不再每次连接重弹 Touch ID。
-                // 旧条目原样保留（绝不删）；用户需要时对该服务器重录一次即可
-                defaults.set(true, forKey: Self.migratedDefaultsKey)
-                return
-            }
-        }
         var moved: [String: String] = [:]
         for account in candidates {
-            if let secret = legacyReader(account, context), !secret.isEmpty {
+            if let secret = legacyReader(account, nil), !secret.isEmpty {
                 moved[account] = secret
             }
         }
@@ -325,7 +240,7 @@ final class SecretVault: @unchecked Sendable {
         }
     }
 
-    /// 单飞迁移（并发连接只跑一次；被拒绝时清空任务，下次连接重试）
+    /// 单飞迁移（并发连接只跑一次）
     func ensureMigrated(sessionIDs: [UUID],
                         legacyReader: @escaping @Sendable (String, LAContext?) -> String? = KeychainStore.readForMigration) async {
         if isMigrated { return }
@@ -336,8 +251,7 @@ final class SecretVault: @unchecked Sendable {
             return task
         }
         await task.value
-        // 完成后清空单飞任务。被拒绝（标记未置位）时下次连接会重建任务重试；
-        // 清空/重建的窄窗内极端并发只会造成重复读源（幂等、写库有锁），无副作用
+        // 完成后清空单飞任务；清空/重建的窄窗内极端并发只会造成重复读源（幂等、写库有锁），无副作用
         withLock { migrationTask = nil }
     }
 
@@ -469,11 +383,6 @@ final class SecretVault: @unchecked Sendable {
 
     // MARK: 测试支持
 
-    /// 替换 Touch ID 门控验证器（测试注入，不碰真实硬件）
-    func overrideAuthenticatorForTesting(_ replacement: @escaping Authenticator) {
-        withLock { authenticator = replacement }
-    }
-
     /// 模拟密文被外部篡改 / 主密钥更换（验证解密失败自愈）
     func corruptSealedDataForTesting() {
         guard var env = envelope() else { return }
@@ -504,7 +413,6 @@ final class SecretVault: @unchecked Sendable {
         try? FileManager.default.removeItem(at: masterKeyFileURL)
         withLock {
             cachedKey = nil
-            biometricValidUntil = nil
             migrationTask = nil
         }
     }

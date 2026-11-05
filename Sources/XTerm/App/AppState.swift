@@ -62,7 +62,7 @@ final class AppState: ObservableObject {
 
     // MARK: - 连接管理
 
-    /// 从侧栏发起终端连接（凭据读取可能触发 Touch ID → 异步连接流）
+    /// 从侧栏发起终端连接（凭据读取 → 异步连接流）
     func connect(_ config: SessionConfig) {
         Task { await connectFlow(config, intent: .terminal, overridePassword: nil) }
     }
@@ -72,7 +72,7 @@ final class AppState: ObservableObject {
         Task { await connectFlow(config, intent: .files, overridePassword: nil) }
     }
 
-    /// 恢复标签点击"连接"：占位标签原位替换为真实会话（凭据此时才解析，避免启动时弹 Touch ID）
+    /// 恢复标签点击"连接"：占位标签原位替换为真实会话（凭据此时才解析，避免启动时触碰加密库）
     /// 分屏 pane 数随占位会话带入，重连时统一重建（凭据一次解析复用）
     func startRestoredTerminal(_ restored: TerminalSession) {
         Task { await connectFlow(restored.config, intent: .terminal, overridePassword: nil,
@@ -95,7 +95,7 @@ final class AppState: ObservableObject {
     }
 
     /// 文件栏默认展示：复用活跃终端的凭据/跳板计划建立（或复用）侧栏 SFTP 会话——
-    /// 不触发额外钥匙串读取/Touch ID（终端刚连接过，凭据已在手）
+    /// 不触发额外加密库读取（终端刚连接过，凭据已在手）
     @discardableResult
     func ensureSidebarFiles(for terminal: TerminalSession) async -> SFTPSession? {
         if let existing = sidebarFileSessions[terminal.config.id], !existing.isEnded {
@@ -175,7 +175,7 @@ final class AppState: ObservableObject {
     /// 1. 恢复标签原位重连：先移除占位标签并记下原位置
     /// 2. 终端意图：已有活跃同配置标签 → 直接激活（await 后再查一次，防并发重复开）
     /// 3. 凭据缺失 → 弹凭据框（hasCredential 静默探测，不触发授权 UI）
-    /// 4. 解析凭据（Touch ID 开启时在此处后台验证）→ 必填凭据为空（Touch ID 取消等）→ 转手动输入
+    /// 4. 解析凭据（读取加密库）→ 必填凭据为空（库中未存）→ 转手动输入
     /// 5. 安装标签并启动
     func connectFlow(_ config: SessionConfig, intent: CredentialPromptModel.Intent,
                      overridePassword: String?, replaceID: UUID? = nil, paneCount: Int = 0) async {
@@ -189,7 +189,7 @@ final class AppState: ObservableObject {
         if intent == .terminal, replaceID == nil, activateExistingTerminal(of: config) { return }
 
         if overridePassword == nil {
-            // 一次性旧钥匙串迁移（可能弹 Touch ID / “始终允许”授权，在后台线程；幂等）
+            // 一次性旧钥匙串迁移（全静默，后台线程；幂等）
             await secretVault.ensureMigrated(sessionIDs: store.sessions.map(\.id))
             let missing = config.auth == .password
                 ? !secretVault.has(account: sessionAccount(config.id))
@@ -203,7 +203,7 @@ final class AppState: ObservableObject {
         let credentials = await resolveCredentials(config, overridePassword: overridePassword)
         if intent == .terminal, replaceID == nil, activateExistingTerminal(of: config) { return }
         if isEmptyRequiredCredential(config, credentials) {
-            // Touch ID 被取消 / 钥匙串读取失败 → 转手动输入而不是拿空密码硬连
+            // 加密库读取失败 → 转手动输入而不是拿空密码硬连
             activeSheet = .credentials(CredentialPromptModel(config: config, intent: intent, kind: credentialKind(for: config)))
             return
         }
@@ -254,7 +254,7 @@ final class AppState: ObservableObject {
         return true
     }
 
-    /// 解析出的凭据缺"必填项"（Touch ID 被取消 / 钥匙串读取失败）→ 转手动输入
+    /// 解析出的凭据缺"必填项"（加密库读取失败）→ 转手动输入
     private func isEmptyRequiredCredential(_ config: SessionConfig, _ credentials: TerminalSession.Credentials) -> Bool {
         switch (config.auth, credentials) {
         case (.password, .password(let pw)):
@@ -317,8 +317,8 @@ final class AppState: ObservableObject {
         return session
     }
 
-    /// 打开新终端标签（同步凭据解析，不触发 Touch ID）。
-    /// 用户连接流程走 connectFlow（含 Touch ID 与缺凭据防护）；
+    /// 打开新终端标签（同步凭据解析，只用内存缓存）。
+    /// 用户连接流程走 connectFlow（含加密库读取与缺凭据防护）；
     /// 本方法保留给测试与工作区恢复（restored:true → 占位凭据，点击连接时再解析）。
     func openNewTerminal(_ config: SessionConfig, overridePassword: String? = nil,
                          restored: Bool = false, restoredPaneCount: Int = 0) {
@@ -352,7 +352,7 @@ final class AppState: ObservableObject {
         if !restored { session.connect() }
     }
 
-    /// 工作区恢复标签的占位凭据（真实凭据在点击"连接"时解析，避免启动时弹 Touch ID）
+    /// 工作区恢复标签的占位凭据（真实凭据在点击"连接"时解析）
     private func placeholderCredentials(for config: SessionConfig) -> TerminalSession.Credentials {
         switch config.auth {
         case .password: return .password("")
@@ -421,7 +421,7 @@ final class AppState: ObservableObject {
         saveWorkspaceSnapshot()
     }
 
-    /// 异步凭据解析（用户连接流程）：Touch ID 开启时在后台验证读取，不阻塞 UI
+    /// 异步凭据解析（用户连接流程）：后台读取加密库，不阻塞 UI
     private func resolveCredentials(_ config: SessionConfig, overridePassword: String?) async -> TerminalSession.Credentials {
         // override 优先（弹窗刚输入 / 测试注入），否则读加密库
         if let overridePassword {
@@ -440,7 +440,7 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// 同步凭据解析（快速路径：只用内存缓存的主密钥，不碰钥匙串、不触发 Touch ID；测试与占位标签用）
+    /// 同步凭据解析（快速路径：只用内存缓存的主密钥，不碰磁盘；测试与占位标签用）
     private func resolveCredentialsSync(_ config: SessionConfig, overridePassword: String?) -> TerminalSession.Credentials {
         let stored = secretVault.read(account: sessionAccount(config.id), allowKeychainLoad: false)
         switch config.auth {
@@ -521,7 +521,7 @@ final class AppState: ObservableObject {
 
     // MARK: - 跳板计划解析（MainActor：凭据与 TOFU 决策在此解析，SSHHop Sendable 传入会话）
 
-    /// 解析目标的跳板连接计划（异步凭据解析：Touch ID 场景不阻塞 UI；连接流用）
+    /// 解析目标的跳板连接计划（异步凭据解析：不阻塞 UI；连接流用）
     private func resolveJumpPlanAsync(for config: SessionConfig) async -> SSHJumpPlan {
         guard let chain = SSHHopChain.resolve(allSessions: store.sessions, target: config) else {
             return .broken("跳板链成环，或引用的跳板会话已被删除")
@@ -538,7 +538,7 @@ final class AppState: ObservableObject {
         return .via(hops)
     }
 
-    /// 同步版（测试 / 调试直连路径；不触发 Touch ID）
+    /// 同步版（测试 / 调试直连路径；只用缓存密钥）
     private func resolveJumpPlanSync(for config: SessionConfig) -> SSHJumpPlan {
         guard let chain = SSHHopChain.resolve(allSessions: store.sessions, target: config) else {
             return .broken("跳板链成环，或引用的跳板会话已被删除")
@@ -628,8 +628,8 @@ final class AppState: ObservableObject {
         return true
     }
 
-    /// 构造监控会话（异步凭据解析：Touch ID 开启时先验证，不阻塞 UI）
-    /// 构造监控会话。优先复用终端会话已解析好的凭据（避免再次读钥匙串 / Touch ID，
+    /// 构造监控会话（异步凭据解析，不阻塞 UI）。
+    /// 优先复用终端会话已解析好的凭据（避免再次读加密库，
     /// 也避免“终端用本次输入密码连上、监控却拿不到密码”导致永久连接中）。
     func makeMonitorSession(
         _ config: SessionConfig,
@@ -649,7 +649,7 @@ final class AppState: ObservableObject {
         )
     }
 
-    /// 构造端口转发会话（异步凭据解析：Touch ID 开启时先验证，不阻塞 UI）
+    /// 构造端口转发会话（异步凭据解析，不阻塞 UI）
     func makeTunnelSession(_ config: SessionConfig) async -> TunnelSession {
         TunnelSession(
             config: config,

@@ -18,6 +18,7 @@ struct MainWorkspaceView: View {
     @StateObject private var settings = TerminalSettings.shared
     @State private var railSelection: RailItem = .files
     @State private var showCommandPalette = false
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         VStack(spacing: 0) {
@@ -141,11 +142,12 @@ struct MainWorkspaceView: View {
     // MARK: SFTP 入口（Phase 4：文件栏按钮/命令面板共用；活跃终端配置 → SFTP 标签）
 
     /// 返回 false = 无可打开的会话（调用方提示）
+    /// v0.13.0：改为打开独立 SFTP 双栏窗口（每服务器一窗）
     private func openSFTPForActiveSession() -> Bool {
         guard let real = activeRealSessionForFill ?? realSessions.first(where: { $0.phase == .connected }) else {
             return false
         }
-        appState.openFileBrowser(real.config)
+        openWindow(id: "sftp-dual", value: real.config.id)
         return true
     }
 

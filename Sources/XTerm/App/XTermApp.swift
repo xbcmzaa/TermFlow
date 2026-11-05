@@ -97,6 +97,13 @@ struct XTermApp: App {
         Settings {
             SettingsView()
         }
+
+        // v0.13.0：SFTP 双栏窗口（本地 ↔ 远程；双向拖拽 / 智能上传 / 断点续传 / 预览 / Chmod）
+        WindowGroup("SFTP 双栏", id: "sftp-dual", for: UUID.self) { $configID in
+            SFTPDualPaneWindow(configID: configID)
+                .environmentObject(appState)
+        }
+        .defaultSize(width: 1120, height: 680)
     }
 }
 

@@ -20,11 +20,12 @@ struct FileWorkspaceView: View {
             .first { $0.id == context.activeServerID }
     }
 
-    /// 活跃 SFTP 文件会话（当前选中优先，否则第一个已连接的）
+    /// 活跃 SFTP 文件会话：标签会话优先，其次当前服务器的侧栏会话（默认跟随当前连接）
     private var activeFilesSession: SFTPSession? {
         let files = appState.openTabs.compactMap { if case .files(let s) = $0 { return s } else { return nil } }
-        return files.first { $0.id == context.activeServerID }
-            ?? files.first { $0.phase == .connected }
+        if let selected = files.first(where: { $0.id == context.activeServerID }) { return selected }
+        if let connected = files.first(where: { $0.phase == .connected }) { return connected }
+        return activeTerminal.flatMap { appState.sidebarFiles(for: $0.config.id) }
     }
 
     /// 面包屑路径：实目录 > 终端 OSC 7 > 无
@@ -43,6 +44,12 @@ struct FileWorkspaceView: View {
                 hintBar(hint)
             }
             treeArea
+        }
+        // v0.13.0：文件栏默认展示当前连接服务器的文件——跟随活跃终端懒建侧栏 SFTP 会话
+        .task(id: activeTerminal?.config.id) {
+            if let terminal = activeTerminal {
+                await appState.ensureSidebarFiles(for: terminal)
+            }
         }
     }
 

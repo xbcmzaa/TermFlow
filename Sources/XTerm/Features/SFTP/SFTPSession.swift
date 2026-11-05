@@ -91,6 +91,11 @@ struct TransferJob: Identifiable, Sendable, Equatable {
     let totalBytes: UInt64?
     var transferredBytes: UInt64 = 0
     var state: State = .queued
+    /// 实时速率（字节/秒；完成/失败后归零，排队为 0）
+    var bytesPerSecond: Double = 0
+    /// 断点续传重试所需的本地/远端路径
+    var localPath: String?
+    var remotePath: String?
 
     var progress: Double {
         guard let totalBytes, totalBytes > 0 else { return 0 }
@@ -146,6 +151,11 @@ final class SFTPSession: ObservableObject, Identifiable {
     @Published private(set) var listing = false
     @Published private(set) var transfers: [TransferJob] = []
     @Published private(set) var statusMessage: String?
+
+    /// 速率采样（jobId → 上次采样时间与字节数）
+    private var speedSamples: [UUID: (Date, UInt64)] = [:]
+    /// 远端能力缓存（tar+gzip 可用性；智能上传决策用；nil = 未检测）
+    private(set) var hasTarGzip: Bool?
 
     // 交互确认（由 UI 展示 alert）
     @Published var pendingRename: RemoteEntry?
@@ -346,7 +356,9 @@ final class SFTPSession: ObservableObject, Identifiable {
                 kind: .upload,
                 sourceName: url.lastPathComponent,
                 destination: remotePath,
-                totalBytes: (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? nil
+                totalBytes: (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? nil,
+                localPath: url.path,
+                remotePath: remotePath
             ) { jobId in
                 try await self.performUpload(local: url, remotePath: remotePath, jobId: jobId)
             }
@@ -378,24 +390,31 @@ final class SFTPSession: ObservableObject, Identifiable {
                 kind: .download,
                 sourceName: entry.name,
                 destination: localURL.path,
-                totalBytes: entry.size
+                totalBytes: entry.size,
+                localPath: localURL.path,
+                remotePath: entry.absolutePath
             ) { jobId in
                 try await self.performDownload(remotePath: entry.absolutePath, to: localURL, jobId: jobId)
             }
         }
     }
 
-    /// 注册传输任务并执行，实时回报进度
+    /// 注册传输任务并执行，实时回报进度；返回是否成功（供压缩上传等串行流程判断）
+    @discardableResult
     private func transferFile(
         kind: TransferJob.Kind,
         sourceName: String,
         destination: String,
         totalBytes: UInt64?,
+        localPath: String? = nil,
+        remotePath: String? = nil,
         operation: (_ jobId: UUID) async throws -> Void
-    ) async {
+    ) async -> Bool {
         var job = TransferJob(
             kind: kind, sourceName: sourceName, destination: destination, totalBytes: totalBytes
         )
+        job.localPath = localPath
+        job.remotePath = remotePath
         job.state = .running
         let jobId = job.id
         transfers.removeAll { $0.state == .done }  // 已完成的滚动清理
@@ -404,9 +423,13 @@ final class SFTPSession: ObservableObject, Identifiable {
 
         do {
             try await operation(jobId)
-            updateJob(jobId) { $0.state = .done; $0.transferredBytes = $0.totalBytes ?? 0 }
+            updateJob(jobId) { $0.state = .done; $0.transferredBytes = $0.totalBytes ?? 0; $0.bytesPerSecond = 0 }
+            speedSamples[jobId] = nil
+            return true
         } catch {
-            updateJob(jobId) { $0.state = .failed(error.localizedDescription) }
+            updateJob(jobId) { $0.state = .failed(error.localizedDescription); $0.bytesPerSecond = 0 }
+            speedSamples[jobId] = nil
+            return false
         }
     }
 
@@ -421,7 +444,187 @@ final class SFTPSession: ObservableObject, Identifiable {
     }
 
     private func updateJobOnMain(_ id: UUID, _ bytes: UInt64) {
+        let now = Date()
+        if let (lastDate, lastBytes) = speedSamples[id] {
+            let dt = now.timeIntervalSince(lastDate)
+            if dt >= 0.4 {
+                let delta = bytes >= lastBytes ? bytes - lastBytes : 0
+                updateJob(id) { $0.bytesPerSecond = Double(delta) / dt }
+                speedSamples[id] = (now, bytes)
+            }
+        } else {
+            speedSamples[id] = (now, bytes)
+        }
         updateJob(id) { $0.transferredBytes = bytes }
+    }
+
+    // MARK: - 断点续传 / 常用文件操作（v0.13.0 SFTP 双栏）
+
+    /// 重试失败任务（断点续传：上传从远端已有大小续；下载从本地已有大小续）
+    func resumeTransfer(_ jobID: UUID) {
+        guard let idx = transfers.firstIndex(where: { $0.id == jobID }),
+              transfers[idx].state.isFailed else { return }
+        let job = transfers[idx]
+        guard let localPath = job.localPath, let remotePath = job.remotePath else { return }
+        transfers[idx].state = .running
+        operationTask = Task {
+            do {
+                switch job.kind {
+                case .upload:
+                    try await performUpload(local: URL(fileURLWithPath: localPath), remotePath: remotePath, jobId: jobID)
+                case .download:
+                    try await performDownload(remotePath: remotePath, to: URL(fileURLWithPath: localPath), jobId: jobID)
+                }
+                updateJob(jobID) {
+                    $0.state = .done
+                    $0.transferredBytes = $0.totalBytes ?? $0.transferredBytes
+                    $0.bytesPerSecond = 0
+                }
+                speedSamples[jobID] = nil
+                await refresh()
+            } catch {
+                updateJob(jobID) { $0.state = .failed(error.localizedDescription); $0.bytesPerSecond = 0 }
+                speedSamples[jobID] = nil
+            }
+        }
+    }
+
+    /// 修改权限（Chmod，八进制 mode 如 0o644）
+    func setPermissions(_ entry: RemoteEntry, mode: UInt32) {
+        operationTask = Task {
+            do {
+                try await performChmod(entry.absolutePath, mode: mode)
+                await refresh()
+            } catch {
+                statusMessage = "修改权限失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    /// 预览：读取远端文件前 maxBytes 字节（文本/图片预览用）
+    func readFilePreview(_ entry: RemoteEntry, maxBytes: UInt64 = 256 * 1024) async -> Data? {
+        guard !entry.isDirectory else { return nil }
+        return try? await performReadFile(entry.absolutePath, maxBytes: maxBytes)
+    }
+
+    /// 智能文件夹上传：自动检测远端能力，压缩（≥15 文件且有 tar+gzip）或并发（4 路）择优
+    func uploadFolderSmart(local url: URL, to remoteDir: String? = nil) {
+        let targetDir = remoteDir ?? currentPath
+        operationTask = Task {
+            let stats = SFTPUploadPlanner.statistics(for: url)
+            let caps = await ensureRemoteCapabilities()
+            let mode = SFTPUploadPlanner.decide(stats: stats, hasTarGzip: caps)
+            statusMessage = nil
+            switch mode {
+            case .single:
+                await uploadRecursive(local: url, to: targetDir)
+            case .concurrent:
+                await uploadConcurrent(local: url, to: targetDir)
+            case .compress:
+                do {
+                    try await uploadCompressed(local: url, to: targetDir)
+                } catch {
+                    statusMessage = "压缩上传失败：\(error.localizedDescription)"
+                }
+            }
+            await refresh()
+        }
+    }
+
+    /// 远端能力检测（tar+gzip；缓存）
+    func ensureRemoteCapabilities() async -> Bool {
+        if let hasTarGzip { return hasTarGzip }
+        let result = (try? await performExec(
+            "if command -v tar >/dev/null 2>&1 && command -v gzip >/dev/null 2>&1; then echo TF_HAS_TAR; fi"
+        )) ?? ""
+        let has = result.contains("TF_HAS_TAR")
+        hasTarGzip = has
+        return has
+    }
+
+    /// 并发直传（4 路上限）：先建目录结构，再分批并发上传
+    private func uploadConcurrent(local url: URL, to remoteDir: String) async {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { return }
+        if !isDir.boolValue {
+            await uploadRecursive(local: url, to: remoteDir)
+            return
+        }
+        let baseDir = joinPath(remoteDir, url.lastPathComponent)
+        // 同步收集目录/文件树（DirectoryEnumerator 迭代在 async 上下文不可用）
+        let tree = Self.collectTree(at: url)
+        var dirs: [String] = [baseDir]
+        dirs.append(contentsOf: tree.dirs.map { joinPath(baseDir, $0) })
+        let files: [(URL, String)] = tree.files.map { ($0, joinPath(baseDir, $1)) }
+        for dir in dirs { try? await performMkdir(dir) }
+        var batch: [(URL, String)] = []
+        for item in files {
+            batch.append(item)
+            if batch.count >= 4 {
+                await uploadBatch(batch)
+                batch = []
+            }
+        }
+        if !batch.isEmpty { await uploadBatch(batch) }
+    }
+
+    private func uploadBatch(_ files: [(URL, String)]) async {
+        await withTaskGroup(of: Void.self) { group in
+            for (localURL, remotePath) in files {
+                group.addTask {
+                    await self.transferFile(
+                        kind: .upload,
+                        sourceName: localURL.lastPathComponent,
+                        destination: remotePath,
+                        totalBytes: (try? FileManager.default.attributesOfItem(atPath: localURL.path)[.size] as? UInt64) ?? nil,
+                        localPath: localURL.path,
+                        remotePath: remotePath
+                    ) { jobId in
+                        try await self.performUpload(local: localURL, remotePath: remotePath, jobId: jobId)
+                    }
+                }
+            }
+        }
+    }
+
+    /// 压缩上传：本地 tar.gz → 上传单文件 → 远端解包清理
+    private func uploadCompressed(local url: URL, to remoteDir: String) async throws {
+        let fm = FileManager.default
+        let parent = url.deletingLastPathComponent()
+        let name = url.lastPathComponent
+        let archiveName = "tf-upload-\(UUID().uuidString.prefix(8)).tar.gz"
+        let archiveURL = fm.temporaryDirectory.appendingPathComponent(archiveName)
+        defer { try? fm.removeItem(at: archiveURL) }
+
+        // 1) 本地打包（后台线程）
+        try await Task.detached(priority: .userInitiated) {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+            p.arguments = ["-czf", archiveURL.path, "-C", parent.path, name]
+            try p.run()
+            p.waitUntilExit()
+            if p.terminationStatus != 0 { throw SFTPSessionError.compressFailed }
+        }.value
+
+        // 2) 上传归档（进度 = 归档字节）
+        let archiveSize = (try? fm.attributesOfItem(atPath: archiveURL.path)[.size] as? UInt64) ?? nil
+        let remoteArchive = joinPath(remoteDir, archiveName)
+        let ok = await transferFile(
+            kind: .upload,
+            sourceName: "\(name).tar.gz（压缩模式）",
+            destination: remoteArchive,
+            totalBytes: archiveSize,
+            localPath: archiveURL.path,
+            remotePath: remoteArchive
+        ) { jobId in
+            try await self.performUpload(local: archiveURL, remotePath: remoteArchive, jobId: jobId)
+        }
+        guard ok else { throw SFTPSessionError.uploadFailed }
+
+        // 3) 远端解包并清理
+        _ = try await performExec(
+            "cd '\(remoteDir.replacingOccurrences(of: "'", with: "'\\''"))' && tar -xzf '\(archiveName)' && rm -f '\(archiveName)'"
+        )
     }
 
     // MARK: - nonisolated 执行域（全部 SSH/SFTP 网络操作）
@@ -471,27 +674,65 @@ final class SFTPSession: ObservableObject, Identifiable {
         try await sftpClient.rename(at: from, to: to)
     }
 
-    /// 分块上传，256KB 块，每块回报进度
+    nonisolated private func performChmod(_ path: String, mode: UInt32) async throws {
+        guard let sftpClient else { throw SFTPError.connectionClosed }
+        var attributes = SFTPFileAttributes()
+        attributes.permissions = mode
+        try await sftpClient.setAttributes(at: path, to: attributes)
+    }
+
+    nonisolated private func performReadFile(_ path: String, maxBytes: UInt64) async throws -> Data {
+        guard let sftpClient else { throw SFTPError.connectionClosed }
+        let attrs = try await sftpClient.getAttributes(at: path)
+        let length = UInt32(min(attrs.size ?? maxBytes, maxBytes))
+        let file = try await sftpClient.openFile(filePath: path, flags: [.read])
+        do {
+            let buffer = try await file.read(from: 0, length: length)
+            try await file.close()
+            return Data(buffer.readableBytesView)
+        } catch {
+            try? await file.close()
+            throw error
+        }
+    }
+
+    /// 远端命令执行（能力检测/解包等；输出上限 64KB）
+    nonisolated private func performExec(_ command: String) async throws -> String {
+        guard let sshClient else { throw SFTPError.connectionClosed }
+        let buffer = try await sshClient.executeCommand(command, maxResponseSize: 64 * 1024)
+        return String(buffer: buffer)
+    }
+
+    /// 分块上传，256KB 块，每块回报进度；远端已有同路径文件且小于本地时从末尾续传（断点续传）
     nonisolated private func performUpload(local url: URL, remotePath: String, jobId: UUID) async throws {
         guard let sftpClient else { throw SFTPError.connectionClosed }
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
 
-        let total = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? nil
-        let file = try await sftpClient.openFile(
-            filePath: remotePath,
-            flags: [.write, .create, .truncate]
-        )
+        let localTotal = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? nil
+        var offset: UInt64 = 0
+        if let existing = try? await sftpClient.getAttributes(at: remotePath),
+           let remoteSize = existing.size, remoteSize > 0,
+           localTotal.map({ remoteSize < $0 }) ?? true {
+            offset = remoteSize   // 续传
+        }
+        let file: SFTPFile
+        if offset > 0 {
+            file = try await sftpClient.openFile(filePath: remotePath, flags: [.write])
+            try handle.seek(toOffset: offset)
+        } else {
+            file = try await sftpClient.openFile(filePath: remotePath, flags: [.write, .create, .truncate])
+        }
+        if offset > 0 { await pushProgress(jobId: jobId, bytes: offset) }
 
         let chunkSize: UInt64 = 256 * 1024
-        var offset: UInt64 = 0
         do {
             while true {
                 guard let chunk = try handle.read(upToCount: Int(chunkSize)), !chunk.isEmpty else { break }
                 try await file.write(ByteBuffer(bytes: chunk), at: offset)
                 offset += UInt64(chunk.count)
                 await pushProgress(jobId: jobId, bytes: offset)
-                if let total, offset >= total { break }
+                if let localTotal, offset >= localTotal { break }
             }
             try await file.close()
         } catch {
@@ -500,19 +741,37 @@ final class SFTPSession: ObservableObject, Identifiable {
         }
     }
 
-    /// 分块下载
+    /// 分块下载；本地已有部分文件且小于远端时从末尾续传（断点续传）
     nonisolated private func performDownload(remotePath: String, to localURL: URL, jobId: UUID) async throws {
         guard let sftpClient else { throw SFTPError.connectionClosed }
         let attrs = try await sftpClient.getAttributes(at: remotePath)
         let total = attrs.size
         let file = try await sftpClient.openFile(filePath: remotePath, flags: [.read])
 
-        FileManager.default.createFile(atPath: localURL.path, contents: nil)
-        let handle = try FileHandle(forWritingTo: localURL)
-        defer { try? handle.close() }
-
-        let chunkSize: UInt32 = 256 * 1024
         var offset: UInt64 = 0
+        if FileManager.default.fileExists(atPath: localURL.path),
+           let existing = (try? FileManager.default.attributesOfItem(atPath: localURL.path)[.size] as? UInt64) ?? nil,
+           let t = total, existing > 0, existing < t {
+            offset = existing   // 续传
+        }
+        if offset == 0 {
+            // 本地若存在更大的旧文件，必须截断，否则会残留旧尾部
+            try? FileManager.default.removeItem(at: localURL)
+            FileManager.default.createFile(atPath: localURL.path, contents: nil)
+        }
+        let handle: FileHandle
+        if offset > 0 {
+            handle = try FileHandle(forWritingTo: localURL)
+            try handle.seekToEnd()
+        } else {
+            handle = try FileHandle(forWritingTo: localURL)
+        }
+        defer { try? handle.close() }
+        if offset > 0 { await pushProgress(jobId: jobId, bytes: offset) }
+
+        // 单次读取上限 32KB：OpenSSH sftp-server 默认单包上限约 32KB，
+        // 更大的 read 请求会导致服务端响应无法编码（实测 NIO SSH 服务端直接挂起）
+        let chunkSize: UInt32 = 32 * 1024
         do {
             while true {
                 let length: UInt32 = total.map { UInt32(min(UInt64(chunkSize), $0 - offset)) } ?? chunkSize
@@ -531,7 +790,40 @@ final class SFTPSession: ObservableObject, Identifiable {
         }
     }
 
+    /// 同步收集本地目录树（相对路径；跳过隐藏文件）
+    private static func collectTree(at root: URL) -> (dirs: [String], files: [(URL, String)]) {
+        var dirs: [String] = []
+        var files: [(URL, String)] = []
+        guard let en = FileManager.default.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else { return (dirs, files) }
+        while let item = en.nextObject() {
+            guard let url = item as? URL else { continue }
+            let rel = url.path.replacingOccurrences(of: root.path + "/", with: "")
+            let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
+            if isDir { dirs.append(rel) } else { files.append((url, rel)) }
+        }
+        return (dirs, files)
+    }
+
     nonisolated private func joinPath(_ dir: String, _ name: String) -> String {
         dir.hasSuffix("/") ? dir + name : dir + "/" + name
+    }
+}
+
+
+// MARK: - 会话级错误（v0.13.0 智能上传）
+
+enum SFTPSessionError: LocalizedError {
+    case compressFailed
+    case uploadFailed
+
+    var errorDescription: String? {
+        switch self {
+        case .compressFailed: return "本地压缩失败（tar 退出码非 0）"
+        case .uploadFailed: return "归档上传失败"
+        }
     }
 }

@@ -37,9 +37,9 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleVersion</key>
-	<string>18</string>
+	<string>19</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.12.0</string>
+	<string>0.13.0</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>15.0</string>
 	<key>NSHighResolutionCapable</key>
@@ -48,6 +48,19 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 	<string>NSApplication</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>TermFlow 需要连接你指定的服务器地址（SSH 终端/SFTP/监控采集均基于 SSH 通道）。</string>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.xterm.remote-entry</string>
+			<key>UTTypeDescription</key>
+			<string>TermFlow Remote Entry</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+		</dict>
+	</array>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.developer-tools</string>
 </dict>

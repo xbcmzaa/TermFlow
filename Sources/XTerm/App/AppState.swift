@@ -74,6 +74,66 @@ final class AppState: ObservableObject {
         Task { await connectFlow(restored.config, intent: .files, overridePassword: nil, replaceID: restored.id) }
     }
 
+    // MARK: - 侧栏文件会话与 SFTP 双栏窗口（v0.13.0）
+
+    /// SFTP 双栏窗口目标配置（工具栏/文件栏入口写入；窗口按 id 自行取会话）
+    /// 侧栏文件会话缓存（文件栏"默认展示当前服务器文件"用；不占 openTabs、不显示标签）
+    @Published private(set) var sidebarFileSessions: [UUID: SFTPSession] = [:]
+
+    func sidebarFiles(for configID: UUID) -> SFTPSession? {
+        sidebarFileSessions[configID]
+    }
+
+    /// 文件栏默认展示：复用活跃终端的凭据/跳板计划建立（或复用）侧栏 SFTP 会话——
+    /// 不触发额外钥匙串读取/Touch ID（终端刚连接过，凭据已在手）
+    @discardableResult
+    func ensureSidebarFiles(for terminal: TerminalSession) async -> SFTPSession? {
+        if let existing = sidebarFileSessions[terminal.config.id], !existing.isEnded {
+            existing.preferredInitialPath = terminal.currentDirectory
+            return existing
+        }
+        guard !terminal.isEnded else { return nil }
+        let session = SFTPSession(
+            config: terminal.config,
+            credentials: terminal.credentials,
+            hostKeyDecider: makeHostKeyDecider(config: terminal.config),
+            jumpPlan: terminal.jumpPlan
+        )
+        session.preferredInitialPath = terminal.currentDirectory
+        sidebarFileSessions[terminal.config.id] = session
+        session.connect()
+        return session
+    }
+
+    /// SFTP 双栏窗口：取（或创建）该配置的文件会话；
+    /// 无活跃终端时自行解析凭据（可能触发钥匙串读取，属用户主动开窗的预期交互）
+    func windowFiles(for configID: UUID) async -> SFTPSession? {
+        if let existing = sidebarFileSessions[configID], !existing.isEnded { return existing }
+        guard let config = store.sessions.first(where: { $0.id == configID }) else { return nil }
+        if let tab = openTabs.first(where: { $0.configID == configID }),
+           case .terminal(let term) = tab, !term.isEnded {
+            return await ensureSidebarFiles(for: term)
+        }
+        let credentials = await resolveCredentials(config, overridePassword: nil)
+        if isEmptyRequiredCredential(config, credentials) { return nil }
+        let jumpPlan = await resolveJumpPlanAsync(for: config)
+        let session = SFTPSession(
+            config: config,
+            credentials: credentials,
+            hostKeyDecider: makeHostKeyDecider(config: config),
+            jumpPlan: jumpPlan
+        )
+        sidebarFileSessions[configID] = session
+        session.connect()
+        return session
+    }
+
+    /// 配置被删除时联动关闭侧栏文件会话
+    func closeSidebarFiles(configID: UUID) {
+        sidebarFileSessions[configID]?.disconnect()
+        sidebarFileSessions[configID] = nil
+    }
+
     /// 凭据弹窗确认：保存密码（失败也用刚输入的密码连本次）→ 异步连接流
     func confirmCredential() {
         guard case .credentials(let model)? = activeSheet else { return }
@@ -286,7 +346,11 @@ final class AppState: ObservableObject {
 
     func close(_ tab: OpenTab) {
         switch tab {
-        case .terminal(let s): s.disconnect()
+        case .terminal(let s):
+            s.disconnect()
+            // 该配置已无其他终端标签 → 一并释放侧栏文件会话，避免连接泄漏
+            let stillUsed = openTabs.contains { $0.id != tab.id && $0.configID == s.config.id }
+            if !stillUsed { closeSidebarFiles(configID: s.config.id) }
         case .files(let s): s.disconnect()
         }
         if activeTabID == tab.id {

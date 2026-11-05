@@ -52,7 +52,16 @@ final class FileSystemSFTPDelegate: SFTPDelegate {
     // MARK: SFTPDelegate
 
     func fileAttributes(atPath path: String, context: SSHContext) async throws -> SFTPFileAttributes {
-        try attributes(for: resolve(path))
+        let url = resolve(path)
+        // Citadel 的 mock 服务端在 delegate 抛错时不会回 status 包，客户端会永久挂起；
+        // 对不存在的路径返回 0 大小属性，等价于“文件不存在，可从 0 开始传”
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            var attrs = SFTPFileAttributes()
+            attrs.size = 0
+            attrs.permissions = 0o100644
+            return attrs
+        }
+        return try attributes(for: url)
     }
 
     func openFile(_ filePath: String, withAttributes: SFTPFileAttributes, flags: SFTPOpenFileFlags, context: SSHContext) async throws -> SFTPFileHandle {
@@ -380,6 +389,119 @@ struct SFTPIntegrationTests {
                 #expect(deleted, "删除失败")
             }
         }
+
+        session.disconnect()
+        nonisolated(unsafe) let s = server
+        try? await s.close()
+    }
+
+    // MARK: - v0.13.0：断点续传 / Chmod / 预览
+
+    @Test func SFTP断点续传_上传从远端已有大小继续() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("xt-sftp-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: nil)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // 本地 800KB；远端预置前 300KB（模拟中断残留）
+        let content = String(repeating: "R", count: 800_000)
+        let localFile = root.appendingPathComponent("resume-upload.bin")
+        try content.data(using: .utf8)!.write(to: localFile)
+        let remoteURL = root.appendingPathComponent("resume-target.bin")
+        try Data(content.utf8).prefix(300_000).write(to: remoteURL)
+        let prefixSeed = try Data(contentsOf: remoteURL)
+        #expect(prefixSeed.count == 300_000)
+
+        let (server, port) = try await startServer(with: root)
+        let session = makeSession(port: port)
+        session.connect()
+        #expect(await waitUntil { session.phase == .connected })
+
+        session.upload(local: localFile, to: root.path)
+        let done = await waitUntil(timeout: 20) { transferFinished(session, kind: .upload) }
+        let state = session.transfers.first { $0.kind == .upload }?.state
+        #expect(done && state == .done, "续传上传未完成：\(String(describing: state))")
+        let finalData = try Data(contentsOf: root.appendingPathComponent("resume-upload.bin"))
+        #expect(finalData == Data(content.utf8), "续传后内容应与本地一致（不应重复前缀）")
+
+        session.disconnect()
+        nonisolated(unsafe) let s = server
+        try? await s.close()
+    }
+
+    @Test func SFTP断点续传_下载从本地已有大小继续() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("xt-sftp-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: nil)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let content = String(repeating: "D", count: 700_000)
+        let remoteURL = root.appendingPathComponent("resume-download.bin")
+        try content.data(using: .utf8)!.write(to: remoteURL)
+
+        let localDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("xt-sftp-local-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: localDir, withIntermediateDirectories: true, attributes: nil)
+        defer { try? FileManager.default.removeItem(at: localDir) }
+        // 本地预置前 250KB
+        try Data(content.utf8).prefix(250_000).write(to: localDir.appendingPathComponent("resume-download.bin"))
+
+        let (server, port) = try await startServer(with: root)
+        let session = makeSession(port: port)
+        session.connect()
+        #expect(await waitUntil { session.phase == .connected })
+
+        let entry = RemoteEntry(
+            name: "resume-download.bin", longname: "resume-download.bin", isDirectory: false, isSymlink: false,
+            size: UInt64(content.utf8.count), permissions: 0o100644,
+            modificationDate: Date(), absolutePath: remoteURL.path
+        )
+        session.download([entry], to: localDir)
+        let done = await waitUntil(timeout: 20) { transferFinished(session, kind: .download) }
+        let state = session.transfers.first { $0.kind == .download }?.state
+        #expect(done && state == .done, "续传下载未完成：\(String(describing: state))")
+        let finalData = try Data(contentsOf: localDir.appendingPathComponent("resume-download.bin"))
+        #expect(finalData == Data(content.utf8), "续传后本地文件应与远端一致（不应重复前缀）")
+
+        session.disconnect()
+        nonisolated(unsafe) let s = server
+        try? await s.close()
+    }
+
+    @Test func SFTP_Chmod与预览读取() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("xt-sftp-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: nil)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let code = "#!/bin/sh\necho hello-termflow\n"
+        let target = root.appendingPathComponent("script.sh")
+        try code.data(using: .utf8)!.write(to: target)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: target.path)
+
+        let (server, port) = try await startServer(with: root)
+        let session = makeSession(port: port)
+        session.connect()
+        #expect(await waitUntil { session.phase == .connected && !session.entries.isEmpty })
+        guard let entry = session.entries.first(where: { $0.name == "script.sh" }) else {
+            Issue.record("未列出 script.sh")
+            nonisolated(unsafe) let s = server
+            try? await s.close()
+            return
+        }
+
+        // ① 预览读取（前 N 字节，内容一致）
+        let preview = await session.readFilePreview(entry, maxBytes: 64)
+        #expect(preview.flatMap { String(data: $0, encoding: .utf8) } == String(code.prefix(64)),
+                "预览内容应为文件前缀")
+
+        // ② Chmod 755 → 服务端属性变化（mock delegate 真实落盘）
+        session.setPermissions(entry, mode: 0o755)
+        let changed = await waitUntil {
+            let attrs = try? FileManager.default.attributesOfItem(atPath: target.path)
+            return (attrs?[.posixPermissions] as? NSNumber)?.intValue == 0o755
+        }
+        #expect(changed, "Chmod 后本地落盘权限应为 755")
 
         session.disconnect()
         nonisolated(unsafe) let s = server

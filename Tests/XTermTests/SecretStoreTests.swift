@@ -15,10 +15,13 @@ func makeIsolatedSecretVault(
     let defaults = UserDefaults(suiteName: suite)!
     defaults.removePersistentDomain(forName: suite)
     let service = "com.xterm.mac.tests.\(UUID().uuidString)"
+    let file = FileManager.default.temporaryDirectory
+        .appendingPathComponent("master-\(UUID().uuidString).key", isDirectory: false)
     if let authenticator {
-        return SecretVault(defaults: defaults, keychainService: service, authenticator: authenticator)
+        return SecretVault(defaults: defaults, keychainService: service,
+                           masterKeyFileURL: file, authenticator: authenticator)
     }
-    return SecretVault(defaults: defaults, keychainService: service)
+    return SecretVault(defaults: defaults, keychainService: service, masterKeyFileURL: file)
 }
 
 /// 自管加密凭据库（SecretVault / SecretStore）：
@@ -35,8 +38,11 @@ struct SecretStoreTests {
         let suite = "termflow.tests.vault.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent("master-\(UUID().uuidString).key", isDirectory: false)
         let v = SecretVault(defaults: defaults,
-                            keychainService: "com.xterm.mac.tests.\(UUID().uuidString)")
+                            keychainService: "com.xterm.mac.tests.\(UUID().uuidString)",
+                            masterKeyFileURL: file)
         return (v, suite)
     }
 
@@ -255,15 +261,18 @@ struct SecretStoreTests {
         vault.deleteMasterKeyForTesting()   // 删除 v2 条目与缓存，保留 vault 数据
         #expect(plantLegacyMasterItem(vault: vault, data: keyData) == errSecSuccess)
 
-        // 新实例（模拟重启）：应采纳 v1 → 写 v2 宽松条目 → 旧密码无需重录
+        // 新实例（模拟重启）：应从 v1 条目迁移到密钥文件 → 旧密码无需重录
         let second = SecretVault(defaults: vault.defaultsForTesting,
-                                 keychainService: vault.keychainServiceForTesting)
+                                 keychainService: vault.keychainServiceForTesting,
+                                 masterKeyFileURL: vault.masterKeyFileURL)
         #expect(second.read(account: account) == "legacy-era")
 
-        // v2 条目应已存在：删掉 v1 后（新密钥不应再依赖它）第三个实例仍可解
+        // 密钥文件应已存在：删掉 v1 后（不再依赖钥匙串条目）第三个实例仍可解
+        #expect(FileManager.default.fileExists(atPath: vault.masterKeyFileURL.path))
         vault.deleteMasterItemForTesting(account: SecretVault.legacyMasterAccount)
         let third = SecretVault(defaults: vault.defaultsForTesting,
-                                keychainService: vault.keychainServiceForTesting)
+                                keychainService: vault.keychainServiceForTesting,
+                                masterKeyFileURL: vault.masterKeyFileURL)
         #expect(third.read(account: account) == "legacy-era")
     }
 
@@ -272,17 +281,63 @@ struct SecretStoreTests {
         defer { cleanup(vault, suite: suite) }
         let account = "session:\(UUID().uuidString)"
 
-        // 旧 v1 条目损坏（非 32 字节，模拟读不出的自愈路径）→ 应换新密钥而非死循环
+        // 旧 v1 条目损坏（非 32 字节）→ 应换新密钥而非死循环
         #expect(plantLegacyMasterItem(vault: vault, data: Data([0x01, 0x02])) == errSecSuccess)
         let second = SecretVault(defaults: vault.defaultsForTesting,
-                                 keychainService: vault.keychainServiceForTesting)
+                                 keychainService: vault.keychainServiceForTesting,
+                                 masterKeyFileURL: vault.masterKeyFileURL)
         // 新密钥与旧库不匹配 → 空库（用户重录一次）
         #expect(second.read(account: account) == nil)
         try second.save("re-entered", account: account)
         #expect(second.read(account: account) == "re-entered")
-        // 新实例验证：重录后持久稳定（v2 条目生效）
+        // 新实例验证：重录后持久稳定（密钥文件生效）
         let third = SecretVault(defaults: vault.defaultsForTesting,
-                                keychainService: vault.keychainServiceForTesting)
+                                keychainService: vault.keychainServiceForTesting,
+                                masterKeyFileURL: vault.masterKeyFileURL)
         #expect(third.read(account: account) == "re-entered")
+    }
+
+    // MARK: - 主密钥文件（v0.20.0）
+
+    @Test func masterKeyFilePersistsWithRestrictivePermissions() throws {
+        let (vault, suite) = vaultWithSuite()
+        defer { cleanup(vault, suite: suite) }
+        let account = "session:\(UUID().uuidString)"
+        try vault.save("persist-me", account: account)
+
+        // 密钥文件存在且权限 0600
+        #expect(FileManager.default.fileExists(atPath: vault.masterKeyFileURL.path),
+                "主密钥应写入文件")
+        let attrs = try FileManager.default.attributesOfItem(atPath: vault.masterKeyFileURL.path)
+        let mode = (attrs[.posixPermissions] as? NSNumber)?.uint16Value ?? 0
+        #expect(mode == 0o600, "主密钥文件权限应为 0600，实际 0\(String(mode, radix: 8))")
+
+        // 新实例（模拟重启）从同一文件恢复 → 旧密码无缝；文件字节与缓存密钥一致
+        let second = SecretVault(defaults: vault.defaultsForTesting,
+                                 keychainService: vault.keychainServiceForTesting,
+                                 masterKeyFileURL: vault.masterKeyFileURL)
+        #expect(second.read(account: account) == "persist-me")
+        let fileData = try Data(contentsOf: vault.masterKeyFileURL)
+        #expect(fileData.count == 32)
+        #expect(fileData == vault.masterKeyRawForTesting())
+    }
+
+    @Test func corruptMasterKeyFileRebuildsFreshKey() throws {
+        let (vault, suite) = vaultWithSuite()
+        defer { cleanup(vault, suite: suite) }
+        let account = "session:\(UUID().uuidString)"
+        try vault.save("old", account: account)
+
+        // 模拟密钥文件损坏（非 32 字节）→ 删除重建，旧库按空库自愈
+        try Data([0x01, 0x02]).write(to: vault.masterKeyFileURL)
+        let second = SecretVault(defaults: vault.defaultsForTesting,
+                                 keychainService: vault.keychainServiceForTesting,
+                                 masterKeyFileURL: vault.masterKeyFileURL)
+        #expect(second.read(account: account) == nil, "损坏密钥解不开旧库（如实空库）")
+        try second.save("new", account: account)
+        #expect(second.read(account: account) == "new")
+        // 损坏文件应已被重建为 32 字节
+        let rebuilt = try Data(contentsOf: vault.masterKeyFileURL)
+        #expect(rebuilt.count == 32)
     }
 }

@@ -3,36 +3,44 @@ import CryptoKit
 import Security
 import LocalAuthentication
 
-// MARK: - 自管加密凭据存储（v0.18.0）
+// MARK: - 自管加密凭据存储（v0.18.0；v0.20.0 主密钥改文件存储）
 //
-// 设计背景（替代"每条密码一个钥匙串条目"）：
-// TermFlow 是 ad-hoc 签名，每次重新打包签名指纹都变；macOS 钥匙串条目的访问授权（ACL）
-// 绑定签名——旧条目对新构建不再受信：Touch ID 条目（userPresence ACL）读取退化成
-// "输 Mac 登录密码"的系统授权框，读取失败又被连接流程当成"没存密码"弹凭据输入框，
-// 造成 Touch ID + 系统密码框 + 凭据重录的连环弹。
+// 弹窗战役史（供后人不再踩坑）：
+// 1. v0.18.0 前每条密码一个钥匙串条目，ad-hoc 换签名后逐条弹系统授权框；
+// 2. v0.18.0 改单条主密钥 + AES-GCM 自管库，每版本最多弹一次；
+// 3. v0.18.2 用 SecAccess 信任任意应用（SecTrustedApplicationCreateFromPath(nil)）想零弹窗
+//    ——**macOS 26/27 实测已不认这种信任**，换构建读取仍弹系统授权框（用户三次反馈）；
+// 4. v0.19.1 把所有钥匙串读取静默化（Skip UI），但读不了旧条目时主密钥反复重建。
 //
-// 新结构：
-// - 主密钥：32 字节随机，legacy 钥匙串**单一条目**（无 Touch ID ACL）。
-//   同一构建内零弹窗（内存缓存）；换新版本后首次读取最多弹一次"始终允许"，
-//   之后整个版本周期静默——把"N 条密码 × 每版本 N 次授权"收敛为"1 把密钥 × 1 次"。
-// - 密码库：[账号: 明文] JSON 经 AES-GCM（CryptoKit）加密后存 UserDefaults；
-//   账号名单（非机密）明文随库存放——hasCredential 判断零钥匙串访问、零弹窗。
-// - Touch ID：读取前的显式 LAContext 验证（不依赖钥匙串 ACL，签名变化完全不影响）；
-//   验证通过后 5 分钟内免重复（分屏/重连/多跳板不连环弹）；无生物识别硬件不阻断。
-// - 迁移：首次连接前一次性把旧钥匙串条目搬入加密库；读不到的保留原条目，绝不删数据。
+// v0.20.0 终章：主密钥不再依赖钥匙串条目——存 Application Support/TermFlow/master.key
+//（目录 0700 / 文件 0600 / 原子写）。文件没有 ACL 概念，任何构建零授权直读，
+// 签名绑定问题从根上消失；旧 v2/v1 条目仅作一次性静默迁移源（迁移成功即清理）。
+// Touch ID 门控语义不变：开=每次连接一次指纹；关=零弹窗。
 //
-// v0.19.1（弹窗战役终章）：**任何路径都不触发系统钥匙串授权框**——
-// 旧条目（legacy ACL / v1 主密钥）读取一律 kSecUseAuthenticationUISkip 静默尝试，
-// 读不了就按“该密码需重录一次”处理（远好于吓人的系统授权框）；迁移被用户拒绝
-// 即置标记终局（不再每次连接重弹 Touch ID）。连接一台服务器的弹窗上限：
-// Touch ID 开=一次 Touch ID；关=零；库缺密码时再加一次服务器密码输入框。
+// 安全性权衡（如实）：钥匙串条目可防“同机同用户其他进程”读取（代价是授权弹窗）；
+// 0600 文件防其他用户/物理访问，不防同用户进程。个人开发工具下可接受，
+// 换来的是任何构建零授权、跨版本无缝。
+//
+// 密码库：[账号: 明文] JSON 经 AES-GCM（CryptoKit）加密后存 UserDefaults；
+// 账号名单（非机密）明文随库存放——hasCredential 判断零 IO、零弹窗。
+// 迁移：首次连接前一次性把旧 KeychainStore 条目搬入加密库；读不到的保留原条目，绝不删数据。
 
 /// Touch ID 开关的 UserDefaults 键（TerminalSettings 的 UI 绑定与此处共用，避免两处字符串漂移）
 enum SecretStore {
     static let touchIDDefaultsKey = "security.useTouchID"
 
-    /// App 全局实例（主密钥在 com.xterm.mac 服务下；库与迁移标记在 UserDefaults.standard）
-    static let shared = SecretVault(defaults: .standard, keychainService: KeychainStore.service)
+    /// App 全局实例（主密钥在 App Support 密钥文件；库与迁移标记在 UserDefaults.standard）
+    static let shared = SecretVault(
+        defaults: .standard,
+        keychainService: KeychainStore.service,
+        masterKeyFileURL: defaultMasterKeyFileURL
+    )
+
+    /// 主密钥文件：Application Support/TermFlow/master.key（0600）
+    static var defaultMasterKeyFileURL: URL {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        return support.appendingPathComponent("TermFlow/master.key", isDirectory: false)
+    }
 
     static func sessionAccount(_ sessionID: UUID) -> String {
         "session:\(sessionID.uuidString)"
@@ -108,11 +116,9 @@ final class SecretVault: @unchecked Sendable {
         }
     }
 
-    /// 主密钥条目（v2）：创建时带「任何应用可读」的宽松授权（SecAccess 信任任意应用），
-    /// 彻底与代码签名脱钩——任何构建、任何版本直接可读，**零授权弹窗**。
-    /// （v0.18.0–0.18.2 之前的条目绑定签名，ad-hoc 重新打包后每次都要“始终允许”，已被本方案替代）
+    /// 旧版主密钥钥匙串条目（v0.18.0–0.19.3）：仅作 v0.20.0 的一次性静默迁移源；
+    /// 迁移成功即清理，此后不再触碰（macOS 26/27 不认宽松 ACL，读取会弹系统授权框）
     static let masterAccount = "termflow.master-key.v2"
-    /// 旧版主密钥条目（默认 ACL）：仅用于一次性采纳旧密钥；采纳后新条目写回 v2
     static let legacyMasterAccount = "termflow.master-key.v1"
     private static let vaultDefaultsKey = "termflow.secrets.v2"
     private static let migratedDefaultsKey = "termflow.secrets.migrated.v1"
@@ -121,6 +127,8 @@ final class SecretVault: @unchecked Sendable {
 
     let defaults: UserDefaults
     private let keychainService: String
+    /// 主密钥文件位置（v0.20.0：测试注入临时路径，生产为 App Support 标准路径）
+    let masterKeyFileURL: URL
     private var authenticator: Authenticator
 
     private let lock = NSLock()
@@ -136,9 +144,11 @@ final class SecretVault: @unchecked Sendable {
 
     init(defaults: UserDefaults,
          keychainService: String,
+         masterKeyFileURL: URL,
          authenticator: @escaping Authenticator = SecretVault.systemAuthenticator) {
         self.defaults = defaults
         self.keychainService = keychainService
+        self.masterKeyFileURL = masterKeyFileURL
         self.authenticator = authenticator
     }
 
@@ -346,50 +356,51 @@ final class SecretVault: @unchecked Sendable {
 
     private func loadOrCreateMasterKeyLocked() throws -> SymmetricKey {
         if let cachedKey { return cachedKey }
-        // 1) v2 条目（宽松 ACL）：任何构建直接可读，零弹窗
-        if let v2 = readMasterItemLocked(account: Self.masterAccount) {
-            guard v2.count == 32 else {
-                // v2 损坏：宽松 ACL 条目可直接删除重建（旧库数据本就解不开，按空库自愈）
-                NSLog("TermFlow 凭据库：主密钥条目长度异常（%d 字节），已重建", v2.count)
-                deleteMasterItemLocked(account: Self.masterAccount)
-                let key = SymmetricKey(size: .bits256)
-                try addMasterItemLocked(data: key.withUnsafeBytes { Data($0) },
-                                        account: Self.masterAccount)
+        // 1) 主密钥文件（v0.20.0）：任何构建零授权直读——文件无 ACL 概念，
+        //    签名绑定问题从根上消失（钥匙串方案在 macOS 26/27 已不可行）
+        if FileManager.default.fileExists(atPath: masterKeyFileURL.path) {
+            let data = try Data(contentsOf: masterKeyFileURL)
+            if data.count == 32 {
+                let key = SymmetricKey(data: data)
                 cachedKey = key
                 return key
             }
-            let key = SymmetricKey(data: v2)
+            NSLog("TermFlow 凭据库：主密钥文件长度异常（%d 字节），已重建", data.count)
+            try? FileManager.default.removeItem(at: masterKeyFileURL)
+        }
+        // 2) 旧钥匙串条目一次性迁移到文件（v2/v1，Skip UI 静默读；读不到→跳过）。
+        //    读不到多为旧签名绑定需授权——绝不弹系统框，直接走全新密钥，旧密码重录一次
+        for account in [Self.masterAccount, Self.legacyMasterAccount] {
+            guard let data = readMasterItemLocked(account: account), data.count == 32 else { continue }
+            try writeMasterKeyFileLocked(data)
+            // 迁移成功尽力清理旧条目（删不掉无害——此后只读文件）
+            deleteMasterItemLocked(account: Self.masterAccount)
+            deleteMasterItemLocked(account: Self.legacyMasterAccount)
+            NSLog("TermFlow 凭据库：已把旧主密钥条目迁移到密钥文件，旧密码无缝沿用")
+            let key = SymmetricKey(data: data)
             cachedKey = key
             return key
         }
-        // 2) 旧 v1 条目：一次性采纳（v0.19.1 起静默尝试——默认 ACL 条目换签名后
-        //    读不了也不弹系统授权框，直接走全新密钥，旧密码重录一次即可）；
-        //    读得到则用同一把密钥字节写入 v2 宽松条目，旧密码无需重录
-        if let v1 = readMasterItemLocked(account: Self.legacyMasterAccount) {
-            if v1.count == 32 {
-                do {
-                    try addMasterItemLocked(data: v1, account: Self.masterAccount)
-                    NSLog("TermFlow 凭据库：已把旧主密钥升级为宽松授权条目，今后换版本不再弹钥匙串授权")
-                } catch {
-                    NSLog("TermFlow 凭据库：主密钥 v2 写入失败（本次沿用旧条目）：%@",
-                          String(describing: error))
-                }
-                let key = SymmetricKey(data: v1)
-                cachedKey = key
-                return key
-            }
-            NSLog("TermFlow 凭据库：旧主密钥条目异常（%d 字节），已换用新密钥，旧密码需重新录入一次", v1.count)
-        }
-        // 3) 全新密钥（首次使用 / 旧条目不可读时的自愈重建）
+        // 3) 全新生成 → 写文件
         let key = SymmetricKey(size: .bits256)
-        try addMasterItemLocked(data: key.withUnsafeBytes { Data($0) },
-                                account: Self.masterAccount)
+        try writeMasterKeyFileLocked(key.withUnsafeBytes { Data($0) })
         cachedKey = key
         return key
     }
 
-    /// 读取主密钥条目原始字节（未找到 / 需授权时返回 nil，**绝不弹系统授权框**：
-    /// v0.19.1 起 v1 采纳读取静默化——默认 ACL 条目换签名后读不了就走全新密钥路径）
+    /// 主密钥写文件：目录 0700 / 文件 0600 / 原子写
+    private func writeMasterKeyFileLocked(_ data: Data) throws {
+        let dir = masterKeyFileURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(
+            at: dir, withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        try data.write(to: masterKeyFileURL, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600],
+                                                ofItemAtPath: masterKeyFileURL.path)
+    }
+
+    /// 读取旧主密钥条目原始字节（仅迁移用；未找到 / 需授权时返回 nil，绝不弹系统授权框）
     private func readMasterItemLocked(account: String) -> Data? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -420,51 +431,6 @@ final class SecretVault: @unchecked Sendable {
         SecItemDelete(delete as CFDictionary)
     }
 
-    /// 写入主密钥条目：优先「任何应用可读」的宽松授权（与签名脱钩，任何构建零弹窗）。
-    /// v0.19.1：宽松条目创建失败时【真正回退】普通条目（此前只打日志仍 throw，
-    /// 导致 v2 永远写不进去 → 每次启动重读 v1 → 反复弹系统授权框）
-    private func addMasterItemLocked(data: Data, account: String) throws {
-        if let access = Self.anyApplicationAccess() {
-            let add: [String: Any] = [
-                kSecClass as String: kSecClassGenericPassword,
-                kSecAttrService as String: keychainService,
-                kSecAttrAccount as String: account,
-                kSecValueData as String: data,
-                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-                kSecAttrAccess as String: access,
-            ]
-            let status = SecItemAdd(add as CFDictionary, nil)
-            if status == errSecSuccess { return }
-            NSLog("TermFlow 凭据库：宽松授权条目创建失败 OSStatus=%d，改用普通条目", status)
-        } else {
-            NSLog("TermFlow 凭据库：无法构造宽松授权（SecAccess），使用普通条目")
-        }
-        let add: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: account,
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-        ]
-        let status = SecItemAdd(add as CFDictionary, nil)
-        guard status == errSecSuccess else { throw VaultError.keychain(status) }
-    }
-
-    /// 构造「信任任何应用」的钥匙串授权（SecTrustedApplication path=nil 即任意应用）
-    private static func anyApplicationAccess() -> SecAccess? {
-        var app: SecTrustedApplication?
-        guard SecTrustedApplicationCreateFromPath(nil, &app) == errSecSuccess, let app else {
-            return nil
-        }
-        var accessRef: SecAccess?
-        let status = SecAccessCreate("TermFlow 主密钥" as CFString,
-                                     [app] as CFArray,
-                                     &accessRef)
-        guard status == errSecSuccess, let access = accessRef else {
-            return nil
-        }
-        return access
-    }
 
     private func envelope() -> Envelope? {
         guard let data = defaults.data(forKey: Self.vaultDefaultsKey) else { return nil }
@@ -531,10 +497,11 @@ final class SecretVault: @unchecked Sendable {
         deleteMasterItemLocked(account: account)
     }
 
-    /// 删除主密钥条目（测试清理用，新旧账号都清）
+    /// 删除主密钥（测试清理用：条目 + 密钥文件 + 缓存）
     func deleteMasterKeyForTesting() {
         deleteMasterItemLocked(account: Self.masterAccount)
         deleteMasterItemLocked(account: Self.legacyMasterAccount)
+        try? FileManager.default.removeItem(at: masterKeyFileURL)
         withLock {
             cachedKey = nil
             biometricValidUntil = nil

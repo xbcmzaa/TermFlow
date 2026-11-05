@@ -27,6 +27,9 @@ struct SettingsView: View {
                 .background(TermFlowPalette.windowBackground)
         }
         .frame(minWidth: 820, minHeight: 680)
+        // v0.22.0：外观跟随设置的“外观模式”项（与主窗口/SFTP 浏览器同源；
+        // 此前缺失导致系统深色模式下设置页独自变黑）
+        .preferredColorScheme(settings.colorScheme)
         .onAppear(perform: loadFonts)
     }
 

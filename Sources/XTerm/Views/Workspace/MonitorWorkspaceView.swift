@@ -628,7 +628,8 @@ private struct RealPerformanceTab: View {
 private struct RealProcessTab: View {
     @ObservedObject var monitor: MonitorSession
 
-    /// v0.19.0：CPU / 内存双榜分别展示，各自排版（PID + 命令 + 数值 + 相对榜首比例条）
+    /// v0.19.0：CPU / 内存双榜分别展示；v0.22.0 加列名行（PID / 进程 / 单位）——
+    /// 用户反馈“不知道那列是进程名还是占用、没给单位”
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             processCard(title: "CPU 占用 TOP 8",
@@ -636,12 +637,14 @@ private struct RealProcessTab: View {
                         tint: TermFlowPalette.statusWarn,
                         items: monitor.metrics.topByCPU,
                         value: \.cpu,
+                        unitLabel: "CPU%",
                         valueColor: cpuValueColor)
             processCard(title: "内存占用 TOP 8",
                         systemImage: "memorychip.fill",
                         tint: TermFlowPalette.chartPurple,
                         items: monitor.metrics.topByMem,
                         value: \.mem,
+                        unitLabel: "内存%",
                         valueColor: memValueColor)
         }
     }
@@ -663,6 +666,7 @@ private struct RealProcessTab: View {
                              tint: Color,
                              items: [MonitorSession.ProcessSample],
                              value: KeyPath<MonitorSession.ProcessSample, Double>,
+                             unitLabel: String,
                              valueColor: @escaping (Double) -> Color) -> some View {
         MonitorCard(title: title, systemImage: systemImage, tint: tint) {
             if items.isEmpty {
@@ -672,6 +676,7 @@ private struct RealProcessTab: View {
             } else {
                 let first = max(items.map { $0[keyPath: value] }.max() ?? 0, 0.1)
                 VStack(alignment: .leading, spacing: 6) {
+                    rankHeader(unit: unitLabel)
                     ForEach(items) { p in
                         ProcessRankRow(sample: p,
                                        value: p[keyPath: value],
@@ -680,6 +685,24 @@ private struct RealProcessTab: View {
                     }
                 }
             }
+        }
+    }
+
+    /// 列名行：与 ProcessRankRow 同列宽对齐（PID 44 / 进程自适 / 数值 56 右对齐）
+    private func rankHeader(unit: String) -> some View {
+        HStack(spacing: 8) {
+            Text("PID")
+                .font(.system(size: 8, weight: .semibold))
+                .foregroundStyle(TermFlowPalette.textTertiary)
+                .frame(width: 44, alignment: .leading)
+            Text("进程")
+                .font(.system(size: 8, weight: .semibold))
+                .foregroundStyle(TermFlowPalette.textTertiary)
+            Spacer(minLength: 4)
+            Text(unit)
+                .font(.system(size: 8, weight: .semibold))
+                .foregroundStyle(TermFlowPalette.textTertiary)
+                .frame(width: 56, alignment: .trailing)
         }
     }
 }

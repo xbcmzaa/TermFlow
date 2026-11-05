@@ -19,7 +19,7 @@ enum AppSheetFactory {
         case .editor(let model):
             SessionEditorView(model: model)
                 .environmentObject(appState)   // 不可移除：见本文件头部说明
-                .frame(minWidth: 460, minHeight: 420)
+                .frame(minWidth: 560, minHeight: 600)
         case .credentials(let model):
             CredentialPromptView(model: model)
                 .environmentObject(appState)

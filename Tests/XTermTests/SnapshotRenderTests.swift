@@ -62,11 +62,14 @@ struct SnapshotRenderTests {
                     .editor(SessionEditorModel(config: SessionConfig(), isNew: true)),
                     appState: appState
                 ),
-                size: CGSize(width: 520, height: 560)
+                size: CGSize(width: 560, height: 640)
             ),
             "editor sheet 离屏渲染失败"
         )
         #expect(editorPNG.count > 10_000, "editor sheet 渲染应有实际内容（当前 \(editorPNG.count) 字节）")
+        if let dir = Self.archiveDir() {
+            try? editorPNG.write(to: dir.appendingPathComponent("editor.png"))
+        }
 
         let credentialsPNG = try #require(
             renderViewPNG(

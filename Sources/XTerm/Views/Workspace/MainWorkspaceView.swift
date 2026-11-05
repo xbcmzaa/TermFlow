@@ -23,8 +23,6 @@ struct MainWorkspaceView: View {
     var body: some View {
         VStack(spacing: 0) {
             GlobalToolbar(
-                contextTitle: activeContext.title,
-                contextSubtitle: activeContext.subtitle,
                 onOpenPalette: { showCommandPalette = true }
             )
 
@@ -130,22 +128,6 @@ struct MainWorkspaceView: View {
     }
 
     // MARK: 顶部上下文（当前活动会话）
-
-    private var activeContext: (title: String, subtitle: String?) {
-        let id = context.activeServerID ?? appState.activeTabID
-        guard let id else { return ("未连接", nil) }
-        for tab in appState.openTabs {
-            switch tab {
-            case .terminal(let s) where s.id == id:
-                return (s.config.displayName, "\(s.config.username)@\(s.config.host)")
-            case .files(let s) where s.id == id:
-                return (s.config.displayName, "\(s.config.username)@\(s.config.host)")
-            default:
-                continue
-            }
-        }
-        return ("未连接", nil)
-    }
 
     // MARK: 统一填入调度（§7.5：真实终端且不带换行，回车才执行）
     // v0.10.1：中央区已移除 Mock 演示终端，无真实会话时如实返回 false（快捷命令/片段静默不动作）

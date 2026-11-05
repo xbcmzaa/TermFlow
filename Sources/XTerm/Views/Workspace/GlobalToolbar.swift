@@ -1,17 +1,13 @@
 import SwiftUI
 
-// MARK: - 顶部全局工具条（v0.14.0：单行 unified toolbar）
-// v0.14.0（设计重构，依据 Apple HIG）：
-//  - 取消“工作台/Workspace”选择器（原下拉只有“默认工作台”+ 两个未实现的 Phase 2 占位项）；
-//  - 顶部由“红绿灯占位 + 40 工具条 + 34 重复留白 + 各列二次 padding”压成单行 44pt；
-//  - HIG 三区：leading（红绿灯让位 + 品牌 + 当前会话）/ trailing（外观 + 搜索，搜索贴右）；
-//  - 图标按钮命中区 28×28（HIG macOS 默认控制尺寸），文字 11–12pt（macOS 默认 13pt 的紧凑层级）。
+// MARK: - 顶部全局工具条（v0.14.0 单行 unified；v0.20.1 液态玻璃）
+// v0.20.1（用户反馈）：
+//  - 移除品牌右侧的“当前连接信息”（会话名 + 地址）——顶部不再显示连接上下文；
+//  - 图标/搜索按钮在 macOS 26+ 采用系统 Liquid Glass 按钮样式（.glass），
+//    悬浮玻璃质感 + 按压交互形变，跟随 Apple 新设计语言；15/25 回退既有手绘样式。
+// v0.14.0 设计保留：红绿灯让位 84pt；图标命中区 28×28；文字 11–12pt 紧凑层级。
 
 struct GlobalToolbar: View {
-    /// 当前活动会话名（窗口上下文标题，HIG：短标题、不用应用名代替）
-    var contextTitle: String = "未连接"
-    /// 当前会话地址（user@host）
-    var contextSubtitle: String?
     var onOpenPalette: () -> Void
 
     @ObservedObject private var settings = TerminalSettings.shared
@@ -23,13 +19,6 @@ struct GlobalToolbar: View {
             Color.clear.frame(width: 84)
 
             brand
-
-            Rectangle()
-                .fill(TermFlowPalette.divider)
-                .frame(width: 1, height: 14)
-                .padding(.horizontal, 1)
-
-            context
 
             Spacer(minLength: 16)
 
@@ -73,58 +62,54 @@ struct GlobalToolbar: View {
         .accessibilityLabel("TermFlow")
     }
 
-    // MARK: 当前会话（把原来的空白区变成有用上下文）
+    // MARK: 搜索 / 命令面板（macOS 26+ 液态玻璃按钮）
 
-    private var context: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text(contextTitle)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(TermFlowPalette.textPrimary)
-            if let contextSubtitle, !contextSubtitle.isEmpty {
-                Text(contextSubtitle)
-                    .font(.system(size: 9, design: .monospaced))
-                    .foregroundStyle(TermFlowPalette.textTertiary)
+    @ViewBuilder
+    private var searchButton: some View {
+        if #available(macOS 26.0, *) {
+            Button(action: onOpenPalette) {
+                searchLabel
             }
+            .buttonStyle(.glass)
+            .help("命令面板（⌘K）")
+        } else {
+            Button(action: onOpenPalette) {
+                searchLabel
+                    .background(
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(TermFlowPalette.panelSubBackground)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .strokeBorder(TermFlowPalette.divider.opacity(0.9))
+                    )
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("命令面板（⌘K）")
         }
-        .lineLimit(1)
-        .frame(maxWidth: 240, alignment: .leading)
-        .help(contextSubtitle.map { "\(contextTitle) · \($0)" } ?? contextTitle)
     }
 
-    // MARK: 搜索 / 命令面板
-
-    private var searchButton: some View {
-        Button(action: onOpenPalette) {
-            HStack(spacing: 5) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 11, weight: .medium))
-                Text("搜索")
-                    .font(.system(size: 11))
-                Text("⌘K")
-                    .font(.system(size: 9, weight: .semibold))
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 1)
-                    .background(
-                        RoundedRectangle(cornerRadius: 3)
-                            .fill(TermFlowPalette.windowBackground.opacity(0.7))
-                    )
-                    .foregroundStyle(TermFlowPalette.textTertiary)
-            }
-            .foregroundStyle(TermFlowPalette.textSecondary)
-            .padding(.horizontal, 9)
-            .frame(height: 24)
-            .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(TermFlowPalette.panelSubBackground)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 6)
-                    .strokeBorder(TermFlowPalette.divider.opacity(0.9))
-            )
-            .contentShape(Rectangle())
+    private var searchLabel: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 11, weight: .medium))
+            Text("搜索")
+                .font(.system(size: 11))
+            Text("⌘K")
+                .font(.system(size: 9, weight: .semibold))
+                .padding(.horizontal, 4)
+                .padding(.vertical, 1)
+                .background(
+                    RoundedRectangle(cornerRadius: 3)
+                        .fill(TermFlowPalette.windowBackground.opacity(0.7))
+                )
+                .foregroundStyle(TermFlowPalette.textTertiary)
         }
-        .buttonStyle(.plain)
-        .help("命令面板（⌘K）")
+        .foregroundStyle(TermFlowPalette.textSecondary)
+        .padding(.horizontal, 9)
+        .frame(height: 24)
+        .contentShape(Rectangle())
     }
 
     // MARK: 工具栏图标按钮
@@ -135,20 +120,33 @@ struct GlobalToolbar: View {
         return "circle.lefthalf.filled"
     }
 
+    @ViewBuilder
     private func toolbarIcon(system: String, active: Bool, help: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: system)
-                .font(.system(size: 12))
-                .foregroundStyle(active ? TermFlowPalette.accent : TermFlowPalette.textSecondary)
-                .frame(width: 28, height: 28)
-                .background(
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(active ? TermFlowPalette.rowSelected : Color.clear)
-                )
-                .contentShape(Rectangle())
+        if #available(macOS 26.0, *) {
+            Button(action: action) {
+                iconLabel(system: system, active: active)
+            }
+            .buttonStyle(.glass)
+            .help(help)
+        } else {
+            Button(action: action) {
+                iconLabel(system: system, active: active)
+            }
+            .buttonStyle(.plain)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(active ? TermFlowPalette.rowSelected : Color.clear)
+            )
+            .help(help)
         }
-        .buttonStyle(.plain)
-        .help(help)
+    }
+
+    private func iconLabel(system: String, active: Bool) -> some View {
+        Image(systemName: system)
+            .font(.system(size: 12))
+            .foregroundStyle(active ? TermFlowPalette.accent : TermFlowPalette.textSecondary)
+            .frame(width: 28, height: 28)
+            .contentShape(Rectangle())
     }
 }
 

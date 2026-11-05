@@ -35,15 +35,25 @@ final class AppState: ObservableObject {
 
     let store: SessionStore
     let knownHosts: KnownHostsStore
+    /// 自管加密凭据库（v0.18.0：替代每条密码一个钥匙串条目；测试可注入隔离实例）
+    let secretVault: SecretVault
 
     @Published var openTabs: [OpenTab] = [] { didSet { saveWorkspaceSnapshot() } }
     @Published var activeTabID: UUID? { didSet { saveWorkspaceSnapshot() } }
     /// 当前活跃 Sheet（单一枚举，避免多 sheet 修饰符冲突）
     @Published var activeSheet: ActiveSheet? { didSet { handleSheetDismiss(oldValue) } }
 
-    init(store: SessionStore = SessionStore(), knownHosts: KnownHostsStore = KnownHostsStore()) {
+    init(store: SessionStore = SessionStore(),
+         knownHosts: KnownHostsStore = KnownHostsStore(),
+         secretVault: SecretVault = SecretStore.shared) {
         self.store = store
         self.knownHosts = knownHosts
+        self.secretVault = secretVault
+    }
+
+    /// 会话凭据账号（与旧 KeychainStore 同规则，迁移才能对上号）
+    private func sessionAccount(_ id: UUID) -> String {
+        SecretStore.sessionAccount(id)
     }
 
     var activeTab: OpenTab? {
@@ -139,22 +149,26 @@ final class AppState: ObservableObject {
         guard case .credentials(let model)? = activeSheet else { return }
         let password = model.password
         let persist = model.saveToKeychain
+        let config = model.config
+        let intent = model.intent
         activeSheet = nil
 
-        var savedToKeychain = false
-        if persist {
-            do {
-                try KeychainStore.saveSessionPassword(password, sessionID: model.config.id)
-                savedToKeychain = true
-            } catch {
-                NSLog("XTerm：密码写入钥匙串失败（账号 session:%@）：%@",
-                      model.config.id.uuidString, String(describing: error))
+        Task {
+            var savedToVault = false
+            if persist {
+                // 写加密库（主密钥加载在后台线程，不占主线程）
+                do {
+                    try await secretVault.saveAsync(password, account: sessionAccount(config.id))
+                    savedToVault = true
+                } catch {
+                    NSLog("XTerm：密码写入加密库失败（账号 session:%@）：%@",
+                          config.id.uuidString, String(describing: error))
+                }
             }
+            // 未保存（不勾选 / 写入失败）→ 本次用刚输入的密码直连，不依赖加密库
+            let override = savedToVault ? nil : password
+            await connectFlow(config, intent: intent, overridePassword: override)
         }
-
-        // 未保存（不勾选 / 写入失败）→ 本次用刚输入的密码直连，不依赖钥匙串
-        let override = savedToKeychain ? nil : password
-        Task { await connectFlow(model.config, intent: model.intent, overridePassword: override) }
     }
 
     /// 统一异步连接流（侧栏 / 恢复标签 / 凭据弹窗共用；测试直调用）：
@@ -175,8 +189,10 @@ final class AppState: ObservableObject {
         if intent == .terminal, replaceID == nil, activateExistingTerminal(of: config) { return }
 
         if overridePassword == nil {
+            // 一次性旧钥匙串迁移（可能弹 Touch ID / “始终允许”授权，在后台线程；幂等）
+            await secretVault.ensureMigrated(sessionIDs: store.sessions.map(\.id))
             let missing = config.auth == .password
-                ? !KeychainStore.hasSessionCredential(sessionID: config.id)
+                ? !secretVault.has(account: sessionAccount(config.id))
                 : needsKeyPassphrase(config)
             if missing {
                 activeSheet = .credentials(CredentialPromptModel(config: config, intent: intent, kind: credentialKind(for: config)))
@@ -230,11 +246,11 @@ final class AppState: ObservableObject {
         return false
     }
 
-    /// 密钥认证会话：私钥文件带口令加密且钥匙串无记录 → 需先取口令
+    /// 密钥认证会话：私钥文件带口令加密且加密库无记录 → 需先取口令
     private func needsKeyPassphrase(_ config: SessionConfig) -> Bool {
         guard config.auth == .key,
               OpenSSHKeyParser.isEncryptedFile(at: config.keyPath) == true,
-              !KeychainStore.hasSessionCredential(sessionID: config.id) else { return false }
+              !secretVault.has(account: sessionAccount(config.id)) else { return false }
         return true
     }
 
@@ -407,31 +423,32 @@ final class AppState: ObservableObject {
 
     /// 异步凭据解析（用户连接流程）：Touch ID 开启时在后台验证读取，不阻塞 UI
     private func resolveCredentials(_ config: SessionConfig, overridePassword: String?) async -> TerminalSession.Credentials {
-        // override 优先（弹窗刚输入 / 测试注入），否则读钥匙串
+        // override 优先（弹窗刚输入 / 测试注入），否则读加密库
         if let overridePassword {
             switch config.auth {
             case .password: return .password(overridePassword)
             case .key: return .keyFile(config.keyPath, passphrase: overridePassword)
             }
         }
-        let secret = await KeychainStore.readSessionSecret(sessionID: config.id)
+        let secret = await secretVault.readSecretAsync(account: sessionAccount(config.id))
         switch config.auth {
         case .password:
             return .password(secret ?? "")
         case .key:
-            // 钥匙串里的"会话凭据"对密钥认证会话即私钥口令
+            // 加密库里的“会话凭据”对密钥认证会话即私钥口令
             return .keyFile(config.keyPath, passphrase: secret)
         }
     }
 
-    /// 同步凭据解析（legacy 快速路径，不触发 Touch ID；测试与占位标签用）
+    /// 同步凭据解析（快速路径：只用内存缓存的主密钥，不碰钥匙串、不触发 Touch ID；测试与占位标签用）
     private func resolveCredentialsSync(_ config: SessionConfig, overridePassword: String?) -> TerminalSession.Credentials {
+        let stored = secretVault.read(account: sessionAccount(config.id), allowKeychainLoad: false)
         switch config.auth {
         case .password:
-            return .password(overridePassword ?? KeychainStore.sessionPassword(sessionID: config.id) ?? "")
+            return .password(overridePassword ?? stored ?? "")
         case .key:
             // override 覆盖：凭据弹窗刚输入但未保存的口令也要生效
-            return .keyFile(config.keyPath, passphrase: overridePassword ?? KeychainStore.sessionPassword(sessionID: config.id))
+            return .keyFile(config.keyPath, passphrase: overridePassword ?? stored)
         }
     }
 
@@ -663,7 +680,7 @@ final class AppState: ObservableObject {
         config.group = "调试"
         config.auth = .password
         store.upsert(config)
-        try? KeychainStore.saveSessionPassword(parts[3], sessionID: config.id)
+        try? secretVault.save(parts[3], account: sessionAccount(config.id))
         connect(config)
     }
 
@@ -679,14 +696,14 @@ final class AppState: ObservableObject {
 
     /// 编辑器"保存并连接"
     func saveAndConnect(_ model: SessionEditorModel) {
-        let saved = model.save(store: store)
+        let saved = model.save(store: store, vault: secretVault)
         activeSheet = nil
         connect(saved)
     }
 
     /// 编辑器"保存"
     func saveEditor(_ model: SessionEditorModel) {
-        model.save(store: store)
+        model.save(store: store, vault: secretVault)
         activeSheet = nil
     }
 }

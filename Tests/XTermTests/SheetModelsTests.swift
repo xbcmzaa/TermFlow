@@ -52,21 +52,23 @@ struct SheetModelsTests {
         #expect(saved.port == 2222)
     }
 
-    @Test func 密码写入钥匙串() throws {
-        // 钥匙串读取/写入路由依赖 touchIDEnabled 设置 → 测试强制走 legacy 路径
-        let original = KeychainStore.touchIDEnabled
-        KeychainStore.touchIDEnabled = false
-        defer { KeychainStore.touchIDEnabled = original }
+    @Test func 密码写入加密库() throws {
+        // 隔离凭据库（独立 defaults + 独立钥匙串 service），不污染真实数据
+        let vault = makeIsolatedSecretVault()
 
         var config = SessionConfig()
         config.auth = .password
         let model = SessionEditorModel(config: config, isNew: true)
         model.config.host = "h"
         model.passwordInput = "s3cret-密码"
-        model.save(store: SessionStore(database: try tempStoreFile()))
+        model.save(store: SessionStore(database: try tempStoreFile()), vault: vault)
 
-        #expect(KeychainStore.sessionPassword(sessionID: config.id) == "s3cret-密码")
-        KeychainStore.deleteSessionPassword(sessionID: config.id)
+        let account = SecretStore.sessionAccount(config.id)
+        #expect(vault.read(account: account) == "s3cret-密码")
+        #expect(vault.has(account: account))
+        vault.delete(account: account)
+        #expect(!vault.has(account: account))
+        vault.deleteMasterKeyForTesting()
     }
 
     @Test func 凭据模型默认值() {

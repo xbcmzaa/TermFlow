@@ -327,13 +327,9 @@ struct WorkspaceTests {
 
     @Test("连接流：密码会话缺凭据 → 弹凭据框且不开标签")
     func connectFlowPromptsWhenPasswordMissing() async throws {
-        let original = KeychainStore.touchIDEnabled
-        KeychainStore.touchIDEnabled = false
-        defer { KeychainStore.touchIDEnabled = original }
-
         let fixture = try makeFixture()
         defer { teardown(fixture) }
-        let appState = AppState(store: fixture.store)
+        let appState = AppState(store: fixture.store, secretVault: makeIsolatedSecretVault())
         let config = passwordConfig(name: "缺密码机")
         fixture.store.upsert(config)
 
@@ -347,19 +343,19 @@ struct WorkspaceTests {
         #expect(appState.openTabs.isEmpty)   // 没有凭据不得拿空密码硬连
     }
 
-    @Test("连接流：钥匙串有密码 → 直接开标签不弹框")
+    @Test("连接流：加密库有密码 → 直接开标签不弹框")
     func connectFlowOpensTabWithStoredPassword() async throws {
-        let original = KeychainStore.touchIDEnabled
-        KeychainStore.touchIDEnabled = false
-        defer { KeychainStore.touchIDEnabled = original }
-
         let fixture = try makeFixture()
         defer { teardown(fixture) }
-        let appState = AppState(store: fixture.store)
+        let vault = makeIsolatedSecretVault()
+        let appState = AppState(store: fixture.store, secretVault: vault)
         let config = passwordConfig(name: "有密码机")
         fixture.store.upsert(config)
-        try KeychainStore.saveSessionPassword("pw", sessionID: config.id)
-        defer { KeychainStore.deleteSessionPassword(sessionID: config.id) }
+        try vault.save("pw", account: SecretStore.sessionAccount(config.id))
+        defer {
+            vault.delete(account: SecretStore.sessionAccount(config.id))
+            vault.deleteMasterKeyForTesting()
+        }
 
         await appState.connectFlow(config, intent: .terminal, overridePassword: nil)
 
@@ -373,13 +369,9 @@ struct WorkspaceTests {
 
     @Test("连接流：恢复标签原位替换占位会话")
     func connectFlowReplacesRestoredTabInPlace() async throws {
-        let original = KeychainStore.touchIDEnabled
-        KeychainStore.touchIDEnabled = false
-        defer { KeychainStore.touchIDEnabled = original }
-
         let fixture = try makeFixture()
         defer { teardown(fixture) }
-        let appState = AppState(store: fixture.store)
+        let appState = AppState(store: fixture.store, secretVault: makeIsolatedSecretVault())
         let config = passwordConfig(name: "恢复机")
         fixture.store.upsert(config)
 
@@ -501,13 +493,11 @@ struct WorkspaceTests {
         )
         server.enableShell(withDelegate: PaneReconnectShell())
 
-        let original = KeychainStore.touchIDEnabled
-        KeychainStore.touchIDEnabled = false
-        defer { KeychainStore.touchIDEnabled = original }
-
         let fixture = try makeFixture()
         defer { teardown(fixture) }
-        let appState = AppState(store: fixture.store, knownHosts: fixture.knownHosts)
+        let vault = makeIsolatedSecretVault()
+        let appState = AppState(store: fixture.store, knownHosts: fixture.knownHosts,
+                                secretVault: vault)
         var config = SessionConfig()
         config.host = "127.0.0.1"
         config.port = port
@@ -515,8 +505,11 @@ struct WorkspaceTests {
         config.auth = .password
         config.name = "分屏重连机"
         fixture.store.upsert(config)
-        try KeychainStore.saveSessionPassword("pw", sessionID: config.id)
-        defer { KeychainStore.deleteSessionPassword(sessionID: config.id) }
+        try vault.save("pw", account: SecretStore.sessionAccount(config.id))
+        defer {
+            vault.delete(account: SecretStore.sessionAccount(config.id))
+            vault.deleteMasterKeyForTesting()
+        }
 
         // 预信任 mock 服务器主机密钥（否则 TOFU 确认在测试里无人应答，握手 10s 超时）
         try trustMockHostKey(fixture.knownHosts, hostKey: hostKey, port: port)

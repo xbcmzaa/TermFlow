@@ -2,19 +2,13 @@ import Foundation
 import Security
 import LocalAuthentication
 
-/// 钥匙串封装：存会话密码 / 密钥口令。
+/// 钥匙串封装：v0.18.0 起仅作为**旧条目的迁移数据源**保留（读取/清理）；
+/// 新的会话密码统一走 `SecretStore`（AES-GCM 自管加密存储，见 SecretStore.swift 头注释
+/// 关于 ad-hoc 签名与钥匙串 ACL 冲突的说明）。
+///
 /// 账号规则："session:<uuid>" 存会话凭据（密码认证=密码，密钥认证=私钥口令）。
 ///
-/// 两套存储：
-/// - legacy（文件钥匙串）：Touch ID 关闭时的默认路径
-/// - 数据保护钥匙串（DP）+ userPresence ACL：Touch ID 开启时，读取需 Touch ID / 开机密码验证
-///
-/// v0.6.1 修复"反复要求输入密码"的设计要点：
-/// - 读取失败不再静默吞：所有非 NotFound 状态都打日志暴露真实 OSStatus
-/// - legacy 条目被 ACL 拒绝（应用重新打包后代码签名变化）→ 删除失效条目自愈，
-///   避免读到 nil → 弹凭据框 → SecItemUpdate 又被拒 → 死循环
-/// - 保存改为"先删后建"：ACL 条目不可 SecItemUpdate，且重签后 Update 会因 ACL 拒绝而失败
-/// - Touch ID 条目创建失败（无生物识别硬件等）自动回退 legacy，不丢密码
+/// 历史实现（legacy 文件钥匙串 / DP + userPresence ACL 两套存储）保留供迁移与测试使用。
 enum KeychainStore {
     static let service = "com.xterm.mac"
 
@@ -164,6 +158,18 @@ enum KeychainStore {
             return nil
         }
         return String(data: data, encoding: .utf8)
+    }
+
+    // MARK: - 迁移专用读取（SecretStore 旧条目搬迁；绝不删数据）
+
+    /// 迁移读取：有已验证 LAContext 时先读旧 DP 条目（Touch ID 条目，不触发系统弹窗），
+    /// 再尝试 legacy 原始读取（旧 ACL 条目可能弹一次"始终允许"授权——这正是迁移批准）。
+    /// **与 read() 不同：任何失败都不删除条目**（迁移绝不破坏旧数据）。
+    static func readForMigration(account: String, context: LAContext?) -> String? {
+        if let context, let secret = queryDataProtection(account: account, context: context) {
+            return secret
+        }
+        return readDetailed(account: account).secret
     }
 
     // MARK: - 写入 / 删除

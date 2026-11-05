@@ -97,10 +97,6 @@ struct Phase3ConnectFlowTests {
 
     @Test("连接流端到端：标签安装、输出回环、分屏、关闭清理")
     func connectFlowInstallsLiveTerminalAndSplit() async throws {
-        let original = KeychainStore.touchIDEnabled
-        KeychainStore.touchIDEnabled = false
-        defer { KeychainStore.touchIDEnabled = original }
-
         let fixture = try makeFixture()
         defer { teardown(fixture) }
         let (server, port) = try await startServer(username: "u", password: "pw")
@@ -175,10 +171,6 @@ struct Phase3ConnectFlowTests {
 
     @Test("统一填入调度：真实终端填入不带换行（回显不含独立回车行）")
     func fillSendsWithoutNewline() async throws {
-        let original = KeychainStore.touchIDEnabled
-        KeychainStore.touchIDEnabled = false
-        defer { KeychainStore.touchIDEnabled = original }
-
         let fixture = try makeFixture()
         defer { teardown(fixture) }
         let (server, port) = try await startServer(username: "u", password: "pw")
@@ -223,10 +215,6 @@ struct Phase3ConnectFlowTests {
 
     @Test("广播输入：排除源会话，同步发送到其他已连接终端（含分屏 pane）")
     func broadcastSendsToAllConnectedTerminals() async throws {
-        let original = KeychainStore.touchIDEnabled
-        KeychainStore.touchIDEnabled = false
-        defer { KeychainStore.touchIDEnabled = original }
-
         let fixture = try makeFixture()
         defer { teardown(fixture) }
         let (server, port) = try await startServer(username: "u", password: "pw")

@@ -88,9 +88,9 @@ final class TerminalSettings: ObservableObject {
     @Published var appearance: String {
         didSet { defaults.set(appearance, forKey: "app.appearance") }
     }
-    /// 已保存密码用 Touch ID / 开机密码保护（写入路由与 KeychainStore 共用同一 UserDefaults 键）
+    /// 已保存密码用 Touch ID / 开机密码保护（写入路由与 SecretStore 共用同一 UserDefaults 键）
     @Published var useTouchID: Bool {
-        didSet { defaults.set(useTouchID, forKey: KeychainStore.touchIDDefaultsKey) }
+        didSet { defaults.set(useTouchID, forKey: SecretStore.touchIDDefaultsKey) }
     }
 
     var colorScheme: ColorScheme? {
@@ -162,7 +162,7 @@ final class TerminalSettings: ObservableObject {
         highlightTimestamp = flag("terminal.semantic.timestamp")
         highlightHash = flag("terminal.semantic.hash")
         appearance = defaults.string(forKey: "app.appearance") ?? "system"
-        useTouchID = defaults.bool(forKey: KeychainStore.touchIDDefaultsKey)
+        useTouchID = defaults.bool(forKey: SecretStore.touchIDDefaultsKey)
     }
 
     /// 系统全部等宽字体族（供设置页选择）

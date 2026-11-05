@@ -192,7 +192,7 @@ struct SettingsView: View {
     private var securitySection: some View {
         Section("安全") {
             Toggle("Touch ID 保护已保存密码", isOn: $settings.useTouchID)
-            Text("开启后新保存的密码需要 Touch ID 或开机密码验证才能读取；验证在后台进行，不阻塞界面。")
+            Text("密码经 AES-GCM 本地加密存储；开启后读取时需 Touch ID 或开机密码验证（验证通过后 5 分钟内免重复），不依赖系统钥匙串弹窗。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

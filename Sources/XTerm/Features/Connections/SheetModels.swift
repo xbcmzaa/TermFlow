@@ -48,9 +48,9 @@ final class SessionEditorModel: ObservableObject, Identifiable {
         return true
     }
 
-    /// 清理 + 保存到会话库（含密码写钥匙串），返回整理后的配置
+    /// 清理 + 保存到会话库（含密码写加密库），返回整理后的配置
     @discardableResult
-    func save(store: SessionStore) -> SessionConfig {
+    func save(store: SessionStore, vault: SecretVault = SecretStore.shared) -> SessionConfig {
         config.host = config.host.trimmingCharacters(in: .whitespaces)
         config.name = config.name.trimmingCharacters(in: .whitespaces)
         config.group = config.group.trimmingCharacters(in: .whitespaces)
@@ -62,10 +62,10 @@ final class SessionEditorModel: ObservableObject, Identifiable {
 
         if config.auth == .password, !passwordInput.isEmpty {
             do {
-                try KeychainStore.saveSessionPassword(passwordInput, sessionID: config.id)
+                try vault.save(passwordInput, account: SecretStore.sessionAccount(config.id))
             } catch {
-                // 不静默吞：写钥匙串失败要在日志里暴露真实原因（ACL/签名/DP 存储问题等）
-                NSLog("XTerm：会话编辑器写钥匙串失败（账号 session:%@）：%@",
+                // 不静默吞：写加密库失败要在日志里暴露真实原因（钥匙串/主密钥问题等）
+                NSLog("XTerm：会话编辑器写加密库失败（账号 session:%@）：%@",
                       config.id.uuidString, String(describing: error))
             }
         }
@@ -105,8 +105,8 @@ final class CredentialPromptModel: ObservableObject, Identifiable {
 
         var saveLabel: String {
             switch self {
-            case .password: return "保存到钥匙串"
-            case .keyPassphrase: return "保存到钥匙串"
+            case .password: return "保存密码（本地加密存储）"
+            case .keyPassphrase: return "保存口令（本地加密存储）"
             }
         }
     }

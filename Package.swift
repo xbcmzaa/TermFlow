@@ -10,8 +10,7 @@ let package = Package(
         .executable(name: "XTerm", targets: ["XTerm"])
     ],
     dependencies: [
-        // 终端模拟（GPU 渲染、xterm 兼容、256 色、连字）
-        .package(url: "https://github.com/migueldeicaza/SwiftTerm.git", from: "1.99.2"),
+        // 终端模拟：vendored SwiftTerm 1.99.2（a183c15）+ 语义高亮渲染扩展（Vendor/SwiftTerm）
         // 纯 Swift SSH/SFTP 协议栈（SwiftNIO）
         .package(url: "https://github.com/orlandos-nl/Citadel.git", from: "0.12.1"),
         // 以下为测试目标直接使用的传递依赖，须在顶层显式声明（与 Citadel 版本约束一致）
@@ -25,10 +24,32 @@ let package = Package(
             name: "XTermCBcrypt",
             path: "Sources/XTermCBcrypt"
         ),
+        // vendored SwiftTerm（含语义高亮渲染钩子；见 Vendor/SwiftTerm/README）
+        .executableTarget(
+            name: "SwiftTermBuildInfoGenerator",
+            path: "Vendor/SwiftTerm/Sources/SwiftTermBuildInfoGenerator"
+        ),
+        .plugin(
+            name: "SwiftTermBuildInfoPlugin",
+            capability: .buildTool(),
+            dependencies: ["SwiftTermBuildInfoGenerator"],
+            path: "Vendor/SwiftTerm/Plugins/SwiftTermBuildInfoPlugin"
+        ),
+        .target(
+            name: "SwiftTerm",
+            path: "Vendor/SwiftTerm/Sources/SwiftTerm",
+            exclude: [
+                "Mac/README.md",
+                "Apple/Metal/Shaders.metal",
+            ],
+            plugins: [
+                .plugin(name: "SwiftTermBuildInfoPlugin")
+            ]
+        ),
         .executableTarget(
             name: "XTerm",
             dependencies: [
-                .product(name: "SwiftTerm", package: "SwiftTerm"),
+                "SwiftTerm",
                 .product(name: "Citadel", package: "Citadel"),
                 .target(name: "XTermCBcrypt"),
             ],
@@ -50,7 +71,7 @@ let package = Package(
             name: "XTermTests",
             dependencies: [
                 "XTerm",
-                .product(name: "SwiftTerm", package: "SwiftTerm"),
+                "SwiftTerm",
                 .product(name: "Citadel", package: "Citadel"),
                 .product(name: "NIOSSH", package: "swift-nio-ssh"),
                 .product(name: "NIO", package: "swift-nio"),

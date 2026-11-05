@@ -191,7 +191,7 @@ struct RealTerminalSurface: NSViewRepresentable {
     let theme: TerminalTheme
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(session: session, appState: appState)
+        Coordinator(session: session, appState: appState, settings: settings, theme: theme)
     }
 
     func makeNSView(context: Context) -> TerminalView {
@@ -200,7 +200,7 @@ struct RealTerminalSurface: NSViewRepresentable {
         let view = TerminalView(frame: .zero, font: settings.font, options: options)
         context.coordinator.view = view
         view.terminalDelegate = context.coordinator
-        applyAppearance(to: view)
+        applyAppearance(to: view, coordinator: context.coordinator)
         // 输出桥：挂载 sink（backlog flush 由 TerminalSession 负责）
         session.attachOutputSink { [weak view] bytes in
             view?.feed(byteArray: bytes)
@@ -209,7 +209,7 @@ struct RealTerminalSurface: NSViewRepresentable {
     }
 
     func updateNSView(_ view: TerminalView, context: Context) {
-        applyAppearance(to: view)
+        applyAppearance(to: view, coordinator: context.coordinator)
     }
 
     static func dismantleNSView(_ view: TerminalView, coordinator: Coordinator) {
@@ -217,7 +217,7 @@ struct RealTerminalSurface: NSViewRepresentable {
         coordinator.session.detachOutputSink()
     }
 
-    private func applyAppearance(to view: TerminalView) {
+    private func applyAppearance(to view: TerminalView, coordinator: Coordinator) {
         let font = NSFont(name: settings.fontName, size: settings.fontSize)
             ?? NSFont.monospacedSystemFont(ofSize: settings.fontSize, weight: .regular)
         view.font = font
@@ -233,6 +233,17 @@ struct RealTerminalSurface: NSViewRepresentable {
         view.selectedTextBackgroundColor = theme.nsSelectionColor
         view.selectedTextForegroundColor = theme.nsForegroundColor
         view.lineSpacing = max(0.9, min(1.8, settings.lineHeight))
+
+        // 语义高亮桥：设置/主题变化时刷新识别快照；挂接/摘除 provider 由
+        // TerminalView didSet 触发整屏重绘，配置变化时手动补一次重绘
+        let bridge = coordinator.semanticBridge
+        let configChanged = bridge.update(settings: settings, theme: theme)
+        let provider: (any TerminalSemanticHighlightProvider)? = settings.semanticHighlightEnabled ? bridge : nil
+        if view.semanticHighlightProvider !== provider {
+            view.semanticHighlightProvider = provider
+        } else if configChanged {
+            view.requestRedraw()
+        }
     }
 
     // MARK: 委托桥
@@ -242,10 +253,14 @@ struct RealTerminalSurface: NSViewRepresentable {
         weak var view: TerminalView?
         let session: TerminalSession
         let appState: AppState
+        /// 语义高亮桥（每格一份：开关/主题快照独立，缓存按配置版本隔离）
+        let semanticBridge: SemanticHighlightBridge
 
-        init(session: TerminalSession, appState: AppState) {
+        init(session: TerminalSession, appState: AppState,
+             settings: TerminalSettings, theme: TerminalTheme) {
             self.session = session
             self.appState = appState
+            self.semanticBridge = SemanticHighlightBridge(settings: settings, theme: theme)
         }
 
         nonisolated func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {

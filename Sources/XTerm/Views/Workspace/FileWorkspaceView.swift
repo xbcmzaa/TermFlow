@@ -103,7 +103,7 @@ struct FileWorkspaceView: View {
 
             Button {
                 if !onOpenSFTP() {
-                    hint = "先连接一台服务器，才能打开 SFTP 双栏"
+                    hint = "先连接一台服务器，才能打开 SFTP 浏览器"
                     dismissHintSoon()
                 }
             } label: {
@@ -114,7 +114,7 @@ struct FileWorkspaceView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("打开 SFTP 双栏窗口（左本地 / 右远程）")
+            .help("打开 SFTP 浏览器窗口（左本地 / 右远程）")
 
             Menu {
                 Button("折叠面板") { context.toggleLeftPanel() }
@@ -283,7 +283,7 @@ private struct FileSessionContent: View {
                     dismissHint()
                 }
             }
-            Button("在 SFTP 双栏中打开") {
+            Button("在 SFTP 浏览器中打开") {
                 if !onOpenSFTP() {
                     hint = "先连接一台服务器"
                     dismissHint()
@@ -348,7 +348,7 @@ private struct FileSessionContent: View {
             if entry.isDirectory {
                 session.enter(entry)
             } else {
-                hint = "选中 \(entry.name)——用右上角双向箭头打开 SFTP 双栏预览/下载"
+                hint = "选中 \(entry.name)——用右上角双向箭头打开 SFTP 浏览器预览/下载"
                 dismissHint()
             }
         }
@@ -362,7 +362,7 @@ private struct FileSessionContent: View {
                 hint = "已复制 \(entry.absolutePath)"
                 dismissHint()
             }
-            Button("在 SFTP 双栏中打开") {
+            Button("在 SFTP 浏览器中打开") {
                 if !onOpenSFTP() {
                     hint = "先连接一台服务器"
                     dismissHint()

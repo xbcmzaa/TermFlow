@@ -2,7 +2,7 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 
-// MARK: - SFTP 双栏窗口（v0.13.0）
+// MARK: - SFTP 浏览器窗口（v0.13.0；v0.19.2 改名/红绿灯融合/外观跟随）
 // 左：本地（LocalBrowser）｜右：远程（SFTPSession 真实目录）。
 // 双向拖拽：远程条目 → 本地面板（下载到本地当前目录）；本地文件/Finder 原生文件 → 远程面板（上传）。
 // 智能上传：目录经 SFTPUploadPlanner 择优（≥15 文件且远端有 tar+gzip → 压缩上传；否则 4 路并发）。
@@ -11,6 +11,9 @@ import UniformTypeIdentifiers
 
 struct SFTPDualPaneWindow: View {
     @EnvironmentObject var appState: AppState
+    /// 外观跟随设置的字体/颜色外观项（与主窗口同源：跟随系统/深色/浅色），
+    /// 此前缺失导致系统深色模式下主窗口浅色、本窗口独自变暗
+    @ObservedObject private var settings = TerminalSettings.shared
     let configID: UUID?
     @State private var session: SFTPSession?
     @State private var loadError: String?
@@ -35,7 +38,11 @@ struct SFTPDualPaneWindow: View {
             }
         }
         .frame(minWidth: 940, minHeight: 560)
+        // 裸 ignoresSafeArea（与主窗口同论证）：内容铺满标题栏区，红绿灯浮于应用自身表面；
+        // 外观跟随设置的字体/颜色外观项（与主窗口一致，不再独自暗黑）
+        .ignoresSafeArea()
         .background(TermFlowPalette.windowBackground)
+        .preferredColorScheme(settings.colorScheme)
         .task { await load() }
     }
 
@@ -141,10 +148,12 @@ struct DualPaneContent: View {
 
     private var header: some View {
         HStack(spacing: 8) {
+            // 红绿灯让位区（同主窗口工具条：系统按钮浮于其上，宽度容纳三键 + 边距）
+            Color.clear.frame(width: 84)
             Image(systemName: "arrow.left.arrow.right.square")
                 .font(.system(size: 13))
                 .foregroundStyle(TermFlowPalette.accent)
-            Text("SFTP 双栏")
+            Text("SFTP 浏览器")
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(TermFlowPalette.textPrimary)
             Text("\(session.config.displayName) · \(session.config.username)@\(session.config.host)")

@@ -8,6 +8,8 @@ import AppKit
 final class XTermAppDelegate: NSObject, NSApplicationDelegate {
 
     static let mainWindowTitle = "TermFlow"
+    /// SFTP 浏览器窗口标题（与 WindowGroup 名保持同步，红绿灯融合识别用）
+    static let sftpBrowserWindowTitle = "SFTP 浏览器"
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         applyFusedTitleBar()
@@ -38,16 +40,19 @@ final class XTermAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// 主工作台窗口识别：标题为 TermFlow，或宿主视图树含 MainWorkspaceView（标题未赋值时的兜底）
-    private func isMainWorkspaceWindow(_ window: NSWindow) -> Bool {
-        if window.title == Self.mainWindowTitle { return true }
+    /// 融合式窗口识别：主工作台或 SFTP 浏览器（标题或宿主视图类型；SwiftUI
+    /// 首次变 key 之后才赋标题，双条件防错过首个时机）
+    private func isFusedWindow(_ window: NSWindow) -> Bool {
+        if window.title == Self.mainWindowTitle || window.title == Self.sftpBrowserWindowTitle {
+            return true
+        }
         let contentTypeName = String(describing: type(of: window.contentView))
-        return contentTypeName.contains("MainWorkspaceView")
+        return contentTypeName.contains("MainWorkspaceView") || contentTypeName.contains("SFTPDualPaneWindow")
     }
 
-    /// 仅处理主工作台窗口（Settings 等场景窗口保持系统原生样式）
+    /// 主工作台与 SFTP 浏览器窗口融合处理（Settings 等场景窗口保持系统原生样式）
     private func fusedTitleBar(_ window: NSWindow) {
-        guard isMainWorkspaceWindow(window) else { return }
+        guard isFusedWindow(window) else { return }
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         if !window.styleMask.contains(.fullSizeContentView) {
@@ -100,11 +105,13 @@ struct XTermApp: App {
         }
         .defaultSize(width: 860, height: 700)
 
-        // v0.13.0：SFTP 双栏窗口（本地 ↔ 远程；双向拖拽 / 智能上传 / 断点续传 / 预览 / Chmod）
-        WindowGroup("SFTP 双栏", id: "sftp-dual", for: UUID.self) { $configID in
+        // v0.13.0：SFTP 浏览器窗口（本地 ↔ 远程；双向拖拽 / 智能上传 / 断点续传 / 预览 / Chmod）
+        // v0.19.2：改名「SFTP 浏览器」；红绿灯融合（同主窗口）；外观跟随设置的字体/颜色外观项
+        WindowGroup(XTermAppDelegate.sftpBrowserWindowTitle, id: "sftp-dual", for: UUID.self) { $configID in
             SFTPDualPaneWindow(configID: configID)
                 .environmentObject(appState)
         }
+        .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1120, height: 680)
     }
 }

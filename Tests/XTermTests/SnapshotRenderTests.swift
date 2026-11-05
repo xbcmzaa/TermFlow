@@ -173,7 +173,7 @@ struct SnapshotRenderTests {
 
     /// 真实 SFTP 连接下的双栏窗口离屏渲染：验证左右栏、传输队列与工具栏布局可正常绘制，
     /// 并输出 `.temp/ui-verify/render-sftp-dual.png` 供人工比对。
-    @Test("SFTP 双栏窗口离屏渲染（真实连接 + 双栏 + 队列）")
+    @Test("SFTP 浏览器窗口离屏渲染（真实连接 + 双栏 + 队列）")
     func renderSFTPDualPane() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("termflow-dual-snap-\(UUID().uuidString)", isDirectory: true)
@@ -210,7 +210,7 @@ struct SnapshotRenderTests {
 
         let png = try #require(
             renderViewPNG(DualPaneContent(session: session), size: CGSize(width: 1100, height: 660)),
-            "SFTP 双栏窗口离屏渲染失败"
+            "SFTP 浏览器窗口离屏渲染失败"
         )
         #expect(png.count > 20_000, "双栏渲染应有实际内容（当前 \(png.count) 字节）")
         if let dir = Self.archiveDir() {

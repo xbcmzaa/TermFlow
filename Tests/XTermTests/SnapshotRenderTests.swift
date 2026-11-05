@@ -1,6 +1,10 @@
 import Testing
 import SwiftUI
 import AppKit
+import Citadel
+import Crypto
+import NIO
+import NIOSSH
 @testable import XTerm
 
 /// TermFlow UI Phase 1 离屏截图存档（V2.0 §15 验收素材）
@@ -146,6 +150,59 @@ struct SnapshotRenderTests {
             "SFTP 浏览器离屏渲染失败"
         )
         #expect(png.count > 10_000, "SFTP 浏览器渲染应有实际内容（当前 \(png.count) 字节）")
+    }
+
+    // MARK: - v0.13.0 双栏快照
+
+    /// 真实 SFTP 连接下的双栏窗口离屏渲染：验证左右栏、传输队列与工具栏布局可正常绘制，
+    /// 并输出 `.temp/ui-verify/render-sftp-dual.png` 供人工比对。
+    @Test("SFTP 双栏窗口离屏渲染（真实连接 + 双栏 + 队列）")
+    func renderSFTPDualPane() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("termflow-dual-snap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try "deploy notes".data(using: .utf8)!.write(to: root.appendingPathComponent("README.md"))
+        try String(repeating: "log", count: 500).data(using: .utf8)!.write(to: root.appendingPathComponent("app.log"))
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("releases"), withIntermediateDirectories: true)
+
+        let hostKey = Curve25519.Signing.PrivateKey()
+        let port = 27000 + Int.random(in: 0...2000)
+        let server = try await SSHServer.host(
+            host: "127.0.0.1",
+            port: port,
+            hostKeys: [NIOSSHPrivateKey(ed25519Key: hostKey)],
+            authenticationDelegate: MockAuth(username: "tester", password: "s3cret")
+        )
+        server.enableSFTP(withDelegate: FileSystemSFTPDelegate(root: root))
+
+        var config = SessionConfig()
+        config.name = "双栏渲染机"
+        config.host = "127.0.0.1"
+        config.port = port
+        config.username = "tester"
+        let session = SFTPSession(config: config, credentials: .password("s3cret"), hostKeyDecider: { _ in true })
+        session.connect()
+
+        let start = Date()
+        while Date().timeIntervalSince(start) < 10 {
+            if session.phase == .connected, !session.entries.isEmpty { break }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(session.phase == .connected, "双栏渲染需先建立真实连接")
+
+        let png = try #require(
+            renderViewPNG(DualPaneContent(session: session), size: CGSize(width: 1100, height: 660)),
+            "SFTP 双栏窗口离屏渲染失败"
+        )
+        #expect(png.count > 20_000, "双栏渲染应有实际内容（当前 \(png.count) 字节）")
+        if let dir = Self.archiveDir() {
+            try png.write(to: dir.appendingPathComponent("render-sftp-dual.png"))
+        }
+
+        session.disconnect()
+        nonisolated(unsafe) let s = server
+        try? await s.close()
     }
 
     // MARK: - 渲染

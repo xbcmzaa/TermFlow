@@ -59,7 +59,7 @@ struct SFTPDualPaneWindow: View {
 
 // MARK: - 双栏主体
 
-private struct DualPaneContent: View {
+struct DualPaneContent: View {
     @ObservedObject var session: SFTPSession
     @StateObject private var local = LocalBrowser()
 

@@ -28,7 +28,8 @@ enum TermFlowPalette {
     // 文本
     static let textPrimary = dyn(0x1F2328, 0xE6E9EF)
     static let textSecondary = dyn(0x5A6070, 0x8B93A3)
-    static let textTertiary = dyn(0x9AA1AD, 0x5C6470)
+    // 辅助文字：浅色 #6B7280 / 深色 #8A93A3，对比度 ≥4.5:1（HIG 可读性下限）
+    static let textTertiary = dyn(0x6B7280, 0x8A93A3)
 
     // 状态与强调（11.3：状态色不可只靠颜色，需配图标/文字——视图层遵守）
     static let accent = dyn(0x2563EB, 0x3B82F6)
@@ -51,16 +52,15 @@ enum TermFlowPalette {
     static let chartPurple = dyn(0x7C5CD6, 0x9B7EF2)
 
     // 尺寸（V2.0 §2.2：全屏宽优先保中央；左右栏允许用户调整并持久化）
-    static let railWidth: CGFloat = 54          // 52–60
+    static let railWidth: CGFloat = 50          // 紧凑侧栏（HIG：macOS 侧栏可收起）
     static let leftPanelIdeal: CGFloat = 300    // 280–320
     static let leftPanelMin: CGFloat = 220
     static let leftPanelMax: CGFloat = 460
     static let rightPanelIdeal: CGFloat = 360   // 340–400
     static let rightPanelMin: CGFloat = 300
     static let rightPanelMax: CGFloat = 500
-    static let toolbarHeight: CGFloat = 40
-    static let bottomBarHeight: CGFloat = 34    // 32–40
-    static let titleBarReserve: CGFloat = 34    // v0.7.1 红绿灯融合保留区（沿用）
+    static let toolbarHeight: CGFloat = 44      // v0.14.0：单行 unified toolbar（红绿灯同排）
+    static let bottomBarHeight: CGFloat = 28    // 状态栏：紧凑、不抢内容
 }
 
 // MARK: - 基础扩展（v0.9.1 旧 UI 清理时自 GlassStyle 迁入；dyn() 依赖）

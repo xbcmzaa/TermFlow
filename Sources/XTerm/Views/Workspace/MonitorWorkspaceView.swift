@@ -33,19 +33,37 @@ struct MonitorWorkspaceView: View {
     }
 
     private var emptyState: some View {
-        VStack(spacing: 8) {
-            Image(systemName: "chart.line.uptrend.xyaxis")
-                .font(.system(size: 26, weight: .light))
-                .foregroundStyle(TermFlowPalette.textTertiary)
-            Text("暂无监控数据")
-                .font(.system(size: 12))
-                .foregroundStyle(TermFlowPalette.textSecondary)
-            Text("连接一台服务器后，这里显示它的实时性能 / 进程 / 磁盘")
-                .font(.system(size: 10))
-                .foregroundStyle(TermFlowPalette.textTertiary)
-                .multilineTextAlignment(.center)
+        VStack(spacing: 0) {
+            HStack {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("服务器监控")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(TermFlowPalette.textPrimary)
+                    Text("未连接")
+                        .font(.system(size: 10))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 44)
+            .background(TermFlowPalette.panelSubBackground)
+            .overlay(alignment: .bottom) { Rectangle().fill(TermFlowPalette.divider).frame(height: 1) }
+
+            VStack(spacing: 8) {
+                Image(systemName: "chart.line.uptrend.xyaxis")
+                    .font(.system(size: 26, weight: .light))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                Text("暂无监控数据")
+                    .font(.system(size: 12))
+                    .foregroundStyle(TermFlowPalette.textSecondary)
+                Text("连接一台服务器后，这里显示它的实时性能 / 进程 / 磁盘")
+                    .font(.system(size: 10))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                    .multilineTextAlignment(.center)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 

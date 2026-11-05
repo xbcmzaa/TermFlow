@@ -108,6 +108,8 @@ struct FileWorkspaceView: View {
         }
         .padding(.horizontal, 10)
         .frame(height: 44)
+        .background(TermFlowPalette.panelSubBackground)
+        .overlay(alignment: .bottom) { Rectangle().fill(TermFlowPalette.divider).frame(height: 1) }
     }
 
     // MARK: 面包屑（真实路径，分段展示）
@@ -150,7 +152,7 @@ struct FileWorkspaceView: View {
             }
         } label: {
             HStack(spacing: 6) {
-                Image(systemName: "externaldrive.badge.timemachine")
+                Image(systemName: "arrow.left.arrow.right.square")
                     .font(.system(size: 12))
                 Text("打开 SFTP 浏览器")
                     .font(.system(size: 11, weight: .medium))
@@ -195,7 +197,7 @@ struct FileWorkspaceView: View {
                 Text("终端已连接，目录已跟随（OSC 7）")
                     .font(.system(size: 11))
                     .foregroundStyle(TermFlowPalette.textSecondary)
-                Text("远程文件内容请在中央区「SFTP 浏览器」查看与传输")
+                Text("用上方「打开 SFTP 浏览器」打开独立双栏窗口查看与传输")
                     .font(.system(size: 10))
                     .foregroundStyle(TermFlowPalette.textTertiary)
                     .multilineTextAlignment(.center)
@@ -251,7 +253,7 @@ struct FileWorkspaceView: View {
             if entry.isDirectory {
                 session.enter(entry)   // 同一会话对象 → 中央区浏览器同步进入
             } else {
-                hint = "选中 \(entry.name)——在中央区 SFTP 浏览器中下载"
+                hint = "选中 \(entry.name)——用上方「打开 SFTP 浏览器」预览/下载"
                 dismissHintSoon()
             }
         }

@@ -151,7 +151,7 @@ struct TerminalWorkspaceView: View {
             .help("新建连接（会话编辑器）")
         }
         .padding(.horizontal, 8)
-        .frame(height: 34)
+        .frame(height: 32)
         .background(TermFlowPalette.panelSubBackground)
         .overlay(alignment: .bottom) { Rectangle().fill(TermFlowPalette.divider).frame(height: 1) }
     }
@@ -322,16 +322,19 @@ struct TerminalWorkspaceView: View {
     // MARK: 空态（无任何真实会话）
 
     private var emptyPane: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 12) {
             Image(systemName: "terminal")
-                .font(.system(size: 30, weight: .light))
+                .font(.system(size: 34, weight: .light))
                 .foregroundStyle(TermFlowPalette.textTertiary)
             Text("暂无终端会话")
-                .font(.system(size: 12))
+                .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(TermFlowPalette.textSecondary)
-            Text("在左侧「连接」面板点击会话建立 SSH 连接，或点上方「新建连接」")
-                .font(.system(size: 10))
+            Text("从左侧「连接」选择已保存会话，或新建一个 SSH 连接")
+                .font(.system(size: 11))
                 .foregroundStyle(TermFlowPalette.textTertiary)
+            Button("新建连接", action: onNewSession)
+                .buttonStyle(TermFlowPrimaryButtonStyle())
+                .padding(.top, 2)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(TermFlowPalette.terminalBackground)
@@ -374,11 +377,13 @@ private struct RealSessionTab: View {
                 Image(systemName: "xmark.circle.fill")
                     .font(.system(size: 11))
                     .foregroundStyle(TermFlowPalette.textTertiary)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .opacity(isActive || hovering ? 1 : 0)
             .disabled(!(isActive || hovering))
-            .padding(.trailing, 8)
+            .padding(.trailing, 6)
             .help("关闭连接")
         }
         .background(
@@ -454,11 +459,13 @@ private struct FileSessionTab: View {
                 Image(systemName: "xmark.circle.fill")
                     .font(.system(size: 11))
                     .foregroundStyle(TermFlowPalette.textTertiary)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .opacity(isActive || hovering ? 1 : 0)
             .disabled(!(isActive || hovering))
-            .padding(.trailing, 8)
+            .padding(.trailing, 6)
             .help("关闭文件会话")
         }
         .background(

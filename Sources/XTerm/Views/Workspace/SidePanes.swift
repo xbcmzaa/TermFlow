@@ -413,9 +413,9 @@ struct TermFlowSnippetEditor: View {
     }
 }
 
-// MARK: Workspace 概览（Phase 2：汇总真实库与演示数据）
+// MARK: 概览（真实库统计；v0.14.0 去除“工作台”概念）
 
-struct WorkspaceOverviewPane: View {
+struct OverviewPane: View {
     @ObservedObject var sessionStore: SessionStore
     @ObservedObject var snippetStore: SnippetStore
     @ObservedObject var appState: AppState
@@ -423,13 +423,10 @@ struct WorkspaceOverviewPane: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("Workspace")
+                Text("概览")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(TermFlowPalette.textPrimary)
                 Spacer()
-                Text("默认工作台")
-                    .font(.system(size: 10))
-                    .foregroundStyle(TermFlowPalette.textSecondary)
             }
             .padding(.horizontal, 10)
             .frame(height: 44)
@@ -438,10 +435,6 @@ struct WorkspaceOverviewPane: View {
             VStack(alignment: .leading, spacing: 10) {
                 overviewCard
                 Spacer()
-                Text("多 Workspace 切换按 V2.0 计划在后续阶段提供。")
-                    .font(.system(size: 10))
-                    .foregroundStyle(TermFlowPalette.textTertiary)
-                    .padding(10)
             }
             .padding(10)
         }

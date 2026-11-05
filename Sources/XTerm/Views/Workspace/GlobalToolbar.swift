@@ -1,12 +1,17 @@
 import SwiftUI
 
-// MARK: - 顶部全局工具条（V2.0 §2.1：Logo / Workspace / Search⌘K / Theme / Settings）
-// 红绿灯融合：左侧 84pt 让位系统红绿灯区（v0.7.1 方案），背景铺满至窗口顶
-// v0.11.2（用户反馈）：①撤销常驻的"折叠左/右面板"两个按钮——易误点导致面板被关；
-// 面板开关改菜单栏「视图」菜单/⌘K 面板；②设置齿轮改为打开独立设置窗口（可关闭，
-// 不再挤占左栏）
+// MARK: - 顶部全局工具条（v0.14.0：单行 unified toolbar）
+// v0.14.0（设计重构，依据 Apple HIG）：
+//  - 取消“工作台/Workspace”选择器（原下拉只有“默认工作台”+ 两个未实现的 Phase 2 占位项）；
+//  - 顶部由“红绿灯占位 + 40 工具条 + 34 重复留白 + 各列二次 padding”压成单行 44pt；
+//  - HIG 三区：leading（红绿灯让位 + 品牌 + 当前会话）/ trailing（搜索 + 外观 + 设置）；
+//  - 图标按钮命中区 28×28（HIG macOS 默认控制尺寸），文字 11–12pt（macOS 默认 13pt 的紧凑层级）。
 
 struct GlobalToolbar: View {
+    /// 当前活动会话名（窗口上下文标题，HIG：短标题、不用应用名代替）
+    var contextTitle: String = "未连接"
+    /// 当前会话地址（user@host）
+    var contextSubtitle: String?
     var onOpenPalette: () -> Void
 
     @Environment(\.openSettings) private var openSettings
@@ -15,54 +20,25 @@ struct GlobalToolbar: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            // 红绿灯让位区（系统按钮浮于其上）
+            // 红绿灯让位区（系统按钮浮于其上，宽度容纳三键 + 边距）
             Color.clear.frame(width: 84)
 
-            // Logo + Workspace 选择器
-            HStack(spacing: 8) {
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(TermFlowPalette.accent)
-                    .frame(width: 22, height: 22)
-                    .overlay(
-                        Text("T").font(.system(size: 13, weight: .bold, design: .rounded))
-                            .foregroundStyle(.white)
-                    )
-                Text("TermFlow")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(TermFlowPalette.textPrimary)
-            }
+            brand
 
-            WorkspaceMenuPicker()
+            Rectangle()
+                .fill(TermFlowPalette.divider)
+                .frame(width: 1, height: 14)
+                .padding(.horizontal, 1)
 
-            Spacer(minLength: 12)
+            context
 
-            // 搜索 / ⌘K 入口（点击打开命令面板；也可直接 ⌘K）
-            Button(action: onOpenPalette) {
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 11))
-                    Text("搜索")
-                        .font(.system(size: 12))
-                    Text("⌘K")
-                        .font(.system(size: 10, weight: .semibold))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(TermFlowPalette.panelSubBackground)
-                        .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(TermFlowPalette.divider))
-                        .foregroundStyle(TermFlowPalette.textSecondary)
-                }
-                .foregroundStyle(TermFlowPalette.textSecondary)
-                .padding(.horizontal, 10)
-                .frame(height: 26)
-                .background(TermFlowPalette.panelSubBackground)
-                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(TermFlowPalette.divider))
-            }
-            .buttonStyle(.plain)
-            .help("命令面板（⌘K）")
+            Spacer(minLength: 16)
 
-            Spacer(minLength: 12)
+            searchButton
+                .frame(width: 200)
 
-            // 主题 / 设置（独立设置窗口；面板折叠开关已迁至菜单栏「视图」菜单）
+            Spacer(minLength: 16)
+
             HStack(spacing: 2) {
                 toolbarIcon(system: themeIcon, active: false, help: "外观") {
                     showThemeMenu.toggle()
@@ -70,19 +46,96 @@ struct GlobalToolbar: View {
                 .popover(isPresented: $showThemeMenu, arrowEdge: .bottom) {
                     ThemeMenuPopover()
                 }
-                toolbarIcon(system: "gearshape", active: false, help: "设置（独立窗口，⌘,）") {
+                toolbarIcon(system: "gearshape", active: false, help: "设置（⌘,）") {
                     openSettings()
                 }
             }
         }
         .padding(.trailing, 12)
-        .frame(height: TermFlowPalette.toolbarHeight + TermFlowPalette.titleBarReserve)
-        .padding(.top, 0)
+        .frame(height: TermFlowPalette.toolbarHeight)
         .background(alignment: .top) {
-            // 背景从窗口 y=0 铺满（融合红绿灯区）
             TermFlowPalette.toolbarBackground
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(TermFlowPalette.divider).frame(height: 1)
+                }
         }
     }
+
+    // MARK: 品牌
+
+    private var brand: some View {
+        HStack(spacing: 7) {
+            RoundedRectangle(cornerRadius: 5)
+                .fill(TermFlowPalette.accent)
+                .frame(width: 20, height: 20)
+                .overlay(
+                    Text("T")
+                        .font(.system(size: 12, weight: .bold, design: .rounded))
+                        .foregroundStyle(.white)
+                )
+            Text("TermFlow")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(TermFlowPalette.textPrimary)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("TermFlow")
+    }
+
+    // MARK: 当前会话（把原来的空白区变成有用上下文）
+
+    private var context: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(contextTitle)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(TermFlowPalette.textPrimary)
+            if let contextSubtitle, !contextSubtitle.isEmpty {
+                Text(contextSubtitle)
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+            }
+        }
+        .lineLimit(1)
+        .frame(maxWidth: 240, alignment: .leading)
+        .help(contextSubtitle.map { "\(contextTitle) · \($0)" } ?? contextTitle)
+    }
+
+    // MARK: 搜索 / 命令面板
+
+    private var searchButton: some View {
+        Button(action: onOpenPalette) {
+            HStack(spacing: 5) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11, weight: .medium))
+                Text("搜索")
+                    .font(.system(size: 11))
+                Text("⌘K")
+                    .font(.system(size: 9, weight: .semibold))
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(
+                        RoundedRectangle(cornerRadius: 3)
+                            .fill(TermFlowPalette.windowBackground.opacity(0.7))
+                    )
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+            }
+            .foregroundStyle(TermFlowPalette.textSecondary)
+            .padding(.horizontal, 9)
+            .frame(height: 24)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(TermFlowPalette.panelSubBackground)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(TermFlowPalette.divider.opacity(0.9))
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("命令面板（⌘K）")
+    }
+
+    // MARK: 工具栏图标按钮
 
     private var themeIcon: String {
         if settings.appearance == "dark" { return "moon.fill" }
@@ -93,51 +146,21 @@ struct GlobalToolbar: View {
     private func toolbarIcon(system: String, active: Bool, help: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: system)
-                .font(.system(size: 13))
+                .font(.system(size: 12))
                 .foregroundStyle(active ? TermFlowPalette.accent : TermFlowPalette.textSecondary)
-                .frame(width: 30, height: 26)
+                .frame(width: 28, height: 28)
                 .background(
                     RoundedRectangle(cornerRadius: 6)
                         .fill(active ? TermFlowPalette.rowSelected : Color.clear)
                 )
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help(help)
     }
 }
 
-// MARK: - Workspace 选择器（Phase 1：单工作台；Phase 2 支持多 Workspace）
-
-private struct WorkspaceMenuPicker: View {
-    @State private var selected = "默认工作台"
-    private let workspaces = ["默认工作台", "生产巡检（Phase 2）", "故障排查（Phase 2）"]
-
-    var body: some View {
-        Menu {
-            ForEach(workspaces, id: \.self) { name in
-                Button(name) { selected = name }
-                    .disabled(name.contains("Phase"))
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Text(selected)
-                    .font(.system(size: 12))
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
-            }
-            .foregroundStyle(TermFlowPalette.textSecondary)
-            .padding(.horizontal, 8)
-            .frame(height: 24)
-            .background(TermFlowPalette.panelSubBackground)
-            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(TermFlowPalette.divider))
-        }
-        .menuStyle(.borderlessButton)
-        .fixedSize()
-        .help("切换 Workspace（多工作台在 Phase 2 提供）")
-    }
-}
-
-// MARK: - 外观菜单（跟随系统 / 浅色 / 深色；写入 TerminalSettings.colorScheme 持久化）
+// MARK: - 外观菜单（跟随系统 / 浅色 / 深色；写入 TerminalSettings.appearance 持久化）
 
 struct ThemeMenuPopover: View {
     @ObservedObject private var settings = TerminalSettings.shared

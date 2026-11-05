@@ -7,44 +7,22 @@ import SwiftUI
 struct GlobalNavigationRail: View {
     @Binding var selection: RailItem
     @ObservedObject var context: WorkspaceContextModel
-    @Environment(\.openSettings) private var openSettings
-
-    private let primaryItems: [RailItem] = [.workspace, .connections, .files, .snippets]
+    private let primaryItems: [RailItem] = [.overview, .connections, .files, .snippets]
 
     var body: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: 4) {
             ForEach(primaryItems) { item in
                 railButton(item)
             }
             Spacer()
-            settingsButton
         }
-        .padding(.top, 6)
+        .padding(.top, 4)
         .frame(width: TermFlowPalette.railWidth)
         .frame(maxHeight: .infinity)
         .background(TermFlowPalette.railBackground)
         .overlay(alignment: .trailing) {
             Rectangle().fill(TermFlowPalette.divider).frame(width: 1)
         }
-    }
-
-    /// 底部设置：打开独立设置窗口（可关闭）；不是导航项，永不选中
-    private var settingsButton: some View {
-        Button(action: { openSettings() }) {
-            VStack(spacing: 3) {
-                Image(systemName: "gearshape")
-                    .font(.system(size: 15, weight: .regular))
-                Text("设置")
-                    .font(.system(size: 9))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-            }
-            .foregroundStyle(TermFlowPalette.textSecondary)
-            .frame(maxWidth: .infinity)
-            .frame(height: 46)
-        }
-        .buttonStyle(.plain)
-        .help("设置（独立窗口，⌘,）")
     }
 
     private func railButton(_ item: RailItem, atBottom: Bool = false) -> some View {
@@ -57,7 +35,7 @@ struct GlobalNavigationRail: View {
         } label: {
             VStack(spacing: 3) {
                 Image(systemName: item.icon)
-                    .font(.system(size: 15, weight: .regular))
+                    .font(.system(size: 16, weight: .regular))
                 Text(item.label)
                     .font(.system(size: 9))
                     .lineLimit(1)
@@ -65,11 +43,11 @@ struct GlobalNavigationRail: View {
             }
             .foregroundStyle(isActive ? TermFlowPalette.accent : TermFlowPalette.textSecondary)
             .frame(maxWidth: .infinity)
-            .frame(height: 46)
+            .frame(height: 44)
             .background(
                 RoundedRectangle(cornerRadius: 8)
-                    .fill(isActive ? TermFlowPalette.rowSelected : Color.clear)
-                    .padding(.horizontal, 6)
+                    .fill(isActive ? TermFlowPalette.accent.opacity(0.12) : Color.clear)
+                    .padding(.horizontal, 5)
             )
             .overlay(alignment: .leading) {
                 // 激活指示条

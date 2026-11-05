@@ -22,11 +22,14 @@ struct MainWorkspaceView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            GlobalToolbar(onOpenPalette: { showCommandPalette = true })
+            GlobalToolbar(
+                contextTitle: activeContext.title,
+                contextSubtitle: activeContext.subtitle,
+                onOpenPalette: { showCommandPalette = true }
+            )
 
             HStack(spacing: 0) {
                 GlobalNavigationRail(selection: $railSelection, context: context)
-                    .padding(.top, TermFlowPalette.titleBarReserve)
 
                 if context.layout.leftPanelVisible {
                     leftColumn
@@ -38,7 +41,6 @@ struct MainWorkspaceView: View {
                                       onOpenSnippets: { railSelection = .snippets },
                                       onNewSession: onNewSession,
                                       fillActiveTerminal: fillActiveTerminal)
-                    .padding(.top, TermFlowPalette.titleBarReserve)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(TermFlowPalette.panelBackground)
 
@@ -98,8 +100,8 @@ struct MainWorkspaceView: View {
     private var leftColumn: some View {
         Group {
             switch railSelection {
-            case .workspace:
-                WorkspaceOverviewPane(sessionStore: sessionStore, snippetStore: snippetStore, appState: appState)
+            case .overview:
+                OverviewPane(sessionStore: sessionStore, snippetStore: snippetStore, appState: appState)
             case .connections:
                 ConnectionsPane(context: context, sessionStore: sessionStore,
                                 onNewSession: onNewSession, onEditSession: onEditSession,
@@ -110,7 +112,6 @@ struct MainWorkspaceView: View {
                 SnippetsPane(snippetStore: snippetStore, fillSnippet: fillActiveTerminal)
             }
         }
-        .padding(.top, TermFlowPalette.titleBarReserve)
         .frame(width: CGFloat(context.layout.leftPanelWidth))
         .background(TermFlowPalette.panelBackground)
         .overlay(alignment: .trailing) {
@@ -124,9 +125,26 @@ struct MainWorkspaceView: View {
 
     private var monitorColumn: some View {
         MonitorWorkspaceView(context: context, appState: appState)
-            .padding(.top, TermFlowPalette.titleBarReserve)
             .frame(width: CGFloat(context.layout.rightPanelWidth))
             .background(TermFlowPalette.panelBackground)
+    }
+
+    // MARK: 顶部上下文（当前活动会话）
+
+    private var activeContext: (title: String, subtitle: String?) {
+        let id = context.activeServerID ?? appState.activeTabID
+        guard let id else { return ("未连接", nil) }
+        for tab in appState.openTabs {
+            switch tab {
+            case .terminal(let s) where s.id == id:
+                return (s.config.displayName, "\(s.config.username)@\(s.config.host)")
+            case .files(let s) where s.id == id:
+                return (s.config.displayName, "\(s.config.username)@\(s.config.host)")
+            default:
+                continue
+            }
+        }
+        return ("未连接", nil)
     }
 
     // MARK: 统一填入调度（§7.5：真实终端且不带换行，回车才执行）
@@ -176,7 +194,7 @@ struct MainWorkspaceView: View {
 // MARK: - 全局导航栏项
 
 enum RailItem: String, CaseIterable, Identifiable {
-    case workspace
+    case overview
     case connections
     case files
     case snippets
@@ -186,7 +204,7 @@ enum RailItem: String, CaseIterable, Identifiable {
 
     var icon: String {
         switch self {
-        case .workspace: return "square.grid.2x2"
+        case .overview: return "square.grid.2x2"
         case .connections: return "network"
          case .files: return "folder"
          case .snippets: return "text.badge.star"
@@ -195,7 +213,7 @@ enum RailItem: String, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
-        case .workspace: return "Workspace"
+        case .overview: return "概览"
         case .connections: return "连接"
         case .files: return "文件"
         case .snippets: return "片段"
@@ -214,7 +232,7 @@ struct TermFlowResizeDivider: View {
     var body: some View {
         Rectangle()
             .fill(Color.clear)
-            .frame(width: vertical ? nil : 4, height: vertical ? 4 : nil)
+            .frame(width: vertical ? nil : 6, height: vertical ? 6 : nil)
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 1)

@@ -232,7 +232,7 @@ struct TermFlowCommandPalette: View {
             .clipShape(RoundedRectangle(cornerRadius: 12))
             .shadow(color: .black.opacity(0.3), radius: 24, y: 8)
         }
-        .padding(.top, TermFlowPalette.titleBarReserve + 46)
+        .padding(.top, TermFlowPalette.toolbarHeight + 10)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         // 键盘：↑↓ 导航 / Enter 执行 / Esc 关闭（隐藏按钮承载快捷键）
         .background(

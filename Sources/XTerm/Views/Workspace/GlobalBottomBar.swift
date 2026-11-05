@@ -24,7 +24,7 @@ struct GlobalBottomBar: View {
                     Image(systemName: "arrow.up.arrow.down")
                         .font(.system(size: 11))
                     Text(transferSummary)
-                        .font(.system(size: 11))
+                        .font(.system(size: 10))
                     if let running = runningProgress {
                         GeometryReader { geo in
                             ZStack(alignment: .leading) {
@@ -52,7 +52,7 @@ struct GlobalBottomBar: View {
             HStack(spacing: 6) {
                 Circle().fill(statusColor).frame(width: 6, height: 6)
                 Text(connectionText)
-                    .font(.system(size: 11))
+                    .font(.system(size: 10))
                     .foregroundStyle(TermFlowPalette.textSecondary)
             }
             .padding(.horizontal, 10)
@@ -63,14 +63,14 @@ struct GlobalBottomBar: View {
 
             // 版本标识（运行时读取，所见即所跑）
             Text(versionText)
-                .font(.system(size: 10, design: .monospaced))
+                .font(.system(size: 9, design: .monospaced))
                 .foregroundStyle(TermFlowPalette.textTertiary)
                 .padding(.horizontal, 10)
                 .help("当前运行版本（来自应用 Info.plist）")
 
             // 通知（真实通知系统接入前不挂角标）
             Image(systemName: "bell")
-                .font(.system(size: 12))
+                .font(.system(size: 11))
                 .foregroundStyle(TermFlowPalette.textSecondary)
                 .frame(width: 28, height: TermFlowPalette.bottomBarHeight)
                 .help("活动与通知")

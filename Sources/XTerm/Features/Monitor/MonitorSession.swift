@@ -3,6 +3,46 @@ import Citadel
 import NIO
 import os
 
+// MARK: - 超时竞速闸门（file-private）
+
+/// 超时竞速闸门：op 与定时器谁先完成谁唤醒等待方，只允许一次，后到结果丢弃。
+/// 为什么必须用 continuation 竞速而不用任务组：任务组在 body 退出时会隐式
+/// cancel 并【等待】所有未完成子任务，而挂死的 executeCommand（内部
+/// AsyncThrowingStream 的 for-await）与 `await Task.value` 均【不响应取消】，
+/// 任何一个作为子任务（或等待非结构化任务的 awaiter）都会让组永远退不出去。
+private final class RaceGate<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T, Error>?
+    private var stashed: Result<T, Error>?
+    private var finished = false
+
+    /// 提交竞速结果；返回 true 表示该结果生效（胜出方据此决定是否取消对方）
+    func offer(_ outcome: Result<T, Error>) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard !finished, stashed == nil else { return false }
+        if let continuation {
+            finished = true
+            continuation.resume(with: outcome)
+            return true
+        }
+        stashed = outcome
+        return true
+    }
+
+    /// 挂接等待 continuation；若已有先行结果则立即唤醒
+    func attach(_ cont: CheckedContinuation<T, Error>) {
+        lock.lock(); defer { lock.unlock() }
+        if let stashed {
+            finished = true
+            self.stashed = nil
+            cont.resume(with: stashed)
+            return
+        }
+        guard !finished else { return }
+        continuation = cont
+    }
+}
+
 /// 服务器监控会话：复用 SSH exec 通道周期采集系统指标
 ///
 /// 原则（任务书）：
@@ -75,6 +115,12 @@ final class MonitorSession: ObservableObject, Identifiable {
 
     /// 采集间隔（秒）
     var interval: TimeInterval = 5
+    /// 单轮采集超时（秒）：exec 通道在受限 shell / 网络黑洞下可能永不返回，
+    /// 必须有超时，否则 UI 永远停在“等待采集”（Citadel 的 executeCommand 只对开通道有 15s 超时，
+    /// 对命令执行/输出无任何超时）
+    var sampleTimeout: TimeInterval = 10
+    /// 连续失败阈值：达到后转 failed（可见的重试卡片），不再无声等待
+    nonisolated static let maxConsecutiveFailures = 3
     /// 连接超时（秒）；超时后转 failed，UI 不再无限等待
     nonisolated let connectTimeout: TimeInterval
 
@@ -93,6 +139,8 @@ final class MonitorSession: ObservableObject, Identifiable {
     private nonisolated(unsafe) var lastCpu: (total: UInt64, idle: UInt64)?
     private nonisolated(unsafe) var lastNet: (rx: UInt64, tx: UInt64)?
     private nonisolated(unsafe) var lastSampleInstant: ContinuousClock.Instant?
+    /// 连续采集失败计数（采集任务串行访问；连接重建时清零）
+    private nonisolated(unsafe) var consecutiveFailures = 0
 
     init(config: SessionConfig, credentials: TerminalSession.Credentials,
          hostKeyDecider: @Sendable @escaping (HostKeyChallenge) async -> Bool,
@@ -118,8 +166,9 @@ final class MonitorSession: ObservableObject, Identifiable {
         guard samplingTask == nil, !userStopped else { return }
         phase = .connecting
         let interval = self.interval
+        let sampleTimeout = self.sampleTimeout
         samplingTask = Task {
-            await self.runLoop(interval: interval)
+            await self.runLoop(interval: interval, sampleTimeout: sampleTimeout)
         }
         connectTimeoutTask?.cancel()
         connectTimeoutTask = Task { [weak self] in
@@ -133,7 +182,9 @@ final class MonitorSession: ObservableObject, Identifiable {
     }
 
     /// 采集循环：nonisolated 执行域（与 SFTPSession 同模式，SSHClient 全程留在 nonisolated 域）
-    private nonisolated func runLoop(interval: TimeInterval) async {
+    /// v0.18.3：单轮超时 + 连续失败计数——任一轮卡死/报错都不会再无声等待，
+    /// 连续 maxConsecutiveFailures 轮失败转 failed（可见重试），不再永远停在“加载中”
+    private nonisolated func runLoop(interval: TimeInterval, sampleTimeout: TimeInterval) async {
         do {
             try await performConnect()
             await setPhase(.connected)
@@ -141,8 +192,21 @@ final class MonitorSession: ObservableObject, Identifiable {
             loop: while true {
                 if Task.isCancelled { break }
                 if await isUserStopped() { break }
-                if let sample = await sampleOnce() {
+                do {
+                    let sample = try await sampleOnce(timeout: sampleTimeout)
+                    consecutiveFailures = 0
                     await apply(sample)
+                } catch {
+                    // 用户主动停止/任务取消不是采集故障：不计入熔断，避免停止瞬间误转 failed
+                    if Task.isCancelled { break }
+                    if await isUserStopped() { break }
+                    consecutiveFailures += 1
+                    let reason = "\(error)"
+                    Self.log.error("采集失败（连续 \(self.consecutiveFailures)/\(Self.maxConsecutiveFailures)）：\(reason)")
+                    if consecutiveFailures >= Self.maxConsecutiveFailures {
+                        await setPhase(.failed("连续 \(Self.maxConsecutiveFailures) 轮采集失败：\(reason)\n可点重试重建监控连接"))
+                        break
+                    }
                 }
                 try? await Task.sleep(for: .seconds(interval))
             }
@@ -204,7 +268,7 @@ final class MonitorSession: ObservableObject, Identifiable {
     // MARK: - nonisolated 采集域
 
     /// 连接并保存到 nonisolated(unsafe) 属性（不跨隔离域返回 SSHClient）
-    /// 同时清空差分基线：断开期间上次的计数无意义，避免重启后速率虚高
+    /// 同时清空差分基线与失败计数：断开期间上次的计数无意义，避免重启后速率虚高
     private nonisolated func performConnect() async throws {
         let targetHop = SSHHop(config: config, credentials: credentials, hostKeyDecider: hostKeyDecider)
         let conn = try await SSHConnectionFactory.connect(target: targetHop, plan: jumpPlan)
@@ -213,17 +277,37 @@ final class MonitorSession: ObservableObject, Identifiable {
         lastCpu = nil
         lastNet = nil
         lastSampleInstant = nil
+        consecutiveFailures = 0
+    }
+
+    /// 单轮采集失败（timeout / exec 报错 / 无有效输出）
+    private struct SampleFailure: Error, CustomStringConvertible {
+        let description: String
     }
 
     /// 单轮采集：一条合并探测命令（每轮仅 1 个 exec 通道，此前为 5 个）。
-    /// 输出以 ___XT_n___ 标记分段；任一段解析失败不影响其他段（不伪造，保持 nil）
-    private nonisolated func sampleOnce() async -> Metrics? {
+    /// 输出以 ___XT_n___ 标记分段；任一段解析失败不影响其他段（不伪造，保持 nil）。
+    /// v0.18.3：任何卡死/报错都以 SampleFailure 抛出由循环计数——不再静默吞掉
+    private nonisolated func sampleOnce(timeout: TimeInterval) async throws -> Metrics {
         guard let client = sshClient else {
-            Self.log.error("采集失败：sshClient 为空")
-            return nil
+            throw SampleFailure(description: "SSH 连接不可用")
         }
-        guard let output = try? await client.executeCommand(Self.probeScript) else { return nil }
+        let output: ByteBuffer
+        do {
+            // SSHClient 非 Sendable：与本文件 sshClient 属性同模式（nonisolated(unsafe) 传递）
+            nonisolated(unsafe) let captured = client
+            output = try await withTimeout(seconds: timeout) {
+                try await captured.executeCommand(Self.probeScript)
+            }
+        } catch {
+            // CommandFailed（退出码非零）/ 通道错误 / 超时——如实抛出原因，不再吞
+            throw SampleFailure(description: "采集命令失败：\(error)")
+        }
         let sections = Self.splitProbeSections(String(buffer: output))
+        guard !sections.isEmpty else {
+            // 无任何分段标记：登录 shell 不兼容 / sh 缺失 / 受限环境——这是真实故障，必须暴露
+            throw SampleFailure(description: "探测脚本无有效输出（登录 shell 不兼容或环境受限）")
+        }
         var m = Metrics()
 
         // 0：/proc/stat 聚合行 → CPU 差分占用率
@@ -295,9 +379,46 @@ final class MonitorSession: ObservableObject, Identifiable {
         return m
     }
 
-    /// 合并探测脚本（_POSIX sh；各段独立失败互不影响）：
-    /// 0=/proc/stat 聚合行；1=uptime；2=/proc/uptime；3=meminfo(内存+Swap)；4=df；5=/proc/net/dev；6=CPU 核心数；7=Top 进程
-    nonisolated static let probeScript = """
+    /// 带超时执行：用于采样阶段（Citadel executeCommand 对命令执行无超时，
+    /// 受限 shell / 网络黑洞下永不返回，必须自行加闸）。
+    /// v0.18.3 实现：op 与定时器均为【非结构化任务】，经 RaceGate continuation
+    /// 竞速，谁先完成谁唤醒 withTimeout 返回——不依赖任何对挂死任务的等待：
+    /// 超时胜出后 opTask best-effort cancel（Citadel 现版本不响应取消，无害）；
+    /// 真正卡死的执行随监控连接关闭自然回收（runLoop 熔断退出时关闭连接）。
+    /// 调用方被取消时立即以 CancellationError 唤醒，不会拖到超时。
+    private nonisolated func withTimeout<T: Sendable>(
+        seconds: TimeInterval, _ op: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        let gate = RaceGate<T>()
+        let opTask = Task<T, Error> { try await op() }
+        Task<Void, Never> {
+            // op 卡死时本任务随之挂起，但无人等待它（无任务组），随连接关闭自然回收
+            do { _ = gate.offer(.success(try await opTask.value)) }
+            catch { _ = gate.offer(.failure(error)) }
+        }
+        let timeout = SampleFailure(description: "采集超时（\(Int(seconds.rounded(.up))) 秒）：命令未返回，可能受限 shell 或网络异常")
+        Task<Void, Never> {
+            try? await Task.sleep(for: .seconds(seconds))
+            if gate.offer(.failure(timeout)) {
+                opTask.cancel()
+            }
+        }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { gate.attach($0) }
+        } onCancel: {
+            _ = gate.offer(.failure(CancellationError()))
+        }
+    }
+
+    /// 合并探测脚本（v0.18.3）：
+    /// 1. 整体包在 `sh -c '...'`：探测脚本与用户登录 shell 无关（fish/csh 等非 POSIX
+    ///    登录 shell 会让裸脚本的 if/fi、$() 直接语法错误→永久拿不到数据）；
+    /// 2. 尾部 `|| true`：无论内部如何失败，退出码恒为 0——Citadel 的 executeCommand
+    ///    对非零退出码抛 CommandFailed，裸脚本任何一段非零退出都会丢弃整轮数据；
+    ///    真实失败改由“分段标记为空”判定。
+    /// 各段：0=/proc/stat 聚合行；1=uptime；2=/proc/uptime；3=meminfo(内存+Swap)；
+    /// 4=df；5=/proc/net/dev；6=CPU 核心数；7=Top 进程
+    nonisolated static let probeScript = "sh -c '" + """
     echo ___XT_0___
     head -1 /proc/stat 2>/dev/null
     echo ___XT_1___
@@ -305,7 +426,7 @@ final class MonitorSession: ObservableObject, Identifiable {
     echo ___XT_2___
     cat /proc/uptime 2>/dev/null
     echo ___XT_3___
-    grep -E 'MemTotal|MemAvailable|SwapTotal|SwapFree' /proc/meminfo 2>/dev/null
+    grep -E "MemTotal|MemAvailable|SwapTotal|SwapFree" /proc/meminfo 2>/dev/null
     echo ___XT_4___
     df -k / 2>/dev/null
     echo ___XT_5___
@@ -314,8 +435,9 @@ final class MonitorSession: ObservableObject, Identifiable {
     grep -c ^processor /proc/cpuinfo 2>/dev/null || true
     nproc 2>/dev/null || true
     echo ___XT_7___
-    out=$(ps -Ao pid,pcpu,pmem,comm --sort=-pcpu 2>/dev/null | head -12); if [ -n "$out" ]; then echo "$out"; else ps -Ao pid,pcpu,pmem,comm | head -60; fi
-    """
+    out=$(ps -Ao pid,pcpu,pmem,comm --sort=-pcpu 2>/dev/null | head -12); if [ -n "$out" ]; then echo "$out"; else ps -Ao pid,pcpu,pmem,comm 2>/dev/null | head -60; fi
+    true
+    """ + "' || true"
 
     // MARK: - 解析（纯函数，可测）
 

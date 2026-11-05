@@ -155,6 +155,82 @@ struct MonitorTests {
         #expect(sections[2] == "")
         #expect(sections[3]?.contains("MemTotal") == true)
         #expect(sections[7] == nil)   // 未出现该段
+
+        // 无任何分段标记 = 无效输出（真实故障判定依据，转采集失败计数）
+        #expect(MonitorSession.splitProbeSections("").isEmpty)
+        #expect(MonitorSession.splitProbeSections("ps: command not found\n").isEmpty)
+    }
+
+    // MARK: - v0.18.3：探测脚本与登录 shell 无关 + 退出码恒零
+
+    /// 探测脚本必须包在 sh -c '...' 且 || true 收尾：
+    /// - fish/csh 等非 POSIX 登录 shell 下裸脚本的 if/fi、$() 会直接语法错误 → 永久拿不到数据
+    /// - Citadel executeCommand 对非零退出码抛 CommandFailed → 任何一段非零退出都会丢弃整轮数据
+    @Test func 探测脚本与登录Shell无关且退出码恒零() {
+        let script = MonitorSession.probeScript
+        #expect(script.hasPrefix("sh -c '"), "应包在 sh -c 单引号里")
+        #expect(script.hasSuffix("' || true"), "应 || true 收尾保证退出码恒零")
+        // 包裹部分不得含单引号（否则会提前闭合引号破坏脚本）
+        let inner = script.dropFirst("sh -c '".count).dropLast("' || true".count)
+        #expect(!inner.contains("'"), "内部脚本不得含单引号：\(script)")
+        // 八个分段标记齐全
+        for n in 0...7 {
+            #expect(inner.contains("___XT_\(n)___"), "缺少分段标记 \(n)")
+        }
+        // 内部变量/参数展开（$out、$(...)）被外层单引号保护，由内层 sh 求值
+        #expect(inner.contains("$out"))
+    }
+
+    // MARK: - v0.18.3：采集卡死 → 超时 → 连续失败转态（不得永久加载）
+
+    /// 永不结束的 exec（模拟受限 shell / 网络黑洞：通道开了但永不返回 EOF）
+    private final class HangingExec: ExecDelegate {
+        struct NeverProcess: ExecCommandContext {
+            func terminate() async throws {}
+        }
+        func start(command: String, outputHandler: ExecOutputHandler) async throws -> ExecCommandContext {
+            NeverProcess()   // 不调用 succeed → executeCommand 永不返回
+        }
+        func setEnvironmentValue(_ value: String, forKey key: String) async throws {}
+    }
+
+    @Test func 采集卡死超时转失败不永久加载() async throws {
+        let hostKey = Curve25519.Signing.PrivateKey()
+        let port = 29500 + Int.random(in: 0...400)
+        let server = try await SSHServer.host(
+            host: "127.0.0.1",
+            port: port,
+            hostKeys: [NIOSSHPrivateKey(ed25519Key: hostKey)],
+            authenticationDelegate: MockAuth(username: "monitor", password: "p")
+        )
+        server.enableExec(withDelegate: HangingExec())
+
+        var config = SessionConfig()
+        config.host = "127.0.0.1"
+        config.port = port
+        config.username = "monitor"
+
+        let session = MonitorSession(config: config, credentials: .password("p"), hostKeyDecider: { _ in true })
+        session.interval = 0.3
+        session.sampleTimeout = 0.4
+        session.start()
+
+        let connected = await waitUntil { session.phase == .connected }
+        #expect(connected, "监控应连上（卡死的是采集而非连接），实际: \(session.phase)")
+
+        // 连续 3 轮超时 → failed（可见重试），绝不永远停在“等待采集”
+        let failed = await waitUntil(timeout: 12) {
+            if case .failed = session.phase { return true }
+            return false
+        }
+        #expect(failed, "连续采集超时应转 failed，实际: \(session.phase)")
+        if case .failed(let message) = session.phase {
+            #expect(message.contains("采集失败"), "失败信息应说明原因：\(message)")
+        }
+        session.stop()
+
+        nonisolated(unsafe) let s = server
+        try? await s.close()
     }
 
     @Test func 展示格式化uptime与速率() {

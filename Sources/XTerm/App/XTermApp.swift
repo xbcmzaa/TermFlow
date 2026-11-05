@@ -87,9 +87,61 @@ struct XTermApp: App {
                 }
         }
         .windowStyle(.hiddenTitleBar)
+        // v0.11.2：面板折叠/展开从工具栏常驻按钮迁到菜单栏“视图”菜单（用户反馈：易误点）
+        .commands {
+            CommandMenu("视图") {
+                PanelMenuCommands()
+            }
+        }
 
         Settings {
             SettingsView()
         }
+    }
+}
+
+// MARK: - 视图菜单控制桥（FocusedValue：菜单栏 ↔ 主窗口工作台上下文）
+// v0.11.2：设置改独立窗口（可关闭）；工具栏不再常驻折叠面板按钮；
+// 面板开关由菜单栏承载，仅主工作台窗口激活时可用。
+struct WorkspacePanelController {
+    let leftVisible: Bool
+    let rightVisible: Bool
+    let toggleLeft: () -> Void
+    let toggleRight: () -> Void
+    let resetLayout: () -> Void
+}
+
+struct WorkspacePanelControllerKey: FocusedValueKey {
+    typealias Value = WorkspacePanelController
+}
+
+extension FocusedValues {
+    var workspacePanels: WorkspacePanelController? {
+        get { self[WorkspacePanelControllerKey.self] }
+        set { self[WorkspacePanelControllerKey.self] = newValue }
+    }
+}
+
+/// 菜单栏「视图」菜单：面板折叠/展开/重置（主窗口未激活时置灰）
+struct PanelMenuCommands: View {
+    @FocusedValue(\.workspacePanels) private var panels
+
+    var body: some View {
+        Button(panels?.leftVisible == true ? "折叠左侧文件面板" : "展开左侧文件面板") {
+            panels?.toggleLeft()
+        }
+        .disabled(panels == nil)
+
+        Button(panels?.rightVisible == true ? "折叠右侧监控面板" : "展开右侧监控面板") {
+            panels?.toggleRight()
+        }
+        .disabled(panels == nil)
+
+        Divider()
+
+        Button("重置布局（默认面板与宽度）") {
+            panels?.resetLayout()
+        }
+        .disabled(panels == nil)
     }
 }

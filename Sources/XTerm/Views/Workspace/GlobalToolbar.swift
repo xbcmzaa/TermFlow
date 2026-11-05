@@ -2,12 +2,14 @@ import SwiftUI
 
 // MARK: - 顶部全局工具条（V2.0 §2.1：Logo / Workspace / Search⌘K / Theme / Settings）
 // 红绿灯融合：左侧 84pt 让位系统红绿灯区（v0.7.1 方案），背景铺满至窗口顶
+// v0.11.2（用户反馈）：①撤销常驻的"折叠左/右面板"两个按钮——易误点导致面板被关；
+// 面板开关改菜单栏「视图」菜单/⌘K 面板；②设置齿轮改为打开独立设置窗口（可关闭，
+// 不再挤占左栏）
 
 struct GlobalToolbar: View {
-    @ObservedObject var context: WorkspaceContextModel
-    @Binding var railSelection: RailItem
     var onOpenPalette: () -> Void
 
+    @Environment(\.openSettings) private var openSettings
     @ObservedObject private var settings = TerminalSettings.shared
     @State private var showThemeMenu = false
 
@@ -60,26 +62,16 @@ struct GlobalToolbar: View {
 
             Spacer(minLength: 12)
 
-            // 面板折叠 / 主题 / 设置
+            // 主题 / 设置（独立设置窗口；面板折叠开关已迁至菜单栏「视图」菜单）
             HStack(spacing: 2) {
-                toolbarIcon(system: context.layout.leftPanelVisible ? "sidebar.leading" : "sidebar.leading.slash",
-                            active: context.layout.leftPanelVisible,
-                            help: "折叠/展开左侧文件面板") {
-                    context.toggleLeftPanel()
-                }
-                toolbarIcon(system: context.layout.rightPanelVisible ? "sidebar.trailing" : "sidebar.trailing.slash",
-                            active: context.layout.rightPanelVisible,
-                            help: "折叠/展开右侧监控面板") {
-                    context.toggleRightPanel()
-                }
                 toolbarIcon(system: themeIcon, active: false, help: "外观") {
                     showThemeMenu.toggle()
                 }
                 .popover(isPresented: $showThemeMenu, arrowEdge: .bottom) {
                     ThemeMenuPopover()
                 }
-                toolbarIcon(system: "gearshape", active: false, help: "设置") {
-                    railSelection = .settings
+                toolbarIcon(system: "gearshape", active: false, help: "设置（独立窗口，⌘,）") {
+                    openSettings()
                 }
             }
         }

@@ -572,30 +572,6 @@ struct WorkspaceOverviewPane: View {
     }
 }
 
-// MARK: 设置面板（Phase 2：接真实设置页；外观/终端/安全均持久化）
-
-struct WorkspaceSettingsPane: View {
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("设置")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(TermFlowPalette.textPrimary)
-                Spacer()
-            }
-            .padding(.horizontal, 10)
-            .frame(height: 44)
-            .background(TermFlowPalette.panelSubBackground)
-
-            ScrollView {
-                SettingsView()
-                    .frame(maxWidth: .infinity)
-            }
-        }
-        .background(TermFlowPalette.panelBackground)
-    }
-}
-
 // MARK: 共用提示条
 
 struct HintBar: View {

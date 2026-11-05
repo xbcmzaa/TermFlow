@@ -22,11 +22,7 @@ struct MainWorkspaceView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            GlobalToolbar(
-                context: context,
-                railSelection: $railSelection,
-                onOpenPalette: { showCommandPalette = true }
-            )
+            GlobalToolbar(onOpenPalette: { showCommandPalette = true })
 
             HStack(spacing: 0) {
                 GlobalNavigationRail(selection: $railSelection, context: context)
@@ -87,6 +83,14 @@ struct MainWorkspaceView: View {
                 .frame(width: 0, height: 0)
                 .accessibilityHidden(true)
         )
+        // v0.11.2：面板控制桥接菜单栏「视图」菜单（工具栏已撤常驻折叠按钮）
+        .focusedSceneValue(\.workspacePanels, WorkspacePanelController(
+            leftVisible: context.layout.leftPanelVisible,
+            rightVisible: context.layout.rightPanelVisible,
+            toggleLeft: { context.toggleLeftPanel() },
+            toggleRight: { context.toggleRightPanel() },
+            resetLayout: { context.resetLayout() }
+        ))
     }
 
     // MARK: 左栏（导航项决定内容：文件 / 连接 / 片段 / Workspace 概览）
@@ -104,8 +108,6 @@ struct MainWorkspaceView: View {
                     FileWorkspaceView(engine: engine, context: context, appState: appState, onOpenSFTP: openSFTPForActiveSession)
             case .snippets:
                 SnippetsPane(snippetStore: snippetStore, fillSnippet: fillActiveTerminal)
-            case .settings:
-                WorkspaceSettingsPane()
             }
         }
         .padding(.top, TermFlowPalette.titleBarReserve)
@@ -177,7 +179,7 @@ enum RailItem: String, CaseIterable, Identifiable {
     case connections
     case files
     case snippets
-    case settings
+    // v0.11.2：settings 不再是导航项（改独立设置窗口），从枚举移除
 
     var id: String { rawValue }
 
@@ -185,10 +187,9 @@ enum RailItem: String, CaseIterable, Identifiable {
         switch self {
         case .workspace: return "square.grid.2x2"
         case .connections: return "network"
-        case .files: return "folder"
-        case .snippets: return "text.badge.star"
-        case .settings: return "gearshape"
-        }
+         case .files: return "folder"
+         case .snippets: return "text.badge.star"
+         }
     }
 
     var label: String {
@@ -197,7 +198,6 @@ enum RailItem: String, CaseIterable, Identifiable {
         case .connections: return "连接"
         case .files: return "文件"
         case .snippets: return "片段"
-        case .settings: return "设置"
         }
     }
 }

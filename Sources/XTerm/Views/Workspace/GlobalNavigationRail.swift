@@ -1,11 +1,13 @@
 import SwiftUI
 
-// MARK: - 全局导航栏（V2.0 §2.3：Workspace / 连接 / 文件 / 片段，底部外观与设置）
+// MARK: - 全局导航栏（V2.0 §2.3：Workspace / 连接 / 文件 / 片段，底部设置）
 // 入口克制：只放一级导航，不给所有功能都放图标
+// v0.11.2：底部设置改开独立设置窗口（不再切换左栏内容，无选中态）
 
 struct GlobalNavigationRail: View {
     @Binding var selection: RailItem
     @ObservedObject var context: WorkspaceContextModel
+    @Environment(\.openSettings) private var openSettings
 
     private let primaryItems: [RailItem] = [.workspace, .connections, .files, .snippets]
 
@@ -15,7 +17,7 @@ struct GlobalNavigationRail: View {
                 railButton(item)
             }
             Spacer()
-            railButton(.settings, atBottom: true)
+            settingsButton
         }
         .padding(.top, 6)
         .frame(width: TermFlowPalette.railWidth)
@@ -24,6 +26,25 @@ struct GlobalNavigationRail: View {
         .overlay(alignment: .trailing) {
             Rectangle().fill(TermFlowPalette.divider).frame(width: 1)
         }
+    }
+
+    /// 底部设置：打开独立设置窗口（可关闭）；不是导航项，永不选中
+    private var settingsButton: some View {
+        Button(action: { openSettings() }) {
+            VStack(spacing: 3) {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 15, weight: .regular))
+                Text("设置")
+                    .font(.system(size: 9))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .foregroundStyle(TermFlowPalette.textSecondary)
+            .frame(maxWidth: .infinity)
+            .frame(height: 46)
+        }
+        .buttonStyle(.plain)
+        .help("设置（独立窗口，⌘,）")
     }
 
     private func railButton(_ item: RailItem, atBottom: Bool = false) -> some View {

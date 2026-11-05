@@ -43,9 +43,11 @@ struct SessionConfig: Codable, Identifiable, Hashable {
     var forwards: [ForwardRule] = []
     /// 跳板会话 ID（v0.7.0；连接经该会话跳转，nil = 直连；旧数据无此字段 → 解码时默认 nil）
     var jumpSessionID: UUID? = nil
+    /// 该服务器专用终端主题（空 = 跟随全局；v0.15.0）
+    var themeID: String = ""
 
     enum CodingKeys: String, CodingKey {
-        case id, name, host, port, username, auth, keyPath, group, lastUsed, isFavorite, forwards, jumpSessionID
+        case id, name, host, port, username, auth, keyPath, group, lastUsed, isFavorite, forwards, jumpSessionID, themeID
     }
 
     /// 默认构造（自定义 init(from:) 会抑制默认构造器，须显式补回）
@@ -66,6 +68,7 @@ struct SessionConfig: Codable, Identifiable, Hashable {
         isFavorite = try c.decodeIfPresent(Bool.self, forKey: .isFavorite) ?? false
         forwards = try c.decodeIfPresent([ForwardRule].self, forKey: .forwards) ?? []
         jumpSessionID = try c.decodeIfPresent(UUID.self, forKey: .jumpSessionID) ?? nil
+        themeID = try c.decodeIfPresent(String.self, forKey: .themeID) ?? ""
     }
 
     var displayName: String {

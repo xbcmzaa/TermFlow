@@ -155,6 +155,20 @@ struct SnapshotRenderTests {
         #expect(png.count > 10_000, "SFTP 浏览器渲染应有实际内容（当前 \(png.count) 字节）")
     }
 
+    // MARK: - v0.15.0 终端外观设置
+
+    @Test("终端外观设置页离屏渲染")
+    func renderTerminalSettings() throws {
+        let png = try #require(
+            renderViewPNG(SettingsView(), size: CGSize(width: 860, height: 700)),
+            "设置页离屏渲染失败"
+        )
+        #expect(png.count > 20_000, "设置页渲染应有实际内容（当前 \(png.count) 字节）")
+        if let dir = Self.archiveDir() {
+            try png.write(to: dir.appendingPathComponent("settings-terminal.png"))
+        }
+    }
+
     // MARK: - v0.13.0 双栏快照
 
     /// 真实 SFTP 连接下的双栏窗口离屏渲染：验证左右栏、传输队列与工具栏布局可正常绘制，

@@ -21,6 +21,69 @@ final class TerminalSettings: ObservableObject {
     @Published var cursorStyle: String {
         didSet { defaults.set(cursorStyle, forKey: "terminal.cursorStyle") }
     }
+    /// 行距倍率（1.0 = SwiftTerm 默认）
+    @Published var lineHeight: CGFloat {
+        didSet { defaults.set(Double(lineHeight), forKey: "terminal.lineHeight") }
+    }
+    /// 光标是否闪烁（与 cursorStyle 组合成 SwiftTerm CursorStyle）
+    @Published var cursorBlink: Bool {
+        didSet { defaults.set(cursorBlink, forKey: "terminal.cursorBlink") }
+    }
+    /// 全局主题的色板覆盖（ANSI 16 色 / 前景 / 背景 / 光标 / 选区）
+    @Published var customPalette: TerminalPaletteOverride? {
+        didSet {
+            if let customPalette, let data = try? JSONEncoder().encode(customPalette) {
+                defaults.set(data, forKey: "terminal.customPalette")
+            } else {
+                defaults.removeObject(forKey: "terminal.customPalette")
+            }
+        }
+    }
+
+    // MARK: 语义高亮（v0.15.0 Phase 3）
+
+    @Published var semanticHighlightEnabled: Bool {
+        didSet { defaults.set(semanticHighlightEnabled, forKey: "terminal.semantic.enabled") }
+    }
+    @Published var highlightIP: Bool {
+        didSet { defaults.set(highlightIP, forKey: "terminal.semantic.ip") }
+    }
+    @Published var highlightURL: Bool {
+        didSet { defaults.set(highlightURL, forKey: "terminal.semantic.url") }
+    }
+    @Published var highlightPath: Bool {
+        didSet { defaults.set(highlightPath, forKey: "terminal.semantic.path") }
+    }
+    @Published var highlightError: Bool {
+        didSet { defaults.set(highlightError, forKey: "terminal.semantic.error") }
+    }
+    @Published var highlightWarning: Bool {
+        didSet { defaults.set(highlightWarning, forKey: "terminal.semantic.warning") }
+    }
+    @Published var highlightSuccess: Bool {
+        didSet { defaults.set(highlightSuccess, forKey: "terminal.semantic.success") }
+    }
+    @Published var highlightTimestamp: Bool {
+        didSet { defaults.set(highlightTimestamp, forKey: "terminal.semantic.timestamp") }
+    }
+    @Published var highlightHash: Bool {
+        didSet { defaults.set(highlightHash, forKey: "terminal.semantic.hash") }
+    }
+
+    /// 当前启用的语义类别
+    var enabledHighlightCategories: Set<HighlightCategory> {
+        guard semanticHighlightEnabled else { return [] }
+        var result: Set<HighlightCategory> = []
+        if highlightIP { result.insert(.ip) }
+        if highlightURL { result.insert(.url) }
+        if highlightPath { result.insert(.path) }
+        if highlightError { result.insert(.error) }
+        if highlightWarning { result.insert(.warning) }
+        if highlightSuccess { result.insert(.success) }
+        if highlightTimestamp { result.insert(.timestamp) }
+        if highlightHash { result.insert(.hash) }
+        return result
+    }
     /// App 外观："system" 跟随系统 / "dark" / "light"
     @Published var appearance: String {
         didSet { defaults.set(appearance, forKey: "app.appearance") }
@@ -39,7 +102,30 @@ final class TerminalSettings: ObservableObject {
     }
 
     var theme: TerminalTheme {
-        TerminalTheme.builtin(id: themeID)
+        TerminalTheme.builtin(id: themeID).applying(customPalette)
+    }
+
+    /// 生效主题：会话临时 > 服务器 > 全局（服务器/会话主题使用官方色板，不叠加全局自定义）
+    func effectiveTheme(serverThemeID: String, sessionOverrideID: String?) -> TerminalTheme {
+        if let sessionOverrideID, !sessionOverrideID.isEmpty {
+            return TerminalTheme.builtin(id: sessionOverrideID)
+        }
+        if !serverThemeID.isEmpty {
+            return TerminalTheme.builtin(id: serverThemeID)
+        }
+        return theme
+    }
+
+    /// SwiftTerm CursorStyle tagName（blinkBlock / steadyBlock / blinkUnderline / ...）
+    func swiftTermCursorStyle() -> String {
+        let prefix = cursorBlink ? "blink" : "steady"
+        let shape: String
+        switch cursorStyle {
+        case "bar": shape = "Bar"
+        case "underline": shape = "Underline"
+        default: shape = "Block"
+        }
+        return prefix + shape
     }
 
     var font: NSFont {
@@ -52,8 +138,29 @@ final class TerminalSettings: ObservableObject {
         fontName = defaults.string(forKey: "terminal.fontName") ?? "SF Mono"
         let size = defaults.double(forKey: "terminal.fontSize")
         fontSize = size > 0 ? size : 13
-        themeID = defaults.string(forKey: "terminal.themeID") ?? TerminalTheme.xtermDark.id
+        themeID = defaults.string(forKey: "terminal.themeID") ?? TerminalTheme.termFlowDark.id
         cursorStyle = defaults.string(forKey: "terminal.cursorStyle") ?? "block"
+        let line = defaults.double(forKey: "terminal.lineHeight")
+        lineHeight = line > 0 ? CGFloat(line) : 1.0
+        cursorBlink = defaults.object(forKey: "terminal.cursorBlink") as? Bool ?? true
+        if let data = defaults.data(forKey: "terminal.customPalette"),
+           let palette = try? JSONDecoder().decode(TerminalPaletteOverride.self, from: data) {
+            customPalette = palette
+        } else {
+            customPalette = nil
+        }
+        func flag(_ key: String) -> Bool {
+            defaults.object(forKey: key) as? Bool ?? true
+        }
+        semanticHighlightEnabled = flag("terminal.semantic.enabled")
+        highlightIP = flag("terminal.semantic.ip")
+        highlightURL = flag("terminal.semantic.url")
+        highlightPath = flag("terminal.semantic.path")
+        highlightError = flag("terminal.semantic.error")
+        highlightWarning = flag("terminal.semantic.warning")
+        highlightSuccess = flag("terminal.semantic.success")
+        highlightTimestamp = flag("terminal.semantic.timestamp")
+        highlightHash = flag("terminal.semantic.hash")
         appearance = defaults.string(forKey: "app.appearance") ?? "system"
         useTouchID = defaults.bool(forKey: KeychainStore.touchIDDefaultsKey)
     }

@@ -50,6 +50,7 @@ let package = Package(
             name: "XTermTests",
             dependencies: [
                 "XTerm",
+                .product(name: "SwiftTerm", package: "SwiftTerm"),
                 .product(name: "Citadel", package: "Citadel"),
                 .product(name: "NIOSSH", package: "swift-nio-ssh"),
                 .product(name: "NIO", package: "swift-nio"),

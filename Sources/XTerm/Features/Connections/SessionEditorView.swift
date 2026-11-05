@@ -21,6 +21,7 @@ struct SessionEditorView: View {
                 connectionSection
                 authSection
                 jumpSection
+                appearanceSection
             }
             .formStyle(.grouped)
 
@@ -132,6 +133,27 @@ struct SessionEditorView: View {
             Text("跳板机")
         } footer: {
             Text("连接将先登录跳板会话，再经其转发抵达本会话；两段凭据与主机密钥分别校验。")
+        }
+    }
+
+    // MARK: 终端外观（单服务器主题）
+
+    private var appearanceSection: some View {
+        Section {
+            LabeledContent("主题") {
+                Picker("终端主题", selection: $model.config.themeID) {
+                    Text("跟随全局").tag("")
+                    ForEach(TerminalTheme.builtins) { theme in
+                        Text(theme.name).tag(theme.id)
+                    }
+                }
+                .labelsHidden()
+                .frame(maxWidth: 240)
+            }
+        } header: {
+            Text("终端外观")
+        } footer: {
+            Text("仅影响该服务器的终端配色；会话格头的调色板按钮可做本次会话的临时覆盖。")
         }
     }
 

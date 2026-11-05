@@ -43,6 +43,8 @@ final class TerminalSession: ObservableObject, Identifiable {
 
     /// 工作区恢复的会话：不自动连接，等待用户点击连接
     var isRestored = false
+    /// 会话临时主题（右键格头切换；nil = 跟随服务器/全局）
+    @Published var themeOverrideID: String?
 
     /// 分屏附加 pane（主会话即本实例，最多 3 个附加格，共 4 格）
     /// 生命周期随主会话：主会话断开/关闭时全部 pane 一并断开
@@ -194,7 +196,19 @@ final class TerminalSession: ObservableObject, Identifiable {
                 await setPhase(.connected)
                 attempt = 0
 
-                try await conn.client.withPTY(request) { inbound, outbound in
+                // COLORTERM 走 SSH env 请求（需服务器 AcceptEnv/PermitUserEnvironment 才会生效，
+                // 不生效也不影响 256 色；TrueColor 的实际能力由 SwiftTerm 渲染器保证）。
+                try await conn.client.withPTY(
+                    request,
+                    environment: [
+                        SSHChannelRequestEvent.EnvironmentRequest(
+                            wantReply: false, name: "COLORTERM", value: "truecolor"
+                        ),
+                        SSHChannelRequestEvent.EnvironmentRequest(
+                            wantReply: false, name: "TERM_PROGRAM", value: "TermFlow"
+                        ),
+                    ]
+                ) { inbound, outbound in
                     // attach writer 并 flush 连接期间暂存的输入/尺寸
                     let (cols, rows, pending) = self.pump.attach(outbound)
                     if cols != size.cols || rows != size.rows {

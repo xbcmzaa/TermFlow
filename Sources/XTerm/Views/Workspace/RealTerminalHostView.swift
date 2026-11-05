@@ -19,11 +19,22 @@ struct RealTerminalPane: View {
     var onConnectRestored: (() -> Void)?
     @ObservedObject private var settings = TerminalSettings.shared
 
+    /// 生效主题：会话临时 > 服务器 > 全局
+    private var effectiveTheme: TerminalTheme {
+        settings.effectiveTheme(serverThemeID: session.config.themeID,
+                                sessionOverrideID: session.themeOverrideID)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             paneHeader
             ZStack {
-                RealTerminalSurface(session: session, appState: appState, settings: settings)
+                RealTerminalSurface(
+                    session: session,
+                    appState: appState,
+                    settings: settings,
+                    theme: effectiveTheme
+                )
                 stateOverlay
             }
         }
@@ -49,6 +60,32 @@ struct RealTerminalPane: View {
             Text("\(session.columns)×\(session.rows)")
                 .font(.system(size: 8, design: .monospaced))
                 .foregroundStyle(TermFlowPalette.textTertiary)
+
+            Menu {
+                Button("跟随服务器 / 全局") { session.themeOverrideID = nil }
+                Divider()
+                ForEach(TerminalTheme.builtins) { theme in
+                    Button {
+                        session.themeOverrideID = theme.id
+                    } label: {
+                        if effectiveTheme.id == theme.id {
+                            Label(theme.name, systemImage: "checkmark")
+                        } else {
+                            Text(theme.name)
+                        }
+                    }
+                }
+            } label: {
+                Image(systemName: "paintpalette")
+                    .font(.system(size: 10))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                    .frame(width: 18, height: 18)
+                    .contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .menuIndicator(.hidden)
+            .help("本会话临时主题（优先于服务器与全局设置）")
         }
         .padding(.horizontal, 10)
         .frame(height: 22)
@@ -151,13 +188,16 @@ struct RealTerminalSurface: NSViewRepresentable {
     let session: TerminalSession
     let appState: AppState
     @ObservedObject var settings: TerminalSettings
+    let theme: TerminalTheme
 
     func makeCoordinator() -> Coordinator {
         Coordinator(session: session, appState: appState)
     }
 
     func makeNSView(context: Context) -> TerminalView {
-        let view = TerminalView(frame: .zero)
+        var options = TerminalOptions.default
+        options.cursorStyle = CursorStyle(tagName: settings.swiftTermCursorStyle()) ?? .blinkBlock
+        let view = TerminalView(frame: .zero, font: settings.font, options: options)
         context.coordinator.view = view
         view.terminalDelegate = context.coordinator
         applyAppearance(to: view)
@@ -181,8 +221,18 @@ struct RealTerminalSurface: NSViewRepresentable {
         let font = NSFont(name: settings.fontName, size: settings.fontSize)
             ?? NSFont.monospacedSystemFont(ofSize: settings.fontSize, weight: .regular)
         view.font = font
-        view.nativeBackgroundColor = NSColor(TermFlowPalette.terminalBackground)
-        view.nativeForegroundColor = NSColor(TermFlowPalette.textPrimary)
+
+        // ANSI 16 色 → SwiftTerm 自动生成 256 色扩展；TrueColor 由 SGR 38;2/48;2 直接处理
+        view.installColors(theme.ansi.map {
+            SwiftTerm.Color(red8: UInt16($0.r), green8: UInt16($0.g), blue8: UInt16($0.b))
+        })
+
+        view.nativeBackgroundColor = theme.nsBackgroundColor
+        view.nativeForegroundColor = theme.nsForegroundColor
+        view.caretColor = theme.nsCursorColor
+        view.selectedTextBackgroundColor = theme.nsSelectionColor
+        view.selectedTextForegroundColor = theme.nsForegroundColor
+        view.lineSpacing = max(0.9, min(1.8, settings.lineHeight))
     }
 
     // MARK: 委托桥

@@ -70,7 +70,6 @@ final class SecretVault: @unchecked Sendable {
 
     enum VaultError: Error {
         case keychain(OSStatus)
-        case malformedMasterKey
     }
 
     /// Touch ID 门控结果（注入式，测试可替换）
@@ -103,7 +102,12 @@ final class SecretVault: @unchecked Sendable {
         }
     }
 
-    private static let masterAccount = "termflow.master-key.v1"
+    /// 主密钥条目（v2）：创建时带「任何应用可读」的宽松授权（SecAccess 信任任意应用），
+    /// 彻底与代码签名脱钩——任何构建、任何版本直接可读，**零授权弹窗**。
+    /// （v0.18.0–0.18.2 之前的条目绑定签名，ad-hoc 重新打包后每次都要“始终允许”，已被本方案替代）
+    static let masterAccount = "termflow.master-key.v2"
+    /// 旧版主密钥条目（默认 ACL）：仅用于一次性采纳旧密钥；采纳后新条目写回 v2
+    static let legacyMasterAccount = "termflow.master-key.v1"
     private static let vaultDefaultsKey = "termflow.secrets.v2"
     private static let migratedDefaultsKey = "termflow.secrets.migrated.v1"
     /// Touch ID 验证有效期（窗口内分屏/重连免重复验证）
@@ -333,66 +337,123 @@ final class SecretVault: @unchecked Sendable {
 
     private func loadOrCreateMasterKeyLocked() throws -> SymmetricKey {
         if let cachedKey { return cachedKey }
+        // 1) v2 条目（宽松 ACL）：任何构建直接可读，零弹窗
+        if let v2 = readMasterItemLocked(account: Self.masterAccount) {
+            guard v2.count == 32 else {
+                // v2 损坏：宽松 ACL 条目可直接删除重建（旧库数据本就解不开，按空库自愈）
+                NSLog("TermFlow 凭据库：主密钥条目长度异常（%d 字节），已重建", v2.count)
+                deleteMasterItemLocked(account: Self.masterAccount)
+                let key = SymmetricKey(size: .bits256)
+                try addMasterItemLocked(data: key.withUnsafeBytes { Data($0) },
+                                        account: Self.masterAccount)
+                cachedKey = key
+                return key
+            }
+            let key = SymmetricKey(data: v2)
+            cachedKey = key
+            return key
+        }
+        // 2) 旧 v1 条目：一次性采纳（可能弹最后一次“始终允许”授权）——
+        //    用同一把密钥字节写入 v2 宽松条目，旧密码无需重录；
+        //    读不到（用户取消等）不报错，走全新密钥路径（旧库按空库处理，重录一次即可）
+        if let v1 = readMasterItemLocked(account: Self.legacyMasterAccount) {
+            if v1.count == 32 {
+                do {
+                    try addMasterItemLocked(data: v1, account: Self.masterAccount)
+                    NSLog("TermFlow 凭据库：已把旧主密钥升级为宽松授权条目，今后换版本不再弹钥匙串授权")
+                } catch {
+                    NSLog("TermFlow 凭据库：主密钥 v2 写入失败（本次沿用旧条目）：%@",
+                          String(describing: error))
+                }
+                let key = SymmetricKey(data: v1)
+                cachedKey = key
+                return key
+            }
+            NSLog("TermFlow 凭据库：旧主密钥条目异常（%d 字节），已换用新密钥，旧密码需重新录入一次", v1.count)
+        }
+        // 3) 全新密钥（首次使用 / 旧条目不可读时的自愈重建）
+        let key = SymmetricKey(size: .bits256)
+        try addMasterItemLocked(data: key.withUnsafeBytes { Data($0) },
+                                account: Self.masterAccount)
+        cachedKey = key
+        return key
+    }
+
+    /// 读取主密钥条目原始字节（未找到 / 被拒时返回 nil）
+    private func readMasterItemLocked(account: String) -> Data? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: Self.masterAccount,
+            kSecAttrAccount as String: account,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
         var out: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &out)
-        if status == errSecSuccess, let data = out as? Data {
-            guard data.count == 32 else {
-                // 主密钥条目损坏：重建（旧库数据本就无法解密，按空库处理并留日志）
-                NSLog("TermFlow 凭据库：主密钥条目长度异常（%d 字节），已重建", data.count)
-                try replaceMasterKeyLocked()
-                if let key = cachedKey { return key }
-                throw VaultError.malformedMasterKey
+        guard status == errSecSuccess, let data = out as? Data else {
+            if status != errSecItemNotFound {
+                // 授权被拒/取消等：诊断日志（正常业务路径，自愈机制会接手）
+                NSLog("TermFlow 凭据库：主密钥条目 %@ 读取失败 OSStatus=%d", account, status)
             }
-            let key = SymmetricKey(data: data)
-            cachedKey = key
-            return key
+            return nil
         }
-        guard status == errSecItemNotFound else {
-            throw VaultError.keychain(status)
-        }
-        let key = SymmetricKey(size: .bits256)
-        let data = key.withUnsafeBytes { Data($0) }
-        let add: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: Self.masterAccount,
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-        ]
-        let addStatus = SecItemAdd(add as CFDictionary, nil)
-        guard addStatus == errSecSuccess else {
-            throw VaultError.keychain(addStatus)
-        }
-        cachedKey = key
-        return key
+        return data
     }
 
-    private func replaceMasterKeyLocked() throws {
+    private func deleteMasterItemLocked(account: String) {
         let delete: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: Self.masterAccount,
+            kSecAttrAccount as String: account,
         ]
         SecItemDelete(delete as CFDictionary)
-        let key = SymmetricKey(size: .bits256)
-        let data = key.withUnsafeBytes { Data($0) }
+    }
+
+    /// 写入主密钥条目：优先「任何应用可读」的宽松授权（与签名脱钩，任何构建零弹窗），
+    /// 创建失败回退普通条目（行为同旧版）
+    private func addMasterItemLocked(data: Data, account: String) throws {
+        if let access = Self.anyApplicationAccess() {
+            let add: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: keychainService,
+                kSecAttrAccount as String: account,
+                kSecValueData as String: data,
+                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+                kSecAttrAccess as String: access,
+            ]
+            let status = SecItemAdd(add as CFDictionary, nil)
+            guard status == errSecSuccess else {
+                NSLog("TermFlow 凭据库：宽松授权条目创建失败 OSStatus=%d，回退普通条目", status)
+                throw VaultError.keychain(status)
+            }
+            return
+        }
+        NSLog("TermFlow 凭据库：无法构造宽松授权（SecAccess），回退普通条目")
         let add: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: Self.masterAccount,
+            kSecAttrAccount as String: account,
             kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
         ]
-        let addStatus = SecItemAdd(add as CFDictionary, nil)
-        guard addStatus == errSecSuccess else { throw VaultError.keychain(addStatus) }
-        cachedKey = key
+        let status = SecItemAdd(add as CFDictionary, nil)
+        guard status == errSecSuccess else { throw VaultError.keychain(status) }
+    }
+
+    /// 构造「信任任何应用」的钥匙串授权（SecTrustedApplication path=nil 即任意应用）
+    private static func anyApplicationAccess() -> SecAccess? {
+        var app: SecTrustedApplication?
+        guard SecTrustedApplicationCreateFromPath(nil, &app) == errSecSuccess, let app else {
+            return nil
+        }
+        var accessRef: SecAccess?
+        let status = SecAccessCreate("TermFlow 主密钥" as CFString,
+                                     [app] as CFArray,
+                                     &accessRef)
+        guard status == errSecSuccess, let access = accessRef else {
+            return nil
+        }
+        return access
     }
 
     private func envelope() -> Envelope? {
@@ -445,14 +506,25 @@ final class SecretVault: @unchecked Sendable {
         defaults.set(data, forKey: Self.vaultDefaultsKey)
     }
 
-    /// 删除主密钥条目（测试清理用）
+    /// 当前主密钥原始字节（测试用：构造 v1 旧条目等）
+    func masterKeyRawForTesting() -> Data? {
+        withLock {
+            cachedKey?.withUnsafeBytes { Data($0) }
+        }
+    }
+
+    var defaultsForTesting: UserDefaults { defaults }
+    var keychainServiceForTesting: String { keychainService }
+
+    /// 删除指定主密钥条目（测试用）
+    func deleteMasterItemForTesting(account: String) {
+        deleteMasterItemLocked(account: account)
+    }
+
+    /// 删除主密钥条目（测试清理用，新旧账号都清）
     func deleteMasterKeyForTesting() {
-        let delete: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: Self.masterAccount,
-        ]
-        SecItemDelete(delete as CFDictionary)
+        deleteMasterItemLocked(account: Self.masterAccount)
+        deleteMasterItemLocked(account: Self.legacyMasterAccount)
         withLock {
             cachedKey = nil
             biometricValidUntil = nil

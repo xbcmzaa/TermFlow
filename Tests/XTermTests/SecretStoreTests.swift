@@ -1,5 +1,6 @@
 import Testing
 import Foundation
+import Security
 import LocalAuthentication
 @testable import XTerm
 @testable import SwiftTerm
@@ -220,5 +221,63 @@ struct SecretStoreTests {
         // 重新保存后自愈为新库
         try vault.save("new", account: account)
         #expect(vault.read(account: account) == "new")
+    }
+
+    // MARK: - 主密钥条目升级（v1 默认 ACL → v2 宽松授权，根治换版本授权弹窗）
+
+    /// 在隔离钥匙串 service 下手工放置一条 v1 旧主密钥条目（普通 ACL）
+    private func plantLegacyMasterItem(vault: SecretVault, data: Data) -> OSStatus {
+        let add: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: vault.keychainServiceForTesting,
+            kSecAttrAccount as String: SecretVault.legacyMasterAccount,
+            kSecValueData as String: data,
+        ]
+        return SecItemAdd(add as CFDictionary, nil)
+    }
+
+    @Test func adoptsLegacyMasterKeyAndKeepsVaultReadable() throws {
+        let (vault, suite) = vaultWithSuite()
+        defer { cleanup(vault, suite: suite) }
+        let account = "session:\(UUID().uuidString)"
+
+        // 旧版本状态：vault 数据 + v1 主密钥条目（无 v2）
+        try vault.save("legacy-era", account: account)
+        guard let keyData = vault.masterKeyRawForTesting() else {
+            Issue.record("应能取出主密钥字节")
+            return
+        }
+        vault.deleteMasterKeyForTesting()   // 删除 v2 条目与缓存，保留 vault 数据
+        #expect(plantLegacyMasterItem(vault: vault, data: keyData) == errSecSuccess)
+
+        // 新实例（模拟重启）：应采纳 v1 → 写 v2 宽松条目 → 旧密码无需重录
+        let second = SecretVault(defaults: vault.defaultsForTesting,
+                                 keychainService: vault.keychainServiceForTesting)
+        #expect(second.read(account: account) == "legacy-era")
+
+        // v2 条目应已存在：删掉 v1 后（新密钥不应再依赖它）第三个实例仍可解
+        vault.deleteMasterItemForTesting(account: SecretVault.legacyMasterAccount)
+        let third = SecretVault(defaults: vault.defaultsForTesting,
+                                keychainService: vault.keychainServiceForTesting)
+        #expect(third.read(account: account) == "legacy-era")
+    }
+
+    @Test func unusableLegacyMasterFallsBackToFreshKey() throws {
+        let (vault, suite) = vaultWithSuite()
+        defer { cleanup(vault, suite: suite) }
+        let account = "session:\(UUID().uuidString)"
+
+        // 旧 v1 条目损坏（非 32 字节，模拟读不出的自愈路径）→ 应换新密钥而非死循环
+        #expect(plantLegacyMasterItem(vault: vault, data: Data([0x01, 0x02])) == errSecSuccess)
+        let second = SecretVault(defaults: vault.defaultsForTesting,
+                                 keychainService: vault.keychainServiceForTesting)
+        // 新密钥与旧库不匹配 → 空库（用户重录一次）
+        #expect(second.read(account: account) == nil)
+        try second.save("re-entered", account: account)
+        #expect(second.read(account: account) == "re-entered")
+        // 新实例验证：重录后持久稳定（v2 条目生效）
+        let third = SecretVault(defaults: vault.defaultsForTesting,
+                                keychainService: vault.keychainServiceForTesting)
+        #expect(third.read(account: account) == "re-entered")
     }
 }

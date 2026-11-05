@@ -5288,6 +5288,52 @@ extension TerminalViewDelegate {
 
 }
 
+// MARK: - TermFlow fork: 语义交互命中测试（右键菜单用）
+
+extension TerminalView {
+
+    /// TermFlow fork: 语义命中测试结果。`lineText` 是命中行的纯文本
+    /// （空单元格为空格，逻辑列序），`utf16Offset` 是命中单元格在
+    /// `lineText` 中的 UTF-16 起始偏移。
+    public struct TermFlowHit {
+        public let lineText: String
+        public let utf16Offset: Int
+    }
+
+    /// TermFlow fork: 返回 point 所在行的文本与该单元格的 UTF-16 偏移，
+    /// 供宿主构建语义右键菜单（命中 IP/URL/路径等片段）。
+    /// 含宽字符或组合字符的行返回 nil（列号与文本偏移可能错位，菜单退化为标准项）。
+    /// 只读缓冲区，不修改终端状态，不接触 SSH 数据。
+    public func termFlowHitTest (at point: CGPoint) -> TermFlowHit?
+    {
+        withTerminal { terminal -> TermFlowHit? in
+            let hit = calculateMouseHitLocked(at: point).grid
+            let buffer = terminal.displayBuffer
+            guard hit.row >= 0, hit.row < buffer.lines.count else { return nil }
+            let cols = terminal.cols
+            guard hit.col >= 0, hit.col < cols else { return nil }
+            let line = buffer.lines[hit.row]
+            var text = String()
+            text.reserveCapacity(cols)
+            var offsets = [Int](repeating: 0, count: cols)
+            for col in 0..<cols {
+                offsets[col] = text.utf16.count
+                let cell = line.packedView(at: col)
+                guard cell.width == 1, cell.isSimpleRune else { return nil }
+                let code = UInt32(bitPattern: cell.code)
+                if code == 0 {
+                    text.append(" ")
+                } else if let scalar = UnicodeScalar(code) {
+                    text.append(Character(scalar))
+                } else {
+                    return nil
+                }
+            }
+            return TermFlowHit(lineText: text, utf16Offset: offsets[hit.col])
+        }
+    }
+}
+
 /// NSTextView subclass used for the dictation / IME marked-text overlay.
 ///
 /// Fills its background only under the laid-out line fragments rather than

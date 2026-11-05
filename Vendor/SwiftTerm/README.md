@@ -17,6 +17,10 @@ TermFlow 本地化改动（相对上游）：
    `semanticHighlightProvider` 字段并从视图状态传递到渲染上下文。
 4. `Mac/MacTerminalView.swift` / `iOS/iOSTerminalView.swift`：
    `TerminalView.semanticHighlightProvider` 公开属性 + didSet 触发 `requestRedraw()`。
+5. `Mac/MacTerminalView.swift`（文件末尾 extension）：
+   `termFlowHitTest(at:) -> TermFlowHit?` 公开命中测试——返回 point 所在行纯文本
+   与该单元格 UTF-16 偏移，供宿主构建语义右键菜单；宽字符/组合字符行返回 nil；
+   只读缓冲区不改终端状态。
 
-上游更新方式：对照上游重新 diff 这四处改动后手动合并（`Vendor/SwiftTerm` 目录只读权限需
+上游更新方式：对照上游重新 diff 这五处改动后手动合并（`Vendor/SwiftTerm` 目录只读权限需
 `chmod -R u+w` 恢复写权限后再改）。

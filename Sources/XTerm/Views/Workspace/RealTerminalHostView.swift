@@ -197,7 +197,8 @@ struct RealTerminalSurface: NSViewRepresentable {
     func makeNSView(context: Context) -> TerminalView {
         var options = TerminalOptions.default
         options.cursorStyle = CursorStyle(tagName: settings.swiftTermCursorStyle()) ?? .blinkBlock
-        let view = TerminalView(frame: .zero, font: settings.font, options: options)
+        // TermFlowTerminalView：语义右键菜单（IP/URL/路径等）
+        let view = TermFlowTerminalView(frame: .zero, font: settings.font, options: options)
         context.coordinator.view = view
         view.terminalDelegate = context.coordinator
         applyAppearance(to: view, coordinator: context.coordinator)
@@ -233,6 +234,8 @@ struct RealTerminalSurface: NSViewRepresentable {
         view.selectedTextBackgroundColor = theme.nsSelectionColor
         view.selectedTextForegroundColor = theme.nsForegroundColor
         view.lineSpacing = max(0.9, min(1.8, settings.lineHeight))
+        // URL 交互：悬停即高亮、单击打开（http/https 经 SwiftTerm 安全校验后直接放行）
+        view.linkHighlightMode = .hover
 
         // 语义高亮桥：设置/主题变化时刷新识别快照；挂接/摘除 provider 由
         // TerminalView didSet 触发整屏重绘，配置变化时手动补一次重绘

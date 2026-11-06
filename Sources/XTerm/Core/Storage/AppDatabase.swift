@@ -8,7 +8,7 @@ import Foundation
 /// - 测试路径 `openDatabase(at:legacyJSONDir:)` 显式注入，绝不触碰真实用户数据
 enum AppDatabase {
 
-    private static let schemaVersion: Int64 = 4
+    private static let schemaVersion: Int64 = 5
 
     /// 惰性单例（生产路径）
     nonisolated(unsafe) private static var cached: SQLiteDatabase?
@@ -113,6 +113,12 @@ enum AppDatabase {
             try? db.exec("ALTER TABLE session ADD COLUMN note TEXT NOT NULL DEFAULT ''")
             try? db.exec("ALTER TABLE session ADD COLUMN loginCommand TEXT NOT NULL DEFAULT ''")
             try? db.exec("ALTER TABLE session ADD COLUMN connectTimeoutSeconds INTEGER NOT NULL DEFAULT 30")
+        }
+
+        if current < 5 {
+            // v0.26.0：多协议会话（Telnet / 串口 / RDP / VNC）
+            try? db.exec("ALTER TABLE session ADD COLUMN proto TEXT NOT NULL DEFAULT 'ssh'")
+            try? db.exec("ALTER TABLE session ADD COLUMN protoSettingsJSON TEXT NOT NULL DEFAULT '{}'")
         }
 
         try db.run("PRAGMA user_version = \(schemaVersion)")

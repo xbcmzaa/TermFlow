@@ -13,6 +13,7 @@ fi
 
 swift build -c "$CONFIG" --product XTerm
 BIN="$(swift build -c "$CONFIG" --show-bin-path)/XTerm"
+LIBDIR="$(swift build -c "$CONFIG" --show-bin-path)"
 
 APP="$ROOT/build/TermFlow.app"
 rm -rf "$APP"
@@ -20,6 +21,17 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 # v0.11.0：可执行文件统一名 TermFlow（Swift 模块/产品名仍为 XTerm，仅打包层改名）
 cp "$BIN" "$APP/Contents/MacOS/TermFlow"
 chmod +x "$APP/Contents/MacOS/TermFlow"
+
+# v0.26.0：RoyalVNCKit 以动态库形式提供（SPM .dynamic product），须随包分发并补 rpath
+mkdir -p "$APP/Contents/Frameworks"
+for dylib in "$LIBDIR"/libRoyalVNCKit.dylib; do
+    [ -f "$dylib" ] || continue
+    cp "$dylib" "$APP/Contents/Frameworks/"
+    install_name_tool -id "@rpath/$(basename "$dylib")" "$APP/Contents/Frameworks/$(basename "$dylib")"
+done
+if ! otool -l "$APP/Contents/MacOS/TermFlow" | grep -q "@executable_path/../Frameworks"; then
+    install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP/Contents/MacOS/TermFlow"
+fi
 
 cat > "$APP/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -46,9 +58,9 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleVersion</key>
-	<string>41</string>
+	<string>42</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.25.0</string>
+	<string>0.26.0</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>15.0</string>
 	<key>NSHighResolutionCapable</key>
@@ -81,6 +93,21 @@ mkdir -p "$APP/Contents/Resources/zh-Hans.lproj"
 # v0.23.0：第三方许可证全文随包分发（设置 › 关于 › 查看完整许可证文本）
 if [ -f "$ROOT/THIRD_PARTY_NOTICES.md" ]; then
     cp "$ROOT/THIRD_PARTY_NOTICES.md" "$APP/Contents/Resources/THIRD_PARTY_NOTICES.md"
+fi
+
+# v0.26.0：内置 FreeRDP 运行时（sdl-freerdp + 精简 dylib 闭包，Apache-2.0）
+# 由 Scripts/prepare-freerdp.sh 生成，路径已重写为 @loader_path
+if [ -x "$ROOT/Vendor/FreeRDP/sdl-freerdp" ]; then
+    mkdir -p "$APP/Contents/Resources/freerdp"
+    cp -R "$ROOT/Vendor/FreeRDP/." "$APP/Contents/Resources/freerdp/"
+    chmod +x "$APP/Contents/Resources/freerdp/sdl-freerdp"
+    for lib in "$APP/Contents/Resources/freerdp/lib/"*.dylib; do
+        codesign --force -s - "$lib" >/dev/null 2>&1 || true
+    done
+    codesign --force -s - "$APP/Contents/Resources/freerdp/sdl-freerdp" >/dev/null 2>&1 || true
+    cp "$ROOT/Vendor/FreeRDP/LICENSE" "$APP/Contents/Resources/freerdp/LICENSE" 2>/dev/null || true
+else
+    echo "⚠️  未找到 Vendor/FreeRDP，RDP 会话将提示安装 FreeRDP"
 fi
 
 codesign --force --deep -s - "$APP" >/dev/null 2>&1

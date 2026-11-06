@@ -19,6 +19,8 @@ TermFlow（以下简称“本项目”）在开发与分发过程中使用了下
 | swift-nio-ssh | 0.3.7（Wellz26 fork） | Apache-2.0 | SSH 传输层协议实现 | https://github.com/apple/swift-nio-ssh |
 | Swift Crypto | 3.15.1 | Apache-2.0 | 跨平台加密算法实现 | https://github.com/apple/swift-crypto |
 | bcrypt_pbkdf / bcrypt / Blowfish（vendored） | OpenBSD 版本 | ISC（`blf.c` 为 BSD 4 条款） | OpenSSH 加密私钥的密钥派生与口令校验 | https://github.com/openbsd/src |
+| RoyalVNCKit | main 分支（无 tag） | MIT | VNC/RFB 协议、认证与 macOS 帧缓冲渲染 | https://github.com/royalapplications/royalvnc |
+| FreeRDP | 3.33.0（Homebrew bottle 精简运行时） | Apache-2.0 | RDP 协议客户端（内置 `sdl-freerdp`） | https://github.com/FreeRDP/FreeRDP |
 
 ### 2. 传递依赖（由上述依赖引入）
 
@@ -30,6 +32,11 @@ TermFlow（以下简称“本项目”）在开发与分发过程中使用了下
 | swift-collections | 1.7.5 | Apache-2.0 | 常用数据结构 | https://github.com/apple/swift-collections |
 | swift-log | 1.16.2 | Apache-2.0 | 日志 API | https://github.com/apple/swift-log |
 | swift-system | 1.8.1 | Apache-2.0 | 系统调用封装 | https://github.com/apple/swift-system |
+| FFmpeg（libavcodec/avformat/avfilter/avutil/swscale/swresample/avdevice） | 9.0.2 | LGPL-2.1 | H.264 等视频解码（FreeRDP 运行时依赖） | https://ffmpeg.org |
+| x264 | r3222 | GPL-2.0 | H.264 编解码（FFmpeg 链接组件） | https://www.videolan.org/developers/x264.html |
+| x265 | 4.3 | GPL-2.0 | HEVC 编解码（FFmpeg 链接组件） | https://www.videolan.org/developers/x265.html |
+| SDL3 / SDL3_ttf | 3.4.20 / 3.2.2 | Zlib | 内置 FreeRDP 客户端的窗口、输入与文字渲染 | https://github.com/libsdl-org/SDL |
+| OpenSSL | 4.1.0 | Apache-2.0 | TLS/加密原语（FreeRDP、FFmpeg 运行时依赖） | https://www.openssl.org |
 
 > 本清单与 `Package.swift`、`Package.resolved` 及 `Vendor/` 目录保持一致；增删依赖时须同步更新本文件与
 > 应用内「设置 › 关于 › 开源软件与致谢」。
@@ -370,7 +377,25 @@ Swift Crypto 的 NOTICE 文件注明其包含 Google wycheproof 测试向量（A
 
 ---
 
-## 六、修改说明（本项目对第三方代码的改动）
+## 六、内置运行时说明（FreeRDP）
+
+TermFlow 的 RDP 会话由内置的 `sdl-freerdp`（`Contents/Resources/freerdp/`）提供，其组成如下：
+
+- **FreeRDP 3.33.0**：Apache-2.0。二进制取自 Homebrew bottle，未修改源代码，
+  仅用 `install_name_tool` 将动态库依赖重写为 `@loader_path` 以实现应用内自包含。
+- **FFmpeg 9.0.2**：LGPL-2.1。以动态库形式随包分发，未修改源码；用户可用兼容版本替换
+  `Contents/Resources/freerdp/lib/` 下的同名动态库。
+- **x264 / x265**：GPL-2.0。作为 FFmpeg 的链接组件随包分发。
+- 其余依赖（SDL3、OpenSSL、FreeType、HarfBuzz、libpng、jansson、libusb、libfido2 等）
+  均为各自原许可证，同样未修改源码。
+
+> 合规提示：内置运行时包含 **GPL-2.0** 组件（x264、x265）。若对外分发本项目，需同时满足
+> GPL-2.0 的源码提供义务；仅内部使用时不受此约束。如需完全规避 GPL，可改为不内置
+> 或改用自行编译的 `-DWITH_FFMPEG=OFF` 版本。
+
+---
+
+## 七、修改说明（本项目对第三方代码的改动）
 
 1. **SwiftTerm**（`Vendor/SwiftTerm`）
    - 基于 SwiftTerm 1.99.2 定制：新增语义高亮渲染扩展（`TerminalSemanticHighlighting` 等钩子），

@@ -167,6 +167,15 @@ struct SessionConfigRow: View {
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(TermFlowPalette.textPrimary)
                         .lineLimit(1)
+                    if config.proto != .ssh {
+                        Text(config.proto.label)
+                            .font(.system(size: 8, weight: .medium))
+                            .foregroundStyle(TermFlowPalette.accent)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(TermFlowPalette.accent.opacity(0.12))
+                            .clipShape(Capsule())
+                    }
                     if !config.group.isEmpty {
                         Text(config.group)
                             .font(.system(size: 8))

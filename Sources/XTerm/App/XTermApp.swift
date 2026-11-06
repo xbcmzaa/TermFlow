@@ -197,9 +197,18 @@ struct XTermApp: App {
 #if DEBUG
                 .onAppear {
                     // 调试：TERMFLOW_OPEN_EDITOR=1 启动后打开「新建会话」sheet（真实窗口截图核对用）
+                    //      TERMFLOW_EDITOR_PROTO=vnc 可指定初始协议页
                     guard ProcessInfo.processInfo.environment["TERMFLOW_OPEN_EDITOR"] == "1" else { return }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
                         appState.createSession()
+                        if let raw = ProcessInfo.processInfo.environment["TERMFLOW_EDITOR_PROTO"],
+                           let proto = SessionProtocol(rawValue: raw),
+                           case .editor(let model)? = appState.activeSheet {
+                            model.config.proto = proto
+                            if let port = proto.defaultPort {
+                                model.portText = String(port)
+                            }
+                        }
                     }
                 }
 #endif

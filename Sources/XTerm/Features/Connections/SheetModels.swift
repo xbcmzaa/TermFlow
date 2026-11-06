@@ -42,14 +42,22 @@ final class SessionEditorModel: ObservableObject, Identifiable {
     }
 
     var isValid: Bool {
-        let host = config.host.trimmingCharacters(in: .whitespaces)
-        let user = config.username.trimmingCharacters(in: .whitespaces)
-        guard !host.isEmpty, !user.isEmpty else { return false }
+        switch config.proto {
+        case .ssh:
+            let host = config.host.trimmingCharacters(in: .whitespaces)
+            let user = config.username.trimmingCharacters(in: .whitespaces)
+            guard !host.isEmpty, !user.isEmpty else { return false }
+        case .telnet, .rdp, .vnc:
+            guard !config.host.trimmingCharacters(in: .whitespaces).isEmpty else { return false }
+        case .serial:
+            guard !config.protoSettings.serialPath.trimmingCharacters(in: .whitespaces).isEmpty else { return false }
+        }
         return isPortValid
     }
 
     /// 端口可留空（默认 22）；填了必须是 1–65535
     private var isPortValid: Bool {
+        if config.proto == .serial { return true }
         let trimmed = portText.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return true }
         guard let port = Int(trimmed) else { return false }
@@ -67,6 +75,8 @@ final class SessionEditorModel: ObservableObject, Identifiable {
         config.note = config.note.trimmingCharacters(in: .whitespacesAndNewlines)
         config.loginCommand = config.loginCommand.trimmingCharacters(in: .whitespacesAndNewlines)
         config.connectTimeoutSeconds = min(300, max(3, config.connectTimeoutSeconds))
+        config.protoSettings.connectTimeoutMs = min(120_000, max(1_000, config.protoSettings.connectTimeoutMs))
+        config.protoSettings.baudRate = max(300, config.protoSettings.baudRate)
         if let port = Int(portText.trimmingCharacters(in: .whitespaces)),
            (1...65535).contains(port) {
             config.port = port   // 留空则保持默认 22

@@ -62,9 +62,120 @@ final class AppState: ObservableObject {
 
     // MARK: - 连接管理
 
-    /// 从侧栏发起终端连接（凭据读取 → 异步连接流）
+    /// 从侧栏发起连接：按协议分派（SSH 走标签页终端；Telnet/串口/VNC/RDP 走独立会话窗口）
     func connect(_ config: SessionConfig) {
-        Task { await connectFlow(config, intent: .terminal, overridePassword: nil) }
+        switch config.proto {
+        case .ssh:
+            Task { await connectFlow(config, intent: .terminal, overridePassword: nil) }
+        case .telnet:
+            Task { await openTelnetWindow(config) }
+        case .serial:
+            openSerialWindow(config)
+        case .vnc:
+            Task { await openVNCWindow(config) }
+        case .rdp:
+            Task { await openRDPWindow(config) }
+        }
+    }
+
+    // MARK: - 非 SSH 会话窗口（v0.26.0）
+
+    /// Telnet / 串口会话窗口（按配置 id 复用；重复双击只前置）
+    private var rawSessionWindows: [UUID: RawSessionWindowController] = [:]
+
+    private func openTelnetWindow(_ config: SessionConfig) async {
+        if let existing = rawSessionWindows[config.id] {
+            existing.window?.makeKeyAndOrderFront(nil)
+            return
+        }
+        let password = await secretVault.readSecretAsync(account: sessionAccount(config.id))
+        let session = TelnetSession(config: config, password: password)
+        let controller = RawSessionWindowController(title: config.displayName) {
+            RawTerminalHostView(session: session)
+        } onClose: { [weak self] in
+            self?.rawSessionWindows[config.id] = nil
+        }
+        rawSessionWindows[config.id] = controller
+        session.start()
+    }
+
+    private func openSerialWindow(_ config: SessionConfig) {
+        if let existing = rawSessionWindows[config.id] {
+            existing.window?.makeKeyAndOrderFront(nil)
+            return
+        }
+        let session = SerialSession(config: config)
+        let controller = RawSessionWindowController(title: config.displayName) {
+            RawTerminalHostView(session: session)
+        } onClose: { [weak self] in
+            self?.rawSessionWindows[config.id] = nil
+        }
+        rawSessionWindows[config.id] = controller
+        session.start()
+    }
+
+    /// VNC 会话窗口（v0.26.0，RoyalVNCKit / RFB）
+    private var vncWindows: [UUID: VNCWindowController] = [:]
+    /// RDP 外部进程（FreeRDP SDL 客户端，独立窗口）
+    private var rdpLaunchers: [UUID: RDPLauncher] = [:]
+
+    private func openVNCWindow(_ config: SessionConfig) async {
+        if let existing = vncWindows[config.id] {
+            existing.window?.makeKeyAndOrderFront(nil)
+            return
+        }
+        var password = await secretVault.readSecretAsync(account: sessionAccount(config.id)) ?? ""
+        if password.isEmpty {
+            guard let typed = SessionPasswordPrompt.ask(
+                title: "VNC 认证",
+                message: "请输入 \(config.host) 的 VNC 密码",
+                confirmTitle: "连接"
+            ) else { return }
+            password = typed
+            if !typed.isEmpty {
+                try? await secretVault.saveAsync(typed, account: sessionAccount(config.id))
+            }
+        }
+        let model = VNCWindowModel(config: config, password: password)
+        let controller = VNCWindowController(model: model) { [weak self] in
+            self?.vncWindows[config.id] = nil
+        }
+        vncWindows[config.id] = controller
+        controller.showWindow(nil)
+        controller.window?.makeKeyAndOrderFront(nil)
+    }
+
+    private func openRDPWindow(_ config: SessionConfig) async {
+        guard RDPLauncher.isEngineAvailable else {
+            RDPLauncher.presentMissingEngineAlert(host: config.host)
+            return
+        }
+        if let running = rdpLaunchers[config.id], running.isRunning {
+            return
+        }
+        var password = await secretVault.readSecretAsync(account: sessionAccount(config.id)) ?? ""
+        if password.isEmpty {
+            guard let typed = SessionPasswordPrompt.ask(
+                title: "RDP 认证",
+                message: "请输入 \(config.host) 的登录密码",
+                confirmTitle: "连接"
+            ) else { return }
+            password = typed
+            if !typed.isEmpty {
+                try? await secretVault.saveAsync(typed, account: sessionAccount(config.id))
+            }
+        }
+        let launcher = RDPLauncher(config: config, password: password)
+        if let error = launcher.launch() {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "RDP 启动失败"
+            alert.informativeText = error
+            alert.addButton(withTitle: "好")
+            alert.runModal()
+            return
+        }
+        rdpLaunchers[config.id] = launcher
     }
 
     /// 打开文件管理（SFTP）

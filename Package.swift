@@ -17,6 +17,8 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-crypto.git", from: "3.12.3"),
         .package(url: "https://github.com/apple/swift-nio.git", from: "2.81.0"),
         .package(url: "https://github.com/Wellz26/swift-nio-ssh.git", "0.3.4" ..< "0.4.0"),
+        // VNC/RFB 协议实现（MIT）：连接、认证、帧缓冲解码与 macOS 视图
+        .package(url: "https://github.com/royalapplications/royalvnc", branch: "main"),
     ],
     targets: [
         // vendored OpenBSD bcrypt_pbkdf（OpenSSH 加密私钥 KDF；符号加 xt_ 前缀避免与 Citadel 内置副本冲突）
@@ -49,6 +51,7 @@ let package = Package(
         .executableTarget(
             name: "XTerm",
             dependencies: [
+                .product(name: "RoyalVNCKit", package: "royalvnc"),
                 "SwiftTerm",
                 .product(name: "Citadel", package: "Citadel"),
                 .target(name: "XTermCBcrypt"),

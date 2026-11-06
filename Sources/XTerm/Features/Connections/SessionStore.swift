@@ -101,7 +101,8 @@ final class SessionStore: ObservableObject {
         sessions = (try? db.query(
             """
             SELECT id, name, host, port, username, auth, keyPath, groupName, lastUsed, sortKey, isFavorite,
-                   jumpSessionID, themeID, forwardsJSON, note, loginCommand, connectTimeoutSeconds
+                   jumpSessionID, themeID, forwardsJSON, note, loginCommand, connectTimeoutSeconds,
+                   proto, protoSettingsJSON
             FROM session ORDER BY sortKey
             """,
             map: SessionStore.rowToConfig
@@ -113,8 +114,9 @@ final class SessionStore: ObservableObject {
         try? db.run(
             """
             INSERT INTO session (id, name, host, port, username, auth, keyPath, groupName, lastUsed, sortKey, isFavorite,
-                                 jumpSessionID, themeID, forwardsJSON, note, loginCommand, connectTimeoutSeconds)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                 jumpSessionID, themeID, forwardsJSON, note, loginCommand, connectTimeoutSeconds,
+                                 proto, protoSettingsJSON)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name, host = excluded.host, port = excluded.port,
                 username = excluded.username, auth = excluded.auth, keyPath = excluded.keyPath,
@@ -123,7 +125,8 @@ final class SessionStore: ObservableObject {
                 jumpSessionID = excluded.jumpSessionID, themeID = excluded.themeID,
                 forwardsJSON = excluded.forwardsJSON, note = excluded.note,
                 loginCommand = excluded.loginCommand,
-                connectTimeoutSeconds = excluded.connectTimeoutSeconds
+                connectTimeoutSeconds = excluded.connectTimeoutSeconds,
+                proto = excluded.proto, protoSettingsJSON = excluded.protoSettingsJSON
             """,
             [
                 .text(config.id.uuidString),
@@ -171,6 +174,11 @@ final class SessionStore: ObservableObject {
         config.loginCommand = row.text(15)
         let timeout = Int(row.int(16))
         config.connectTimeoutSeconds = timeout > 0 ? timeout : 30
+        config.proto = SessionProtocol(rawValue: row.text(17)) ?? .ssh
+        if let data = row.text(18).data(using: .utf8),
+           let settings = try? JSONDecoder().decode(ProtocolSettings.self, from: data) {
+            config.protoSettings = settings
+        }
         return config
     }
 
@@ -183,7 +191,15 @@ final class SessionStore: ObservableObject {
             .text(config.note),
             .text(config.loginCommand),
             .int(Int64(config.connectTimeoutSeconds)),
+            .text(config.proto.rawValue),
+            .text(encodeProtoSettings(config.protoSettings)),
         ]
+    }
+
+    nonisolated static func encodeProtoSettings(_ settings: ProtocolSettings) -> String {
+        guard let data = try? JSONEncoder().encode(settings),
+              let text = String(data: data, encoding: .utf8) else { return "{}" }
+        return text
     }
 
     nonisolated static func encodeForwards(_ forwards: [ForwardRule]) -> String {
@@ -202,8 +218,9 @@ final class SessionStore: ObservableObject {
         try? db.run(
             """
             INSERT INTO session (id, name, host, port, username, auth, keyPath, groupName, lastUsed, sortKey, isFavorite,
-                                 jumpSessionID, themeID, forwardsJSON, note, loginCommand, connectTimeoutSeconds)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                 jumpSessionID, themeID, forwardsJSON, note, loginCommand, connectTimeoutSeconds,
+                                 proto, protoSettingsJSON)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO NOTHING
             """,
             [

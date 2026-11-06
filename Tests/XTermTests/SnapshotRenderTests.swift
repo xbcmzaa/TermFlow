@@ -181,6 +181,66 @@ struct SnapshotRenderTests {
         }
     }
 
+    // MARK: - v0.26.0 多协议编辑器
+
+    @Test("新建会话编辑器·Telnet/串口/RDP/VNC 页面渲染")
+    func renderSessionEditorProtocols() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("termflow-editor-proto-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let db = try #require(try? AppDatabase.openDatabase(at: dir.appendingPathComponent("snap.sqlite").path),
+                              "测试库打开失败")
+        let appState = AppState(store: SessionStore(database: db))
+
+        let cases: [(SessionProtocol, String, Int)] = [
+            (.telnet, "editor-telnet.png", 760),
+            (.serial, "editor-serial.png", 900),
+            (.rdp, "editor-rdp.png", 980),
+            (.vnc, "editor-vnc.png", 900),
+        ]
+
+        for (proto, fileName, height) in cases {
+            var config = SessionConfig()
+            config.proto = proto
+            switch proto {
+            case .telnet:
+                config.name = "核心交换机 Console"
+                config.host = "10.20.30.40"
+                config.port = 23
+                config.username = "admin"
+            case .serial:
+                config.name = "机房串口 Console"
+                config.protoSettings.serialPath = "/dev/cu.usbserial-1420"
+            case .rdp:
+                config.name = "办公 Windows"
+                config.host = "10.20.30.50"
+                config.port = 3389
+                config.username = "administrator"
+                config.protoSettings.domain = "CORP"
+            case .vnc:
+                config.name = "测试机桌面"
+                config.host = "10.20.30.60"
+                config.port = 5900
+            case .ssh:
+                break
+            }
+
+            let model = SessionEditorModel(config: config, isNew: true)
+            let png = try #require(
+                renderViewPNG(
+                    SessionEditorView(model: model, initiallyExpandedOptional: true)
+                        .environmentObject(appState),
+                    size: CGSize(width: 600, height: CGFloat(height))
+                ),
+                "\(proto.label) 编辑器渲染失败"
+            )
+            #expect(png.count > 20_000, "\(proto.label) 编辑器渲染应有实际内容（当前 \(png.count) 字节）")
+            if let dir = Self.archiveDir() {
+                try png.write(to: dir.appendingPathComponent(fileName))
+            }
+        }
+    }
+
     // MARK: - v0.15.0 终端外观设置
 
     @Test("设置页离屏渲染（左导航 + 通用/关于）")

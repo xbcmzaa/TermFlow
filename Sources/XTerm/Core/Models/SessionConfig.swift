@@ -1,5 +1,65 @@
 import Foundation
 
+/// 会话协议（v0.26.0：SSH / Telnet / 串口 / RDP / VNC）
+enum SessionProtocol: String, Codable, CaseIterable, Hashable, Sendable {
+    case ssh, telnet, serial, rdp, vnc
+
+    var label: String {
+        switch self {
+        case .ssh: return "SSH"
+        case .telnet: return "Telnet"
+        case .serial: return "串口"
+        case .rdp: return "RDP"
+        case .vnc: return "VNC"
+        }
+    }
+
+    /// 默认端口（串口无端口）
+    var defaultPort: Int? {
+        switch self {
+        case .ssh: return 22
+        case .telnet: return 23
+        case .rdp: return 3389
+        case .vnc: return 5900
+        case .serial: return nil
+        }
+    }
+}
+
+/// 协议专属参数（v0.26.0；SSH 不使用，保留跳板/主题等既有字段）
+struct ProtocolSettings: Codable, Hashable, Sendable {
+    // Telnet / 串口 终端
+    var terminalEncoding: String = "UTF-8"
+    var terminalType: String = "xterm-256color"
+    /// Telnet / 串口 / RDP / VNC 建连超时（毫秒，默认 10000）
+    var connectTimeoutMs: Int = 10_000
+
+    // 串口
+    var serialPath: String = ""
+    var baudRate: Int = 115200
+    var dataBits: Int = 8
+    var stopBits: Int = 1
+    /// none / even / odd / mark / space
+    var parity: String = "none"
+    /// none / software / hardware
+    var flowControl: String = "none"
+
+    // RDP
+    var domain: String = ""
+    /// auto / 1280x720 / 1920x1080 / 2560x1440 / 3840x2160
+    var resolution: String = "auto"
+    var colorDepth: Int = 32
+    var gateway: String = ""
+
+    // VNC
+    /// fit / actual
+    var displayMode: String = "fit"
+    /// high / balanced / low
+    var quality: String = "balanced"
+    var viewOnly: Bool = false
+    var shared: Bool = true
+}
+
 /// 认证方式
 enum AuthMethod: String, Codable, CaseIterable, Hashable {
     case password
@@ -27,6 +87,8 @@ struct ForwardRule: Codable, Identifiable, Equatable, Hashable, Sendable {
 /// 一个 SSH 会话的配置（SQLite session 表，密码/口令存钥匙串）
 struct SessionConfig: Codable, Identifiable, Hashable {
     var id: UUID = UUID()
+    /// 协议类型（v0.26.0；旧数据无此字段 → SSH）
+    var proto: SessionProtocol = .ssh
     var name: String = ""
     var host: String = ""
     var port: Int = 22
@@ -52,10 +114,12 @@ struct SessionConfig: Codable, Identifiable, Hashable {
     var loginCommand: String = ""
     /// SSH 建连超时（秒，v0.25.0；默认 30，范围 3–300）
     var connectTimeoutSeconds: Int = 30
+    /// 协议专属参数（v0.26.0；JSON 落库）
+    var protoSettings: ProtocolSettings = ProtocolSettings()
 
     enum CodingKeys: String, CodingKey {
         case id, name, host, port, username, auth, keyPath, group, lastUsed, isFavorite, forwards, jumpSessionID, themeID
-        case note, loginCommand, connectTimeoutSeconds
+        case note, loginCommand, connectTimeoutSeconds, proto, protoSettings
     }
 
     /// 默认构造（自定义 init(from:) 会抑制默认构造器，须显式补回）
@@ -80,20 +144,47 @@ struct SessionConfig: Codable, Identifiable, Hashable {
         note = try c.decodeIfPresent(String.self, forKey: .note) ?? ""
         loginCommand = try c.decodeIfPresent(String.self, forKey: .loginCommand) ?? ""
         connectTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .connectTimeoutSeconds) ?? 30
+        proto = try c.decodeIfPresent(SessionProtocol.self, forKey: .proto) ?? .ssh
+        protoSettings = try c.decodeIfPresent(ProtocolSettings.self, forKey: .protoSettings) ?? ProtocolSettings()
     }
 
     var displayName: String {
-        name.isEmpty ? "\(username)@\(host)" : name
+        if !name.isEmpty { return name }
+        switch proto {
+        case .ssh: return "\(username)@\(host)"
+        case .telnet, .rdp, .vnc:
+            return host.isEmpty ? "\(proto.label) 会话" : host
+        case .serial:
+            return protoSettings.serialPath.isEmpty ? "串口会话" : protoSettings.serialPath
+        }
     }
 
     var endpoint: String {
-        port == 22 ? host : "\(host):\(port)"
+        switch proto {
+        case .serial:
+            return protoSettings.serialPath
+        default:
+            return port == (proto.defaultPort ?? 22) ? host : "\(host):\(port)"
+        }
     }
 
     /// 连接面板行摘要（Phase 2 新工作台）：user@endpoint · 认证方式
     var authSummary: String {
-        let base = "\(username)@\(endpoint)"
-        return auth == .password ? base : "\(base) · \(auth.label)"
+        switch proto {
+        case .ssh:
+            let base = "\(username)@\(endpoint)"
+            return auth == .password ? base : "\(base) · \(auth.label)"
+        case .telnet:
+            let base = username.isEmpty ? endpoint : "\(username)@\(endpoint)"
+            return "Telnet · \(base)"
+        case .rdp:
+            let base = username.isEmpty ? endpoint : "\(username)@\(endpoint)"
+            return "RDP · \(base)"
+        case .vnc:
+            return "VNC · \(endpoint) · \(protoSettings.displayMode == "actual" ? "实际大小" : "适应窗口")"
+        case .serial:
+            return "串口 · \(protoSettings.baudRate) bps"
+        }
     }
 
     static func == (lhs: SessionConfig, rhs: SessionConfig) -> Bool {

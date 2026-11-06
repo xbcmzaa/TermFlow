@@ -1,173 +1,350 @@
 import SwiftUI
 import AppKit
 
-// MARK: - 新建/编辑连接（v0.18.1 重排版；v0.19.3 输入框可辨识性）
-// 设计依据（Apple HIG）：
-//  - 按重要性排序（Layout: order content by importance）：必填三项放最前；
-//  - 分组传达归属（Layout: group related items）：「服务器·必填」/「认证」/「选填」三组，
-//    分组标题直接回答“哪些要填、哪些不用填”；
-//  - 占位符是用途提示而非预置值（Text fields: placeholder "helps communicate its purpose"，
-//    输入即消失）：新建不预填端口，改占位提示「22（留空默认）」，空值保存时按默认 22；
-//  - 对齐即秩序（Layout: alignment makes an interface look organized）：
-//    全部行统一 LabeledContent 标签列，Picker 宽度统一，footer 只在需要解释行为处出现；
-//  - v0.19.3（用户反馈“分不清哪里能输入”）：文本输入一律系统 roundedBorder 样式——
-//    与 macOS 26/27 系统设置同款带边框圆角输入框，可编辑区域一眼可辨；
-//    此前 grouped Form 默认渲染成无边框裸区域，浅灰占位符与行背景融合，
-//    用户无法区分“提示文字”与“输入框”。
+// MARK: - 新建 / 编辑会话（v0.23.1 重构：参考用户提供的设计稿）
+// 结构（自上而下）：
+//  头部（图标 + 标题 + 副标题 + 关闭）
+//  协议标签（SSH / Telnet / 串口 / RDP / VNC，当前仅 SSH 可用）
+//  连接信息卡片（名称 / 主机地址 + 端口 / 用户名 / 认证方式 2×2 / 登录密码）
+//  可选设置折叠卡（分组 / 收藏 / 跳板机 / 终端主题）
+//  底栏（测试连接 + 校验提示，取消 / 保存并连接 / 创建）
+// 说明：
+//  - 输入框使用自定义描边输入框（聚焦时描边转强调色），避免 v0.18.1 前
+//    “占位文字与背景融为一体、分不清哪里能输入”的问题；
+//  - 「测试连接」只做 TCP 可达性探测（TCPProbe），不发送任何凭据。
 
 struct SessionEditorView: View {
     @EnvironmentObject var appState: AppState
     @ObservedObject var model: SessionEditorModel
 
+    @State private var showOptional = false
+    @State private var revealPassword = false
+    @State private var selectedProtocol: SessionProtocol = .ssh
+    @State private var testing = false
+    @State private var testResult: TCPProbe.Result?
+    @FocusState private var focusedField: Field?
+
+    private enum Field: Hashable {
+        case name, host, port, username, password, keyPath, group
+    }
+
+    private enum SessionProtocol: String, CaseIterable, Identifiable {
+        case ssh = "SSH"
+        case telnet = "Telnet"
+        case serial = "串口"
+        case rdp = "RDP"
+        case vnc = "VNC"
+
+        var id: String { rawValue }
+        /// 当前仅实现 SSH；其余协议置灰，避免给出不可用的入口
+        var isSupported: Bool { self == .ssh }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             header
+            protocolTabs
 
-            Form {
-                serverSection
-                authSection
-                optionalSection
+            Rectangle()
+                .fill(TermFlowPalette.divider)
+                .frame(height: 1)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    connectionCard
+                    optionalCard
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 16)
             }
-            .formStyle(.grouped)
+            .scrollIndicators(.automatic)
 
             footer
         }
-        .frame(width: 560)
+        .frame(width: 600, height: 700)
         .background(TermFlowPalette.windowBackground)
+        .onChange(of: model.config.host) { _, _ in testResult = nil }
+        .onChange(of: model.portText) { _, _ in testResult = nil }
     }
 
-    // MARK: 标题
+    // MARK: - 头部
 
     private var header: some View {
-        HStack(alignment: .firstTextBaseline) {
+        HStack(alignment: .center, spacing: 12) {
+            RoundedRectangle(cornerRadius: 9)
+                .fill(TermFlowPalette.accent)
+                .frame(width: 38, height: 38)
+                .overlay(
+                    Image(systemName: "server.rack")
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(.white)
+                )
+
             VStack(alignment: .leading, spacing: 3) {
-                Text(model.isNew ? "新建连接" : "编辑连接")
-                    .font(.system(size: 16, weight: .semibold))
+                Text(model.isNew ? "新建会话" : "编辑会话")
+                    .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(TermFlowPalette.textPrimary)
-                Text("填好必填三项即可保存，其余全部可选")
+                Text(model.isNew ? "只需填写主机和认证，其余可选"
+                                : "修改后保存即生效；密码留空保持不变")
                     .font(.system(size: 11))
                     .foregroundStyle(TermFlowPalette.textSecondary)
             }
-            Spacer()
+
+            Spacer(minLength: 8)
+
+            Button {
+                appState.activeSheet = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("关闭")
         }
         .padding(.horizontal, 20)
         .padding(.top, 18)
-        .padding(.bottom, 12)
+        .padding(.bottom, 14)
     }
 
-    // MARK: 服务器（必填）
+    // MARK: - 协议标签
 
-    private var serverSection: some View {
-        Section {
-            LabeledContent("主机") {
-                TextField("IP 或域名", text: $model.config.host)
-                    .textFieldStyle(.roundedBorder)
-            }
-            LabeledContent("端口") {
-                TextField("22（默认）", text: $model.portText)
-                    .textFieldStyle(.roundedBorder)
-            }
-            LabeledContent("用户名") {
-                TextField("登录账号", text: $model.config.username)
-                    .textFieldStyle(.roundedBorder)
-            }
-        } header: {
-            Text("服务器（必填）")
-        } footer: {
-            Text("主机与用户名必填；端口留空按 22 处理。")
-        }
-    }
-
-    // MARK: 认证
-
-    private var authSection: some View {
-        Section {
-            LabeledContent("登录方式") {
-                Picker("登录方式", selection: $model.config.auth) {
-                    ForEach(AuthMethod.allCases, id: \.self) { method in
-                        Text(method.label).tag(method)
+    private var protocolTabs: some View {
+        HStack(spacing: 6) {
+            ForEach(SessionProtocol.allCases) { proto in
+                if proto.isSupported {
+                    Button {
+                        selectedProtocol = proto
+                    } label: {
+                        protocolLabel(proto, selected: selectedProtocol == proto)
                     }
+                    .buttonStyle(.plain)
+                    .help("SSH 会话")
+                } else {
+                    // 未实现协议：静态展示（保持可读），避免按钮禁用态把文字压得过淡
+                    protocolLabel(proto, selected: false)
+                        .opacity(0.85)
+                        .help("暂未支持 \(proto.rawValue)")
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 160)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 20)
+        .padding(.bottom, 14)
+    }
+
+    private func protocolLabel(_ proto: SessionProtocol, selected: Bool) -> some View {
+        Text(proto.rawValue)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(selected ? Color.white
+                             : (proto.isSupported ? TermFlowPalette.textSecondary : TermFlowPalette.textTertiary))
+            .padding(.horizontal, 14)
+            .frame(height: 26)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(selected ? TermFlowPalette.accent : TermFlowPalette.panelSubBackground)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(selected ? Color.clear : TermFlowPalette.divider)
+            )
+            .contentShape(Rectangle())
+    }
+
+    // MARK: - 连接信息
+
+    private var connectionCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            sectionHeader("连接信息", icon: "list.bullet.rectangle")
+
+            VStack(alignment: .leading, spacing: 5) {
+                fieldLabel("名称")
+                textInput("留空自动生成", text: $model.config.name, field: .name)
+            }
+
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 5) {
+                    fieldLabel("主机地址", required: true)
+                    textInput("10.0.1.21 或 example.com", text: $model.config.host, field: .host)
+                }
+                VStack(alignment: .leading, spacing: 5) {
+                    fieldLabel("端口")
+                    textInput("22（默认）", text: $model.portText, field: .port)
+                }
+                .frame(width: 110)
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                fieldLabel("用户名", required: true)
+                textInput("登录账号", text: $model.config.username, field: .username)
+            }
+
+            VStack(alignment: .leading, spacing: 7) {
+                fieldLabel("认证方式")
+                LazyVGrid(columns: [
+                    GridItem(.flexible(), spacing: 10),
+                    GridItem(.flexible(), spacing: 10),
+                ], spacing: 10) {
+                    authOption(.password, icon: "lock.fill")
+                    authOption(.key, icon: "key.fill")
+                    unavailableAuthOption("SSH Agent", icon: "person.badge.key")
+                    unavailableAuthOption("交互式（kbd-int）", icon: "keyboard")
+                }
             }
 
             if model.config.auth == .password {
-                LabeledContent("密码") {
-                    SecureField(model.isNew ? "输入密码，可留空" : "留空保持原密码",
-                                text: $model.passwordInput)
-                        .textFieldStyle(.roundedBorder)
+                VStack(alignment: .leading, spacing: 5) {
+                    fieldLabel("登录密码")
+                    passwordInput
                 }
             } else {
-                LabeledContent("私钥") {
+                VStack(alignment: .leading, spacing: 5) {
+                    fieldLabel("私钥")
                     HStack(spacing: 8) {
-                        TextField("~/.ssh/id_ed25519", text: $model.config.keyPath)
-                            .textFieldStyle(.roundedBorder)
+                        textInput("~/.ssh/id_ed25519", text: $model.config.keyPath, field: .keyPath)
                         Button("选择…") { chooseKeyFile() }
+                            .controlSize(.regular)
                     }
                 }
             }
-        } header: {
-            Text("认证")
-        } footer: {
-            Text(model.config.auth == .password
-                 ? "密码经本地 AES-GCM 加密保存，不写入配置文件；留空则在连接时再输入。"
-                 : "支持 OpenSSH 格式私钥（ed25519 等），加密私钥的口令可留空。")
         }
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(TermFlowPalette.panelBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(TermFlowPalette.divider)
+        )
     }
 
-    // MARK: 选填
+    // MARK: - 可选设置
 
-    private var optionalSection: some View {
-        Section {
-            LabeledContent("名称") {
-                TextField("留空显示主机名", text: $model.config.name)
-                    .textFieldStyle(.roundedBorder)
+    private var optionalCard: some View {
+        VStack(spacing: 0) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    showOptional.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 11))
+                        .foregroundStyle(TermFlowPalette.textSecondary)
+                    Text("可选设置")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(TermFlowPalette.textPrimary)
+                    Text("分组 · 收藏 · 跳板机 · 终端主题")
+                        .font(.system(size: 10))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                    Spacer(minLength: 8)
+                    Text(showOptional ? "收起" : "展开")
+                        .font(.system(size: 10))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                        .rotationEffect(.degrees(showOptional ? 180 : 0))
+                }
+                .padding(.horizontal, 14)
+                .frame(height: 40)
+                .contentShape(Rectangle())
             }
-            LabeledContent("分组") {
-                TextField("如：生产环境", text: $model.config.group)
-                    .textFieldStyle(.roundedBorder)
-            }
-            Toggle("收藏", isOn: $model.config.isFavorite)
-            LabeledContent("跳板机") {
-                Picker("跳板机", selection: $model.config.jumpSessionID) {
-                    Text("无（直连）").tag(UUID?.none)
-                    ForEach(availableJumpHosts, id: \.id) { candidate in
-                        Text(candidate.displayName).tag(UUID?.some(candidate.id))
+            .buttonStyle(.plain)
+
+            if showOptional {
+                Rectangle()
+                    .fill(TermFlowPalette.divider)
+                    .frame(height: 1)
+
+                VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        fieldLabel("分组")
+                        textInput("如：生产环境", text: $model.config.group, field: .group)
+                    }
+
+                    Toggle("收藏（列表中置顶）", isOn: $model.config.isFavorite)
+                        .font(.system(size: 11))
+                        .toggleStyle(.checkbox)
+
+                    VStack(alignment: .leading, spacing: 5) {
+                        fieldLabel("跳板机")
+                        Picker("跳板机", selection: $model.config.jumpSessionID) {
+                            Text("无（直连）").tag(UUID?.none)
+                            ForEach(availableJumpHosts, id: \.id) { candidate in
+                                Text(candidate.displayName).tag(UUID?.some(candidate.id))
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
+                    VStack(alignment: .leading, spacing: 5) {
+                        fieldLabel("终端主题")
+                        Picker("终端主题", selection: $model.config.themeID) {
+                            Text("跟随全局").tag("")
+                            ForEach(TerminalTheme.builtins) { theme in
+                                Text(theme.name).tag(theme.id)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
-                .labelsHidden()
-                .frame(maxWidth: 280)
+                .padding(14)
             }
-            LabeledContent("终端主题") {
-                Picker("终端主题", selection: $model.config.themeID) {
-                    Text("跟随全局").tag("")
-                    ForEach(TerminalTheme.builtins) { theme in
-                        Text(theme.name).tag(theme.id)
-                    }
-                }
-                .labelsHidden()
-                .frame(maxWidth: 280)
-            }
-        } header: {
-            Text("选填")
-        } footer: {
-            Text("全部可留空；收藏的会话在列表中置顶；跳板机为先登录中转服务器再转发到本目标。")
         }
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(TermFlowPalette.panelBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(TermFlowPalette.divider)
+        )
     }
 
-    // MARK: 底部操作区
+    // MARK: - 底栏
 
     private var footer: some View {
         VStack(spacing: 0) {
-            Rectangle().fill(TermFlowPalette.divider).frame(height: 1)
+            Rectangle()
+                .fill(TermFlowPalette.divider)
+                .frame(height: 1)
 
-            HStack(spacing: 10) {
-                if let hint = validationHint {
-                    Label(hint.text, systemImage: hint.isError ? "exclamationmark.circle" : "info.circle")
-                        .font(.system(size: 11))
-                        .foregroundStyle(hint.isError ? TermFlowPalette.statusWarn : TermFlowPalette.textTertiary)
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Button {
+                        runConnectionTest()
+                    } label: {
+                        HStack(spacing: 5) {
+                            if testing {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: "bolt.horizontal.circle")
+                            }
+                            Text(testing ? "测试中…" : "测试连接")
+                        }
+                    }
+                    .controlSize(.regular)
+                    .disabled(testing || !canRunTest)
+
+                    if let result = testResult {
+                        Label(result.message,
+                              systemImage: result.reachable ? "checkmark.circle.fill" : "xmark.octagon.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(result.reachable ? TermFlowPalette.statusOK : TermFlowPalette.statusError)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    } else if let hint = validationHint {
+                        Label(hint.text, systemImage: hint.isError ? "exclamationmark.circle" : "info.circle")
+                            .font(.system(size: 10))
+                            .foregroundStyle(hint.isError ? TermFlowPalette.statusWarn : TermFlowPalette.textTertiary)
+                    }
                 }
 
                 Spacer(minLength: 12)
@@ -180,10 +357,14 @@ struct SessionEditorView: View {
                         .disabled(!model.isValid)
                 }
 
-                Button("保存") { appState.saveEditor(model) }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(!model.isValid)
+                Button {
+                    appState.saveEditor(model)
+                } label: {
+                    Label(model.isNew ? "创建" : "保存", systemImage: "checkmark")
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(!model.isValid)
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
@@ -191,12 +372,191 @@ struct SessionEditorView: View {
         .background(TermFlowPalette.panelSubBackground)
     }
 
+    // MARK: - 输入控件
+
+    private func sectionHeader(_ title: String, icon: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: icon)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(TermFlowPalette.accent)
+            Text(title)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(TermFlowPalette.textSecondary)
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func fieldLabel(_ text: String, required: Bool = false) -> some View {
+        HStack(spacing: 2) {
+            Text(text)
+                .font(.system(size: 11))
+                .foregroundStyle(TermFlowPalette.textSecondary)
+            if required {
+                Text("*")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(TermFlowPalette.statusError)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func textInput(_ placeholder: String,
+                           text: Binding<String>,
+                           field: Field) -> some View {
+        TextField(placeholder, text: text)
+            .textFieldStyle(.plain)
+            .font(.system(size: 12))
+            .padding(.horizontal, 9)
+            .frame(height: 32)
+            .background(
+                RoundedRectangle(cornerRadius: 7)
+                    .fill(TermFlowPalette.controlBackground)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7)
+                    .strokeBorder(focusedField == field ? TermFlowPalette.accent : TermFlowPalette.divider,
+                                  lineWidth: focusedField == field ? 1.5 : 1)
+            )
+            .focused($focusedField, equals: field)
+    }
+
+    private var passwordInput: some View {
+        HStack(spacing: 6) {
+            if revealPassword {
+                TextField(model.isNew ? "留空则连接时输入，不保存" : "留空保持原密码",
+                          text: $model.passwordInput)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                    .focused($focusedField, equals: .password)
+            } else {
+                SecureField(model.isNew ? "留空则连接时输入，不保存" : "留空保持原密码",
+                            text: $model.passwordInput)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                    .focused($focusedField, equals: .password)
+            }
+
+            Button {
+                revealPassword.toggle()
+            } label: {
+                Image(systemName: revealPassword ? "eye.slash" : "eye")
+                    .font(.system(size: 11))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(revealPassword ? "隐藏密码" : "显示密码")
+        }
+        .padding(.horizontal, 9)
+        .frame(height: 32)
+        .background(
+            RoundedRectangle(cornerRadius: 7)
+                .fill(TermFlowPalette.controlBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7)
+                .strokeBorder(focusedField == .password ? TermFlowPalette.accent : TermFlowPalette.divider,
+                              lineWidth: focusedField == .password ? 1.5 : 1)
+        )
+    }
+
+    private func authOption(_ method: AuthMethod, icon: String) -> some View {
+        let selected = model.config.auth == method
+        return Button {
+            model.config.auth = method
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: icon)
+                    .font(.system(size: 11))
+                Text(method.label)
+                    .font(.system(size: 12))
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(selected ? TermFlowPalette.accent : TermFlowPalette.textSecondary)
+            .padding(.horizontal, 10)
+            .frame(height: 34)
+            .background(
+                RoundedRectangle(cornerRadius: 7)
+                    .fill(selected ? TermFlowPalette.accent.opacity(0.14) : TermFlowPalette.controlBackground)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7)
+                    .strokeBorder(selected ? TermFlowPalette.accent : TermFlowPalette.divider,
+                                  lineWidth: selected ? 1.2 : 1)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func unavailableAuthOption(_ title: String, icon: String) -> some View {
+        HStack(spacing: 7) {
+            Image(systemName: icon)
+                .font(.system(size: 11))
+            Text(title)
+                .font(.system(size: 12))
+            Spacer(minLength: 0)
+        }
+        .foregroundStyle(TermFlowPalette.textTertiary)
+        .padding(.horizontal, 10)
+        .frame(height: 34)
+        .background(
+            RoundedRectangle(cornerRadius: 7)
+                .fill(TermFlowPalette.controlBackground.opacity(0.55))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7)
+                .strokeBorder(TermFlowPalette.divider.opacity(0.7))
+        )
+        .opacity(0.6)
+        .help("暂未支持")
+    }
+
+    // MARK: - 测试连接
+
+    private var portValue: Int? {
+        let trimmed = model.portText.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty { return 22 }
+        guard let port = Int(trimmed), (1...65535).contains(port) else { return nil }
+        return port
+    }
+
+    private var canRunTest: Bool {
+        !model.config.host.trimmingCharacters(in: .whitespaces).isEmpty && portValue != nil
+    }
+
+    private func runConnectionTest() {
+        guard let port = portValue else {
+            testResult = TCPProbe.Result(reachable: false, message: "端口需为 1–65535")
+            return
+        }
+        let host = model.config.host.trimmingCharacters(in: .whitespaces)
+        guard !host.isEmpty else {
+            testResult = TCPProbe.Result(reachable: false, message: "请先填写主机地址")
+            return
+        }
+
+        testing = true
+        testResult = nil
+        Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                TCPProbe.probe(host: host, port: port)
+            }.value
+            testing = false
+            testResult = result
+        }
+    }
+
+    // MARK: - 校验与辅助
+
     /// 明确告诉用户为什么不能保存（而非只灰掉按钮）。
-    /// 初始为空属于正常状态，用中性提示；只有格式错误才用警示色，避免一打开就“报警”。
     private var validationHint: (text: String, isError: Bool)? {
-        if model.config.host.trimmingCharacters(in: .whitespaces).isEmpty
-            || model.config.username.trimmingCharacters(in: .whitespaces).isEmpty {
-            return ("主机与用户名为必填项", false)
+        if model.config.host.trimmingCharacters(in: .whitespaces).isEmpty {
+            return ("主机地址为必填项", false)
+        }
+        if model.config.username.trimmingCharacters(in: .whitespaces).isEmpty {
+            return ("用户名为必填项", false)
         }
         let trimmed = model.portText.trimmingCharacters(in: .whitespaces)
         if !trimmed.isEmpty, Int(trimmed).map({ (1...65535).contains($0) }) != true {
@@ -204,8 +564,6 @@ struct SessionEditorView: View {
         }
         return nil
     }
-
-    // MARK: 辅助
 
     /// 可选跳板：排除自身 + 会形成环的会话（A 跳 B、B 又跳 A）
     private var availableJumpHosts: [SessionConfig] {

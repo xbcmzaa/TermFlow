@@ -200,7 +200,7 @@ enum RailItem: String, CaseIterable, Identifiable {
     var label: String {
         switch self {
         case .overview: return "概览"
-        case .connections: return "连接"
+        case .connections: return "会话"
         case .files: return "文件"
         case .snippets: return "片段"
         }

@@ -53,7 +53,7 @@ struct TermFlowCommandPalette: View {
         // 会话（真实库；Phase 3：点击连接/编辑均可直接操作）
         list.append(PaletteEntry(
             group: "会话", icon: "plus.circle",
-            title: "新建连接", subtitle: "名称/主机/认证/跳板机",
+            title: "新建会话", subtitle: "名称/主机/认证/跳板机",
             shortcut: nil, disabledNote: nil, action: onNewSession
         ))
         for config in sessionStore.sessions {

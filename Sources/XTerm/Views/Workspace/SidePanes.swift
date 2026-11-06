@@ -83,7 +83,7 @@ struct ConnectionsPane: View {
     private var header: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("连接")
+                Text("会话")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(TermFlowPalette.textPrimary)
                 Spacer()
@@ -94,7 +94,7 @@ struct ConnectionsPane: View {
                         .frame(width: 26, height: 24)
                 }
                 .buttonStyle(.plain)
-                .help("新建连接（会话编辑器）")
+                .help("新建会话")
             }
             .padding(.horizontal, 10)
             .frame(height: 44)

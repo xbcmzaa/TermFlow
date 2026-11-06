@@ -62,7 +62,7 @@ struct SnapshotRenderTests {
                     .editor(SessionEditorModel(config: SessionConfig(), isNew: true)),
                     appState: appState
                 ),
-                size: CGSize(width: 560, height: 640)
+                size: CGSize(width: 600, height: 700)
             ),
             "editor sheet 离屏渲染失败"
         )

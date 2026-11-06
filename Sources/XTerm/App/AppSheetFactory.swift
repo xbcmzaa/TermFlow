@@ -2,7 +2,7 @@ import SwiftUI
 
 /// App 级 Sheet 内容统一工厂（XTermApp 单一 sheet 入口专用）
 ///
-/// v0.10.1 修正（用户实测"新建连接"必崩根因）：
+/// v0.10.1 修正（用户实测"新建会话"必崩根因）：
 /// XTermApp 中 `.sheet` 挂载点位于 `MainWorkspaceView.environmentObject(appState)` 修饰的
 /// **外侧**，sheet 内容继承不到窗口根注入的 AppState——SessionEditorView 等读取
 /// `@EnvironmentObject` 时 SwiftUI 以 `EnvironmentObject.error()` 断言直接崩溃
@@ -19,7 +19,7 @@ enum AppSheetFactory {
         case .editor(let model):
             SessionEditorView(model: model)
                 .environmentObject(appState)   // 不可移除：见本文件头部说明
-                .frame(minWidth: 560, minHeight: 600)
+                .frame(minWidth: 600, minHeight: 700)
         case .credentials(let model):
             CredentialPromptView(model: model)
                 .environmentObject(appState)

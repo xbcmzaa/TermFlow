@@ -140,7 +140,7 @@ struct TerminalWorkspaceView: View {
                 HStack(spacing: 3) {
                     Image(systemName: "plus")
                         .font(.system(size: 10, weight: .semibold))
-                    Text("新建连接")
+                    Text("新建会话")
                         .font(.system(size: 11))
                 }
                 .foregroundStyle(TermFlowPalette.textSecondary)
@@ -148,7 +148,7 @@ struct TerminalWorkspaceView: View {
                 .frame(height: 26)
             }
             .buttonStyle(.plain)
-            .help("新建连接（会话编辑器）")
+            .help("新建会话")
         }
         .padding(.horizontal, 8)
         .frame(height: 32)
@@ -329,10 +329,10 @@ struct TerminalWorkspaceView: View {
             Text("暂无终端会话")
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(TermFlowPalette.textSecondary)
-            Text("从左侧「连接」选择已保存会话，或新建一个 SSH 连接")
+            Text("从左侧「会话」选择已保存会话，或新建一个 SSH 会话")
                 .font(.system(size: 11))
                 .foregroundStyle(TermFlowPalette.textTertiary)
-            Button("新建连接", action: onNewSession)
+            Button("新建会话", action: onNewSession)
                 .buttonStyle(TermFlowPrimaryButtonStyle())
                 .padding(.top, 2)
         }
@@ -384,7 +384,7 @@ private struct RealSessionTab: View {
             .opacity(isActive || hovering ? 1 : 0)
             .disabled(!(isActive || hovering))
             .padding(.trailing, 6)
-            .help("关闭连接")
+            .help("关闭会话")
         }
         .background(
             RoundedRectangle(cornerRadius: 6)
@@ -401,7 +401,7 @@ private struct RealSessionTab: View {
         .contextMenu {
             Button("新开同级会话", action: onNewSameLevel)
             Divider()
-            Button("关闭连接", role: .destructive, action: onClose)
+            Button("关闭会话", role: .destructive, action: onClose)
         }
     }
 
@@ -481,7 +481,7 @@ private struct FileSessionTab: View {
         .onHover { hovering = $0 }
         .help("SFTP 文件管理 · \(session.config.displayName) · \(statusText)")
         .contextMenu {
-            Button("关闭连接", role: .destructive, action: onClose)
+            Button("关闭会话", role: .destructive, action: onClose)
         }
     }
 

@@ -54,7 +54,12 @@ final class XTermAppDelegate: NSObject, NSApplicationDelegate {
         if let target = ProcessInfo.processInfo.environment["TERMFLOW_SETTINGS_WINDOW"] {
             Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(900))
-                if target == "about" { SettingsView.pendingSection = .about }
+                let sections: [String: SettingsView.SettingsSection] = [
+                    "general": .general, "theme": .theme, "color": .color,
+                    "typography": .typography, "cursor": .cursor,
+                    "highlighting": .highlighting, "about": .about,
+                ]
+                if let target = sections[target] { SettingsView.pendingSection = target }
                 let window = NSWindow(
                     contentRect: NSRect(x: 0, y: 0, width: 980, height: 760),
                     styleMask: [.titled, .closable, .resizable, .fullSizeContentView],

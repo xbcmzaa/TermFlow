@@ -56,7 +56,11 @@ let package = Package(
                 .product(name: "Citadel", package: "Citadel"),
                 .target(name: "XTermCBcrypt"),
             ],
-            path: "Sources/XTerm"
+            path: "Sources/XTerm",
+            resources: [
+                // 命令补全知识库（任务书 §七 Resources/CommandSpecs）
+                .process("Resources/CommandSpecs")
+            ]
         ),
         // 开发调试用：本地真 SSH 服务器（127.0.0.1:2222，test/test，代理真实 zsh）
         .executableTarget(

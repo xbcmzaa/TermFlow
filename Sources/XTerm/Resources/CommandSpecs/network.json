@@ -1,0 +1,17 @@
+{
+  "commands": [
+    {"name": "ping", "summary": "测试网络连通性", "summary_en": "send ICMP ECHO_REQUEST to network hosts", "category": "network", "keywords": ["连通", "网络", "ping"]},
+    {"name": "curl", "summary": "HTTP/URL 数据传输客户端", "summary_en": "transfer data from or to a server", "category": "network", "keywords": ["HTTP", "请求", "下载", "http", "api"]},
+    {"name": "wget", "summary": "命令行下载工具", "summary_en": "network downloader", "category": "network", "keywords": ["下载", "download", "wget"]},
+    {"name": "ip", "summary": "查看/配置网络接口与路由（iproute2）", "summary_en": "show / manipulate routing, devices, policy routing", "category": "network", "aliases": ["iproute2"], "keywords": ["网卡", "路由", "IP", "interface"]},
+    {"name": "ss", "summary": "查看 socket 连接统计（netstat 替代）", "summary_en": "another utility to investigate sockets", "category": "network", "keywords": ["端口", "连接", "socket", "TCP"]},
+    {"name": "netstat", "summary": "查看网络连接/路由/端口", "summary_en": "print network connections, routing tables", "category": "network", "keywords": ["端口", "连接", "网络", "network"]},
+    {"name": "traceroute", "summary": "跟踪到目标的路由路径", "summary_en": "trace the route to a host", "category": "network", "keywords": ["路由", "路径", "trace", "route"]},
+    {"name": "nslookup", "summary": "查询域名解析（DNS）", "summary_en": "query Internet name servers interactively", "category": "network", "keywords": ["DNS", "域名", "解析"]},
+    {"name": "dig", "summary": "DNS 查询工具（输出详细）", "summary_en": "DNS lookup utility", "category": "network", "keywords": ["DNS", "域名", "解析", "dns"]},
+    {"name": "ssh", "summary": "远程登录（安全外壳）", "summary_en": "OpenSSH remote login client", "category": "network", "keywords": ["远程", "登录", "SSH", "remote"]},
+    {"name": "scp", "summary": "基于 SSH 的远程复制", "summary_en": "secure copy (remote file copy)", "category": "network", "keywords": ["复制", "传输", "SSH", "copy"]},
+    {"name": "rsync", "summary": "增量同步/备份文件（可跨主机）", "summary_en": "fast and versatile file copying tool", "category": "network", "keywords": ["同步", "备份", "传输", "sync"]},
+    {"name": "nc", "summary": "TCP/UDP 读写网络工具（瑞士军刀）", "summary_en": "arbitrary TCP and UDP connections and listens", "category": "network", "aliases": ["netcat"], "keywords": ["端口", "TCP", "UDP", "连接", "socket"]}
+  ]
+}

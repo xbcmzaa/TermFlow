@@ -1,0 +1,25 @@
+{
+  "commands": [
+    {"name": "uname", "summary": "查看系统内核信息", "summary_en": "print system information", "category": "system", "keywords": ["系统", "内核", "kernel"]},
+    {"name": "hostname", "summary": "查看或设置主机名", "summary_en": "show the system's host name", "category": "system", "keywords": ["主机名", "hostname"]},
+    {"name": "uptime", "summary": "查看运行时间与平均负载", "summary_en": "tell how long the system has been running", "category": "system", "keywords": ["运行时间", "负载", "load"]},
+    {"name": "who", "summary": "查看已登录用户", "summary_en": "show who is logged on", "category": "system", "keywords": ["用户", "登录", "login"]},
+    {"name": "whoami", "summary": "显示当前用户名", "summary_en": "print effective user name", "category": "system", "keywords": ["用户", "当前", "user"]},
+    {"name": "date", "summary": "显示或设置日期时间", "summary_en": "print or set the system date and time", "category": "system", "keywords": ["时间", "日期", "date"]},
+    {"name": "free", "summary": "查看内存使用情况", "summary_en": "display amount of free and used memory", "category": "system", "keywords": ["内存", "memory", "mem"]},
+    {"name": "df", "summary": "查看磁盘空间使用", "summary_en": "report file system disk space usage", "category": "system", "keywords": ["磁盘", "空间", "disk"]},
+    {"name": "du", "summary": "统计目录/文件占用空间", "summary_en": "estimate file space usage", "category": "system", "keywords": ["磁盘", "占用", "大小", "usage"]},
+    {"name": "lscpu", "summary": "查看 CPU 信息", "summary_en": "display information about the CPU architecture", "category": "system", "keywords": ["CPU", "处理器", "cpu"]},
+    {"name": "lsblk", "summary": "查看块设备列表", "summary_en": "list block devices", "category": "system", "keywords": ["块设备", "磁盘", "block", "disk"]},
+    {"name": "lspci", "summary": "列出所有 PCI 设备", "summary_en": "list all PCI devices", "category": "system", "keywords": ["PCI", "硬件", "设备"]},
+    {"name": "lsusb", "summary": "列出 USB 设备", "summary_en": "list USB devices", "category": "system", "keywords": ["USB", "硬件", "设备"]},
+    {"name": "lsmod", "summary": "显示已加载的内核模块", "summary_en": "show the status of loaded kernel modules", "category": "system", "keywords": ["内核", "模块", "module", "驱动"]},
+    {"name": "lsof", "summary": "列出打开的文件与占用进程", "summary_en": "list open files", "category": "system", "keywords": ["文件", "进程", "端口", "open", "files"]},
+    {"name": "dmesg", "summary": "查看内核环形缓冲日志", "summary_en": "print kernel ring buffer messages", "category": "system", "keywords": ["内核", "日志", "kernel", "log"]},
+    {"name": "vmstat", "summary": "报告虚拟内存统计", "summary_en": "report virtual memory statistics", "category": "system", "keywords": ["内存", "虚拟", "统计", "memory"]},
+    {"name": "iostat", "summary": "报告 CPU 与 IO 统计", "summary_en": "report CPU and I/O statistics", "category": "system", "keywords": ["IO", "磁盘", "统计"]},
+    {"name": "top", "summary": "动态查看进程与资源占用", "summary_en": "display Linux processes", "category": "system", "keywords": ["进程", "监控", "CPU", "process", "monitor"]},
+    {"name": "ps", "summary": "查看进程快照", "summary_en": "report a snapshot of the current processes", "category": "system", "keywords": ["进程", "process", "ps"]},
+    {"name": "htop", "summary": "交互式进程监控（增强版 top）", "summary_en": "interactive process viewer", "category": "system", "keywords": ["进程", "监控", "交互", "process"]}
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "commands": [
+    {"name": "ls", "summary": "列出目录内容", "summary_en": "list directory contents", "category": "basic", "keywords": ["目录", "文件", "list", "dir"]},
+    {"name": "cd", "summary": "切换工作目录", "summary_en": "change directory", "category": "basic", "keywords": ["目录", "切换", "change"]},
+    {"name": "pwd", "summary": "显示当前工作目录", "summary_en": "print working directory", "category": "basic", "keywords": ["目录", "当前", "where"]},
+    {"name": "cp", "summary": "复制文件或目录", "summary_en": "copy files and directories", "category": "basic", "keywords": ["复制", "copy"]},
+    {"name": "mv", "summary": "移动或重命名文件", "summary_en": "move (rename) files", "category": "basic", "keywords": ["移动", "重命名", "move", "rename"]},
+    {"name": "rm", "summary": "删除文件或目录", "summary_en": "remove files or directories", "category": "basic", "keywords": ["删除", "remove", "delete"]},
+    {"name": "mkdir", "summary": "创建目录", "summary_en": "make directories", "category": "basic", "keywords": ["创建", "目录", "make"]},
+    {"name": "touch", "summary": "创建空文件或更新时间戳", "summary_en": "change file timestamps", "category": "basic", "keywords": ["创建", "文件", "时间戳"]},
+    {"name": "cat", "summary": "连接并显示文件内容", "summary_en": "concatenate files and print", "category": "basic", "keywords": ["查看", "文件", "内容"]},
+    {"name": "less", "summary": "分页查看文件（可回翻）", "summary_en": "page through a file", "category": "basic", "keywords": ["查看", "分页", "more", "page"]},
+    {"name": "more", "summary": "分页查看文件", "summary_en": "display a file one screen at a time", "category": "basic", "keywords": ["查看", "分页", "page"]},
+    {"name": "head", "summary": "显示文件开头若干行", "summary_en": "output the first part of files", "category": "basic", "keywords": ["开头", "前几行", "first"]},
+    {"name": "tail", "summary": "显示文件末尾若干行（-f 跟踪日志）", "summary_en": "output the last part of files", "category": "basic", "keywords": ["末尾", "日志", "跟踪", "log"]},
+    {"name": "find", "summary": "按条件查找文件", "summary_en": "search for files in a directory hierarchy", "category": "basic", "keywords": ["查找", "搜索", "search", "find"]},
+    {"name": "locate", "summary": "按索引数据库快速查找文件", "summary_en": "find files by name from index database", "category": "basic", "keywords": ["查找", "搜索", "search"]},
+    {"name": "grep", "summary": "按模式（正则）搜索文本", "summary_en": "print lines matching a pattern", "category": "basic", "keywords": ["搜索", "文本", "正则", "search", "pattern"]},
+    {"name": "sed", "summary": "流编辑器（查找替换/行处理）", "summary_en": "stream editor for filtering and transforming text", "category": "basic", "keywords": ["替换", "编辑", "sed", "stream"]},
+    {"name": "awk", "summary": "按列/字段处理文本", "summary_en": "pattern scanning and processing language", "category": "basic", "keywords": ["列", "字段", "文本", "awk"]},
+    {"name": "xargs", "summary": "把标准输入转换为命令参数", "summary_en": "build and execute command lines from stdin", "category": "basic", "keywords": ["参数", "批量", "pipe"]},
+    {"name": "sort", "summary": "对文本行排序", "summary_en": "sort lines of text files", "category": "basic", "keywords": ["排序", "sort"]},
+    {"name": "uniq", "summary": "去除相邻重复行", "summary_en": "report or omit repeated lines", "category": "basic", "keywords": ["去重", "重复", "unique"]},
+    {"name": "wc", "summary": "统计行数/词数/字节数", "summary_en": "print newline, word and byte counts", "category": "basic", "keywords": ["统计", "行数", "count"]}
+  ]
+}

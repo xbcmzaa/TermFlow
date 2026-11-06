@@ -1,5 +1,6 @@
 import Foundation
 import Citadel
+import NIOCore
 
 // MARK: - 跳板链数据模型
 
@@ -166,7 +167,8 @@ enum SSHConnectionFactory {
             port: hop.config.port,
             authenticationMethod: auth,
             hostKeyValidator: .custom(TOFUHostKeyValidator(decide: hop.hostKeyDecider)),
-            reconnect: .never
+            reconnect: .never,
+            connectTimeout: timeout(for: hop.config)
         )
     }
 
@@ -188,7 +190,7 @@ enum SSHConnectionFactory {
     private nonisolated static func settings(for hop: SSHHop) -> SSHClientSettings {
         let config = hop.config
         let credentials = hop.credentials
-        return SSHClientSettings(
+        var settings = SSHClientSettings(
             host: config.host,
             port: config.port,
             authenticationMethod: {
@@ -198,6 +200,13 @@ enum SSHConnectionFactory {
             },
             hostKeyValidator: .custom(TOFUHostKeyValidator(decide: hop.hostKeyDecider))
         )
+        settings.connectTimeout = timeout(for: config)
+        return settings
+    }
+
+    /// 每会话建连超时（3–300 秒，默认 30）
+    private nonisolated static func timeout(for config: SessionConfig) -> TimeAmount {
+        .seconds(Int64(min(300, max(3, config.connectTimeoutSeconds))))
     }
 
     // MARK: - 凭据预检（跳板用）

@@ -46,9 +46,16 @@ struct SessionConfig: Codable, Identifiable, Hashable {
     var jumpSessionID: UUID? = nil
     /// 该服务器专用终端主题（空 = 跟随全局；v0.15.0）
     var themeID: String = ""
+    /// 备注（v0.25.0：会话列表提示与编辑器说明）
+    var note: String = ""
+    /// 登录后执行命令（v0.25.0：普通 SSH 新终端就绪后执行一次，自动重连不执行）
+    var loginCommand: String = ""
+    /// SSH 建连超时（秒，v0.25.0；默认 30，范围 3–300）
+    var connectTimeoutSeconds: Int = 30
 
     enum CodingKeys: String, CodingKey {
         case id, name, host, port, username, auth, keyPath, group, lastUsed, isFavorite, forwards, jumpSessionID, themeID
+        case note, loginCommand, connectTimeoutSeconds
     }
 
     /// 默认构造（自定义 init(from:) 会抑制默认构造器，须显式补回）
@@ -70,6 +77,9 @@ struct SessionConfig: Codable, Identifiable, Hashable {
         forwards = try c.decodeIfPresent([ForwardRule].self, forKey: .forwards) ?? []
         jumpSessionID = try c.decodeIfPresent(UUID.self, forKey: .jumpSessionID) ?? nil
         themeID = try c.decodeIfPresent(String.self, forKey: .themeID) ?? ""
+        note = try c.decodeIfPresent(String.self, forKey: .note) ?? ""
+        loginCommand = try c.decodeIfPresent(String.self, forKey: .loginCommand) ?? ""
+        connectTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .connectTimeoutSeconds) ?? 30
     }
 
     var displayName: String {

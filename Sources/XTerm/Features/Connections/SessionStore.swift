@@ -99,7 +99,11 @@ final class SessionStore: ObservableObject {
 
     private func load() {
         sessions = (try? db.query(
-            "SELECT id, name, host, port, username, auth, keyPath, groupName, lastUsed, sortKey, isFavorite FROM session ORDER BY sortKey",
+            """
+            SELECT id, name, host, port, username, auth, keyPath, groupName, lastUsed, sortKey, isFavorite,
+                   jumpSessionID, themeID, forwardsJSON, note, loginCommand, connectTimeoutSeconds
+            FROM session ORDER BY sortKey
+            """,
             map: SessionStore.rowToConfig
         )) ?? []
         nextSortKey = ((try? db.scalarInt("SELECT COALESCE(MAX(sortKey), -1) + 1 FROM session")) ?? 0)
@@ -108,13 +112,18 @@ final class SessionStore: ObservableObject {
     private func write(_ config: SessionConfig, sortKey: Int64) {
         try? db.run(
             """
-            INSERT INTO session (id, name, host, port, username, auth, keyPath, groupName, lastUsed, sortKey, isFavorite)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO session (id, name, host, port, username, auth, keyPath, groupName, lastUsed, sortKey, isFavorite,
+                                 jumpSessionID, themeID, forwardsJSON, note, loginCommand, connectTimeoutSeconds)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name, host = excluded.host, port = excluded.port,
                 username = excluded.username, auth = excluded.auth, keyPath = excluded.keyPath,
                 groupName = excluded.groupName, lastUsed = excluded.lastUsed,
-                isFavorite = excluded.isFavorite
+                isFavorite = excluded.isFavorite,
+                jumpSessionID = excluded.jumpSessionID, themeID = excluded.themeID,
+                forwardsJSON = excluded.forwardsJSON, note = excluded.note,
+                loginCommand = excluded.loginCommand,
+                connectTimeoutSeconds = excluded.connectTimeoutSeconds
             """,
             [
                 .text(config.id.uuidString),
@@ -128,7 +137,7 @@ final class SessionStore: ObservableObject {
                 config.lastUsed.map { .real($0.timeIntervalSince1970) } ?? .null,
                 .int(sortKey),
                 .int(config.isFavorite ? 1 : 0),
-            ]
+            ] + Self.extraColumns(config)
         )
     }
 
@@ -155,14 +164,46 @@ final class SessionStore: ObservableObject {
         config.group = row.text(7)
         config.lastUsed = Date(timeIntervalSince1970: row.double(8))
         config.isFavorite = row.int(10) != 0
+        config.jumpSessionID = UUID(uuidString: row.text(11))
+        config.themeID = row.text(12)
+        config.forwards = Self.decodeForwards(row.text(13))
+        config.note = row.text(14)
+        config.loginCommand = row.text(15)
+        let timeout = Int(row.int(16))
+        config.connectTimeoutSeconds = timeout > 0 ? timeout : 30
         return config
+    }
+
+    /// 扩展字段统一取值顺序（与 SELECT / INSERT 列顺序一致）
+    nonisolated static func extraColumns(_ config: SessionConfig) -> [SQLValue] {
+        [
+            config.jumpSessionID.map { SQLValue.text($0.uuidString) } ?? .null,
+            .text(config.themeID),
+            .text(encodeForwards(config.forwards)),
+            .text(config.note),
+            .text(config.loginCommand),
+            .int(Int64(config.connectTimeoutSeconds)),
+        ]
+    }
+
+    nonisolated static func encodeForwards(_ forwards: [ForwardRule]) -> String {
+        guard let data = try? JSONEncoder().encode(forwards),
+              let text = String(data: data, encoding: .utf8) else { return "[]" }
+        return text
+    }
+
+    nonisolated static func decodeForwards(_ text: String) -> [ForwardRule] {
+        guard let data = text.data(using: .utf8),
+              let rules = try? JSONDecoder().decode([ForwardRule].self, from: data) else { return [] }
+        return rules
     }
 
     nonisolated static func insertRow(db: SQLiteDatabase, config: SessionConfig, sortKey: Int64) {
         try? db.run(
             """
-            INSERT INTO session (id, name, host, port, username, auth, keyPath, groupName, lastUsed, sortKey, isFavorite)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO session (id, name, host, port, username, auth, keyPath, groupName, lastUsed, sortKey, isFavorite,
+                                 jumpSessionID, themeID, forwardsJSON, note, loginCommand, connectTimeoutSeconds)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO NOTHING
             """,
             [
@@ -177,7 +218,7 @@ final class SessionStore: ObservableObject {
                 config.lastUsed.map { .real($0.timeIntervalSince1970) } ?? .null,
                 .int(sortKey),
                 .int(config.isFavorite ? 1 : 0),
-            ]
+            ] + Self.extraColumns(config)
         )
     }
 

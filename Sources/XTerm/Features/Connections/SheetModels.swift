@@ -64,6 +64,9 @@ final class SessionEditorModel: ObservableObject, Identifiable {
         config.group = config.group.trimmingCharacters(in: .whitespaces)
         config.username = config.username.trimmingCharacters(in: .whitespaces)
         config.keyPath = config.keyPath.trimmingCharacters(in: .whitespaces)
+        config.note = config.note.trimmingCharacters(in: .whitespacesAndNewlines)
+        config.loginCommand = config.loginCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        config.connectTimeoutSeconds = min(300, max(3, config.connectTimeoutSeconds))
         if let port = Int(portText.trimmingCharacters(in: .whitespaces)),
            (1...65535).contains(port) {
             config.port = port   // 留空则保持默认 22

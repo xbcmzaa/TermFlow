@@ -12,6 +12,22 @@ import os
 /// - UI 状态（phase/title/directory）在 MainActor
 /// - SSH 连接与 PTY 泵循环在 nonisolated（run），避免每包 hop MainActor
 /// - 跨域共享的 writer/尺寸/暂存输入由 PumpState 用 NSLock 保护
+/// 登录后命令的一次性闸门：同一 TerminalSession 只在首次建连时放行，
+/// 自动重连 / 手动重启都不会重复执行（与编辑器里的说明保持一致）。
+fileprivate final class LoginCommandGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var delivered = false
+
+    func take(_ raw: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !delivered else { return nil }
+        delivered = true
+        let command = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return command.isEmpty ? nil : command
+    }
+}
+
 @MainActor
 final class TerminalSession: ObservableObject, Identifiable {
 
@@ -34,6 +50,8 @@ final class TerminalSession: ObservableObject, Identifiable {
 
     nonisolated let id = UUID()
     nonisolated let config: SessionConfig
+    /// 登录命令一次性闸门（首连放行，重连不再执行）
+    fileprivate nonisolated let loginCommandGate = LoginCommandGate()
     nonisolated let credentials: Credentials
     /// 主机密钥决策（TOFU）：必传，查 known_hosts/弹确认在闭包内完成
     nonisolated let hostKeyDecider: @Sendable (HostKeyChallenge) async -> Bool
@@ -216,6 +234,12 @@ final class TerminalSession: ObservableObject, Identifiable {
                     }
                     if !pending.isEmpty {
                         try? await outbound.write(ByteBuffer(bytes: pending))
+                    }
+                    // v0.25.0：登录后执行命令（同一会话实例仅在首连成功时执行一次；
+                    // 自动重连 / 手动重启由闸门拦住，不重复执行）
+                    if let loginCommand = self.loginCommandGate.take(self.config.loginCommand) {
+                        try? await outbound.write(ByteBuffer(string: loginCommand + "\n"))
+                        Self.log.notice("已发送登录后命令（\(loginCommand.count, privacy: .public) 字符）")
                     }
                     Self.log.notice("PTY 已建立，进入输出泵")
                     var receivedBytes = 0

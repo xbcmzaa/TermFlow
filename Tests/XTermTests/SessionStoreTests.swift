@@ -53,6 +53,34 @@ struct SessionStoreTests {
         #expect(loaded?.group == "生产")
     }
 
+    @Test func 扩展字段持久化并可重载() throws {
+        let f = try makeFixture()
+        defer { teardown(f) }
+
+        let store = try makeStore(f)
+        var config = SessionConfig()
+        config.host = "10.0.0.9"
+        config.username = "ops"
+        config.name = "扩展字段机"
+        config.themeID = "xt-dark"
+        config.jumpSessionID = UUID()
+        config.forwards = [ForwardRule(localPort: 8080, remoteHost: "127.0.0.1", remotePort: 80)]
+        config.note = "负责：运维组；变更窗口周二"
+        config.loginCommand = "cd /opt/app\nls"
+        config.connectTimeoutSeconds = 45
+        store.upsert(config)
+
+        // 重新打开同库：此前这些字段只存在内存，重启即丢
+        let reloaded = try makeStore(f)
+        let loaded = try #require(reloaded.sessions.first)
+        #expect(loaded.themeID == "xt-dark")
+        #expect(loaded.jumpSessionID == config.jumpSessionID)
+        #expect(loaded.forwards == config.forwards)
+        #expect(loaded.note == "负责：运维组；变更窗口周二")
+        #expect(loaded.loginCommand == "cd /opt/app\nls")
+        #expect(loaded.connectTimeoutSeconds == 45)
+    }
+
     @Test func 编辑会话原地更新且保持顺序() throws {
         let f = try makeFixture()
         defer { teardown(f) }

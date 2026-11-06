@@ -17,7 +17,13 @@ struct SessionEditorView: View {
     @EnvironmentObject var appState: AppState
     @ObservedObject var model: SessionEditorModel
 
-    @State private var showOptional = false
+    @State private var showOptional: Bool
+
+    /// - Parameter initiallyExpandedOptional: 初始展开「可选设置」（默认收起；测试/预览可指定）
+    init(model: SessionEditorModel, initiallyExpandedOptional: Bool = false) {
+        _model = ObservedObject(wrappedValue: model)
+        _showOptional = State(initialValue: initiallyExpandedOptional)
+    }
     @State private var revealPassword = false
     @State private var selectedProtocol: SessionProtocol = .ssh
     @State private var testing = false
@@ -61,7 +67,8 @@ struct SessionEditorView: View {
 
             footer
         }
-        .frame(width: 600, height: 700)
+        .frame(width: 600)
+        .frame(minHeight: 700)
         .background(TermFlowPalette.windowBackground)
         .onChange(of: model.config.host) { _, _ in testResult = nil }
         .onChange(of: model.portText) { _, _ in testResult = nil }
@@ -72,12 +79,16 @@ struct SessionEditorView: View {
     private var header: some View {
         HStack(alignment: .center, spacing: 12) {
             RoundedRectangle(cornerRadius: 9)
-                .fill(TermFlowPalette.accent)
+                .fill(TermFlowPalette.accent.opacity(0.14))
                 .frame(width: 38, height: 38)
                 .overlay(
                     Image(systemName: "server.rack")
                         .font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(TermFlowPalette.accent)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9)
+                        .strokeBorder(TermFlowPalette.accent.opacity(0.18))
                 )
 
             VStack(alignment: .leading, spacing: 3) {
@@ -112,7 +123,7 @@ struct SessionEditorView: View {
     // MARK: - 协议标签
 
     private var protocolTabs: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 3) {
             ForEach(SessionProtocol.allCases) { proto in
                 if proto.isSupported {
                     Button {
@@ -123,32 +134,39 @@ struct SessionEditorView: View {
                     .buttonStyle(.plain)
                     .help("SSH 会话")
                 } else {
-                    // 未实现协议：静态展示（保持可读），避免按钮禁用态把文字压得过淡
+                    // 未实现协议：静态展示（保持可读），避免禁用态把文字压得过淡
                     protocolLabel(proto, selected: false)
-                        .opacity(0.85)
                         .help("暂未支持 \(proto.rawValue)")
                 }
             }
-            Spacer(minLength: 0)
         }
+        .padding(3)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(TermFlowPalette.panelSubBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(TermFlowPalette.divider.opacity(0.6))
+        )
         .padding(.horizontal, 20)
         .padding(.bottom, 14)
     }
 
     private func protocolLabel(_ proto: SessionProtocol, selected: Bool) -> some View {
         Text(proto.rawValue)
-            .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(selected ? Color.white
+            .font(.system(size: 11, weight: selected ? .semibold : .medium))
+            .foregroundStyle(selected ? TermFlowPalette.accent
                              : (proto.isSupported ? TermFlowPalette.textSecondary : TermFlowPalette.textTertiary))
-            .padding(.horizontal, 14)
+            .frame(maxWidth: .infinity)
             .frame(height: 26)
             .background(
                 RoundedRectangle(cornerRadius: 6)
-                    .fill(selected ? TermFlowPalette.accent : TermFlowPalette.panelSubBackground)
+                    .fill(selected ? TermFlowPalette.accent.opacity(0.16) : Color.clear)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 6)
-                    .strokeBorder(selected ? Color.clear : TermFlowPalette.divider)
+                    .strokeBorder(selected ? TermFlowPalette.accent.opacity(0.35) : Color.clear)
             )
             .contentShape(Rectangle())
     }
@@ -237,7 +255,7 @@ struct SessionEditorView: View {
                     Text("可选设置")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(TermFlowPalette.textPrimary)
-                    Text("分组 · 收藏 · 跳板机 · 终端主题")
+                    Text("分组 · 跳板机 · 登录命令 · 主题 · 超时 · 备注")
                         .font(.system(size: 10))
                         .foregroundStyle(TermFlowPalette.textTertiary)
                     Spacer(minLength: 8)
@@ -260,39 +278,148 @@ struct SessionEditorView: View {
                     .fill(TermFlowPalette.divider)
                     .frame(height: 1)
 
-                VStack(alignment: .leading, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 5) {
-                        fieldLabel("分组")
-                        textInput("如：生产环境", text: $model.config.group, field: .group)
+                VStack(alignment: .leading, spacing: 18) {
+                    // 分组
+                    VStack(alignment: .leading, spacing: 6) {
+                        fieldTitle("分组", icon: "folder")
+                        textInput("如：生产环境（留空 = 未分组）", text: $model.config.group, field: .group)
                     }
 
-                    Toggle("收藏（列表中置顶）", isOn: $model.config.isFavorite)
+                    // 跳板机
+                    VStack(alignment: .leading, spacing: 6) {
+                        fieldTitle("跳板机", icon: "arrow.triangle.branch")
+                        Menu {
+                            Button("直接连接") { model.config.jumpSessionID = nil }
+                            if !availableJumpHosts.isEmpty { Divider() }
+                            ForEach(availableJumpHosts) { candidate in
+                                Button(candidate.displayName) { model.config.jumpSessionID = candidate.id }
+                            }
+                        } label: {
+                            selectLabel(jumpLabel)
+                        }
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        hintText("按顺序经过跳板机连接目标服务器；跳板机自身可再设跳板，形成多级跳板链。")
+                    }
+
+                    // 登录后执行命令
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            fieldTitle("登录后执行命令", icon: "terminal")
+                            localOnlyBadge
+                            Spacer(minLength: 4)
+                            Text("\(model.config.loginCommand.count) / 8,192")
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundStyle(TermFlowPalette.textTertiary)
+                        }
+
+                        ZStack(alignment: .topLeading) {
+                            if model.config.loginCommand.isEmpty {
+                                Text("例如：cd /opt/app")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(TermFlowPalette.textTertiary)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 8)
+                            }
+                            TextEditor(text: $model.config.loginCommand)
+                                .font(.system(size: 11, design: .monospaced))
+                                .scrollContentBackground(.hidden)
+                                .padding(4)
+                                .frame(height: 64)
+                        }
+                        .background(
+                            RoundedRectangle(cornerRadius: 7)
+                                .fill(TermFlowPalette.panelSubBackground)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7)
+                                .strokeBorder(TermFlowPalette.divider)
+                        )
+
+                        hintText("仅本机保存，不参与云同步；普通 SSH 新终端就绪后执行一次，自动重连不执行。支持多行命令。")
+                    }
+                    .onChange(of: model.config.loginCommand) { _, newValue in
+                        if newValue.count > 8192 {
+                            model.config.loginCommand = String(newValue.prefix(8192))
+                        }
+                    }
+
+                    // 终端主题
+                    VStack(alignment: .leading, spacing: 6) {
+                        fieldTitle("终端主题", icon: "paintpalette")
+                        Menu {
+                            Button("跟随全局") { model.config.themeID = "" }
+                            Divider()
+                            ForEach(TerminalTheme.builtins) { theme in
+                                Button(theme.name) { model.config.themeID = theme.id }
+                            }
+                        } label: {
+                            selectLabel(themeLabel)
+                        }
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        hintText("仅作用于该会话终端；选择「跟随全局」使用设置页的外观配色。")
+                    }
+
+                    // 连接超时
+                    VStack(alignment: .leading, spacing: 6) {
+                        fieldTitle("连接超时", icon: "clock")
+                        HStack(spacing: 8) {
+                            TextField("30", value: $model.config.connectTimeoutSeconds, format: .number)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 12))
+                                .padding(.horizontal, 9)
+                                .frame(width: 110, height: 30)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 7)
+                                        .fill(TermFlowPalette.panelSubBackground)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 7)
+                                        .strokeBorder(TermFlowPalette.divider)
+                                )
+                            Text("秒")
+                                .font(.system(size: 11))
+                                .padding(.leading, 2)
+                                .foregroundStyle(TermFlowPalette.textSecondary)
+                            Spacer(minLength: 0)
+                        }
+                        hintText("SSH 建连等待上限，3–300 秒，默认 30 秒；网络较慢时可适当加大。")
+                    }
+
+                    // 备注
+                    VStack(alignment: .leading, spacing: 6) {
+                        fieldTitle("备注", icon: "note.text")
+                        ZStack(alignment: .topLeading) {
+                            if model.config.note.isEmpty {
+                                Text("用途、负责人、注意事项…")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(TermFlowPalette.textTertiary)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 8)
+                            }
+                            TextEditor(text: $model.config.note)
+                                .font(.system(size: 11))
+                                .scrollContentBackground(.hidden)
+                                .padding(4)
+                                .frame(height: 46)
+                        }
+                        .background(
+                            RoundedRectangle(cornerRadius: 7)
+                                .fill(TermFlowPalette.panelSubBackground)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7)
+                                .strokeBorder(TermFlowPalette.divider)
+                        )
+                    }
+
+                    // 收藏
+                    Toggle("收藏（会话列表中置顶）", isOn: $model.config.isFavorite)
                         .font(.system(size: 11))
                         .toggleStyle(.checkbox)
-
-                    VStack(alignment: .leading, spacing: 5) {
-                        fieldLabel("跳板机")
-                        Picker("跳板机", selection: $model.config.jumpSessionID) {
-                            Text("无（直连）").tag(UUID?.none)
-                            ForEach(availableJumpHosts, id: \.id) { candidate in
-                                Text(candidate.displayName).tag(UUID?.some(candidate.id))
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-
-                    VStack(alignment: .leading, spacing: 5) {
-                        fieldLabel("终端主题")
-                        Picker("终端主题", selection: $model.config.themeID) {
-                            Text("跟随全局").tag("")
-                            ForEach(TerminalTheme.builtins) { theme in
-                                Text(theme.name).tag(theme.id)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
                 }
                 .padding(14)
             }
@@ -400,6 +527,78 @@ struct SessionEditorView: View {
         }
     }
 
+    /// 下拉选择框外观（浅灰填充 + 右侧双箭头），与参考稿一致
+    private func selectLabel(_ text: String) -> some View {
+        HStack(spacing: 6) {
+            Text(text)
+                .font(.system(size: 12))
+                .foregroundStyle(TermFlowPalette.textPrimary)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+            Image(systemName: "chevron.up.chevron.down")
+                .font(.system(size: 8, weight: .medium))
+                .foregroundStyle(TermFlowPalette.textTertiary)
+        }
+        .padding(.horizontal, 9)
+        .frame(height: 30)
+        .background(
+            RoundedRectangle(cornerRadius: 7)
+                .fill(TermFlowPalette.panelSubBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7)
+                .strokeBorder(TermFlowPalette.divider)
+        )
+        .contentShape(Rectangle())
+    }
+
+    private var jumpLabel: String {
+        guard let id = model.config.jumpSessionID,
+              let host = appState.store.sessions.first(where: { $0.id == id }) else {
+            return "直接连接"
+        }
+        return host.displayName
+    }
+
+    private var themeLabel: String {
+        model.config.themeID.isEmpty
+            ? "跟随全局"
+            : TerminalTheme.builtin(id: model.config.themeID).name
+    }
+
+    private func fieldTitle(_ title: String, icon: String) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: icon)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(TermFlowPalette.textSecondary)
+            Text(title)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(TermFlowPalette.textPrimary)
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func hintText(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 10))
+            .foregroundStyle(TermFlowPalette.textTertiary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    /// 「仅本机」标记：登录命令等只落本地库、不参与同步
+    private var localOnlyBadge: some View {
+        HStack(spacing: 3) {
+            Image(systemName: "lock.fill")
+                .font(.system(size: 8, weight: .semibold))
+            Text("仅本机")
+                .font(.system(size: 9, weight: .medium))
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(Capsule().fill(TermFlowPalette.accent.opacity(0.12)))
+        .foregroundStyle(TermFlowPalette.accent)
+    }
+
     private func textInput(_ placeholder: String,
                            text: Binding<String>,
                            field: Field) -> some View {
@@ -410,11 +609,11 @@ struct SessionEditorView: View {
             .frame(height: 32)
             .background(
                 RoundedRectangle(cornerRadius: 7)
-                    .fill(TermFlowPalette.controlBackground)
+                    .fill(TermFlowPalette.panelSubBackground)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 7)
-                    .strokeBorder(focusedField == field ? TermFlowPalette.accent : TermFlowPalette.divider,
+                    .strokeBorder(focusedField == field ? TermFlowPalette.accent : TermFlowPalette.divider.opacity(0.7),
                                   lineWidth: focusedField == field ? 1.5 : 1)
             )
             .focused($focusedField, equals: field)
@@ -561,6 +760,9 @@ struct SessionEditorView: View {
         let trimmed = model.portText.trimmingCharacters(in: .whitespaces)
         if !trimmed.isEmpty, Int(trimmed).map({ (1...65535).contains($0) }) != true {
             return ("端口需为 1–65535，或留空用默认 22", true)
+        }
+        if !(3...300).contains(model.config.connectTimeoutSeconds) {
+            return ("连接超时需为 3–300 秒", true)
         }
         return nil
     }

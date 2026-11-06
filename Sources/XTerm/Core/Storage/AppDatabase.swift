@@ -8,7 +8,7 @@ import Foundation
 /// - 测试路径 `openDatabase(at:legacyJSONDir:)` 显式注入，绝不触碰真实用户数据
 enum AppDatabase {
 
-    private static let schemaVersion: Int64 = 3
+    private static let schemaVersion: Int64 = 4
 
     /// 惰性单例（生产路径）
     nonisolated(unsafe) private static var cached: SQLiteDatabase?
@@ -103,6 +103,16 @@ enum AppDatabase {
                 sortKey     INTEGER NOT NULL DEFAULT 0
             );
             """)
+        }
+
+        if current < 4 {
+            // v0.25.0：会话扩展字段此前只存在于内存（重启即丢），补列持久化
+            try? db.exec("ALTER TABLE session ADD COLUMN jumpSessionID TEXT")
+            try? db.exec("ALTER TABLE session ADD COLUMN themeID TEXT NOT NULL DEFAULT ''")
+            try? db.exec("ALTER TABLE session ADD COLUMN forwardsJSON TEXT NOT NULL DEFAULT '[]'")
+            try? db.exec("ALTER TABLE session ADD COLUMN note TEXT NOT NULL DEFAULT ''")
+            try? db.exec("ALTER TABLE session ADD COLUMN loginCommand TEXT NOT NULL DEFAULT ''")
+            try? db.exec("ALTER TABLE session ADD COLUMN connectTimeoutSeconds INTEGER NOT NULL DEFAULT 30")
         }
 
         try db.run("PRAGMA user_version = \(schemaVersion)")

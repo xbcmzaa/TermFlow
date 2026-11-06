@@ -155,6 +155,32 @@ struct SnapshotRenderTests {
         #expect(png.count > 10_000, "SFTP 浏览器渲染应有实际内容（当前 \(png.count) 字节）")
     }
 
+    // MARK: - v0.25.0 会话编辑器可选设置
+
+    @Test("新建会话编辑器·可选设置展开渲染")
+    func renderSessionEditorExpanded() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("termflow-editor-snap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let db = try #require(try? AppDatabase.openDatabase(at: dir.appendingPathComponent("snap.sqlite").path),
+                              "测试库打开失败")
+        let appState = AppState(store: SessionStore(database: db))
+        let model = SessionEditorModel(config: SessionConfig(), isNew: true)
+
+        let png = try #require(
+            renderViewPNG(
+                SessionEditorView(model: model, initiallyExpandedOptional: true)
+                    .environmentObject(appState),
+                size: CGSize(width: 600, height: 1300)
+            ),
+            "会话编辑器展开态渲染失败"
+        )
+        #expect(png.count > 30_000, "展开态渲染应有实际内容（当前 \(png.count) 字节）")
+        if let dir = Self.archiveDir() {
+            try png.write(to: dir.appendingPathComponent("editor-expanded.png"))
+        }
+    }
+
     // MARK: - v0.15.0 终端外观设置
 
     @Test("设置页离屏渲染（左导航 + 通用/关于）")

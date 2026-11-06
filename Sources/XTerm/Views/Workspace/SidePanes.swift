@@ -202,7 +202,10 @@ struct SessionConfigRow: View {
             Divider()
             Button("删除", role: .destructive) { onDelete() }
         }
-        .help("\(config.displayName) · \(config.authSummary)\n点击选中；右键编辑/收藏/复制/删除")
+        .help("""
+        \(config.displayName) · \(config.authSummary)
+        \(config.note.isEmpty ? "" : "备注：\(config.note)\n")点击选中；右键编辑/收藏/复制/删除
+        """)
     }
 }
 

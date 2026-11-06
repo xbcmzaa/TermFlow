@@ -157,15 +157,26 @@ struct SnapshotRenderTests {
 
     // MARK: - v0.15.0 终端外观设置
 
-    @Test("终端外观设置页离屏渲染")
+    @Test("设置页离屏渲染（左导航 + 通用/关于）")
     func renderTerminalSettings() throws {
-        let png = try #require(
-            renderViewPNG(SettingsView(), size: CGSize(width: 860, height: 700)),
-            "设置页离屏渲染失败"
+        SettingsView.pendingSection = nil
+        let generalPNG = try #require(
+            renderViewPNG(SettingsView(), size: CGSize(width: 980, height: 760)),
+            "设置页（通用）离屏渲染失败"
         )
-        #expect(png.count > 20_000, "设置页渲染应有实际内容（当前 \(png.count) 字节）")
+        #expect(generalPNG.count > 20_000, "设置页渲染应有实际内容（当前 \(generalPNG.count) 字节）")
+
+        SettingsView.pendingSection = .about
+        let aboutPNG = try #require(
+            renderViewPNG(SettingsView(), size: CGSize(width: 980, height: 760)),
+            "设置页（关于）离屏渲染失败"
+        )
+        #expect(aboutPNG.count > 20_000, "关于页渲染应有实际内容（当前 \(aboutPNG.count) 字节）")
+        #expect(generalPNG != aboutPNG, "切换分类后内容应不同")
+
         if let dir = Self.archiveDir() {
-            try png.write(to: dir.appendingPathComponent("settings-terminal.png"))
+            try generalPNG.write(to: dir.appendingPathComponent("settings-general.png"))
+            try aboutPNG.write(to: dir.appendingPathComponent("settings-about.png"))
         }
     }
 

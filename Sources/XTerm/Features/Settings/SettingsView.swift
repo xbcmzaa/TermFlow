@@ -1,47 +1,165 @@
 import SwiftUI
 import AppKit
 
-/// 设置页（v0.15.0）：左侧分组表单 + 右侧终端实时预览
-/// 分组：通用 / 主题 / 颜色 / 排版 / 光标 / 语义高亮 / 安全
+// MARK: - 设置页（v0.23.0 重构：左路径导航 + 右具体内容）
+// 设计依据（用户要求）：
+//  - "左边是路径、右侧放具体的内容"——左侧分类导航（路径）+ 右侧按分类展示内容，
+//    内容区顶部带"设置 › 分类"面包屑；
+//  - 新增「关于」：版本/构建信息 + 开源软件致谢——引用开源逐项列出名称、许可证与主页
+//    （MIT / Apache-2.0 / ISC），完整许可证文本见仓库 THIRD_PARTY_NOTICES.md，避免侵权；
+//  - 外观跟随设置的"外观模式"（与主窗口 / SFTP 浏览器同源）；
+//  - Liquid Glass：侧栏用系统 .sidebar（macOS 26 原生玻璃材质），
+//    关于页应用徽章用 .glassEffect（26+；15/25 回退实色圆角块）。
+
 struct SettingsView: View {
     @ObservedObject private var settings = TerminalSettings.shared
     @State private var monoFamilies: [String] = []
+    @State private var section: SettingsSection = .general
+
+    /// App 菜单「关于 TermFlow」打开设置窗口时的目标分类（窗口尚未创建时先记录）
+    static var pendingSection: SettingsSection?
+
+    enum SettingsSection: String, CaseIterable, Identifiable {
+        case general = "通用"
+        case theme = "主题"
+        case color = "颜色"
+        case typography = "排版"
+        case cursor = "光标"
+        case highlighting = "语义高亮"
+        case about = "关于"
+
+        var id: String { rawValue }
+
+        var icon: String {
+            switch self {
+            case .general: return "gearshape"
+            case .theme: return "paintpalette"
+            case .color: return "eyedropper"
+            case .typography: return "text.alignleft"
+            case .cursor: return "cursorarrow"
+            case .highlighting: return "highlighter"
+            case .about: return "info.circle"
+            }
+        }
+
+        /// 左导航副标题（路径说明）
+        var subtitle: String {
+            switch self {
+            case .general: return "外观模式"
+            case .theme: return "配色方案"
+            case .color: return "自定义色板"
+            case .typography: return "字体与行距"
+            case .cursor: return "形状与闪烁"
+            case .highlighting: return "文本识别"
+            case .about: return "版本与开源致谢"
+            }
+        }
+
+        /// 内容区面包屑（路径式标题）
+        var detailTitle: String { "设置 › \(rawValue)" }
+    }
 
     var body: some View {
         HStack(spacing: 0) {
+            sidebar
+            Divider()
+            content
+        }
+        .frame(minWidth: 880, minHeight: 720)
+        .preferredColorScheme(settings.colorScheme)
+        .onAppear {
+            loadFonts()
+            if let pending = Self.pendingSection {
+                section = pending
+                Self.pendingSection = nil
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .termFlowShowAbout)) { _ in
+            section = .about
+        }
+    }
+
+    // MARK: 左：路径导航
+
+    private var sidebar: some View {
+        List(SettingsSection.allCases, selection: $section) { item in
+            HStack(spacing: 8) {
+                Image(systemName: item.icon)
+                    .font(.system(size: 12))
+                    .foregroundStyle(section == item ? TermFlowPalette.accent : TermFlowPalette.textSecondary)
+                    .frame(width: 16)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(item.rawValue)
+                        .font(.system(size: 12, weight: section == item ? .semibold : .regular))
+                    Text(item.subtitle)
+                        .font(.system(size: 9))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+            }
+            .tag(item)
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .listStyle(.sidebar)
+        .frame(width: 216)
+    }
+
+    // MARK: 右：具体内容（面包屑 + 表单）
+
+    private var content: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(section.detailTitle)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 14)
+            .padding(.bottom, 4)
+
             Form {
-                generalSection
-                themeSection
-                colorSection
-                typographySection
-                cursorSection
-                highlightingSection
+                switch section {
+                case .general:
+                    generalSection
+                case .theme:
+                    themeSection
+                    previewSection
+                case .color:
+                    colorSection
+                    previewSection
+                case .typography:
+                    typographySection
+                    previewSection
+                case .cursor:
+                    cursorSection
+                case .highlighting:
+                    highlightingSection
+                case .about:
+                    aboutSection
+                    openSourceSection
+                }
             }
             .formStyle(.grouped)
-            .frame(width: 460)
-
-            Divider()
-
-            TerminalAppearancePreview(settings: settings)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(TermFlowPalette.windowBackground)
         }
-        .frame(minWidth: 820, minHeight: 680)
-        // v0.22.0：外观跟随设置的“外观模式”项（与主窗口/SFTP 浏览器同源；
-        // 此前缺失导致系统深色模式下设置页独自变黑）
-        .preferredColorScheme(settings.colorScheme)
-        .onAppear(perform: loadFonts)
+        .frame(maxWidth: .infinity)
     }
 
     // MARK: 通用
 
     private var generalSection: some View {
-        Section("通用") {
+        Section {
             Picker("外观模式", selection: $settings.appearance) {
                 Text("跟随系统").tag("system")
                 Text("深色").tag("dark")
                 Text("浅色").tag("light")
             }
+        } header: {
+            Text("通用")
+        } footer: {
+            Text("作用于主窗口、SFTP 浏览器与设置页；终端配色由「主题」独立控制。")
+                .font(.caption)
         }
     }
 
@@ -174,7 +292,7 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: 语义高亮（Phase 3 实现前先占位分组，避免设置页结构后续大改）
+    // MARK: 语义高亮
 
     private var highlightingSection: some View {
         Section("语义高亮") {
@@ -187,6 +305,182 @@ struct SettingsView: View {
                     .disabled(!settings.semanticHighlightEnabled)
             }
         }
+    }
+
+    // MARK: 实时预览
+
+    private var previewSection: some View {
+        Section("实时预览") {
+            TerminalAppearancePreview(settings: settings)
+        }
+    }
+
+    // MARK: 关于（版本 + 开源致谢）
+
+    private var aboutSection: some View {
+        Section("关于") {
+            HStack(alignment: .center, spacing: 12) {
+                appBadge
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("TermFlow")
+                        .font(.system(size: 15, weight: .semibold))
+                    Text("版本 \(appVersion)（build \(appBuild)）")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                    Text("原生 macOS SSH 工作台：多标签终端 / SFTP 浏览器 / 服务器监控 / 端口转发 / 跳板链")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
+            }
+            .padding(.vertical, 2)
+
+            LabeledContent("版权") {
+                Text("© 2026 TermFlow")
+                    .foregroundStyle(.secondary)
+            }
+            LabeledContent("致谢说明") {
+                Text("感谢所有开源作者，详见下方列表")
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// 应用徽章：macOS 26+ 液态玻璃，15/25 回退实色
+    @ViewBuilder
+    private var appBadge: some View {
+        if #available(macOS 26.0, *) {
+            Image(systemName: "terminal")
+                .font(.system(size: 24, weight: .semibold))
+                .foregroundStyle(TermFlowPalette.accent)
+                .frame(width: 56, height: 56)
+                .glassEffect(.regular.tint(TermFlowPalette.accent.opacity(0.22)), in: RoundedRectangle(cornerRadius: 14))
+        } else {
+            RoundedRectangle(cornerRadius: 14)
+                .fill(TermFlowPalette.accent)
+                .frame(width: 56, height: 56)
+                .overlay(
+                    Image(systemName: "terminal")
+                        .font(.system(size: 24, weight: .semibold))
+                        .foregroundStyle(.white)
+                )
+        }
+    }
+
+    private var openSourceSection: some View {
+        Section {
+            ForEach(Self.acknowledgements) { item in
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(item.name)
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(item.license)
+                            .font(.system(size: 8, weight: .semibold))
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(
+                                RoundedRectangle(cornerRadius: 3)
+                                    .fill(TermFlowPalette.panelSubBackground)
+                            )
+                            .foregroundStyle(TermFlowPalette.textSecondary)
+                        Spacer()
+                        Link(destination: item.url) {
+                            Image(systemName: "arrow.up.right.square")
+                                .font(.system(size: 10))
+                        }
+                        .help(item.url.absoluteString)
+                    }
+                    Text(item.role)
+                        .font(.system(size: 9))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 2)
+            }
+
+            HStack {
+                Spacer()
+                noticesButton
+            }
+            .padding(.top, 2)
+        } header: {
+            Text("开源软件与致谢")
+        } footer: {
+            Text("以上项目版权归各自作者所有，按原许可证条款使用（MIT / Apache License 2.0 / ISC / BSD）。许可证全文见 THIRD_PARTY_NOTICES.md（随应用分发）。")
+                .font(.caption)
+        }
+    }
+
+    /// 打开随应用分发的第三方许可证全文（26+ 液态玻璃，15/25 回退系统样式）
+    @ViewBuilder
+    private var noticesButton: some View {
+        if #available(macOS 26.0, *) {
+            Button("查看完整许可证文本") { openNotices() }
+                .buttonStyle(.glass)
+        } else {
+            Button("查看完整许可证文本") { openNotices() }
+                .buttonStyle(.bordered)
+        }
+    }
+
+    private func openNotices() {
+        if let bundled = Bundle.main.url(forResource: "THIRD_PARTY_NOTICES", withExtension: "md") {
+            NSWorkspace.shared.open(bundled)
+            return
+        }
+        // 开发环境（未打包）：尝试当前工作目录下的仓库根目录
+        let devPath = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("THIRD_PARTY_NOTICES.md")
+        if FileManager.default.fileExists(atPath: devPath.path) {
+            NSWorkspace.shared.open(devPath)
+        } else {
+            NSSound.beep()
+        }
+    }
+
+    struct Acknowledgement: Identifiable {
+        let name: String
+        let role: String
+        let license: String
+        let url: URL
+        var id: String { name }
+    }
+
+    /// 开源依赖清单（与 Package.swift / Vendor 目录一致；增删依赖时须同步维护）
+    static let acknowledgements: [Acknowledgement] = [
+        .init(name: "SwiftTerm",
+              role: "终端模拟器（本项目使用含语义高亮渲染扩展的定制 fork；作者 Miguel de Icaza 与 xterm.js 贡献者）",
+              license: "MIT",
+              url: URL(string: "https://github.com/migueldeicaza/SwiftTerm")!),
+        .init(name: "Citadel",
+              role: "Swift SSH 客户端协议栈",
+              license: "MIT",
+              url: URL(string: "https://github.com/orlandos-nl/Citadel")!),
+        .init(name: "SwiftNIO",
+              role: "异步网络框架（Apple）",
+              license: "Apache-2.0",
+              url: URL(string: "https://github.com/apple/swift-nio")!),
+        .init(name: "swift-nio-ssh",
+              role: "SSH 协议实现（Apple / Wellz26 fork）",
+              license: "Apache-2.0",
+              url: URL(string: "https://github.com/apple/swift-nio-ssh")!),
+        .init(name: "Swift Crypto",
+              role: "加密算法实现（Apple）",
+              license: "Apache-2.0",
+              url: URL(string: "https://github.com/apple/swift-crypto")!),
+        .init(name: "bcrypt_pbkdf",
+              role: "OpenBSD 口令派生算法（加密私钥解密，vendored）",
+              license: "ISC",
+              url: URL(string: "https://github.com/openbsd/src")!),
+    ]
+
+    private var appVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
+    }
+
+    private var appBuild: String {
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "dev"
     }
 
     // MARK: 绑定与辅助
@@ -247,7 +541,7 @@ struct SettingsView: View {
     }
 }
 
-// MARK: - 终端外观实时预览
+// MARK: - 终端外观实时预览（设置页内嵌于 Section）
 
 private struct TerminalAppearancePreview: View {
     @ObservedObject var settings: TerminalSettings
@@ -255,20 +549,12 @@ private struct TerminalAppearancePreview: View {
     private var theme: TerminalTheme { settings.theme }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("实时预览")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(TermFlowPalette.textPrimary)
-
+        VStack(alignment: .leading, spacing: 8) {
             terminalCard
-
             Text("256 色 / TrueColor 由终端渲染器直接处理；自定义色板只覆盖 16 色基础色。")
                 .font(.system(size: 10))
                 .foregroundStyle(TermFlowPalette.textTertiary)
-
-            Spacer()
         }
-        .padding(18)
     }
 
     private var terminalCard: some View {
@@ -321,6 +607,12 @@ private struct TerminalAppearancePreview: View {
         }
         return .system(size: settings.fontSize, design: .monospaced)
     }
+}
+
+// MARK: - 关于菜单通知（App 菜单"关于 TermFlow" → 设置页切到关于分类）
+
+extension Notification.Name {
+    static let termFlowShowAbout = Notification.Name("termflow.showAbout")
 }
 
 // MARK: - 颜色转换

@@ -32,14 +32,23 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 	<string>TermFlow</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.xterm.mac</string>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>zh_CN</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>zh-Hans</string>
+		<string>en</string>
+	</array>
+	<key>CFBundleAllowMixedLocalizations</key>
+	<true/>
 	<key>CFBundleExecutable</key>
 	<string>TermFlow</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleVersion</key>
-	<string>38</string>
+	<string>39</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.22.0</string>
+	<string>0.23.0</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>15.0</string>
 	<key>NSHighResolutionCapable</key>
@@ -66,6 +75,13 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 </dict>
 </plist>
 EOF
+
+# v0.23.0：中文界面资源占位（声明 zh-Hans 本地化，系统菜单/对话框随之汉化）
+mkdir -p "$APP/Contents/Resources/zh-Hans.lproj"
+# v0.23.0：第三方许可证全文随包分发（设置 › 关于 › 查看完整许可证文本）
+if [ -f "$ROOT/THIRD_PARTY_NOTICES.md" ]; then
+    cp "$ROOT/THIRD_PARTY_NOTICES.md" "$APP/Contents/Resources/THIRD_PARTY_NOTICES.md"
+fi
 
 codesign --force --deep -s - "$APP" >/dev/null 2>&1
 echo "✅ 打包完成: $APP"

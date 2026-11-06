@@ -1,25 +1,37 @@
 import SwiftUI
 
-// MARK: - 顶部全局工具条（v0.14.0 单行 unified；v0.20.1 液态玻璃；v0.22.0 精简）
-// v0.22.0（用户反馈）：右上角明暗切换按钮移除——外观只在设置页调整；
-// 搜索框加宽 200→260。
-// v0.20.1：移除品牌右侧连接信息；搜索按钮 macOS 26+ 液态玻璃（.glass，15/25 回退）。
+// MARK: - 顶部全局工具条（v0.23.0：去 logo + 视图切换）
+// v0.23.0（用户反馈）：
+//  - 移除品牌 logo 徽章与文字（顶部不再显示应用标识）；
+//  - 最右侧新增视图切换按钮：左文件面板 / 右监控面板 折叠展开（带激活态）；
+//  - 搜索框 260pt 保留；macOS 26+ 液态玻璃（.glass，15/25 回退）。
 // v0.14.0 设计保留：红绿灯让位 84pt；文字 11–12pt 紧凑层级。
 
 struct GlobalToolbar: View {
     var onOpenPalette: () -> Void
+    /// 视图切换（v0.23.0）：左文件面板 / 右监控面板
+    var leftPanelVisible: Bool = true
+    var rightPanelVisible: Bool = true
+    var onToggleLeft: () -> Void = {}
+    var onToggleRight: () -> Void = {}
 
     var body: some View {
-        HStack(spacing: 10) {
-            // 红绿灯让位区（系统按钮浮于其上，宽度容纳三键 + 边距）
+        HStack(spacing: 8) {
+            // 红绿灯让位区（系统按钮浮于其上，宽度容纳三键 + 边距；logo 已移除）
             Color.clear.frame(width: 84)
-
-            brand
 
             Spacer(minLength: 16)
 
             searchButton
                 .frame(width: 260)
+
+            // 视图切换（最右侧）：左文件面板 / 右监控面板
+            viewToggle(system: "sidebar.left",
+                       active: leftPanelVisible,
+                       help: leftPanelVisible ? "折叠左侧文件面板" : "展开左侧文件面板") { onToggleLeft() }
+            viewToggle(system: "sidebar.right",
+                       active: rightPanelVisible,
+                       help: rightPanelVisible ? "折叠右侧监控面板" : "展开右侧监控面板") { onToggleRight() }
         }
         .padding(.trailing, 12)
         .frame(height: TermFlowPalette.toolbarHeight)
@@ -29,26 +41,6 @@ struct GlobalToolbar: View {
                     Rectangle().fill(TermFlowPalette.divider).frame(height: 1)
                 }
         }
-    }
-
-    // MARK: 品牌
-
-    private var brand: some View {
-        HStack(spacing: 7) {
-            RoundedRectangle(cornerRadius: 5)
-                .fill(TermFlowPalette.accent)
-                .frame(width: 20, height: 20)
-                .overlay(
-                    Text("T")
-                        .font(.system(size: 12, weight: .bold, design: .rounded))
-                        .foregroundStyle(.white)
-                )
-            Text("TermFlow")
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(TermFlowPalette.textPrimary)
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("TermFlow")
     }
 
     // MARK: 搜索 / 命令面板（macOS 26+ 液态玻璃按钮）
@@ -99,5 +91,36 @@ struct GlobalToolbar: View {
         .padding(.horizontal, 9)
         .frame(height: 24)
         .contentShape(Rectangle())
+    }
+
+    // MARK: 视图切换按钮（26+ 液态玻璃，15/25 手绘）
+
+    @ViewBuilder
+    private func viewToggle(system: String, active: Bool, help: String, action: @escaping () -> Void) -> some View {
+        if #available(macOS 26.0, *) {
+            Button(action: action) {
+                toggleLabel(system: system, active: active)
+            }
+            .buttonStyle(.glass)
+            .help(help)
+        } else {
+            Button(action: action) {
+                toggleLabel(system: system, active: active)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(active ? TermFlowPalette.rowSelected : Color.clear)
+                    )
+            }
+            .buttonStyle(.plain)
+            .help(help)
+        }
+    }
+
+    private func toggleLabel(system: String, active: Bool) -> some View {
+        Image(systemName: system)
+            .font(.system(size: 12))
+            .foregroundStyle(active ? TermFlowPalette.accent : TermFlowPalette.textSecondary)
+            .frame(width: 28, height: 28)
+            .contentShape(Rectangle())
     }
 }

@@ -23,7 +23,11 @@ struct MainWorkspaceView: View {
     var body: some View {
         VStack(spacing: 0) {
             GlobalToolbar(
-                onOpenPalette: { showCommandPalette = true }
+                onOpenPalette: { showCommandPalette = true },
+                leftPanelVisible: context.layout.leftPanelVisible,
+                rightPanelVisible: context.layout.rightPanelVisible,
+                onToggleLeft: { context.toggleLeftPanel() },
+                onToggleRight: { context.toggleRightPanel() }
             )
 
             HStack(spacing: 0) {

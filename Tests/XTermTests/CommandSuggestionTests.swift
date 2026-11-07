@@ -12,7 +12,7 @@ struct CommandSpecRepositoryTests {
     func builtinCatalogIntegrity() {
         let specs = CommandSpecRepository.loadBuiltins()
         // 任务书 3.1 清单合计：基础 22 + 系统信息 21 + 网络 13 + 服务管理 5 + 开发容器 10
-        #expect(specs.count == 71, "知识库应为 71 条，当前 \(specs.count)")
+        #expect(specs.count == 72, "知识库应为 72 条，当前 \(specs.count)")
         let problems = CommandSpecRepository.invalidEntries(in: specs)
         #expect(problems.isEmpty, "数据问题：\(problems)")
 
@@ -93,6 +93,59 @@ struct CommandContextParserTests {
         let mid = CommandContextParser.parse(line: line, cursorOffset: 6)
         #expect(mid.leadingToken == "你")
         #expect(mid.completedTokens == ["echo"])
+    }
+
+    // MARK: - 引号感知（P5+ 补强：远程路径补全需要引号上下文）
+
+    @Test("引号内空格不切分：leading 为引号内内容并记录引号形式")
+    func quotedLeadingToken() {
+        // cd "my dir ←光标在未闭合双引号内
+        let unclosed = CommandContextParser.parse(line: "cd \"my dir", cursorOffset: 10)
+        #expect(unclosed.completedTokens == ["cd"], "引号内空格不应切分出新 token")
+        #expect(unclosed.leadingToken == "my dir")
+        #expect(unclosed.leadingQuoteForm == .double)
+        #expect(unclosed.isAtCommandPosition == false)
+
+        // 单引号同理
+        let single = CommandContextParser.parse(line: "cat '/var/lo", cursorOffset: 12)
+        #expect(single.completedTokens == ["cat"])
+        #expect(single.leadingToken == "/var/lo")
+        #expect(single.leadingQuoteForm == .single)
+    }
+
+    @Test("已闭合引号：completed 剥引号；闭合后空白归零 leading")
+    func quotedCompletedTokens() {
+        // cat 'a b.txt' mo：第二 token 完整闭合（含空格），行尾光标在 mo 后
+        let ctx = CommandContextParser.parse(line: "cat 'a b.txt' mo", cursorOffset: 16)
+        #expect(ctx.completedTokens == ["cat", "a b.txt"])
+        #expect(ctx.leadingToken == "mo")
+        #expect(ctx.leadingQuoteForm == .none)
+
+        // 光标紧跟闭合引号（未出空格）：仍是同一 token 的尾部（shell 拼接语义）
+        let glued = CommandContextParser.parse(line: "cat 'a'", cursorOffset: 7)
+        #expect(glued.completedTokens == ["cat"])
+        #expect(glued.leadingToken == "a")
+
+        // 引号闭合后光标在空白之后：无正在输入的 token
+        let trailing = CommandContextParser.parse(line: "cat 'a' ", cursorOffset: 8)
+        #expect(trailing.completedTokens == ["cat", "a"])
+        #expect(trailing.leadingToken.isEmpty)
+        #expect(trailing.leadingQuoteForm == .none)
+
+        // POSIX 拼接："ab"c → 单 token "abc"；'it'\''s → "it's"
+        let glued2 = CommandContextParser.parse(line: "echo \"ab\"c", cursorOffset: 10)
+        #expect(glued2.completedTokens == ["echo"])
+        #expect(glued2.leadingToken == "abc")
+        let escaped = CommandContextParser.parse(line: "echo 'it'\\''s", cursorOffset: 13)
+        #expect(escaped.leadingToken == "it's")
+    }
+
+    @Test("双引号内反斜杠转义对按字面收集；引号内中文不切分")
+    func quotedEscapes() {
+        let ctx = CommandContextParser.parse(line: "cat \"a\\\"b 文件", cursorOffset: 15)
+        #expect(ctx.completedTokens == ["cat"])
+        #expect(ctx.leadingToken == "a\"b 文件", "转义引号按字面进入 token（含引号字符将被安全层拒绝补全）")
+        #expect(ctx.leadingQuoteForm == .double)
     }
 }
 

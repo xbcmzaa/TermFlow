@@ -37,7 +37,8 @@ enum RemoteCompletionTrigger {
     /// 判定需要哪种远程/本地扩展候选；nil = 不需要
     /// - note: 本地引擎三级分派（命令/子命令/参数）先行，命中时不会走到这里；
     ///         参数值位置（非 "-" token）才属于远程候选的领地。
-    static func kind(for context: CommandContext) -> RemoteCandidate.Kind? {
+    /// - Parameter catalog: 命令知识库（深位置 valueType 驱动用；默认空 = 白名单判定降级）
+    static func kind(for context: CommandContext, catalog: [CommandSpec] = []) -> RemoteCandidate.Kind? {
         guard !context.isAtCommandPosition,
               let command = context.completedTokens.first else { return nil }
         let token = context.leadingToken
@@ -55,7 +56,34 @@ enum RemoteCompletionTrigger {
             if command == "cd" || command == "." || command == "source" { return nil }
             return .path
         }
-        return nil
+        // 深位置（白名单外）：前一个 token 是 requiresValue 参数且带 valueType → 按类型驱动
+        // （git -C <dir> / docker run -v <path> / curl -o <file> / grep --include <file>…）
+        return valueTypeKind(for: context, catalog: catalog)
+    }
+
+    /// 知识库 valueType 驱动：前一个 completed token 匹配的参数若是 requiresValue
+    /// 且声明了 valueType（file/directory/process/host），当前值位置给对应候选。
+    /// 参数表合并父命令与活跃子命令（docker run -v）。
+    private static func valueTypeKind(for context: CommandContext,
+                                      catalog: [CommandSpec]) -> RemoteCandidate.Kind? {
+        guard let command = context.completedTokens.first,
+              let spec = catalog.first(where: { $0.name == command }) else { return nil }
+        var options = spec.options ?? []
+        if context.completedTokens.count >= 2, let subs = spec.subcommands,
+           let active = subs.first(where: { $0.name == context.completedTokens[1] }),
+           let subOptions = active.options {
+            options += subOptions
+        }
+        guard let previous = context.completedTokens.last,
+              previous.hasPrefix("-"),
+              let param = options.first(where: { $0.name == previous && $0.requiresValue }),
+              let valueType = param.valueType else { return nil }
+        switch valueType {
+        case .file, .directory: return .path
+        case .process: return .process
+        case .host: return .host
+        case .service, .container, .custom: return nil
+        }
     }
 }
 
@@ -186,20 +214,20 @@ enum RemoteCommandTemplate {
 enum RemoteSuggestionParser {
 
     /// ls -1dp 输出 → 路径候选（每行一个 basename；目录带尾 /；最多 200 条防御）
+    /// - note: insertText 为裸文本——引号包裹在填入层决策（感知用户的引号上下文）
     static func paths(from output: String, insertPrefix: String) -> [RemoteCandidate] {
         var result: [RemoteCandidate] = []
         for line in output.split(separator: "\n", omittingEmptySubsequences: true) {
             guard result.count < 200 else { break }
             let name = String(line)
             // 行内出现引号/空白异常 → 远端 ls quoting 行为异常，丢弃该行（宁可少候选不出错）
-            guard !name.contains("\""), !name.contains("'") else { continue }
+            guard !name.contains("\"") && !name.contains("'") else { continue }
             let isDirectory = name.hasSuffix("/")
             let full = insertPrefix + name
-            let insert = ShellQuoting.needsQuoting(full) ? ShellQuoting.singleQuote(full) : full
             result.append(RemoteCandidate(kind: .path,
-                                           displayName: name,
-                                           insertText: insert,
-                                           summary: isDirectory ? "目录" : "文件"))
+                                          displayName: name,
+                                          insertText: full,
+                                          summary: isDirectory ? "目录" : "文件"))
         }
         return result
     }

@@ -147,9 +147,9 @@ final class SuggestionController: ObservableObject {
             return
         }
 
-        // P5：远程/本地扩展候选（路径/进程/SSH 主机）
+        // P5：远程/本地扩展候选（路径/进程/SSH 主机；深位置由 valueType 驱动）
         guard settings.remotePathCompletionEnabled,
-              let kind = RemoteCompletionTrigger.kind(for: parsed.context) else {
+              let kind = RemoteCompletionTrigger.kind(for: parsed.context, catalog: engine.catalog) else {
             hide()
             return
         }
@@ -207,7 +207,7 @@ final class SuggestionController: ObservableObject {
         // 回填前重取活上下文：token 未变且仍是同一种远程位置才显示
         guard let parsed = resolveInputContext(),
               parsed.context.leadingToken == token,
-              RemoteCompletionTrigger.kind(for: parsed.context) == kind else { return }
+              RemoteCompletionTrigger.kind(for: parsed.context, catalog: engine.catalog) == kind else { return }
         present(result.prefix(settings.maxSuggestions).map {
             SuggestionCandidate.makeRemote($0, token: token,
                                            parentCommand: context.completedTokens.first)
@@ -389,11 +389,13 @@ final class SuggestionController: ObservableObject {
     /// 向 PTY 发送把 leading token 替换为候选文本所需的字节。
     /// 候选是 leading 的前缀延伸 → 只追加差异；否则先发送 N 个退格清空再插入全名。
     /// 光标不在行尾时不会走到这里（handleEnter 已拦截；Tab 同样只在行尾场景可靠）。
+    /// 引号上下文：候选按裸文本填入（用户的引号继续有效）；无引号时含特殊字符候选自动包裹。
     private func accept(_ candidate: SuggestionCandidate, trailingSpace: Bool) {
         guard let context, let session else { return }
         let bytes = Self.acceptPayload(leading: context.leadingToken,
                                        target: candidate.effectiveInsertText,
-                                       trailingSpace: trailingSpace)
+                                       trailingSpace: trailingSpace,
+                                       quotedContext: context.leadingQuoteForm != .none)
         guard !bytes.isEmpty else { return }
         session.send(bytes)
         Self.log.notice("填入候选「\(candidate.spec.name, privacy: .public)」（\(bytes.count, privacy: .public) 字节）")
@@ -405,13 +407,28 @@ final class SuggestionController: ObservableObject {
     /// - 候选是已输入的延伸 → 只追加差异字符（不触碰 Shell 已有编辑内容）
     /// - 候选非前缀延伸（模糊/关键词命中）→ 先发 N 个 DEL 清空再插入全名
     /// - trailingSpace：Enter 填入后补空格（进入下一参数位）；Tab 补全不加
-    nonisolated static func acceptPayload(leading: String, target: String, trailingSpace: Bool) -> [UInt8] {
+    /// - quotedContext：光标在用户引号内（leading 为引号内内容）→ 填入裸文本；
+    ///   否则含空白/元字符的候选按 POSIX 单引号包裹（ShellQuoting.needsQuoting）
+    nonisolated static func acceptPayload(leading: String, target: String,
+                                          trailingSpace: Bool, quotedContext: Bool = false) -> [UInt8] {
+        let insert: String
+        if quotedContext {
+            insert = target                                   // 用户引号继续有效，填裸文本
+        } else if ShellQuoting.needsQuoting(target) {
+            insert = "'" + target + "'"                      // POSIX 单引号包裹（无转义歧义）
+        } else {
+            insert = target
+        }
         var payload = ""
-        if target.hasPrefix(leading) {
-            payload += String(target.dropFirst(leading.utf16.count))
+        if insert != target, !quotedContext {
+            // 引号包裹改变开头（'…'），不能作为 leading 的前缀延伸 → 整体替换
+            payload += String(repeating: "\u{7f}", count: leading.utf16.count)
+            payload += insert
+        } else if insert.hasPrefix(leading) {
+            payload += String(insert.dropFirst(leading.utf16.count))
         } else {
             payload += String(repeating: "\u{7f}", count: leading.utf16.count)
-            payload += target
+            payload += insert
         }
         if trailingSpace { payload += " " }
         return Array(payload.utf8)

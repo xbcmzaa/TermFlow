@@ -180,4 +180,34 @@ struct SuggestionControllerTests {
         let cjk = SuggestionController.acceptPayload(leading: "你a", target: "ls", trailingSpace: false)
         #expect(cjk == Array("\u{7f}\u{7f}ls".utf8), "按 UTF-16 单元数发 DEL（'你' 占 1 单元）")
     }
+
+    @Test("引号上下文填入：裸文本；无引号时含空格候选整体替换并包裹（P5+）")
+    func acceptQuotedContext() {
+        // 用户在双引号内输入（leading 为引号内内容）：填入裸文本，前缀延伸只追加差异
+        let quoted = SuggestionController.acceptPayload(leading: "my do",
+                                                        target: "my documents/",
+                                                        trailingSpace: true,
+                                                        quotedContext: true)
+        #expect(quoted == Array("cuments/ ".utf8), "引号内只追加差异字节，不加引号")
+        // 引号上下文中已输入裸文本含空格：同样裸填
+        let quotedSpace = SuggestionController.acceptPayload(leading: "my fi",
+                                                             target: "my file name.txt",
+                                                             trailingSpace: false,
+                                                             quotedContext: true)
+        #expect(quotedSpace == Array("le name.txt".utf8))
+
+        // 无引号上下文 + 候选含空格：不能做前缀延伸（包裹改变开头），整体 DEL + 完整引号文本
+        let wrapped = SuggestionController.acceptPayload(leading: "my fi",
+                                                         target: "my file name.txt",
+                                                         trailingSpace: false)
+        #expect(wrapped == Array("\u{7f}\u{7f}\u{7f}\u{7f}\u{7f}'my file name.txt'".utf8),
+                "含空格候选应清空重填为带引号完整文本")
+        // 无引号上下文 + 候选含空格但较短前缀：同样走整体替换（leading "my" 只是被清掉的部分）
+        let plain = SuggestionController.acceptPayload(leading: "my", target: "my documents/", trailingSpace: false)
+        #expect(plain == Array("\u{7f}\u{7f}'my documents/'".utf8),
+                "含空格候选即使与 leading 同前缀也应整体替换（包裹文本不能做前缀延伸）")
+        // 无引号上下文 + 候选无特殊字符：维持前缀延伸行为（回归）
+        let bare = SuggestionController.acceptPayload(leading: "my", target: "mydir/", trailingSpace: false)
+        #expect(bare == Array("dir/".utf8))
+    }
 }

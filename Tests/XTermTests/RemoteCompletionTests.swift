@@ -86,9 +86,9 @@ struct RemoteCompletionTests {
         #expect(candidates[0].summary == "目录")
         #expect(candidates[1].insertText == "/etc/resolv.conf")
         #expect(candidates[1].summary == "文件")
-        // 文件名含空格 → 填入文本整体引号包裹
+        // 文件名含空格 → insertText 为裸文本（引号包裹由填入层按用户引号上下文决策）
         let spaced = RemoteSuggestionParser.paths(from: "my file.txt\n", insertPrefix: "/tmp/")
-        #expect(spaced.first?.insertText == "'/tmp/my file.txt'")
+        #expect(spaced.first?.insertText == "/tmp/my file.txt")
     }
 
     @Test("ps 输出解析：PID+命令名；kill 填 PID / pkill 填命令名")
@@ -134,6 +134,26 @@ struct RemoteCompletionTests {
         #expect(kind("zzzz /va", cursor: 8) == nil, "未知命令不触发")
         #expect(kind("cd ", cursor: 3) == nil, "空 token 不触发（至少 1 个有效字符）")
         #expect(kind("ls", cursor: 2) == nil, "命令位置不触发远程（本地命令候选负责）")
+    }
+
+    @Test("深位置 valueType 驱动：requiresValue 参数的值按声明类型出候选（P5+）")
+    func valueTypeDrivenKinds() {
+        let catalog = CommandSpecRepository.loadBuiltins()
+        func kind(_ line: String, cursor: Int) -> RemoteCandidate.Kind? {
+            RemoteCompletionTrigger.kind(for: CommandContextParser.parse(line: line, cursorOffset: cursor),
+                                         catalog: catalog)
+        }
+        // 知识库声明 valueType 的带值参数（白名单外命令）：
+        #expect(kind("git -C /va", cursor: 10) == .path, "git -C 的值是目录")
+        #expect(kind("docker run -v /va", cursor: 16) == .path, "docker run -v 的值是路径（子命令参数表合并）")
+        #expect(kind("curl -o /va", cursor: 11) == .path, "curl -o 的值是远端文件")
+        #expect(kind("grep --include re", cursor: 17) == .path, "grep --include 的值是文件（file）")
+        #expect(kind("tar -C /va", cursor: 10) == .path, "tar 白名单优先（深位置直接路径）")
+        // 不触发：无 valueType 声明的参数 / 值位未开始输入 / 参数名本身
+        #expect(kind("docker ps -f /va", cursor: 15) == nil, "未声明 valueType 的参数值不触发")
+        #expect(kind("git -C ", cursor: 7) == nil, "值位空 token 不触发")
+        #expect(kind("git -C", cursor: 6) == nil, "光标在参数名上不触发（本地参数候选负责）")
+        #expect(kind("docker run -v", cursor: 12) == nil, "参数名位置不触发")
     }
 
     // MARK: - SSH 主机（本地文件，零网络）

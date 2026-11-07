@@ -88,6 +88,37 @@ final class TerminalSettings: ObservableObject {
     @Published var appearance: String {
         didSet { defaults.set(appearance, forKey: "app.appearance") }
     }
+
+    // MARK: 智能命令补全（v0.27 任务书 §8.4）
+
+    /// 启用命令提示总开关
+    @Published var suggestionEnabled: Bool {
+        didSet { defaults.set(suggestionEnabled, forKey: "terminal.suggest.enabled") }
+    }
+    /// 弹窗最大候选数
+    @Published var maxSuggestions: Int {
+        didSet { defaults.set(maxSuggestions, forKey: "terminal.suggest.maxCount") }
+    }
+    /// 触发补全的最少输入字符数
+    @Published var suggestionMinChars: Int {
+        didSet { defaults.set(suggestionMinChars, forKey: "terminal.suggest.minChars") }
+    }
+    /// ↑↓ 键归 shell（历史导航）；false = 弹窗激活时接管候选导航（Fig 风格）
+    @Published var arrowKeysNavigateHistory: Bool {
+        didSet { defaults.set(arrowKeysNavigateHistory, forKey: "terminal.suggest.arrowHistory") }
+    }
+    /// 远程路径补全（P5）
+    @Published var remotePathCompletionEnabled: Bool {
+        didSet { defaults.set(remotePathCompletionEnabled, forKey: "terminal.suggest.remotePath") }
+    }
+    /// 候选里显示中文说明（false 时显示英文）
+    @Published var suggestionChineseDescriptions: Bool {
+        didSet { defaults.set(suggestionChineseDescriptions, forKey: "terminal.suggest.chineseDesc") }
+    }
+    /// 候选里显示分类图标
+    @Published var suggestionShowIcons: Bool {
+        didSet { defaults.set(suggestionShowIcons, forKey: "terminal.suggest.showIcons") }
+    }
     var colorScheme: ColorScheme? {
         switch appearance {
         case "dark": return .dark
@@ -157,6 +188,17 @@ final class TerminalSettings: ObservableObject {
         highlightTimestamp = flag("terminal.semantic.timestamp")
         highlightHash = flag("terminal.semantic.hash")
         appearance = defaults.string(forKey: "app.appearance") ?? "system"
+
+        // 智能命令补全（任务书 §8.4；设置页 UI 在 P6）
+        suggestionEnabled = defaults.object(forKey: "terminal.suggest.enabled") as? Bool ?? true
+        let maxCount = defaults.integer(forKey: "terminal.suggest.maxCount")
+        maxSuggestions = maxCount > 0 ? maxCount : 10
+        let minChars = defaults.integer(forKey: "terminal.suggest.minChars")
+        suggestionMinChars = minChars > 0 ? minChars : 1
+        arrowKeysNavigateHistory = defaults.object(forKey: "terminal.suggest.arrowHistory") as? Bool ?? false
+        remotePathCompletionEnabled = defaults.object(forKey: "terminal.suggest.remotePath") as? Bool ?? true
+        suggestionChineseDescriptions = defaults.object(forKey: "terminal.suggest.chineseDesc") as? Bool ?? true
+        suggestionShowIcons = defaults.object(forKey: "terminal.suggest.showIcons") as? Bool ?? true
     }
 
     /// 系统全部等宽字体族（供设置页选择）

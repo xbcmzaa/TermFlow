@@ -2327,7 +2327,7 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         return true
     }
 
-    public override func keyDown(with event: NSEvent) {
+    open override func keyDown(with event: NSEvent) {
         kittyComposingKeyCode = nil
         if !event.isARepeat {
             kittyKeysWithReportedPress.remove(event.keyCode)
@@ -5367,3 +5367,140 @@ final class DictationOverlayTextView: NSTextView {
 #endif
 
 #endif // !SWIFTTERM_EMBEDDED
+
+// MARK: - TermFlow fork: 命令补全桥（OSC 133 输入上下文 / 光标行快照 / 集成状态）
+//
+// P0 审计结论的落地：输入行重建在模块内完成（直读 buffer 内部结构，含终端锁），
+// 宿主（TermFlow 命令补全控制器）只消费结构化结果，不碰内部类型。
+// 三条 API 与既有 termFlowHitTest 同模式：只读、不改终端状态、不接触传输。
+
+extension TerminalView {
+
+    /// TermFlow fork: OSC 133 精确模式下重建的当前输入行。
+    public struct TermFlowInputContext: Sendable {
+        /// prompt 之后到行尾的完整输入（跨行续行以空格连接；段尾删除残影已 trim）
+        public let commandLine: String
+        /// 光标相对 commandLine 的 UTF-16 偏移
+        public let cursorOffset: Int
+    }
+
+    /// TermFlow fork: 光标行快照（降级启发式用；无 shell 集成时的数据源）
+    public struct TermFlowCursorLineSnapshot: Sendable {
+        /// 光标行纯文本（空 cell 为空格，逻辑列序；含宽字符行返回 nil）
+        public let lineText: String
+        /// 光标列（buffer.x）
+        public let cursorColumn: Int
+    }
+
+    /// TermFlow fork: 是否处于 alternate screen（vim/top 等全屏程序 → 补全不弹窗）
+    public var termFlowIsAlternateScreen: Bool {
+        withTerminal { $0.isCurrentBufferAlternate }
+    }
+
+    /// TermFlow fork: OSC 133 shell 集成是否激活（shell 发过 133 序列且处于 prompt/armed）
+    public var termFlowSemanticInputActive: Bool {
+        withTerminal { terminal -> Bool in
+            switch terminal.buffer.semanticInput {
+            case .prompt, .armed: return true
+            case .idle, .submitted: return false
+            }
+        }
+    }
+
+    /// TermFlow fork: OSC 133 精确重建当前输入行。
+    /// 未激活 / anchor 失效 / 行内含宽字符或组合序列时返回 nil，宿主走启发式降级。
+    public func termFlowInputContext() -> TermFlowInputContext? {
+        withTerminal { terminal -> TermFlowInputContext? in
+            let buffer = terminal.buffer
+            switch buffer.semanticInput {
+            case .prompt, .armed: break
+            case .idle, .submitted: return nil
+            }
+            guard let origin = terminal.activeSemanticPromptOrigin else { return nil }
+            let cursorRow = buffer.yBase + buffer.y
+            guard origin.row >= 0, origin.row <= cursorRow,
+                  cursorRow >= 0, cursorRow < buffer.lines.count else { return nil }
+
+            var segments: [String] = []
+            var cursorUnits: Int = -1   // 光标行内前缀长度（-1 = 未扫到光标行）
+            var cursorSegAppended = false
+
+            var row = origin.row
+            while row <= cursorRow {
+                let line = buffer.lines[row]
+                let startCol = row == origin.row ? origin.col : 0
+                let cursorCol = row == cursorRow ? buffer.x : Int.max
+                var seg = ""
+                var segBeforeCursor = 0
+                var col = startCol
+                scanning: while col < terminal.cols {
+                    let cell = line.packedView(at: col)
+                    // 输入含宽字符/组合序列：偏移映射不可靠，整体放弃（补全以 ASCII 命令为主）
+                    guard cell.width == 1, cell.isSimpleRune else { return nil }
+                    if cell.semanticContent == .input {
+                        guard cell.code != 0 else { col += 1; continue scanning }
+                        guard let scalar = UnicodeScalar(UInt32(bitPattern: cell.code)) else { return nil }
+                        seg.append(Character(scalar))
+                        if col < cursorCol { segBeforeCursor += 1 }
+                    } else if !seg.isEmpty {
+                        break scanning // input 段结束（prompt 已在 origin 之前，此处多为行尾/边界）
+                    }
+                    col += 1
+                }
+                // 段尾空格残影 trim（readline 退格 BS+空格+BS 的痕迹；
+                // trim 发生在光标右侧，不影响 segBeforeCursor 的计数）
+                while seg.hasSuffix(" ") { seg.removeLast() }
+                let isCursorRow = row == cursorRow
+                if !seg.isEmpty { segments.append(seg) }
+                if isCursorRow {
+                    cursorSegAppended = !seg.isEmpty
+                    // 光标行内光标前缀（段为空时前缀自然为 0）
+                    cursorUnits = segBeforeCursor
+                }
+                row += 1
+            }
+
+            // 拼接（续行之间补一个空格）
+            var commandLine = ""
+            for (index, seg) in segments.enumerated() {
+                if index > 0 { commandLine += " " }
+                commandLine += seg
+            }
+            // 光标偏移 = 光标行之前各段长度 + 续行连接空格 + 光标行内光标前缀。
+            // 光标行段为空（光标停在空续行）时，前面的段 + 连接空格即光标位置，
+            // 偏移超长会被钳制到 commandLine 末尾，语义正确。
+            if cursorUnits < 0 { cursorUnits = 0 }
+            let beforeCursorRow = cursorSegAppended
+                ? segments.dropLast().reduce(0) { $0 + $1.count } + max(segments.count - 1, 0)
+                : segments.reduce(0) { $0 + $1.count } + segments.count
+            let offset = min(beforeCursorRow + cursorUnits, commandLine.utf16.count)
+            return TermFlowInputContext(commandLine: commandLine, cursorOffset: offset)
+        }
+    }
+
+    /// TermFlow fork: 光标行快照（降级启发式的数据源；含宽字符行返回 nil）
+    public func termFlowCursorLineSnapshot() -> TermFlowCursorLineSnapshot? {
+        withTerminal { terminal -> TermFlowCursorLineSnapshot? in
+            let buffer = terminal.buffer
+            let row = buffer.yBase + buffer.y
+            guard row >= 0, row < buffer.lines.count else { return nil }
+            let line = buffer.lines[row]
+            var text = String()
+            text.reserveCapacity(terminal.cols)
+            var hasContent = false
+            for col in 0..<terminal.cols {
+                let cell = line.packedView(at: col)
+                guard cell.width == 1, cell.isSimpleRune else { return nil }
+                let code = UInt32(bitPattern: cell.code)
+                if code == 0 {
+                    text.append(hasContent ? " " : "")
+                    continue
+                }
+                guard let scalar = UnicodeScalar(code) else { return nil }
+                text.append(Character(scalar))
+                hasContent = true
+            }
+            return TermFlowCursorLineSnapshot(lineText: text, cursorColumn: buffer.x)
+        }
+    }
+}

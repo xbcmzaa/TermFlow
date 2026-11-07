@@ -241,6 +241,47 @@ struct SnapshotRenderTests {
         }
     }
 
+    // MARK: - v0.27 命令补全弹窗（P2）
+
+    @Test("补全弹窗·候选列表离屏渲染（浅色/暗色 + 翻转态）")
+    func renderCommandSuggestionPopup() throws {
+        let engine = CommandSuggestionEngine.shared
+        let candidates = CommandMatcher.candidates(for: "ls", in: engine.catalog, maxCount: 8)
+        #expect(!candidates.isEmpty, "知识库应有 ls 候选")
+
+        // 常规态（向下弹出）
+        let controller = SuggestionController(engine: engine)
+        controller.debugPresent(candidates: candidates,
+                                anchor: CGPoint(x: 36, y: 130), flippedUp: false)
+        let normal = try #require(
+            renderViewPNG(CommandSuggestionPopup(controller: controller)
+                            .frame(width: 460, height: 320)
+                            .background(TermFlowPalette.terminalBackground),
+                          size: CGSize(width: 460, height: 320)),
+            "补全弹窗渲染失败"
+        )
+        #expect(normal.count > 10_000, "弹窗渲染应有实际内容（当前 \(normal.count) 字节）")
+        if let dir = Self.archiveDir() {
+            try normal.write(to: dir.appendingPathComponent("suggestion-popup.png"))
+        }
+
+        // 底部翻转态（光标贴近底部时向上）
+        let flipped = SuggestionController(engine: engine)
+        flipped.debugPresent(candidates: candidates,
+                             anchor: CGPoint(x: 36, y: 240), flippedUp: true)
+        let flippedPNG = try #require(
+            renderViewPNG(CommandSuggestionPopup(controller: flipped)
+                            .frame(width: 460, height: 320)
+                            .background(TermFlowPalette.terminalBackground),
+                          size: CGSize(width: 460, height: 320)),
+            "翻转态渲染失败"
+        )
+        #expect(flippedPNG.count > 10_000)
+        if let dir = Self.archiveDir() {
+            try flippedPNG.write(to: dir.appendingPathComponent("suggestion-popup-flipped.png"))
+        }
+    }
+
     // MARK: - v0.15.0 终端外观设置
 
     @Test("设置页离屏渲染（左导航 + 通用/关于）")

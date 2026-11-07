@@ -13,6 +13,20 @@ import SwiftTerm
 
 final class TermFlowTerminalView: TerminalView {
 
+    // MARK: - 命令补全（P2）：keyDown 分流点
+
+    /// 本格的补全控制器（RealTerminalSurface 挂载时注入）
+    var suggestionController: SuggestionController?
+
+    /// 补全弹窗激活时先给控制器消费（↑↓/Enter/Tab/Esc），其余全部透传 Shell。
+    /// 控制器内部有 IME 合成 / 修饰键 / 光标位置守卫，不可靠场景一律返回 false 放行。
+    override func keyDown(with event: NSEvent) {
+        if let controller = suggestionController, controller.handleKeyDown(event) {
+            return
+        }
+        super.keyDown(with: event)
+    }
+
     // MARK: - 右键菜单入口
 
     override func menu(for event: NSEvent) -> NSMenu? {

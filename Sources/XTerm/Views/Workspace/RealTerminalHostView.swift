@@ -10,14 +10,24 @@ import SwiftTerm
 // - OSC 0/2：SwiftTerm 解析 → setTerminalTitle → session.setTitle（标签标题随远端变化）
 // - OSC 7：SwiftTerm 解析 → hostCurrentDirectoryUpdate → session.setCurrentDirectory（SFTP/文件栏跟随）
 
-/// 真实终端格：格头（会话/状态/OSC 7 目录）+ SwiftTerm 宿主 + 连接状态浮层
+/// 真实终端格：格头（会话/状态/OSC 7 目录）+ SwiftTerm 宿主 + 连接状态浮层 + 补全弹窗
 struct RealTerminalPane: View {
     @ObservedObject var session: TerminalSession
     /// 广播调度（v0.11.0：输入同步）
     @ObservedObject var appState: AppState
-    /// 恢复态主会话点击"连接"（startRestoredTerminal 原位重连；pane 不需要）
+    /// 恢复态主会话点击“连接”（startRestoredTerminal 原位重连；pane 不需要）
     var onConnectRestored: (() -> Void)?
     @ObservedObject private var settings = TerminalSettings.shared
+    /// 本格独立的补全控制器（P2：分屏/多服务器上下文隔离）
+    @StateObject private var suggestion: SuggestionController
+
+    init(session: TerminalSession, appState: AppState, onConnectRestored: (() -> Void)? = nil) {
+        self.session = session
+        self.appState = appState
+        self.onConnectRestored = onConnectRestored
+        // StateObject wrappedValue 为 autoclosure：首次 body 访问时才建控制器
+        _suggestion = StateObject(wrappedValue: SuggestionController(engine: .shared))
+    }
 
     /// 生效主题：会话临时 > 服务器 > 全局
     private var effectiveTheme: TerminalTheme {
@@ -33,9 +43,16 @@ struct RealTerminalPane: View {
                     session: session,
                     appState: appState,
                     settings: settings,
-                    theme: effectiveTheme
+                    theme: effectiveTheme,
+                    suggestionController: suggestion
                 )
                 stateOverlay
+            }
+            // P2：补全弹窗（左上原点 overlay，不抢焦点；终端保持 first responder）
+            .overlay(alignment: .topLeading) {
+                if suggestion.isVisible {
+                    CommandSuggestionPopup(controller: suggestion)
+                }
             }
         }
         .frame(minWidth: 240, minHeight: 120)
@@ -189,22 +206,29 @@ struct RealTerminalSurface: NSViewRepresentable {
     let appState: AppState
     @ObservedObject var settings: TerminalSettings
     let theme: TerminalTheme
+    let suggestionController: SuggestionController
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(session: session, appState: appState, settings: settings, theme: theme)
+        Coordinator(session: session, appState: appState, settings: settings,
+                     theme: theme, suggestionController: suggestionController)
     }
 
     func makeNSView(context: Context) -> TerminalView {
         var options = TerminalOptions.default
         options.cursorStyle = CursorStyle(tagName: settings.swiftTermCursorStyle()) ?? .blinkBlock
-        // TermFlowTerminalView：语义右键菜单（IP/URL/路径等）
+        // TermFlowTerminalView：语义右键菜单（IP/URL/路径等）+ 命令补全键盘分流
         let view = TermFlowTerminalView(frame: .zero, font: settings.font, options: options)
         context.coordinator.view = view
         view.terminalDelegate = context.coordinator
         applyAppearance(to: view, coordinator: context.coordinator)
+        // 补全接线（P2）：控制器拿到 view/session；buffer 变化驱动 refresh；输出打点驱动降级判活
+        view.suggestionController = suggestionController
+        suggestionController.attach(view: view, session: session)
+        view.notifyUpdateChanges = true
         // 输出桥：挂载 sink（backlog flush 由 TerminalSession 负责）
         session.attachOutputSink { [weak view] bytes in
             view?.feed(byteArray: bytes)
+            suggestionController.noteOutput()
         }
         return view
     }
@@ -256,13 +280,17 @@ struct RealTerminalSurface: NSViewRepresentable {
         weak var view: TerminalView?
         let session: TerminalSession
         let appState: AppState
+        /// 补全控制器（rangeChanged → refresh 的桥）
+        let suggestionController: SuggestionController
         /// 语义高亮桥（每格一份：开关/主题快照独立，缓存按配置版本隔离）
         let semanticBridge: SemanticHighlightBridge
 
         init(session: TerminalSession, appState: AppState,
-             settings: TerminalSettings, theme: TerminalTheme) {
+             settings: TerminalSettings, theme: TerminalTheme,
+             suggestionController: SuggestionController) {
             self.session = session
             self.appState = appState
+            self.suggestionController = suggestionController
             self.semanticBridge = SemanticHighlightBridge(settings: settings, theme: theme)
         }
 
@@ -297,6 +325,11 @@ struct RealTerminalSurface: NSViewRepresentable {
 
         nonisolated func scrolled(source: TerminalView, position: Double) {}
 
-        nonisolated func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
+        nonisolated func rangeChanged(source: TerminalView, startY: Int, endY: Int) {
+            // P2：buffer 变化（含键盘回显）驱动补全重建（控制器内部有频控/守卫）
+            Task { @MainActor in
+                self.suggestionController.refresh()
+            }
+        }
     }
 }

@@ -210,4 +210,40 @@ struct SuggestionControllerTests {
         let bare = SuggestionController.acceptPayload(leading: "my", target: "mydir/", trailingSpace: false)
         #expect(bare == Array("dir/".utf8))
     }
+
+    @Test("输入指纹：同输入状态相同；输入/光标/抑制/设置变化必变（输出高峰短路依据）")
+    func inputFingerprintShortCircuit() {
+        let ctx = CommandContextParser.parse(line: "docker p", cursorOffset: 8)
+        let base = SuggestionController.inputFingerprint(context: ctx, mode: .heuristic,
+                                                         dismissedToken: nil, suggestionEnabled: true,
+                                                         minChars: 1, maxSuggestions: 10, remoteEnabled: true)
+        // 同状态重复计算 → 同指纹（rangeChanged 高频驱动时据此短路）
+        let repeatFp = SuggestionController.inputFingerprint(context: ctx, mode: .heuristic,
+                                                             dismissedToken: nil, suggestionEnabled: true,
+                                                             minChars: 1, maxSuggestions: 10, remoteEnabled: true)
+        #expect(base == repeatFp)
+
+        // token 变化 → 指纹变
+        let typed = CommandContextParser.parse(line: "docker ps", cursorOffset: 9)
+        #expect(SuggestionController.inputFingerprint(context: typed, mode: .heuristic,
+                                                      dismissedToken: nil, suggestionEnabled: true,
+                                                      minChars: 1, maxSuggestions: 10, remoteEnabled: true) != base)
+
+        // 光标移动（同 token）→ 指纹变（锚点须重算）
+        let midCursor = CommandContextParser.parse(line: "docker p", cursorOffset: 7)
+        #expect(SuggestionController.inputFingerprint(context: midCursor, mode: .heuristic,
+                                                      dismissedToken: nil, suggestionEnabled: true,
+                                                      minChars: 1, maxSuggestions: 10, remoteEnabled: true) != base)
+
+        // Esc 抑制状态 / 设置变化 → 指纹变
+        #expect(SuggestionController.inputFingerprint(context: ctx, mode: .heuristic,
+                                                      dismissedToken: "p", suggestionEnabled: true,
+                                                      minChars: 1, maxSuggestions: 10, remoteEnabled: true) != base)
+        #expect(SuggestionController.inputFingerprint(context: ctx, mode: .heuristic,
+                                                      dismissedToken: nil, suggestionEnabled: true,
+                                                      minChars: 1, maxSuggestions: 8, remoteEnabled: true) != base)
+        #expect(SuggestionController.inputFingerprint(context: ctx, mode: .integrated,
+                                                      dismissedToken: nil, suggestionEnabled: true,
+                                                      minChars: 1, maxSuggestions: 10, remoteEnabled: true) != base)
+    }
 }

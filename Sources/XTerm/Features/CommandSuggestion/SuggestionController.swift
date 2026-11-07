@@ -19,7 +19,7 @@ import os
 @MainActor
 final class SuggestionController: ObservableObject {
 
-    enum InputMode: Equatable {
+    enum InputMode: Hashable {
         case integrated   // OSC 133（shell integration 已激活）
         case heuristic    // 光标行启发式（默认 bash/zsh 无集成时）
         case none
@@ -69,6 +69,11 @@ final class SuggestionController: ObservableObject {
     private var validatedRemoteCommands: Set<String>?
     private var remoteValidationAt = Date.distantPast
     private var remoteValidationTask: Task<Void, Never>?
+
+    /// 输入指纹（性能：输出高峰时 rangeChanged 每包驱动 refresh；指纹未变则跳过全部重建——
+    /// 上下文/设置/抑制状态全量参与，光标移动必然变指纹）。
+    /// 同指纹且已有远程查询在途时也不会重复发起（防抖不会被高频输出不断推迟）。
+    private var activeFingerprint: Int?
 
     // MARK: - 生命周期
 
@@ -128,10 +133,23 @@ final class SuggestionController: ObservableObject {
             return
         }
         context = parsed.context
-        inputMode = parsed.mode
+        if inputMode != parsed.mode { inputMode = parsed.mode }
+
+        // 输入指纹短路：同输入状态（上下文/设置/抑制）重复驱动时不再重建——
+        // 输出高峰（tail -f / htop 刷屏）下每包 rangeChanged 只剩一次哈希比较，
+        // 不再占用主线程（侧栏点击卡顿的主因）。无候选的输入同样短路（结论已定）。
+        let fingerprint = Self.inputFingerprint(context: parsed.context,
+                                               mode: parsed.mode,
+                                               dismissedToken: dismissedToken,
+                                               suggestionEnabled: settings.suggestionEnabled,
+                                               minChars: settings.suggestionMinChars,
+                                               maxSuggestions: settings.maxSuggestions,
+                                               remoteEnabled: settings.remotePathCompletionEnabled)
+        if fingerprint == activeFingerprint { return }
+        activeFingerprint = fingerprint
 
         let token = parsed.context.leadingToken
-        // 最少触发字符（任务书 §8.3：至少 1 个有效字符后显示）
+        // 最少触发字符（任务书 §8.3：至少 1 个有效字符后显示）+ Esc 同 token 抑制
         guard token.count >= settings.suggestionMinChars, token != dismissedToken else {
             hide()
             return
@@ -185,6 +203,29 @@ final class SuggestionController: ObservableObject {
             guard !Task.isCancelled, let self else { return }
             await self.performRemoteQuery(kind: kind, context: context, generation: generation)
         }
+    }
+
+    // MARK: - 输入指纹（纯函数，可测）
+
+    /// 输入状态指纹：上下文（含光标位置）+ 模式 + Esc 抑制 + 全部影响候选的设置。
+    /// 输出高峰下 rangeChanged 每包驱动 refresh，指纹相同即跳过全部重建；
+    /// 光标移动/输入变化/设置变化/抑制状态变化必然改变指纹。
+    nonisolated static func inputFingerprint(context: CommandContext,
+                                             mode: InputMode,
+                                             dismissedToken: String?,
+                                             suggestionEnabled: Bool,
+                                             minChars: Int,
+                                             maxSuggestions: Int,
+                                             remoteEnabled: Bool) -> Int {
+        var hasher = Hasher()
+        hasher.combine(context)          // fullLine + cursorOffset + tokens + 引号形式
+        hasher.combine(mode)
+        hasher.combine(dismissedToken)
+        hasher.combine(suggestionEnabled)
+        hasher.combine(minChars)
+        hasher.combine(maxSuggestions)
+        hasher.combine(remoteEnabled)
+        return hasher.finalize()
     }
 
     private func performRemoteQuery(kind: RemoteCandidate.Kind,

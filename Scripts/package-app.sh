@@ -22,6 +22,13 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/TermFlow"
 chmod +x "$APP/Contents/MacOS/TermFlow"
 
+# v0.27.1：SPM 资源 bundle 必须随包分发（Bundle.module 在 release .app 内只查 main bundle，
+# 缺失会在首次访问时 fatalError——v0.27.0 点击连接即崩的根因：命令知识库 CommandSpecs）
+for bundle in "$LIBDIR"/*.bundle; do
+    [ -d "$bundle" ] || continue
+    cp -R "$bundle" "$APP/Contents/Resources/"
+done
+
 # v0.26.0：RoyalVNCKit 以动态库形式提供（SPM .dynamic product），须随包分发并补 rpath
 mkdir -p "$APP/Contents/Frameworks"
 for dylib in "$LIBDIR"/libRoyalVNCKit.dylib; do
@@ -58,9 +65,9 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleVersion</key>
-	<string>43</string>
+	<string>44</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.27.0</string>
+	<string>0.27.1</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>15.0</string>
 	<key>NSHighResolutionCapable</key>
@@ -111,5 +118,11 @@ else
 fi
 
 codesign --force --deep -s - "$APP" >/dev/null 2>&1
+
+# v0.27.1：分发完整性校验——知识库资源随包（缺失会让 release 首次点击连接即崩）
+if [ ! -f "$APP/Contents/Resources/XTerm_XTerm.bundle/Contents/Resources/CommandSpecs/core.json" ]; then
+    echo "❌ 校验失败：缺少 SPM 资源 bundle（XTerm_XTerm.bundle），禁止分发"
+    exit 1
+fi
 echo "✅ 打包完成: $APP"
 echo "   双击运行或: open $APP"

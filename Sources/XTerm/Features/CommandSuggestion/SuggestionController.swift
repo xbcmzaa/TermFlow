@@ -295,7 +295,7 @@ final class SuggestionController: ObservableObject {
     private func accept(_ candidate: SuggestionCandidate, trailingSpace: Bool) {
         guard let context, let session else { return }
         let bytes = Self.acceptPayload(leading: context.leadingToken,
-                                       target: candidate.spec.effectiveInsertText,
+                                       target: candidate.effectiveInsertText,
                                        trailingSpace: trailingSpace)
         guard !bytes.isEmpty else { return }
         session.send(bytes)

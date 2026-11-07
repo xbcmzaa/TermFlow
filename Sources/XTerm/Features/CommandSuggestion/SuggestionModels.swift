@@ -138,13 +138,49 @@ enum MatchKind: Int, Comparable, Hashable, Sendable {
 }
 
 /// 一条候选：spec + 匹配类型 + 名称内需高亮的区间（UTF-16 偏移，UI 直接转 NSRange）
+///
+/// P4 扩展：同一结构承载三种候选——命令 / 子命令 / 参数。
+/// 高亮区间与 displayName 基准随载荷切换（子命令命中高亮子命令名）。
 struct SuggestionCandidate: Identifiable, Hashable, Sendable {
     let spec: CommandSpec
     let matchKind: MatchKind
-    /// name 中高亮区间集合（UTF-16 偏移，闭开区间 [lower, upper)）
+    /// displayName 中高亮区间集合（UTF-16 偏移，闭开区间 [lower, upper)）
     let highlightRanges: [Range<Int>]
     /// 命中的别名（别名匹配时非 nil，UI 可标注）
     let matchedAlias: String?
+    /// P4：非 nil = 子命令候选（spec 为其父命令）
+    let subcommand: SubcommandSpec?
+    /// P4：非 nil = 参数候选（spec 为其父命令）
+    let option: OptionSpec?
 
-    var id: String { spec.name }
+    var id: String {
+        var key = spec.name
+        if let subcommand { key += " ▸ \(subcommand.name)" }
+        if let option { key += " ▸ \(option.name)" }
+        return key
+    }
+
+    /// UI 展示名（子命令/参数候选时为其自身名称）
+    var displayName: String { subcommand?.name ?? option?.name ?? spec.name }
+    /// UI 说明
+    var displaySummary: String {
+        subcommand?.summary ?? option?.summary ?? spec.summary
+    }
+    /// 填入目标文本（子命令/参数填自身名；命令填 insertText）
+    var effectiveInsertText: String {
+        subcommand?.name ?? option?.name ?? spec.effectiveInsertText
+    }
+    /// 弹窗分类图标（子命令/参数沿用父命令分类）
+    var displayCategory: CommandCategory { spec.category }
+
+    init(spec: CommandSpec, matchKind: MatchKind,
+         highlightRanges: [Range<Int>], matchedAlias: String? = nil,
+         subcommand: SubcommandSpec? = nil, option: OptionSpec? = nil) {
+        self.spec = spec
+        self.matchKind = matchKind
+        self.highlightRanges = highlightRanges
+        self.matchedAlias = matchedAlias
+        self.subcommand = subcommand
+        self.option = option
+    }
 }

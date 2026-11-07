@@ -91,9 +91,9 @@ struct CommandSuggestionPopup: View {
         .onTapGesture(count: 2) { controller.acceptClicked(index: index) }
     }
 
-    /// 名称 + 匹配高亮（命中区间用强调色加粗）
+    /// 名称 + 匹配高亮（命中区间用强调色加粗；子命令/参数时基准是其自身名称）
     private func highlightedName(_ candidate: SuggestionCandidate) -> Text {
-        let name = candidate.spec.name
+        let name = candidate.displayName
         let units = Array(name.utf16)
         guard !candidate.highlightRanges.isEmpty else {
             return Text(name)
@@ -119,7 +119,12 @@ struct CommandSuggestionPopup: View {
     }
 
     private func summary(for candidate: SuggestionCandidate) -> String {
-        settings.suggestionChineseDescriptions ? candidate.spec.summary : candidate.spec.summaryEN
+        // 子命令/参数只有中文说明数据：英文模式下显示父命令英文名，说明保持中文
+        if !settings.suggestionChineseDescriptions,
+           candidate.subcommand == nil, candidate.option == nil {
+            return candidate.spec.summaryEN
+        }
+        return candidate.displaySummary
     }
 
     // MARK: - 底部快捷键提示（任务书 §8.1）

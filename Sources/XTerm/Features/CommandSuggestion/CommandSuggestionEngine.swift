@@ -38,9 +38,43 @@ struct CommandSuggestionEngine {
         CommandMatcher.candidates(for: token, in: catalog, maxCount: maxCandidates)
     }
 
-    /// 按上下文出候选（P1：仅命令名位置；后续阶段在此分派子命令/参数/路径）
-    func suggestions(for context: CommandContext) -> [SuggestionCandidate] {
-        guard context.isAtCommandPosition else { return [] }
-        return commandSuggestions(for: context.leadingToken)
+    /// 按上下文分派候选（P4：命令 / 子命令 / 参数三级；P5 扩展远程路径）
+    func suggestions(for context: CommandContext, maxCount: Int? = nil) -> [SuggestionCandidate] {
+        let limit = maxCount ?? maxCandidates
+
+        // 命令名位置（首 token）
+        if context.isAtCommandPosition {
+            return CommandMatcher.candidates(for: context.leadingToken,
+                                             in: catalog, maxCount: limit)
+        }
+        guard let commandName = context.completedTokens.first,
+              let spec = catalog.first(where: { $0.name == commandName }) else {
+            return []
+        }
+        let token = context.leadingToken
+
+        // 第二 token = 子命令位置（docker ▸ ps / git ▸ status）
+        if context.completedTokens.count == 1, !token.hasPrefix("-") {
+            let subs = spec.subcommands ?? []
+            let matches = CommandMatcher.subcommandCandidates(for: token, in: subs,
+                                                              parent: spec, maxCount: limit)
+            if !matches.isEmpty { return matches }
+            // 无子命令知识或未命中：继续看参数（兼具参数语义的命令仍可用）
+        }
+
+        // 参数位置（"-" 开头；子命令上下文合并父命令与子命令的参数表）
+        if token.hasPrefix("-") {
+            var options = spec.options ?? []
+            if context.completedTokens.count >= 2, let subs = spec.subcommands,
+               let active = subs.first(where: { $0.name == context.completedTokens[1] }),
+               let subOptions = active.options {
+                options = subOptions + options.filter { opt in
+                    !subOptions.contains(where: { $0.name == opt.name })
+                }
+            }
+            return CommandMatcher.optionCandidates(for: token, in: options,
+                                                   parent: spec, maxCount: limit)
+        }
+        return []
     }
 }

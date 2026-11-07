@@ -161,3 +161,79 @@ enum CommandMatcher {
         }
     }
 }
+
+// MARK: - P4：子命令 / 参数候选（与命令候选同一套匹配语义）
+
+extension CommandMatcher {
+
+    /// 父命令的子命令候选（第二 token 位置）
+    static func subcommandCandidates(for token: String,
+                                      in subs: [SubcommandSpec],
+                                      parent: CommandSpec,
+                                      maxCount: Int = 10) -> [SuggestionCandidate] {
+        let trimmed = token.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, !subs.isEmpty else { return [] }
+
+        var scored: [(candidate: SuggestionCandidate, kind: MatchKind, nameLength: Int)] = []
+        for sub in subs {
+            if sub.name == trimmed {
+                scored.append((SuggestionCandidate(spec: parent, matchKind: .exact,
+                                                    highlightRanges: fullRanges(of: sub.name),
+                                                    subcommand: sub), .exact, sub.name.count))
+            } else if sub.name.hasPrefix(trimmed) {
+                scored.append((SuggestionCandidate(spec: parent, matchKind: .prefix,
+                                                    highlightRanges: prefixRanges(trimmed),
+                                                    subcommand: sub), .prefix, sub.name.count))
+            } else if let ranges = fuzzyRanges(trimmed, in: sub.name) {
+                scored.append((SuggestionCandidate(spec: parent, matchKind: .fuzzy,
+                                                    highlightRanges: ranges,
+                                                    subcommand: sub), .fuzzy, sub.name.count))
+            }
+        }
+        return scored
+            .sorted {
+                if $0.kind != $1.kind { return $0.kind < $1.kind }
+                if $0.nameLength != $1.nameLength { return $0.nameLength < $1.nameLength }
+                return $0.candidate.displayName < $1.candidate.displayName
+            }
+            .prefix(maxCount)
+            .map(\.candidate)
+    }
+
+    /// 父命令（或其子命令）的参数候选（token 以 "-" 开头的位置）
+    static func optionCandidates(for token: String,
+                                  in options: [OptionSpec],
+                                  parent: CommandSpec,
+                                  maxCount: Int = 10) -> [SuggestionCandidate] {
+        let trimmed = token.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix("-"), !options.isEmpty else { return [] }
+
+        var scored: [(candidate: SuggestionCandidate, kind: MatchKind, nameLength: Int)] = []
+        for option in options {
+            if option.name == trimmed {
+                scored.append((SuggestionCandidate(spec: parent, matchKind: .exact,
+                                                    highlightRanges: fullRanges(of: option.name),
+                                                    option: option), .exact, option.name.count))
+            } else if option.name.hasPrefix(trimmed) {
+                scored.append((SuggestionCandidate(spec: parent, matchKind: .prefix,
+                                                    highlightRanges: prefixRanges(trimmed),
+                                                    option: option), .prefix, option.name.count))
+            } else if trimmed != "-" {
+                // 单独一个 "-" 是“给我看全部参数”的触发符，不做模糊（避免噪声）
+                if let ranges = fuzzyRanges(trimmed, in: option.name) {
+                    scored.append((SuggestionCandidate(spec: parent, matchKind: .fuzzy,
+                                                        highlightRanges: ranges,
+                                                        option: option), .fuzzy, option.name.count))
+                }
+            }
+        }
+        return scored
+            .sorted {
+                if $0.kind != $1.kind { return $0.kind < $1.kind }
+                if $0.nameLength != $1.nameLength { return $0.nameLength < $1.nameLength }
+                return $0.candidate.displayName < $1.candidate.displayName
+            }
+            .prefix(maxCount)
+            .map(\.candidate)
+    }
+}

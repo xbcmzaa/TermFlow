@@ -1,20 +1,179 @@
 {
   "commands": [
-    {"name": "systemctl", "summary": "控制 systemd 服务（启停/状态/自启）", "summary_en": "control the systemd system and service manager", "category": "service", "keywords": ["服务", "systemd", "启动", "service"], "requires_remote_validation": true},
-    {"name": "service", "summary": "SysV 服务控制（老系统）", "summary_en": "run a System V init script", "category": "service", "keywords": ["服务", "SysV", "init", "service"], "requires_remote_validation": true},
-    {"name": "journalctl", "summary": "查询 systemd 日志", "summary_en": "query the systemd journal", "category": "service", "keywords": ["日志", "systemd", "log", "journal"], "requires_remote_validation": true},
+    {"name": "systemctl", "summary": "控制 systemd 服务（启停/状态/自启）", "summary_en": "control the systemd system and service manager", "category": "service", "keywords": ["服务", "systemd", "启动", "service"], "requires_remote_validation": true,
+     "subcommands": [
+       {"name": "status", "summary": "查看服务运行状态"},
+       {"name": "start", "summary": "启动服务"},
+       {"name": "stop", "summary": "停止服务"},
+       {"name": "restart", "summary": "重启服务"},
+       {"name": "reload", "summary": "重载配置（不中断）"},
+       {"name": "enable", "summary": "设置开机自启"},
+       {"name": "disable", "summary": "取消开机自启"},
+       {"name": "mask", "summary": "屏蔽服务（禁止启动）"},
+       {"name": "unmask", "summary": "解除屏蔽"},
+       {"name": "is-active", "summary": "检查服务是否运行中"},
+       {"name": "is-enabled", "summary": "检查是否开机自启"},
+       {"name": "list-units", "summary": "列出所有单元"},
+       {"name": "daemon-reload", "summary": "重载单元定义文件"}
+     ],
+     "options": [
+       {"name": "--now", "summary": "enable/disable 时立即启动/停止", "requiresValue": false},
+       {"name": "--user", "summary": "操作用户级服务", "requiresValue": false},
+       {"name": "-H", "summary": "操作远程主机", "requiresValue": true},
+       {"name": "--no-pager", "summary": "输出不分页", "requiresValue": false}
+     ]},
+    {"name": "service", "summary": "SysV 服务控制（老系统）", "summary_en": "run a System V init script", "category": "service", "keywords": ["服务", "SysV", "init", "service"], "requires_remote_validation": true,
+     "subcommands": [
+       {"name": "status", "summary": "查看服务状态"},
+       {"name": "start", "summary": "启动服务"},
+       {"name": "stop", "summary": "停止服务"},
+       {"name": "restart", "summary": "重启服务"}
+     ]},
+    {"name": "journalctl", "summary": "查询 systemd 日志", "summary_en": "query the systemd journal", "category": "service", "keywords": ["日志", "systemd", "log", "journal"], "requires_remote_validation": true,
+     "options": [
+       {"name": "-u", "summary": "只看指定单元的日志", "requiresValue": true},
+       {"name": "-f", "summary": "跟踪最新日志（类似 tail -f）", "requiresValue": false},
+       {"name": "-n", "summary": "显示最近 N 行", "requiresValue": true},
+       {"name": "--since", "summary": "起始时间（如 \"2024-01-01\" / \"1 hour ago\"）", "requiresValue": true},
+       {"name": "--until", "summary": "结束时间", "requiresValue": true},
+       {"name": "-p", "summary": "按优先级过滤（err/warning/info…）", "requiresValue": true},
+       {"name": "--no-pager", "summary": "输出不分页", "requiresValue": false},
+       {"name": "-b", "summary": "只看本次启动以来的日志", "requiresValue": false},
+       {"name": "--disk-usage", "summary": "日志磁盘占用", "requiresValue": false},
+       {"name": "--today", "summary": "只看今天的日志", "requiresValue": false}
+     ]},
     {"name": "crontab", "summary": "管理定时任务表", "summary_en": "maintain crontab files", "category": "service", "keywords": ["定时", "计划任务", "cron"]},
     {"name": "systemd-analyze", "summary": "分析系统启动性能", "summary_en": "analyze system boot-up performance", "category": "service", "keywords": ["启动", "性能", "systemd", "boot"], "requires_remote_validation": true},
 
-    {"name": "git", "summary": "分布式版本控制系统", "summary_en": "the stupid content tracker", "category": "devops", "keywords": ["版本", "代码", "git", "commit"]},
-    {"name": "docker", "summary": "容器引擎 CLI（镜像/容器/网络）", "summary_en": "build, run and manage containers", "category": "devops", "keywords": ["容器", "镜像", "docker", "container"], "requires_remote_validation": true},
-    {"name": "docker-compose", "summary": "Docker Compose 编排（多容器应用）", "summary_en": "define and run multi-container applications", "category": "devops", "aliases": ["docker compose", "compose"], "keywords": ["容器", "编排", "compose", "docker"], "requires_remote_validation": true},
-    {"name": "podman", "summary": "无守护进程容器工具（Docker 替代）", "summary_en": "tool for managing OCI containers and pods", "category": "devops", "keywords": ["容器", "podman", "rootless"], "requires_remote_validation": true},
-    {"name": "npm", "summary": "Node.js 包管理器", "summary_en": "javascript package manager", "category": "devops", "keywords": ["Node", "包", "npm", "package"]},
+    {"name": "git", "summary": "分布式版本控制系统", "summary_en": "the stupid content tracker", "category": "devops", "keywords": ["版本", "代码", "git", "commit"],
+     "subcommands": [
+       {"name": "status", "summary": "查看工作区状态"},
+       {"name": "log", "summary": "查看提交记录", "options": [
+         {"name": "--oneline", "summary": "每条提交一行", "requiresValue": false},
+         {"name": "-n", "summary": "只显示最近 N 条", "requiresValue": true},
+         {"name": "--graph", "summary": "ASCII 分支图", "requiresValue": false},
+         {"name": "--all", "summary": "含全部分支", "requiresValue": false},
+         {"name": "--author", "summary": "按作者过滤", "requiresValue": true},
+         {"name": "--since", "summary": "起始时间过滤", "requiresValue": true}
+       ]},
+       {"name": "branch", "summary": "查看/管理分支"},
+       {"name": "checkout", "summary": "切换分支或还原文件"},
+       {"name": "pull", "summary": "拉取远程并合并"},
+       {"name": "push", "summary": "推送提交到远程"},
+       {"name": "add", "summary": "暂存文件改动"},
+       {"name": "commit", "summary": "提交暂存的改动"},
+       {"name": "diff", "summary": "查看差异"},
+       {"name": "merge", "summary": "合并分支"},
+       {"name": "rebase", "summary": "变基到另一分支"},
+       {"name": "stash", "summary": "暂存/恢复现场"},
+       {"name": "fetch", "summary": "拉取远程引用（不合并）"},
+       {"name": "clone", "summary": "克隆仓库"},
+       {"name": "reset", "summary": "重置 HEAD（--soft/--hard）"},
+       {"name": "tag", "summary": "管理标签"},
+       {"name": "remote", "summary": "管理远程仓库"}
+     ],
+     "options": [
+       {"name": "-C", "summary": "在指定目录执行", "requiresValue": true}
+     ]},
+    {"name": "docker", "summary": "容器引擎 CLI（镜像/容器/网络）", "summary_en": "build, run and manage containers", "category": "devops", "keywords": ["容器", "镜像", "docker", "container"], "requires_remote_validation": true,
+     "subcommands": [
+       {"name": "ps", "summary": "查看容器", "options": [
+         {"name": "-a", "summary": "含已停止的容器", "requiresValue": false},
+         {"name": "-q", "summary": "只输出容器 ID", "requiresValue": false},
+         {"name": "--format", "summary": "自定义输出格式", "requiresValue": true}
+       ]},
+       {"name": "images", "summary": "查看镜像"},
+       {"name": "logs", "summary": "查看容器日志", "options": [
+         {"name": "-f", "summary": "跟踪日志输出", "requiresValue": false},
+         {"name": "--tail", "summary": "只看最近 N 行", "requiresValue": true}
+       ]},
+       {"name": "exec", "summary": "进入运行中的容器执行命令"},
+       {"name": "inspect", "summary": "查看容器/镜像详情"},
+       {"name": "start", "summary": "启动已停止的容器"},
+       {"name": "stop", "summary": "停止容器"},
+       {"name": "restart", "summary": "重启容器"},
+       {"name": "rm", "summary": "删除容器", "options": [
+         {"name": "-f", "summary": "强制删除（运行中）", "requiresValue": false}
+       ]},
+       {"name": "rmi", "summary": "删除镜像"},
+       {"name": "pull", "summary": "拉取镜像"},
+       {"name": "push", "summary": "推送镜像"},
+       {"name": "build", "summary": "按 Dockerfile 构建镜像"},
+       {"name": "run", "summary": "创建并启动容器"},
+       {"name": "compose", "summary": "Docker Compose 编排"},
+       {"name": "stats", "summary": "容器资源占用实时视图"},
+       {"name": "version", "summary": "查看版本信息"}
+     ],
+     "options": [
+       {"name": "-H", "summary": "连接指定 Docker 守护进程", "requiresValue": true}
+     ]},
+    {"name": "docker-compose", "summary": "Docker Compose 编排（多容器应用）", "summary_en": "define and run multi-container applications", "category": "devops", "aliases": ["docker compose", "compose"], "keywords": ["容器", "编排", "compose", "docker"], "requires_remote_validation": true,
+     "subcommands": [
+       {"name": "up", "summary": "创建并启动全部服务", "options": [
+         {"name": "-d", "summary": "后台运行", "requiresValue": false},
+         {"name": "--build", "summary": "启动前重新构建", "requiresValue": false}
+       ]},
+       {"name": "down", "summary": "停止并移除服务"},
+       {"name": "ps", "summary": "查看服务状态"},
+       {"name": "logs", "summary": "查看服务日志"},
+       {"name": "build", "summary": "构建服务镜像"},
+       {"name": "restart", "summary": "重启服务"},
+       {"name": "exec", "summary": "在服务容器中执行命令"}
+     ]},
+    {"name": "podman", "summary": "无守护进程容器工具（Docker 替代）", "summary_en": "tool for managing OCI containers and pods", "category": "devops", "keywords": ["容器", "podman", "rootless"], "requires_remote_validation": true,
+     "subcommands": [
+       {"name": "ps", "summary": "查看容器"},
+       {"name": "images", "summary": "查看镜像"},
+       {"name": "run", "summary": "创建并启动容器"},
+       {"name": "exec", "summary": "进入容器执行命令"},
+       {"name": "logs", "summary": "查看容器日志"},
+       {"name": "stop", "summary": "停止容器"},
+       {"name": "rm", "summary": "删除容器"}
+     ]},
+    {"name": "npm", "summary": "Node.js 包管理器", "summary_en": "javascript package manager", "category": "devops", "keywords": ["Node", "包", "npm", "package"],
+     "subcommands": [
+       {"name": "install", "summary": "安装依赖（i 简写）"},
+       {"name": "run", "summary": "运行 package.json 脚本"},
+       {"name": "test", "summary": "运行测试脚本"},
+       {"name": "update", "summary": "更新依赖"},
+       {"name": "uninstall", "summary": "卸载依赖"},
+       {"name": "publish", "summary": "发布包"}
+     ]},
     {"name": "node", "summary": "Node.js 运行时", "summary_en": "run Node.js programs", "category": "devops", "keywords": ["Node", "JavaScript", "运行", "runtime"]},
-    {"name": "python", "summary": "Python 解释器", "summary_en": "run Python programs", "category": "devops", "keywords": ["Python", "解释器", "py"]},
-    {"name": "pip", "summary": "Python 包管理器", "summary_en": "Python package installer", "category": "devops", "keywords": ["Python", "包", "pip", "安装"]},
-    {"name": "go", "summary": "Go 语言工具链（构建/测试/安装）", "summary_en": "the Go programming language tool", "category": "devops", "keywords": ["Go", "golang", "构建", "build"]},
-    {"name": "cargo", "summary": "Rust 包管理器与构建工具", "summary_en": "the Rust package manager and build tool", "category": "devops", "keywords": ["Rust", "包", "构建", "cargo"]}
+    {"name": "python", "summary": "Python 解释器", "summary_en": "run Python programs", "category": "devops", "keywords": ["Python", "解释器", "py"],
+     "options": [
+       {"name": "-m", "summary": "以模块方式运行（如 -m http.server）", "requiresValue": true},
+       {"name": "-V", "summary": "显示版本", "requiresValue": false},
+       {"name": "-c", "summary": "执行内联代码", "requiresValue": true},
+       {"name": "-i", "summary": "执行后进入交互模式", "requiresValue": false}
+     ]},
+    {"name": "pip", "summary": "Python 包管理器", "summary_en": "Python package installer", "category": "devops", "keywords": ["Python", "包", "pip", "安装"],
+     "subcommands": [
+       {"name": "install", "summary": "安装包"},
+       {"name": "list", "summary": "列出已安装包"},
+       {"name": "show", "summary": "查看包详情"},
+       {"name": "uninstall", "summary": "卸载包"},
+       {"name": "freeze", "summary": "导出依赖（requirements.txt）"}
+     ]},
+    {"name": "go", "summary": "Go 语言工具链（构建/测试/安装）", "summary_en": "the Go programming language tool", "category": "devops", "keywords": ["Go", "golang", "构建", "build"],
+     "subcommands": [
+       {"name": "build", "summary": "编译包"},
+       {"name": "run", "summary": "编译并运行"},
+       {"name": "test", "summary": "运行测试"},
+       {"name": "mod", "summary": "模块管理（tidy/init）"},
+       {"name": "fmt", "summary": "格式化源码"},
+       {"name": "get", "summary": "下载并安装依赖"},
+       {"name": "vet", "summary": "静态检查"}
+     ]},
+    {"name": "cargo", "summary": "Rust 包管理器与构建工具", "summary_en": "the Rust package manager and build tool", "category": "devops", "keywords": ["Rust", "包", "构建", "cargo"],
+     "subcommands": [
+       {"name": "build", "summary": "编译项目"},
+       {"name": "run", "summary": "编译并运行"},
+       {"name": "test", "summary": "运行测试"},
+       {"name": "add", "summary": "添加依赖"},
+       {"name": "update", "summary": "更新依赖"},
+       {"name": "check", "summary": "快速类型检查"},
+       {"name": "fmt", "summary": "格式化源码"}
+     ]}
   ]
 }

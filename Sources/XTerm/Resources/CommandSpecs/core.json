@@ -1,6 +1,16 @@
 {
   "commands": [
-    {"name": "ls", "summary": "列出目录内容", "summary_en": "list directory contents", "category": "basic", "keywords": ["目录", "文件", "list", "dir"]},
+    {"name": "ls", "summary": "列出目录内容", "summary_en": "list directory contents", "category": "basic", "keywords": ["目录", "文件", "list", "dir"],
+     "options": [
+       {"name": "-l", "summary": "详细列表（权限/大小/时间）", "requiresValue": false},
+       {"name": "-a", "summary": "显示隐藏文件", "requiresValue": false},
+       {"name": "-h", "summary": "大小人类可读（配合 -l）", "requiresValue": false},
+       {"name": "-R", "summary": "递归列出子目录", "requiresValue": false},
+       {"name": "-t", "summary": "按修改时间排序", "requiresValue": false},
+       {"name": "-S", "summary": "按文件大小排序", "requiresValue": false},
+       {"name": "-r", "summary": "逆序排列", "requiresValue": false},
+       {"name": "-F", "summary": "名称加类型标识（/ * @）", "requiresValue": false}
+     ]},
     {"name": "cd", "summary": "切换工作目录", "summary_en": "change directory", "category": "basic", "keywords": ["目录", "切换", "change"]},
     {"name": "pwd", "summary": "显示当前工作目录", "summary_en": "print working directory", "category": "basic", "keywords": ["目录", "当前", "where"]},
     {"name": "cp", "summary": "复制文件或目录", "summary_en": "copy files and directories", "category": "basic", "keywords": ["复制", "copy"]},
@@ -15,7 +25,23 @@
     {"name": "tail", "summary": "显示文件末尾若干行（-f 跟踪日志）", "summary_en": "output the last part of files", "category": "basic", "keywords": ["末尾", "日志", "跟踪", "log"]},
     {"name": "find", "summary": "按条件查找文件", "summary_en": "search for files in a directory hierarchy", "category": "basic", "keywords": ["查找", "搜索", "search", "find"]},
     {"name": "locate", "summary": "按索引数据库快速查找文件", "summary_en": "find files by name from index database", "category": "basic", "keywords": ["查找", "搜索", "search"]},
-    {"name": "grep", "summary": "按模式（正则）搜索文本", "summary_en": "print lines matching a pattern", "category": "basic", "keywords": ["搜索", "文本", "正则", "search", "pattern"]},
+    {"name": "grep", "summary": "按模式（正则）搜索文本", "summary_en": "print lines matching a pattern", "category": "basic", "keywords": ["搜索", "文本", "正则", "search", "pattern"],
+     "options": [
+       {"name": "-r", "summary": "递归搜索目录", "requiresValue": false},
+       {"name": "-i", "summary": "忽略大小写", "requiresValue": false},
+       {"name": "-n", "summary": "显示行号", "requiresValue": false},
+       {"name": "-v", "summary": "反向匹配（取补集）", "requiresValue": false},
+       {"name": "-E", "summary": "扩展正则（EGREP）", "requiresValue": false},
+       {"name": "-F", "summary": "按固定字符串匹配（FGREP）", "requiresValue": false},
+       {"name": "-c", "summary": "只统计命中行数", "requiresValue": false},
+       {"name": "-l", "summary": "只列出命中的文件名", "requiresValue": false},
+       {"name": "-w", "summary": "全词匹配", "requiresValue": false},
+       {"name": "-A", "summary": "显示命中后 N 行", "requiresValue": true},
+       {"name": "-B", "summary": "显示命中前 N 行", "requiresValue": true},
+       {"name": "-C", "summary": "显示命中前后各 N 行", "requiresValue": true},
+       {"name": "--include", "summary": "限定搜索的文件名模式", "requiresValue": true},
+       {"name": "--exclude", "summary": "排除文件名模式", "requiresValue": true}
+     ]},
     {"name": "sed", "summary": "流编辑器（查找替换/行处理）", "summary_en": "stream editor for filtering and transforming text", "category": "basic", "keywords": ["替换", "编辑", "sed", "stream"]},
     {"name": "awk", "summary": "按列/字段处理文本", "summary_en": "pattern scanning and processing language", "category": "basic", "keywords": ["列", "字段", "文本", "awk"]},
     {"name": "xargs", "summary": "把标准输入转换为命令参数", "summary_en": "build and execute command lines from stdin", "category": "basic", "keywords": ["参数", "批量", "pipe"]},

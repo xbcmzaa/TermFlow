@@ -1,7 +1,22 @@
 {
   "commands": [
     {"name": "ping", "summary": "测试网络连通性", "summary_en": "send ICMP ECHO_REQUEST to network hosts", "category": "network", "keywords": ["连通", "网络", "ping"]},
-    {"name": "curl", "summary": "HTTP/URL 数据传输客户端", "summary_en": "transfer data from or to a server", "category": "network", "keywords": ["HTTP", "请求", "下载", "http", "api"]},
+    {"name": "curl", "summary": "HTTP/URL 数据传输客户端", "summary_en": "transfer data from or to a server", "category": "network", "keywords": ["HTTP", "请求", "下载", "http", "api"],
+     "options": [
+       {"name": "-X", "summary": "指定请求方法（GET/POST/PUT…）", "requiresValue": true},
+       {"name": "-H", "summary": "添加请求头（可多次）", "requiresValue": true},
+       {"name": "-d", "summary": "请求体数据（隐含 POST）", "requiresValue": true},
+       {"name": "-o", "summary": "保存到指定文件", "requiresValue": true},
+       {"name": "-O", "summary": "按远端文件名保存", "requiresValue": false},
+       {"name": "-L", "summary": "跟随重定向", "requiresValue": false},
+       {"name": "-k", "summary": "忽略证书校验（自签场景）", "requiresValue": false},
+       {"name": "-s", "summary": "静默（不显示进度）", "requiresValue": false},
+       {"name": "-i", "summary": "输出含响应头", "requiresValue": false},
+       {"name": "-u", "summary": "认证（user:password）", "requiresValue": true},
+       {"name": "-w", "summary": "输出格式模板（如 %{http_code}）", "requiresValue": true},
+       {"name": "--connect-timeout", "summary": "连接超时秒数", "requiresValue": true},
+       {"name": "--data", "summary": "POST 数据（同 -d）", "requiresValue": true}
+     ]},
     {"name": "wget", "summary": "命令行下载工具", "summary_en": "network downloader", "category": "network", "keywords": ["下载", "download", "wget"]},
     {"name": "ip", "summary": "查看/配置网络接口与路由（iproute2）", "summary_en": "show / manipulate routing, devices, policy routing", "category": "network", "aliases": ["iproute2"], "keywords": ["网卡", "路由", "IP", "interface"]},
     {"name": "ss", "summary": "查看 socket 连接统计（netstat 替代）", "summary_en": "another utility to investigate sockets", "category": "network", "keywords": ["端口", "连接", "socket", "TCP"]},
@@ -9,7 +24,19 @@
     {"name": "traceroute", "summary": "跟踪到目标的路由路径", "summary_en": "trace the route to a host", "category": "network", "keywords": ["路由", "路径", "trace", "route"]},
     {"name": "nslookup", "summary": "查询域名解析（DNS）", "summary_en": "query Internet name servers interactively", "category": "network", "keywords": ["DNS", "域名", "解析"]},
     {"name": "dig", "summary": "DNS 查询工具（输出详细）", "summary_en": "DNS lookup utility", "category": "network", "keywords": ["DNS", "域名", "解析", "dns"]},
-    {"name": "ssh", "summary": "远程登录（安全外壳）", "summary_en": "OpenSSH remote login client", "category": "network", "keywords": ["远程", "登录", "SSH", "remote"]},
+    {"name": "ssh", "summary": "远程登录（安全外壳）", "summary_en": "OpenSSH remote login client", "category": "network", "keywords": ["远程", "登录", "SSH", "remote"],
+     "options": [
+       {"name": "-p", "summary": "目标端口", "requiresValue": true},
+       {"name": "-i", "summary": "私钥文件路径", "requiresValue": true, "valueType": "file"},
+       {"name": "-L", "summary": "本地端口转发 [bind:]port:host:hport", "requiresValue": true},
+       {"name": "-R", "summary": "远程端口转发", "requiresValue": true},
+       {"name": "-D", "summary": "动态转发（SOCKS 代理）", "requiresValue": true},
+       {"name": "-J", "summary": "经跳板机连接", "requiresValue": true},
+       {"name": "-v", "summary": "详细日志（可叠加 -vvv）", "requiresValue": false},
+       {"name": "-C", "summary": "启用压缩", "requiresValue": false},
+       {"name": "-N", "summary": "仅转发端口不执行命令", "requiresValue": false},
+       {"name": "-t", "summary": "强制分配 TTY（多层登录）", "requiresValue": false}
+     ]},
     {"name": "scp", "summary": "基于 SSH 的远程复制", "summary_en": "secure copy (remote file copy)", "category": "network", "keywords": ["复制", "传输", "SSH", "copy"]},
     {"name": "rsync", "summary": "增量同步/备份文件（可跨主机）", "summary_en": "fast and versatile file copying tool", "category": "network", "keywords": ["同步", "备份", "传输", "sync"]},
     {"name": "nc", "summary": "TCP/UDP 读写网络工具（瑞士军刀）", "summary_en": "arbitrary TCP and UDP connections and listens", "category": "network", "aliases": ["netcat"], "keywords": ["端口", "TCP", "UDP", "连接", "socket"]}

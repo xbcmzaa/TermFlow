@@ -167,14 +167,19 @@ struct CommandMatcherTests {
         #expect(one.maxCandidates >= 1)
     }
 
-    @Test("引擎按上下文出候选：命令位置出，参数位置不出（P1 范围）")
+    @Test("引擎按上下文三级分派：命令/子命令位置出，普通参数值位置不出（P4 契约）")
     func contextDispatch() {
         // 光标在首命令位置 → 出候选
         let atCommand = CommandContextParser.parse(line: "ls", cursorOffset: 2)
         #expect(!engine.suggestions(for: atCommand).isEmpty)
-        // 已有首命令（参数位置）→ P1 不出命令候选
-        let atArgument = CommandContextParser.parse(line: "docker ps", cursorOffset: 8)
-        #expect(engine.suggestions(for: atArgument).isEmpty)
+        // 第二 token = 子命令位置（P4）→ 出子命令候选，不再是 P1 时代的空
+        let atSubcommand = CommandContextParser.parse(line: "docker p", cursorOffset: 8)
+        let subs = engine.suggestions(for: atSubcommand)
+        #expect(!subs.isEmpty, "docker p 应出子命令候选")
+        #expect(subs.allSatisfy { $0.subcommand != nil })
+        // 普通参数值位置（无子命令知识、非 "-" token）→ 不出候选（P5 远程路径接手）
+        let atValue = CommandContextParser.parse(line: "cd /va", cursorOffset: 6)
+        #expect(engine.suggestions(for: atValue).isEmpty)
         // 空行不出（“至少 1 个有效字符后显示”）
         let blank = CommandContextParser.parse(line: "", cursorOffset: 0)
         #expect(engine.suggestions(for: blank).isEmpty)

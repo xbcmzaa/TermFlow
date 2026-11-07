@@ -57,6 +57,19 @@ final class SuggestionController: ObservableObject {
     /// 输出打点节流：refresh 由 rangeChanged 驱动，输出高峰期限频
     private var lastRefreshAt = Date.distantPast
 
+    // MARK: - 远程补全状态（P5）
+
+    /// 远程候选查询代次号：新查询作度旧结果（旧结果回来时丢弃，不覆盖更新的输入）
+    private var remoteGeneration = 0
+    /// 防抖 + 查询任务（150ms：不每键一次 SSH，红线 §9.3）
+    private var remoteDebounceTask: Task<Void, Never>?
+    /// 会话级 provider（缓存与 exec 代理绑定）
+    private var remoteProvider: RemoteCompletionProvider?
+    /// 远程已验证存在的命令（requires_remote_validation 过滤；nil = 未验证（降级全展示））
+    private var validatedRemoteCommands: Set<String>?
+    private var remoteValidationAt = Date.distantPast
+    private var remoteValidationTask: Task<Void, Never>?
+
     // MARK: - 生命周期
 
     init(engine: CommandSuggestionEngine) {
@@ -80,6 +93,11 @@ final class SuggestionController: ObservableObject {
     func attach(view: TermFlowTerminalView, session: TerminalSession) {
         self.view = view
         self.session = session
+        // P5：远程补全 provider（exec 代理每次调用时实时读取——连接重连后自动指向新连接）
+        remoteProvider = RemoteCompletionProvider(exec: { [weak session] command in
+            guard let proxy = session?.remoteExecProxy else { return nil }
+            return await proxy(command)
+        })
     }
 
     /// PTY 输出打点（降级模式的 shell 空闲判定）
@@ -112,38 +130,116 @@ final class SuggestionController: ObservableObject {
         context = parsed.context
         inputMode = parsed.mode
 
-        // P2 范围：仅命令名位置出候选（P4 扩展子命令/参数，P5 扩展远程路径）
-        guard parsed.context.isAtCommandPosition else {
-            hide()
-            return
-        }
         let token = parsed.context.leadingToken
         // 最少触发字符（任务书 §8.3：至少 1 个有效字符后显示）
-        guard token.count >= settings.suggestionMinChars else {
-            hide()
-            return
-        }
-        // 用户已对该 token 按 Esc：换 token 前不再自动弹出
-        guard token != dismissedToken else {
-            hide()
-            return
-        }
-        // 最大候选数走实时设置（engine 只提供知识库）
-        let suggestions = CommandMatcher.candidates(
-            for: token,
-            in: engine.catalog,
-            maxCount: settings.maxSuggestions
-        )
-        guard !suggestions.isEmpty else {
+        guard token.count >= settings.suggestionMinChars, token != dismissedToken else {
             hide()
             return
         }
 
+        // 命令存在性验证（后台惰性一次，5 分钟 TTL）
+        scheduleRemoteCommandValidation()
+
+        // P4：引擎三级分派（命令 / 子命令 / 参数）
+        let local = engine.suggestions(for: parsed.context, maxCount: settings.maxSuggestions)
+        if !local.isEmpty {
+            present(filterByRemoteExistence(local))
+            return
+        }
+
+        // P5：远程/本地扩展候选（路径/进程/SSH 主机）
+        guard settings.remotePathCompletionEnabled,
+              let kind = RemoteCompletionTrigger.kind(for: parsed.context) else {
+            hide()
+            return
+        }
+        requestRemote(kind: kind, context: parsed.context)
+    }
+
+    /// 呈现候选（本地/远程共用：变化重置选中、定位锚点）
+    private func present(_ suggestions: [SuggestionCandidate]) {
         let changed = suggestions.map(\.id) != candidates.map(\.id)
         candidates = suggestions
         if changed { selectedIndex = 0 }
         isVisible = true
         updateAnchor()
+    }
+
+    /// 收起弹窗但保留 context/集成状态（远程查询过渡态；完整 refresh 会重建）
+    private func hideCandidates() {
+        isVisible = false
+        candidates = []
+        selectedIndex = 0
+    }
+
+    // MARK: - 远程候选（P5：防抖 + 代次号 + 回填前重验）
+
+    private func requestRemote(kind: RemoteCandidate.Kind, context: CommandContext) {
+        hideCandidates()
+        remoteGeneration += 1
+        let generation = remoteGeneration
+        remoteDebounceTask?.cancel()
+        // 防抖 150ms：连续击键合并为一次远程查询（不每键一次 SSH，红线 §9.3）
+        remoteDebounceTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled, let self else { return }
+            await self.performRemoteQuery(kind: kind, context: context, generation: generation)
+        }
+    }
+
+    private func performRemoteQuery(kind: RemoteCandidate.Kind,
+                                     context: CommandContext, generation: Int) async {
+        guard let session, let provider = remoteProvider,
+              generation == remoteGeneration else { return }
+        let token = context.leadingToken
+        let result: [RemoteCandidate]?
+        switch kind {
+        case .path:
+            result = await provider.paths(token: token, workingDirectory: session.currentDirectory)
+        case .process:
+            result = await provider.processes(fillPID: context.completedTokens.first == "kill")
+        case .host:
+            result = await provider.sshHosts()
+        }
+        // 代次号：期间发生了新查询/新输入 → 旧结果丢弃，不覆盖更新的输入
+        guard generation == remoteGeneration else { return }
+        guard let result, !result.isEmpty else { return }
+        // 回填前重取活上下文：token 未变且仍是同一种远程位置才显示
+        guard let parsed = resolveInputContext(),
+              parsed.context.leadingToken == token,
+              RemoteCompletionTrigger.kind(for: parsed.context) == kind else { return }
+        present(result.prefix(settings.maxSuggestions).map {
+            SuggestionCandidate.makeRemote($0, token: token,
+                                           parentCommand: context.completedTokens.first)
+        })
+    }
+
+    // MARK: - 命令存在性验证（requires_remote_validation）
+
+    /// 惰性批量验证一次（后台）：远端存在的命令集合用于过滤知识库标记项。
+    /// 验证失败/未验证 → 不过滤（降级不阻断，可用性优先）。
+    private func scheduleRemoteCommandValidation() {
+        guard session?.remoteExecProxy != nil,
+              remoteValidationTask == nil,
+              Date().timeIntervalSince(remoteValidationAt) > RemoteCompletionProvider.validatedCommandTTL else { return }
+        let pending = engine.catalog.filter(\.requiresRemoteValidation).map(\.name)
+        guard !pending.isEmpty else { return }
+        remoteValidationAt = Date()
+        remoteValidationTask = Task { [weak self] in
+            guard let self, let provider = self.remoteProvider else { return }
+            if let found = await provider.validateCommands(pending) {
+                self.validatedRemoteCommands = found
+            }
+            self.remoteValidationTask = nil
+        }
+    }
+
+    /// 远程存在性过滤：已验证集合存在时，标记命令只保留远端存在的；未验证 → 全保留
+    private func filterByRemoteExistence(_ suggestions: [SuggestionCandidate]) -> [SuggestionCandidate] {
+        guard let validated = validatedRemoteCommands else { return suggestions }
+        return suggestions.filter { candidate in
+            !candidate.spec.requiresRemoteValidation || validated.contains(candidate.spec.name)
+        }
     }
 
     /// 解析当前输入上下文：L1 精确 → L0 启发式 → nil
@@ -255,6 +351,7 @@ final class SuggestionController: ObservableObject {
         guard atLineEnd else { return false }
         let candidate = candidates[selectedIndex]
         // 候选与已输入完全一致：用户意图是执行，放行
+        if candidate.remote?.insertText == context.leadingToken { return false }
         if candidate.spec.name == context.leadingToken { return false }
         accept(candidate, trailingSpace: true)
         return true

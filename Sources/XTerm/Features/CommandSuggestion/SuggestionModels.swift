@@ -125,6 +125,25 @@ struct CommandSpec: Codable, Hashable, Identifiable, Sendable {
 
 // MARK: - 匹配结果（候选 + 高亮区间）
 
+// MARK: - 远程补全候选（P5）
+
+/// 一条远程/本地扩展候选（路径/进程/SSH 主机）
+/// 经 SuggestionCandidate.remote 载荷进入同一弹窗管线（高亮/填入/键选全复用）
+struct RemoteCandidate: Hashable, Sendable {
+    enum Kind: String, Hashable, Sendable {
+        case path      // 远程目录/文件（cd / cat / ls …，只读 ls 列出）
+        case process   // 远程进程（kill / pkill，ps 只读列出）
+        case host      // ssh/scp 目标主机（本地 ~/.ssh/config + known_hosts，零网络）
+    }
+    let kind: Kind
+    /// 展示名（相对当前输入：路径取 basename，目录带尾 /；进程为 “PID 命令名”）
+    let displayName: String
+    /// 填入文本（路径目录含尾随 /，可直接继续输入；含空格等特殊字符时已 shellquote）
+    let insertText: String
+    /// 弹窗说明
+    let summary: String
+}
+
 /// 匹配方式（值越小排序越靠前）
 enum MatchKind: Int, Comparable, Hashable, Sendable {
     case exact = 0        // 名称全等
@@ -152,35 +171,59 @@ struct SuggestionCandidate: Identifiable, Hashable, Sendable {
     let subcommand: SubcommandSpec?
     /// P4：非 nil = 参数候选（spec 为其父命令）
     let option: OptionSpec?
+    /// P5：非 nil = 远程/本地扩展候选（spec 为合成占位，父命令可能不在知识库）
+    let remote: RemoteCandidate?
 
     var id: String {
         var key = spec.name
         if let subcommand { key += " ▸ \(subcommand.name)" }
         if let option { key += " ▸ \(option.name)" }
+        if let remote { key += " ▸ remote(\(remote.kind.rawValue)) \(remote.displayName)" }
         return key
     }
 
-    /// UI 展示名（子命令/参数候选时为其自身名称）
-    var displayName: String { subcommand?.name ?? option?.name ?? spec.name }
+    /// UI 展示名（子命令/参数/远程候选时为其自身名称）
+    var displayName: String { remote?.displayName ?? subcommand?.name ?? option?.name ?? spec.name }
     /// UI 说明
     var displaySummary: String {
-        subcommand?.summary ?? option?.summary ?? spec.summary
+        remote?.summary ?? subcommand?.summary ?? option?.summary ?? spec.summary
     }
-    /// 填入目标文本（子命令/参数填自身名；命令填 insertText）
+    /// 填入目标文本（远程填 insertText；子命令/参数填自身名；命令填 insertText）
     var effectiveInsertText: String {
-        subcommand?.name ?? option?.name ?? spec.effectiveInsertText
+        remote?.insertText ?? subcommand?.name ?? option?.name ?? spec.effectiveInsertText
     }
     /// 弹窗分类图标（子命令/参数沿用父命令分类）
     var displayCategory: CommandCategory { spec.category }
 
     init(spec: CommandSpec, matchKind: MatchKind,
          highlightRanges: [Range<Int>], matchedAlias: String? = nil,
-         subcommand: SubcommandSpec? = nil, option: OptionSpec? = nil) {
+         subcommand: SubcommandSpec? = nil, option: OptionSpec? = nil,
+         remote: RemoteCandidate? = nil) {
         self.spec = spec
         self.matchKind = matchKind
         self.highlightRanges = highlightRanges
         self.matchedAlias = matchedAlias
         self.subcommand = subcommand
         self.option = option
+        self.remote = remote
+    }
+
+    /// P5：远程/本地扩展候选便捷构造
+    /// - Parameters:
+    ///   - token: 用户当前正在输入的 token（用于前缀高亮区间计算）
+    ///   - parentCommand: 父命令名（仅用于弹窗分类图标沿父命令；不在知识库时合成占位 spec）
+    static func makeRemote(_ candidate: RemoteCandidate,
+                           token: String, parentCommand: String?) -> SuggestionCandidate {
+        let parentSpec = CommandSpec(name: parentCommand ?? "",
+                                     summary: candidate.summary,
+                                     summaryEN: "", category: .basic)
+        let display = candidate.displayName
+        // 高亮：token（去 dirname 后的 basename 段）与 displayName 的公共前缀
+        let tokenTail = token.split(separator: "/", omittingEmptySubsequences: false).last.map(String.init) ?? token
+        let common = zip(tokenTail.unicodeScalars, display.unicodeScalars).prefix { $0 == $1 }.count
+        return SuggestionCandidate(spec: parentSpec,
+                                   matchKind: common >= display.utf16.count && !display.isEmpty ? .exact : .prefix,
+                                   highlightRanges: common > 0 ? [0..<common] : [],
+                                   remote: candidate)
     }
 }

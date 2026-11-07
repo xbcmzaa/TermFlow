@@ -90,6 +90,13 @@ final class TerminalSession: ObservableObject, Identifiable {
     private var userClosed = false
     private var runTask: Task<Void, Never>?
 
+    /// P5：远程补全 exec 代理（只读命令）。
+    /// 常量闭包（init 一次构造）：连接状态由 execHandle.client 动态表达——
+    /// nil = 无活跃连接；连接关闭后 in-flight 请求自然抛错返回 nil，无悬挂访问。
+    nonisolated let remoteExecProxy: @Sendable (_ command: String) async -> String?
+    /// exec 客户端句柄（独立小对象：@Sendable 代理闭包只捕获它，避免跨域捕获 SSHClient/Session）
+    nonisolated let execHandle = RemoteExecHandle()
+
     init(config: SessionConfig, credentials: Credentials,
          hostKeyDecider: @Sendable @escaping (HostKeyChallenge) async -> Bool,
          jumpPlan: SSHJumpPlan = .direct) {
@@ -98,6 +105,19 @@ final class TerminalSession: ObservableObject, Identifiable {
         self.hostKeyDecider = hostKeyDecider
         self.jumpPlan = jumpPlan
         self.title = config.displayName
+        // P5：远程补全 exec 代理（常量：运行时经句柄动态判连接，无连接立即返回 nil）
+        let handle = execHandle
+        self.remoteExecProxy = { command in
+            guard let client = handle.client else { return nil }
+            // SSHClient 非 Sendable：与 MonitorSession 采集闭包同模式（nonisolated(unsafe) 传递）
+            nonisolated(unsafe) let captured = client
+            do {
+                let buffer = try await captured.executeCommand(command)
+                return String(buffer: buffer)
+            } catch {
+                return nil
+            }
+        }
     }
 
     var isEnded: Bool {
@@ -143,6 +163,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         userClosed = true
         runTask?.cancel()
         pump.clearWriter()
+        execHandle.client = nil
         phase = .closed
         for pane in panes {
             pane.disconnect()
@@ -214,6 +235,10 @@ final class TerminalSession: ObservableObject, Identifiable {
                 await setPhase(.connected)
                 attempt = 0
 
+                // P5：连接存续期内登记 exec 客户端（代理闭包常量在 init 构造，
+                // 经句柄动态读取；退出路径统一置空）
+                execHandle.client = conn.client
+
                 // COLORTERM 走 SSH env 请求（需服务器 AcceptEnv/PermitUserEnvironment 才会生效，
                 // 不生效也不影响 256 色；TrueColor 的实际能力由 SwiftTerm 渲染器保证）。
                 try await conn.client.withPTY(
@@ -260,12 +285,14 @@ final class TerminalSession: ObservableObject, Identifiable {
 
                 // withPTY 正常返回 = 远端 shell 退出（exit/logout）
                 pump.clearWriter()
+                execHandle.client = nil
                 try? await conn.close()
                 await setPhase(.closed)
                 await fireEnded()
                 return nil
             } catch {
                 pump.clearWriter()
+                execHandle.client = nil
                 Self.log.error("连接失败: \(String(describing: error), privacy: .public)")
 
                 // PTY/shell 被服务器明确拒绝（审计代理、PermitTTY no 等）：不重连，直接报明确错误
@@ -401,4 +428,14 @@ private final class PumpState: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         writer = nil
     }
+}
+
+// MARK: - P5：远程补全 exec 句柄
+
+/// SSHClient 引用的最小共享容器：
+/// 补全代理闭包是 @Sendable，不能捕获非 Sendable 的 SSHClient/Session 本体，
+/// 经此句柄（@unchecked Sendable，仅存一个引用、读写由生命周期顺序保证）间接存取；
+/// 引用置空由 TerminalSession 退出路径统一执行（clearWriter 旁），与 remoteExecProxy 同步。
+final class RemoteExecHandle: @unchecked Sendable {
+    nonisolated(unsafe) var client: SSHClient?
 }

@@ -282,6 +282,60 @@ struct SnapshotRenderTests {
         }
     }
 
+    // MARK: - v0.27 远程候选弹窗（P5：路径/进程载荷）
+
+    @Test("补全弹窗·远程候选离屏渲染（cd 路径 + kill 进程）")
+    func renderRemoteSuggestionPopup() throws {
+        let engine = CommandSuggestionEngine.shared
+
+        // cd /etc/ 场景：路径候选（目录带尾 /，说明为「目录/文件」）
+        let paths: [RemoteCandidate] = [
+            .init(kind: .path, displayName: "hosts/", insertText: "/etc/hosts/", summary: "目录"),
+            .init(kind: .path, displayName: "resolv.conf", insertText: "/etc/resolv.conf", summary: "文件"),
+            .init(kind: .path, displayName: "sshd_config", insertText: "/etc/sshd_config", summary: "文件"),
+        ]
+        let pathCandidates = paths.map {
+            SuggestionCandidate.makeRemote($0, token: "/etc/", parentCommand: "cd")
+        }
+        let pathController = SuggestionController(engine: engine)
+        pathController.debugPresent(candidates: pathCandidates,
+                                    anchor: CGPoint(x: 36, y: 130), flippedUp: false)
+        let pathPNG = try #require(
+            renderViewPNG(CommandSuggestionPopup(controller: pathController)
+                            .frame(width: 460, height: 320)
+                            .background(TermFlowPalette.terminalBackground),
+                          size: CGSize(width: 460, height: 320)),
+            "远程路径候选弹窗渲染失败"
+        )
+        #expect(pathPNG.count > 10_000, "路径候选渲染应有实际内容（当前 \(pathPNG.count) 字节）")
+        if let dir = Self.archiveDir() {
+            try pathPNG.write(to: dir.appendingPathComponent("suggestion-popup-remote-paths.png"))
+        }
+
+        // kill 场景：进程候选（PID + 命令名，填入 PID）
+        let processes: [RemoteCandidate] = [
+            .init(kind: .process, displayName: "142 sshd", insertText: "142", summary: "进程"),
+            .init(kind: .process, displayName: "900 zsh", insertText: "900", summary: "进程"),
+        ]
+        let processCandidates = processes.map {
+            SuggestionCandidate.makeRemote($0, token: "1", parentCommand: "kill")
+        }
+        let processController = SuggestionController(engine: engine)
+        processController.debugPresent(candidates: processCandidates,
+                                       anchor: CGPoint(x: 36, y: 130), flippedUp: false)
+        let processPNG = try #require(
+            renderViewPNG(CommandSuggestionPopup(controller: processController)
+                            .frame(width: 460, height: 320)
+                            .background(TermFlowPalette.terminalBackground),
+                          size: CGSize(width: 460, height: 320)),
+            "远程进程候选弹窗渲染失败"
+        )
+        #expect(processPNG.count > 10_000, "进程候选渲染应有实际内容（当前 \(processPNG.count) 字节）")
+        if let dir = Self.archiveDir() {
+            try processPNG.write(to: dir.appendingPathComponent("suggestion-popup-remote-process.png"))
+        }
+    }
+
     // MARK: - v0.15.0 终端外观设置
 
     @Test("设置页离屏渲染（左导航 + 通用/关于）")
@@ -301,9 +355,18 @@ struct SnapshotRenderTests {
         #expect(aboutPNG.count > 20_000, "关于页渲染应有实际内容（当前 \(aboutPNG.count) 字节）")
         #expect(generalPNG != aboutPNG, "切换分类后内容应不同")
 
+        // v0.27 智能补全设置节（P6：命令补全开关组 + Shell 集成指引）
+        SettingsView.pendingSection = .completion
+        let completionPNG = try #require(
+            renderViewPNG(SettingsView(), size: CGSize(width: 980, height: 760)),
+            "设置页（智能补全）离屏渲染失败"
+        )
+        #expect(completionPNG.count > 20_000, "智能补全节渲染应有实际内容（当前 \(completionPNG.count) 字节）")
+
         if let dir = Self.archiveDir() {
             try generalPNG.write(to: dir.appendingPathComponent("settings-general.png"))
             try aboutPNG.write(to: dir.appendingPathComponent("settings-about.png"))
+            try completionPNG.write(to: dir.appendingPathComponent("settings-completion.png"))
         }
     }
 

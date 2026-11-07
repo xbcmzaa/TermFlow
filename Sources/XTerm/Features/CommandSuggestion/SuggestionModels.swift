@@ -192,8 +192,32 @@ struct SuggestionCandidate: Identifiable, Hashable, Sendable {
     var effectiveInsertText: String {
         remote?.insertText ?? subcommand?.name ?? option?.name ?? spec.effectiveInsertText
     }
-    /// 弹窗分类图标（子命令/参数沿用父命令分类）
+    /// 弹窗分类图标（子命令/参数沿用父命令分类；远程候选按 kind）
     var displayCategory: CommandCategory { spec.category }
+
+    /// 弹窗分类图标（远程候选按 kind 专属图标；其余沿用父命令分类图标）
+    var displayIcon: String {
+        if let remote {
+            switch remote.kind {
+            case .path: return "folder"
+            case .process: return "cpu"
+            case .host: return "network"
+            }
+        }
+        return spec.category.icon
+    }
+
+    /// 弹窗分类标签（远程候选按 kind 标注，避免合成占位 spec 的「基础命令」误标）
+    var displayCategoryLabel: String {
+        if let remote {
+            switch remote.kind {
+            case .path: return "远程路径"
+            case .process: return "进程"
+            case .host: return "SSH 主机"
+            }
+        }
+        return spec.category.label
+    }
 
     init(spec: CommandSpec, matchKind: MatchKind,
          highlightRanges: [Range<Int>], matchedAlias: String? = nil,

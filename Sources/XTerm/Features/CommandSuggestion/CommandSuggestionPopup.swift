@@ -51,7 +51,7 @@ struct CommandSuggestionPopup: View {
         let selected = index == controller.selectedIndex
         return HStack(spacing: 7) {
             if settings.suggestionShowIcons {
-                Image(systemName: candidate.spec.category.icon)
+                Image(systemName: candidate.displayIcon)
                     .font(.system(size: 11, weight: .light))
                     .foregroundStyle(TermFlowPalette.accent.opacity(selected ? 1 : 0.7))
                     .frame(width: 14)
@@ -75,7 +75,7 @@ struct CommandSuggestionPopup: View {
                     .background(TermFlowPalette.panelSubBackground)
                     .clipShape(Capsule())
             }
-            Text(candidate.spec.category.label)
+            Text(candidate.displayCategoryLabel)
                 .font(.system(size: 9))
                 .foregroundStyle(TermFlowPalette.textTertiary)
         }

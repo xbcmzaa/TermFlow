@@ -26,6 +26,7 @@ struct SettingsView: View {
         case typography = "排版"
         case cursor = "光标"
         case highlighting = "语义高亮"
+        case completion = "智能补全"
         case about = "关于"
 
         var id: String { rawValue }
@@ -38,6 +39,7 @@ struct SettingsView: View {
             case .typography: return "text.alignleft"
             case .cursor: return "cursorarrow"
             case .highlighting: return "highlighter"
+            case .completion: return "sparkles"
             case .about: return "info.circle"
             }
         }
@@ -51,6 +53,7 @@ struct SettingsView: View {
             case .typography: return "字体与行距"
             case .cursor: return "形状与闪烁"
             case .highlighting: return "文本识别"
+            case .completion: return "命令补全与 Shell 集成"
             case .about: return "版本与开源致谢"
             }
         }
@@ -136,6 +139,8 @@ struct SettingsView: View {
                     cursorSection
                 case .highlighting:
                     highlightingSection
+                case .completion:
+                    completionSection
                 case .about:
                     aboutSection
                     openSourceSection
@@ -303,6 +308,72 @@ struct SettingsView: View {
             ForEach(HighlightCategory.allCases) { category in
                 Toggle(category.label, isOn: binding(for: category))
                     .disabled(!settings.semanticHighlightEnabled)
+            }
+        }
+    }
+
+    // MARK: 智能补全（P6：设置页智能补全节 + Shell 集成指引）
+
+    /// Shell 集成安装片段的目标 shell（bash / zsh）
+    @State private var integrationShell: String = "bash"
+
+    private var completionSection: some View {
+        Group {
+            Section("命令补全") {
+                Toggle("启用智能命令补全", isOn: $settings.suggestionEnabled)
+                if settings.suggestionEnabled {
+                    Stepper(value: $settings.maxSuggestions, in: 3...15) {
+                        LabeledContent("候选数量上限", value: "\(settings.maxSuggestions) 条")
+                    }
+                    Stepper(value: $settings.suggestionMinChars, in: 1...3) {
+                        LabeledContent("最少触发字符", value: "\(settings.suggestionMinChars) 字符")
+                    }
+                    Toggle("↑↓ 键优先切换历史命令", isOn: $settings.arrowKeysNavigateHistory)
+                    Toggle("远程路径补全", isOn: $settings.remotePathCompletionEnabled)
+                    Toggle("候选显示中文说明", isOn: $settings.suggestionChineseDescriptions)
+                    Toggle("候选显示分类图标", isOn: $settings.suggestionShowIcons)
+                }
+                Text("命令与子命令/参数来自本地知识库（71 条，零网络）；远程路径与命令存在性验证只用只读命令（ls / ps / command -v），按会话缓存，不会逐键发起请求。Enter 只填入不执行。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Section("Shell 集成（OSC 133）") {
+                Text("不安装片段也可用（光标行启发式降级）；安装后获得精确模式：命令行重建不再依赖启发式，多行编辑/续行场景更准。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Picker("目标 Shell", selection: $integrationShell) {
+                    Text("Bash（~/.bashrc）").tag("bash")
+                    Text("Zsh（~/.zshrc）").tag("zsh")
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 300)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("安装步骤")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Text(ShellIntegrationScript.installHint(forShell: integrationShell))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                HStack {
+                    Button("复制集成片段") {
+                        let script = ShellIntegrationScript.script(forShell: integrationShell)
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(script, forType: .string)
+                    }
+                    Spacer()
+                }
+                Text("片段仅在 TermFlow 会话内生效（TERM_PROGRAM 守卫），不影响其他终端；卸载时删除 rc 文件中「TermFlow shell integration」标记区段即可。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }

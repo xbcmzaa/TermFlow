@@ -633,8 +633,11 @@ struct SnapshotRenderTests {
 
     /// v0.28.3 布局协作回归：窄窗下中央表格（12 列固定宽 ~1130）不得挤掉左栏/右栏
     /// ——修复方式为表格横向可滚（硬宽度不再向父级传播）。渲染 1024 窄窗整窗，
-    /// 三栏必须共存（rail + 左栏分组树 + 中央表格 + 右栏监控），存档供人工核对。
-    @Test("窄窗三栏共存回归（表格不挤左右栏）")
+    /// 左栏分组树 + 中央表格必须共存；v0.28.4 起无已连接会话时右栏监控默认
+    /// 不展示（只允许在有连接时展开），故此处为两栏形态，存档供人工核对。
+    /// v0.28.4 同修复真实窗口下双轴 ScrollView 垂直居中导致的中央大片空白
+    /// （minHeight ≥ 视口高顶部对齐），存档亦用于核对表格紧贴统计行。
+    @Test("窄窗两栏共存回归（表格不挤左栏；右栏无连接不展示）")
     func renderNarrowWindowThreeColumns() throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("termflow-narrow-snap-\(UUID().uuidString)", isDirectory: true)
@@ -670,7 +673,7 @@ struct SnapshotRenderTests {
         )
         #expect(png.count > 50_000, "窄窗渲染应有实际内容（当前 \(png.count)）")
         if let dir = Self.archiveDir() {
-            try? png.write(to: dir.appendingPathComponent("narrow-three-columns.png"))
+            try? png.write(to: dir.appendingPathComponent("narrow-two-columns.png"))
         }
     }
 

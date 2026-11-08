@@ -92,6 +92,14 @@ struct TermFlowCommandPalette: View {
         if case .terminal(let s)? = appState.activeTab, s.phase == .connected {
             hasActiveTerminal = true
         }
+        // v0.28.4：右栏监控展开权限（与主窗口同口径：任意终端主格/分屏格已连接）
+        let hasConnectedTerminal = appState.openTabs.contains { tab in
+            if case .terminal(let s) = tab {
+                return s.phase == .connected || s.panes.contains { $0.phase == .connected }
+            }
+            return false
+        }
+        let rightMonitorAllowed = hasConnectedTerminal || context.layout.rightPanelVisible
         list.append(contentsOf: [
             PaletteEntry(group: "视图", icon: "sidebar.leading",
                          title: context.layout.leftPanelVisible ? "折叠左侧文件面板" : "展开左侧文件面板",
@@ -99,8 +107,9 @@ struct TermFlowCommandPalette: View {
                          action: { context.toggleLeftPanel() }),
             PaletteEntry(group: "视图", icon: "sidebar.trailing",
                          title: context.layout.rightPanelVisible ? "折叠右侧监控面板" : "展开右侧监控面板",
-                         subtitle: nil, shortcut: nil, disabledNote: nil,
-                         action: { context.toggleRightPanel() }),
+                         subtitle: nil, shortcut: nil,
+                         disabledNote: rightMonitorAllowed ? nil : "连接服务器后可查看实时监控",
+                         action: rightMonitorAllowed ? { context.toggleRightPanel() } : nil),
             PaletteEntry(group: "视图", icon: "arrow.uturn.backward",
                          title: "重置布局", subtitle: "恢复默认面板宽度与可见性",
                          shortcut: nil, disabledNote: nil, action: { context.resetLayout() }),
@@ -138,10 +147,11 @@ struct TermFlowCommandPalette: View {
         list.append(PaletteEntry(
             group: "工作区", icon: "chart.line.uptrend.xyaxis",
             title: "打开监控面板", subtitle: "右侧常驻；未展开时自动展开",
-            shortcut: nil, disabledNote: nil,
-            action: {
+            shortcut: nil,
+            disabledNote: rightMonitorAllowed ? nil : "连接服务器后可查看实时监控",
+            action: rightMonitorAllowed ? {
                 if !context.layout.rightPanelVisible { context.toggleRightPanel() }
-            }
+            } : nil
         ))
         list.append(PaletteEntry(
             group: "工作区", icon: "text.badge.star",

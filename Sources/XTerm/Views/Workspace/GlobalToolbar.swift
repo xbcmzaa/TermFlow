@@ -12,6 +12,8 @@ struct GlobalToolbar: View {
     /// 视图切换（v0.23.0）：左文件面板 / 右监控面板
     var leftPanelVisible: Bool = true
     var rightPanelVisible: Bool = true
+    /// v0.28.4：右栏展开权限（无连接时禁用展开；面板已展开时保持可用以便收起）
+    var rightPanelEnabled: Bool = true
     var onToggleLeft: () -> Void = {}
     var onToggleRight: () -> Void = {}
 
@@ -31,7 +33,10 @@ struct GlobalToolbar: View {
                        help: leftPanelVisible ? "折叠左侧文件面板" : "展开左侧文件面板") { onToggleLeft() }
             viewToggle(system: "sidebar.right",
                        active: rightPanelVisible,
-                       help: rightPanelVisible ? "折叠右侧监控面板" : "展开右侧监控面板") { onToggleRight() }
+                       enabled: rightPanelEnabled,
+                       help: !rightPanelEnabled
+                            ? "连接服务器后可查看实时监控"
+                            : (rightPanelVisible ? "折叠右侧监控面板" : "展开右侧监控面板")) { onToggleRight() }
         }
         .padding(.trailing, 12)
         .frame(height: TermFlowPalette.toolbarHeight)
@@ -96,12 +101,13 @@ struct GlobalToolbar: View {
     // MARK: 视图切换按钮（26+ 液态玻璃，15/25 手绘）
 
     @ViewBuilder
-    private func viewToggle(system: String, active: Bool, help: String, action: @escaping () -> Void) -> some View {
+    private func viewToggle(system: String, active: Bool, enabled: Bool = true, help: String, action: @escaping () -> Void) -> some View {
         if #available(macOS 26.0, *) {
             Button(action: action) {
                 toggleLabel(system: system, active: active)
             }
             .buttonStyle(.glass)
+            .disabled(!enabled)
             .help(help)
         } else {
             Button(action: action) {
@@ -110,8 +116,10 @@ struct GlobalToolbar: View {
                         RoundedRectangle(cornerRadius: 6)
                             .fill(active ? TermFlowPalette.rowSelected : Color.clear)
                     )
+                    .opacity(enabled ? 1 : 0.4)
             }
             .buttonStyle(.plain)
+            .disabled(!enabled)
             .help(help)
         }
     }

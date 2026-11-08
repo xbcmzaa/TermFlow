@@ -398,6 +398,17 @@ final class AppState: ObservableObject {
     }
     #endif
 
+    /// v0.28.4：终端会话相位变化转发到 AppState.objectWillChange（去重；延后一拍读新值）。
+    /// 让仅观察 AppState 的外层视图能感知连接建立/断开（右栏监控展开权限、
+    /// 表格 isLive 徽标等）；发布频率 = 相位翻转次数，极低。订阅存在会话上，
+    /// 会话释放时自动取消，无泄漏。
+    private func forwardPhaseChanges(of session: TerminalSession) {
+        session.phaseForwarding = session.$phase
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+    }
+
     /// 给终端标签附加分屏 pane 并启动（重连/分屏共用；凭据与跳板计划复用主会话已解析的）
     private func attachPanes(to session: TerminalSession, count: Int,
                              credentials: TerminalSession.Credentials, jumpPlan: SSHJumpPlan) {
@@ -409,6 +420,7 @@ final class AppState: ObservableObject {
                 hostKeyDecider: makeHostKeyDecider(config: session.config),
                 jumpPlan: jumpPlan
             )
+            forwardPhaseChanges(of: pane)
             session.panes.append(pane)
             pane.start()
         }
@@ -461,6 +473,7 @@ final class AppState: ObservableObject {
                                  jumpPlan: SSHJumpPlan = .direct) -> TerminalSession {
         let session = TerminalSession(config: config, credentials: credentials, hostKeyDecider: makeHostKeyDecider(config: config), jumpPlan: jumpPlan)
         session.isRestored = restored
+        forwardPhaseChanges(of: session)
         if let idx = insertAt, openTabs.indices.contains(idx) {
             openTabs.insert(.terminal(session), at: idx)
         } else {

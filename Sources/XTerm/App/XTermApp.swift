@@ -291,6 +291,8 @@ struct AboutTermFlowCommand: View {
 struct WorkspacePanelController {
     let leftVisible: Bool
     let rightVisible: Bool
+    /// v0.28.4：右栏监控展开权限（无连接时展开项置灰；收起不受限）
+    let rightExpandAllowed: Bool
     let toggleLeft: () -> Void
     let toggleRight: () -> Void
     let resetLayout: () -> Void
@@ -320,7 +322,9 @@ struct PanelMenuCommands: View {
         Button(panels?.rightVisible == true ? "折叠右侧监控面板" : "展开右侧监控面板") {
             panels?.toggleRight()
         }
-        .disabled(panels == nil)
+        .disabled(panels == nil || (!(panels?.rightVisible ?? false) && !(panels?.rightExpandAllowed ?? false)))
+        .help(panels?.rightExpandAllowed == false && panels?.rightVisible == false
+              ? "连接服务器后可查看实时监控" : "")
 
         Divider()
 

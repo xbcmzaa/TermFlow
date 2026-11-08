@@ -26,6 +26,11 @@ final class WorkspaceContextModel: ObservableObject {
         didSet { persist() }
     }
 
+    /// v0.28.4：右栏监控面板展开权限——有已连接的终端会话才允许展开，默认不展示。
+    /// 由 MainWorkspaceView 根据连接状态同步；展开动作（工具栏/菜单/命令面板）全部经
+    /// toggleRightPanel / setRightPanel 守卫；断开不自动收起（保留面板等待重连，避免闪烁）。
+    @Published var rightPanelExpandAllowed = false
+
     private static let storageKey = "termflow.workspace.layout.v1"
 
     init() {
@@ -41,8 +46,20 @@ final class WorkspaceContextModel: ObservableObject {
         withAnimation(.easeInOut(duration: 0.2)) { layout.leftPanelVisible.toggle() }
     }
 
+    /// 右栏监控开关（守卫）：收起总是允许；展开需 rightPanelExpandAllowed
     func toggleRightPanel() {
-        withAnimation(.easeInOut(duration: 0.2)) { layout.rightPanelVisible.toggle() }
+        withAnimation(.easeInOut(duration: 0.2)) {
+            guard layout.rightPanelVisible || rightPanelExpandAllowed else { return }
+            layout.rightPanelVisible.toggle()
+        }
+    }
+
+    /// 显式设置右栏可见性（守卫规则同上）；MainWorkspaceView 启动收敛/连接自动展开用
+    func setRightPanel(visible: Bool) {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            guard !visible || rightPanelExpandAllowed else { return }
+            layout.rightPanelVisible = visible
+        }
     }
 
     func setLeftPanelWidth(_ width: Double) {
@@ -59,6 +76,8 @@ final class WorkspaceContextModel: ObservableObject {
     func resetLayout() {
         withAnimation(.easeInOut(duration: 0.2)) {
             layout = WorkspaceLayoutState()
+            // v0.28.4：重置出的默认「右栏可见」无连接时不成立——收敛为不展示
+            if !rightPanelExpandAllowed { layout.rightPanelVisible = false }
         }
     }
 

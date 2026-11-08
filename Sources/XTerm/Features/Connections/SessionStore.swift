@@ -297,6 +297,15 @@ func archiveLegacyFile(_ url: URL, imported: Int, label: String) {
 extension URL {
     /// ~/Library/Application Support/XTerm（不存在则创建）
     static var applicationSupportDir: URL {
+#if DEBUG
+        // 调试实例数据隔离（仅 DEBUG 构建生效）：TERMFLOW_DB_DIR 指定时用独立数据目录，
+        // 避免裸二进制调试运行时读写用户真实库（曾发生过误用，退出快照会写入生产库）
+        if let dir = ProcessInfo.processInfo.environment["TERMFLOW_DB_DIR"] {
+            let url = URL(fileURLWithPath: dir, isDirectory: true)
+            try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            return url
+        }
+#endif
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let dir = base.appendingPathComponent("XTerm", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

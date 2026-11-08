@@ -1,6 +1,39 @@
 import SwiftUI
 
-// MARK: - 中央 Terminal Workspace（V2.0 §4）
+// MARK: - TEMP-DIAGNOSTIC（空白问题诊断用，验证后移除）
+// TERMFLOW_GEO_LOG=1 时把标记视图的全局 frame 追加写入 ~/termflow-geo.log
+// （锁屏/无屏幕环境下也能离线采集真实应用的布局几何）
+private struct GeoProbeLogger: ViewModifier {
+    static let on = ProcessInfo.processInfo.environment["TERMFLOW_GEO_LOG"] == "1"
+    let tag: String
+    func body(content: Content) -> some View {
+        if Self.on {
+            content.background(
+                GeometryReader { geo in
+                    Color.clear
+                        .onAppear { Self.log(tag, geo.frame(in: .global)) }
+                        .onChange(of: geo.frame(in: .global)) { _, frame in Self.log(tag, frame) }
+                }
+            )
+        } else {
+            content
+        }
+    }
+    static func log(_ tag: String, _ frame: CGRect) {
+        let line = "\(Date().timeIntervalSince1970) \(tag) minXY=(\(frame.minX),\(frame.minY)) size=(\(frame.width),\(frame.height))\n"
+        let pathString = ProcessInfo.processInfo.environment["TERMFLOW_GEO_LOG_PATH"]
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("termflow-geo.log").path
+        let path = URL(fileURLWithPath: pathString)
+        if !FileManager.default.fileExists(atPath: path.path) {
+            FileManager.default.createFile(atPath: path.path, contents: nil)
+        }
+        if let h = FileHandle(forWritingAtPath: path.path) {
+            h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.close()
+        }
+    }
+}
+
+// MARK: - 中央 Terminal Workspace（V2.0 §4.2）
 // 服务器连接标签（§4.2）→ 终端会话标签（§4.3）→ 分屏容器（§4.4）→ 快捷命令栏（§4.8）
 // Phase 3（v0.10.0）：真实终端会话（AppState.openTabs + SwiftTerm）；
 //   真实会话 = 一级"服务器"标签，其分屏 pane 映射为二级终端标签。
@@ -491,16 +524,25 @@ struct ServerHubView: View {
         // v0.28.3：横向可滚——表格固定列宽（~1130）不再向父级传播最小宽度需求，
         // 窄窗/左右栏展开时中央区不会被撑爆挤掉兄弟栏（布局协作：左右栏保持
         // 用户设定宽，表格内容在中央区内横向滚动）
-        ScrollView([.vertical, .horizontal]) {
-            VStack(spacing: 0) {
-                tableHeader
-                LazyVStack(spacing: 0) {
-                    ForEach(displayList) { config in
-                        row(config)
+        // v0.28.4：真实窗口（macOS 26 WindowGroup 宿主）下双轴 ScrollView 会把
+        // 小于视口的内容垂直居中——服务只有几行时表格整体掉到窗口中部，
+        // 表头与统计行之间出现大片空白（用户截图红框）。用外层 GeometryReader
+        // 量出视口高，内容 minHeight ≥ 视口高并顶部对齐：内容不小于视口 →
+        // 居中在数学上不可能；横向保持自然宽（~1110）→ 横向滚动不受影响；
+        // 行数超出视口时 minHeight 不构成约束 → 纵向滚动照常
+        GeometryReader { geo in
+            ScrollView([.vertical, .horizontal]) {
+                VStack(spacing: 0) {
+                    tableHeader
+                    LazyVStack(spacing: 0) {
+                        ForEach(displayList) { config in
+                            row(config)
+                        }
                     }
                 }
+                .padding(.bottom, 10)
+                .frame(minHeight: geo.size.height, alignment: .top)
             }
-            .padding(.bottom, 10)
         }
     }
 

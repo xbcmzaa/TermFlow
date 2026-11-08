@@ -69,14 +69,56 @@ struct LayoutStateTests {
         #expect(model.layout.rightPanelWidth == 380)
     }
 
-    @Test("重置布局恢复默认")
+    @Test("重置布局恢复默认（v0.28.4：无连接权限时右栏收敛为不展示）")
     func resetLayout() {
+        // 无展开权限（无已连接会话）：重置后右栏不得展开（其余字段恢复默认）
         let model = WorkspaceContextModel()
         model.setLeftPanelWidth(400)
         model.setRightPanelWidth(480)
 
         model.resetLayout()
 
-        #expect(model.layout == WorkspaceLayoutState())
+        var expected = WorkspaceLayoutState()
+        expected.rightPanelVisible = false
+        #expect(model.layout == expected, "无连接权限时重置后右栏应收敛为不展示")
+
+        // 有展开权限：重置后右栏恢复默认可见
+        let allowed = WorkspaceContextModel()
+        allowed.rightPanelExpandAllowed = true
+        allowed.resetLayout()
+        #expect(allowed.layout == WorkspaceLayoutState())
+    }
+
+    // MARK: - v0.28.4 右栏监控展开权限（有已连接会话才允许展开，默认不展示）
+
+    @Test("右栏展开守卫：无权限时不可展开、收起不受限")
+    func rightPanelExpandGuard() {
+        let model = WorkspaceContextModel()
+        // 不依赖初始持久化状态：先收敛到已知态（收起永远允许）
+        model.setRightPanel(visible: false)
+        #expect(model.layout.rightPanelVisible == false)
+
+        // 无权限时反复 toggle / setRightPanel(true) 均不生效
+        model.toggleRightPanel()
+        #expect(model.layout.rightPanelVisible == false, "无连接时展开动作不得生效")
+        model.setRightPanel(visible: true)
+        #expect(model.layout.rightPanelVisible == false, "无连接时显式展开不得生效")
+
+        // 授权后可展开；再收起仍可（收起不受权限限制）
+        model.rightPanelExpandAllowed = true
+        model.setRightPanel(visible: true)
+        #expect(model.layout.rightPanelVisible == true)
+        model.toggleRightPanel()
+        #expect(model.layout.rightPanelVisible == false, "有连接时收起仍允许")
+        model.toggleRightPanel()
+        #expect(model.layout.rightPanelVisible == true, "有连接时重新展开允许")
+
+        // 面板已展开但权限撤销（断开）：保持展开（等待重连，不闪烁）；仅新展开被拦
+        model.rightPanelExpandAllowed = false
+        #expect(model.layout.rightPanelVisible == true, "断开不自动收起")
+        model.toggleRightPanel()
+        #expect(model.layout.rightPanelVisible == false, "断开后收起允许")
+        model.toggleRightPanel()
+        #expect(model.layout.rightPanelVisible == false, "断开后再次展开被拦")
     }
 }

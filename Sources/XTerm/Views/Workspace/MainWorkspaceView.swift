@@ -27,6 +27,8 @@ struct MainWorkspaceView: View {
                 onOpenPalette: { showCommandPalette = true },
                 leftPanelVisible: context.layout.leftPanelVisible,
                 rightPanelVisible: context.layout.rightPanelVisible,
+                // v0.28.4：无连接时禁止展开右栏监控（收起仍可用）；连接后启用
+                rightPanelEnabled: hasConnectedTerminal || context.layout.rightPanelVisible,
                 onToggleLeft: { context.toggleLeftPanel() },
                 onToggleRight: { context.toggleRightPanel() }
             )
@@ -69,6 +71,17 @@ struct MainWorkspaceView: View {
         // 启动恢复上次工作区（仅恢复标签结构，不自动重连——用户逐个点击连接）
         .onAppear {
             appState.restoreWorkspaceIfAvailable()
+            // v0.28.4：右栏监控限制——无已连接会话时默认不展示（收起持久化，与展开按钮状态一致）
+            context.rightPanelExpandAllowed = hasConnectedTerminal
+            if !hasConnectedTerminal { context.setRightPanel(visible: false) }
+        }
+        // v0.28.4：连接建立/断开同步权限；从无到有连接建立时自动展开监控（此后用户
+        // 手动收起则尊重；断开不自动收——面板保留显示未连接态等待重连）
+        .onChange(of: hasConnectedTerminal) { wasConnected, nowConnected in
+            context.rightPanelExpandAllowed = nowConnected
+            if !wasConnected, nowConnected, !context.layout.rightPanelVisible {
+                context.setRightPanel(visible: true)
+            }
         }
         .overlay {
             if showCommandPalette {
@@ -107,6 +120,7 @@ struct MainWorkspaceView: View {
         .focusedSceneValue(\.workspacePanels, WorkspacePanelController(
             leftVisible: context.layout.leftPanelVisible,
             rightVisible: context.layout.rightPanelVisible,
+            rightExpandAllowed: context.rightPanelExpandAllowed,
             toggleLeft: { context.toggleLeftPanel() },
             toggleRight: { context.toggleRightPanel() },
             resetLayout: { context.resetLayout() }
@@ -143,6 +157,18 @@ struct MainWorkspaceView: View {
         MonitorWorkspaceView(context: context, appState: appState)
             .frame(width: CGFloat(context.layout.rightPanelWidth))
             .background(TermFlowPalette.panelBackground)
+    }
+
+    /// v0.28.4：是否存在已连接的终端会话（主格或分屏格；决定右栏监控展开权限）
+    /// 依赖 AppState 转发的会话相位变化（forwardPhaseChanges）——连接建立/断开
+    /// 时 body 重新求值，本计算值变化驱动 onChange
+    private var hasConnectedTerminal: Bool {
+        appState.openTabs.contains { tab in
+            if case .terminal(let s) = tab {
+                return s.phase == .connected || s.panes.contains { $0.phase == .connected }
+            }
+            return false
+        }
     }
 
     // MARK: 顶部上下文（当前活动会话）

@@ -1,5 +1,6 @@
 import Foundation
 import Citadel
+import Combine
 import Crypto
 import NIO
 import NIOSSH
@@ -85,6 +86,10 @@ final class TerminalSession: ObservableObject, Identifiable {
     var isRestored = false
     /// 会话临时主题（右键格头切换；nil = 跟随服务器/全局）
     @Published var themeOverrideID: String?
+    /// v0.28.4：相位变化向 AppState 的转发桥（由 AppState 装配；会话释放自动取消）。
+    /// 让观察 AppState 的外层视图（右栏监控展开权限等）能感知连接建立/断开；
+    /// $phase 为 willSet 语义 + receive(on: RunLoop.main) 延后一拍 → 订阅方读到新值
+    var phaseForwarding: AnyCancellable?
 
     /// 分屏附加 pane（主会话即本实例，最多 3 个附加格，共 4 格）
     /// 生命周期随主会话：主会话断开/关闭时全部 pane 一并断开

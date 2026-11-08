@@ -42,6 +42,9 @@ final class AppState: ObservableObject {
     @Published var activeTabID: UUID? { didSet { saveWorkspaceSnapshot() } }
     /// 当前活跃 Sheet（单一枚举，避免多 sheet 修饰符冲突）
     @Published var activeSheet: ActiveSheet? { didSet { handleSheetDismiss(oldValue) } }
+    /// 进行中的连接过程（v0.28.1：连接弹窗数据源；nil = 无弹窗）
+    /// 与 activeSheet 独立——连接卡片用 overlay 浮层，避免与凭据/TOFU sheet 冲突
+    @Published private(set) var activeConnect: ConnectFlowState?
 
     init(store: SessionStore = SessionStore(),
          knownHosts: KnownHostsStore = KnownHostsStore(),
@@ -324,11 +327,57 @@ final class AppState: ObservableObject {
         case .terminal:
             let session = installTerminal(config, credentials: credentials, restored: false, insertAt: insertIndex, jumpPlan: jumpPlan)
             attachPanes(to: session, count: paneCount, credentials: credentials, jumpPlan: jumpPlan)
+            beginConnectFlow(for: session)
             session.start()
         case .files:
             installFileBrowser(config, credentials: credentials, restored: false, insertAt: insertIndex, jumpPlan: jumpPlan).connect()
         }
     }
+
+    // MARK: - 连接过程可视化（v0.28.1：connectFlow → 弹窗 → 就绪自动关/失败重试）
+
+    /// 连接过程状态：引用首个新建的终端会话（分屏 pane 的连接不单独弹窗）
+    @MainActor
+    final class ConnectFlowState: ObservableObject, Identifiable {
+        let id = UUID()
+        let session: TerminalSession
+        let startedAt = Date()
+        init(session: TerminalSession) { self.session = session }
+    }
+
+    /// 弹窗跟随的会话；就绪自动关闭
+    private func beginConnectFlow(for session: TerminalSession) {
+        activeConnect = ConnectFlowState(session: session)
+    }
+
+    /// 连接过程弹窗主动关闭（用户点「取消」/「关闭」）
+    /// - Parameter abort: true = 中断连接并移除标签；false = 仅关弹窗（连接继续后台进行）
+    func endConnectFlow(abort: Bool) {
+        guard let flow = activeConnect else { return }
+        activeConnect = nil
+        guard abort else { return }
+        flow.session.disconnect()
+        closeTab(id: flow.session.id)
+    }
+
+    /// 失败后原位重试：断开旧会话、移除旧标签，重新走 connectFlow（replaceID 原位）
+    func retryConnectFlow() {
+        guard let flow = activeConnect else { return }
+        let config = flow.session.config
+        let replaceID = flow.session.id
+        activeConnect = nil
+        flow.session.disconnect()
+        Task {
+            await connectFlow(config, intent: .terminal, overridePassword: nil, replaceID: replaceID)
+        }
+    }
+
+    #if DEBUG
+    /// 快照测试注入（渲染验证用）：为给定会话构造连接过程状态（不触碰真实连接）
+    func makeDebugConnectFlow(session: TerminalSession) -> ConnectFlowState {
+        ConnectFlowState(session: session)
+    }
+    #endif
 
     /// 给终端标签附加分屏 pane 并启动（重连/分屏共用；凭据与跳板计划复用主会话已解析的）
     private func attachPanes(to session: TerminalSession, count: Int,

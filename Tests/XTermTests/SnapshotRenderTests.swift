@@ -498,6 +498,132 @@ struct SnapshotRenderTests {
         }
     }
 
+    // MARK: - v0.28.1 连接过程弹窗 / 实时监控三 Tab
+
+    /// 连接弹窗两个形态：进行中（步骤半绿半蓝 + 日志滚动区）与失败（红 X + 重试按钮）
+    @Test("连接过程弹窗离屏渲染（进行中 + 失败两形态）")
+    func renderConnectProgressOverlay() throws {
+        var config = SessionConfig()
+        config.name = "核心生产"
+        config.host = "192.0.2.252"
+        config.username = "root"
+
+        // 进行中：推进到「启动 Shell」，3 行日志
+        let connecting = TerminalSession(config: config, credentials: .password("x"),
+                                         hostKeyDecider: { _ in true })
+        connecting.debugInjectConnectTrace(step: .launchingShell, log: [
+            ("连接开始 → 192.0.2.252:22", .info),
+            ("TCP 连接与 SSH 协议协商中…", .info),
+            ("SSH 连接建立，身份认证成功", .success),
+            ("请求 PTY 并启动 Shell…", .info),
+        ])
+        let appState = try makeIsolatedAppState()
+        let flow = appState.makeDebugConnectFlow(session: connecting)
+        let connectingPNG = try #require(
+            renderViewPNG(ConnectProgressOverlay(
+                flow: flow, onAbort: {}, onDismiss: {}, onRetry: {}
+            ).frame(width: 640, height: 360), size: CGSize(width: 640, height: 360)),
+            "连接弹窗（进行中）渲染失败"
+        )
+        #expect(connectingPNG.count > 15_000, "连接弹窗应有实际内容（当前 \(connectingPNG.count)）")
+        if let dir = Self.archiveDir() {
+            try? connectingPNG.write(to: dir.appendingPathComponent("connect-progress.png"))
+        }
+
+        // 失败：红 X + 错误信息 + 重试按钮（phase 注入驱动失败分支）
+        let failedSession = TerminalSession(config: config, credentials: .password("x"),
+                                            hostKeyDecider: { _ in true })
+        failedSession.debugInjectConnectTrace(step: .connecting, log: [
+            ("连接开始 → 192.0.2.252:22", .info),
+            ("连接失败：Connection refused", .failure),
+        ], simulateFailed: "Connection refused（192.0.2.252:22）")
+        // 失败态由 phase == .failed 驱动：经渲染观察桥注入（真实路径是 runLoop catch 分支）
+        let failedFlow = appState.makeDebugConnectFlow(session: failedSession)
+        let failedPNG = try #require(
+            renderViewPNG(ConnectProgressOverlay(
+                flow: failedFlow, onAbort: {}, onDismiss: {}, onRetry: {}
+            ).frame(width: 640, height: 360), size: CGSize(width: 640, height: 360)),
+            "连接弹窗（失败）渲染失败"
+        )
+        #expect(failedPNG.count > 15_000)
+        if let dir = Self.archiveDir() {
+            try? failedPNG.write(to: dir.appendingPathComponent("connect-progress-failed.png"))
+        }
+    }
+
+    /// 实时监控三 Tab（v0.28.1：主机卡由 RealMonitorContent 承载，此处渲染 Tab 主体）
+    @Test("实时监控三 Tab 离屏渲染（性能分段条/折线 + 进程列表 + 磁盘）")
+    func renderRealtimeMonitorTabs() throws {
+        let monitor = MonitorSession(config: SessionConfig(), credentials: .password("x"),
+                                     hostKeyDecider: { _ in true })
+        // 样例（口径与截图一致：在用 1.1G / 缓存 2.1G / 剩余 0.6G / Swap 0）
+        var sample = MonitorSession.Metrics()
+        sample.host.osName = "Ubuntu 22.04.4 LTS"
+        sample.host.kernelRelease = "5.15.0-125-generic"
+        sample.host.hostname = "0422454"
+        sample.host.arch = "x86_64"
+        sample.host.bootTime = "2026-01-21 16:55:30"
+        sample.load1 = 0.52; sample.load5 = 0.58; sample.load15 = 0.59
+        sample.cpuPercent = 3.2; sample.cpuCount = 8
+        sample.uptimeSeconds = 2_516_500
+        sample.memTotalBytes = 4_294_967_296
+        sample.memUsedBytes = 1_182_000_000
+        sample.memCachedBytes = 2_256_588_000
+        sample.swapTotalBytes = 4_294_967_296
+        sample.swapUsedBytes = 0
+        sample.netRxRate = 3_000; sample.netTxRate = 10_200
+        sample.netRxBytes = 123_456_789; sample.netTxBytes = 987_654_321
+        sample.diskReadRate = 0; sample.diskWriteRate = 112_000
+        sample.disks = [
+            .init(mount: "/", device: "/dev/sda2", usedBytes: 10_090_000_000,
+                  totalBytes: 37_700_000_000, percent: 26.8),
+            .init(mount: "/data", device: "/dev/sdb1", usedBytes: 1_009_000_000_000,
+                  totalBytes: 527_000_000_000_000, percent: 0.2),
+        ]
+        sample.processes = [
+            .init(pid: 1, cpu: 0.0, mem: 0.2, command: "systemd"),
+            .init(pid: 2_775_293, cpu: 0.2, mem: 0.1, command: "secAgent"),
+            .init(pid: 1_302_038, cpu: 0.1, mem: 0.1, command: "sshd"),
+        ]
+        sample.processCount = 29
+        monitor.debugInjectMetrics(
+            sample,
+            cpu: Array(0..<60).map { _ in Double.random(in: 2...6) },
+            net: Array(0..<60).map { _ in (rx: Double.random(in: 1_000...5_000), tx: Double.random(in: 8_000...12_000)) },
+            diskIO: Array(0..<60).map { _ in (read: Double.random(in: 0...2_000), write: Double.random(in: 0...180_000)) }
+        )
+
+        let perfPNG = try #require(
+            renderViewPNG(RealPerformanceTab(monitor: monitor), size: CGSize(width: 340, height: 760)),
+            "性能 Tab 渲染失败"
+        )
+        #expect(perfPNG.count > 15_000, "性能 Tab 应有实际内容（当前 \(perfPNG.count)）")
+        let procPNG = try #require(
+            renderViewPNG(RealProcessTab(monitor: monitor), size: CGSize(width: 340, height: 560)),
+            "进程 Tab 渲染失败"
+        )
+        #expect(procPNG.count > 15_000, "进程 Tab 应有实际内容（当前 \(procPNG.count)）")
+        let diskPNG = try #require(
+            renderViewPNG(RealDiskTab(monitor: monitor), size: CGSize(width: 340, height: 620)),
+            "磁盘 Tab 渲染失败"
+        )
+        #expect(diskPNG.count > 15_000, "磁盘 Tab 应有实际内容（当前 \(diskPNG.count)）")
+        if let dir = Self.archiveDir() {
+            try? perfPNG.write(to: dir.appendingPathComponent("monitor-tab-perf.png"))
+            try? procPNG.write(to: dir.appendingPathComponent("monitor-tab-proc.png"))
+            try? diskPNG.write(to: dir.appendingPathComponent("monitor-tab-disk.png"))
+        }
+    }
+
+    private func makeIsolatedAppState() throws -> AppState {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("termflow-connect-snap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let db = try #require(try? AppDatabase.openDatabase(at: dir.appendingPathComponent("snap.sqlite").path),
+                              "测试库打开失败")
+        return AppState(store: SessionStore(database: db))
+    }
+
     // MARK: - v0.15.0 终端外观设置
 
     @Test("设置页离屏渲染（左导航 + 通用/关于）")

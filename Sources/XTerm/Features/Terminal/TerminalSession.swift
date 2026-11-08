@@ -48,6 +48,28 @@ final class TerminalSession: ObservableObject, Identifiable {
         case closed
     }
 
+    // MARK: - 连接过程可视化（v0.28.1：连接弹窗数据源）
+
+    /// 连接步骤（递进；与连接弹窗左侧进度列表对应）
+    enum ConnectStep: Int, Equatable, Sendable {
+        case starting = 0          // 发起连接
+        case connecting = 1         // 建立连接（TCP + SSH 握手；期间可能弹 TOFU）
+        case authenticated = 2       // 认证身份（Citadel connect 返回即代表完成）
+        case launchingShell = 3     // 启动 Shell（PTY 已建立）
+        case ready = 4               // 连接就绪（收到首包输出）
+    }
+
+    /// 连接日志行（弹窗右侧面板数据源）
+    struct ConnectLogLine: Identifiable, Equatable, Sendable {
+        enum Level: String, Sendable { case info, success, failure }
+        let id: Int
+        let level: Level
+        let text: String
+        /// 行记录时刻（memberwise 构造自动取当前时间）
+        private(set) var timestamp: Date? = nil
+        var recordedAt: Date { timestamp ?? Date() }
+    }
+
     nonisolated let id = UUID()
     nonisolated let config: SessionConfig
     /// 登录命令一次性闸门（首连放行，重连不再执行）
@@ -74,6 +96,15 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// 当前终端尺寸（状态栏显示用）
     @Published private(set) var columns = 100
     @Published private(set) var rows = 30
+
+    // MARK: 连接过程可视化（v0.28.1；仅首连生命周期内有效）
+    /// 当前进度到的步骤（nil = 未在连接中）
+    @Published private(set) var connectStep: ConnectStep?
+    /// 连接日志（上限 200 行防内存失控；取消/重连不清空——用户还在看）
+    @Published private(set) var connectLog: [ConnectLogLine] = []
+    /// 连接发起时刻（弹窗耗时显示用）
+    @Published private(set) var connectStartedAt: Date?
+    private var connectLogSerial = 0
 
     /// 连接诊断日志（notice 级别落盘，Console.app 搜 "com.xterm.mac" 可见）
     nonisolated static let log = Logger(subsystem: "com.xterm.mac", category: "terminal")
@@ -148,6 +179,7 @@ final class TerminalSession: ObservableObject, Identifiable {
 
     func start() {
         guard runTask == nil, !userClosed else { return }
+        beginConnectTrace()
         runTask = Task { await run() }
     }
 
@@ -155,6 +187,7 @@ final class TerminalSession: ObservableObject, Identifiable {
     func restart() {
         guard runTask == nil, !userClosed else { return }
         phase = .idle
+        beginConnectTrace()
         runTask = Task { await run() }
     }
 
@@ -197,6 +230,39 @@ final class TerminalSession: ObservableObject, Identifiable {
 
     // MARK: - 主流程（nonisolated，SSH 网络域）
 
+    /// 开始记录连接过程（start/restart 入口；日志保留旧内容供重试时回看）
+    private func beginConnectTrace() {
+        connectStep = .starting
+        connectStartedAt = Date()
+    }
+
+    /// 步骤推进（只前进不后退；重试重新从 starting 走）
+    private func recordStep(_ step: ConnectStep) {
+        guard step.rawValue >= (connectStep?.rawValue ?? -1) else { return }
+        connectStep = step
+    }
+
+    private func recordConnectLog(_ text: String, level: ConnectLogLine.Level = .info) {
+        connectLogSerial += 1
+        connectLog.append(ConnectLogLine(id: connectLogSerial, level: level, text: text))
+        if connectLog.count > 200 { connectLog.removeFirst(connectLog.count - 200) }
+    }
+
+    private func resetConnectTraceForRetry() {
+        connectStep = .starting
+    }
+
+    #if DEBUG
+    /// 快照测试注入（渲染验证用）：跳过真实连接直接呈现连接过程状态
+    /// - Parameter simulateFailed: 非 nil 时同时置 phase 为失败（渲染弹窗失败态）
+    func debugInjectConnectTrace(step: ConnectStep?, log: [(String, ConnectLogLine.Level)],
+                                 simulateFailed message: String? = nil) {
+        connectStep = step
+        connectLog = log.enumerated().map { ConnectLogLine(id: $0.offset, level: $0.element.1, text: $0.element.0) }
+        if let message { phase = .failed(message) }
+    }
+    #endif
+
     // 外层负责统一关闭连接（含跳板链联动；defer 不能 await，所以拆两层）
     nonisolated private func run() async {
         let leftoverConnection = await runLoop()
@@ -209,12 +275,25 @@ final class TerminalSession: ObservableObject, Identifiable {
         while await shouldContinue() {
             do {
                 await setPhase(attempt == 0 ? .connecting : .reconnecting(attempt: attempt))
+                if attempt > 0 {
+                    await resetConnectTraceForRetry()
+                    await recordConnectLog("第 \(attempt) 次重连，等待 \(Int(min(pow(2.0, Double(attempt)), 30.0))) 秒后重试…")
+                } else {
+                    await recordStep(.starting)
+                    await recordConnectLog("连接开始 → \(self.config.host):\(self.config.port)")
+                }
                 Self.log.notice("连接开始 → \(self.config.host, privacy: .public):\(self.config.port)")
 
                 let targetHop = SSHHop(config: config, credentials: credentials, hostKeyDecider: hostKeyDecider)
+                await recordStep(.connecting)
+                await recordConnectLog("TCP 连接与 SSH 协议协商中…（首次可能需确认主机密钥）")
                 let conn = try await SSHConnectionFactory.connect(target: targetHop, plan: jumpPlan)
                 activeConnection = conn
                 Self.log.notice("TCP+认证成功，请求 PTY")
+                await recordStep(.authenticated)
+                await recordConnectLog("SSH 连接建立，身份认证成功", level: .success)
+                await recordStep(.launchingShell)
+                await recordConnectLog("请求 PTY 并启动 Shell…")
 
                 guard await shouldContinue() else {
                     try? await conn.close()
@@ -268,6 +347,7 @@ final class TerminalSession: ObservableObject, Identifiable {
                     }
                     Self.log.notice("PTY 已建立，进入输出泵")
                     var receivedBytes = 0
+                    var connectReadyReported = false
                     for try await output in inbound {
                         switch output {
                         case .stdout(let buffer), .stderr(let buffer):
@@ -275,6 +355,11 @@ final class TerminalSession: ObservableObject, Identifiable {
                             guard !bytes.isEmpty else { continue }
                             if receivedBytes == 0 {
                                 Self.log.notice("收到首包输出 \(bytes.count, privacy: .public) 字节")
+                            }
+                            if !connectReadyReported {
+                                connectReadyReported = true
+                                await recordStep(.ready)
+                                await recordConnectLog("[OK] Shell 已启动，连接就绪", level: .success)
                             }
                             receivedBytes += bytes.count
                             await self.emit(bytes)
@@ -294,6 +379,7 @@ final class TerminalSession: ObservableObject, Identifiable {
                 pump.clearWriter()
                 execHandle.client = nil
                 Self.log.error("连接失败: \(String(describing: error), privacy: .public)")
+                await recordConnectLog("连接失败：\(error.localizedDescription)", level: .failure)
 
                 // PTY/shell 被服务器明确拒绝（审计代理、PermitTTY no 等）：不重连，直接报明确错误
                 if let citadelError = error as? CitadelError, case .channelFailure = citadelError {

@@ -77,30 +77,50 @@ final class MonitorSession: ObservableObject, Identifiable {
         var id: String { mount }
     }
 
+    /// 主机静态信息（v0.28.1：实时监控主机卡）
+    struct HostInfo: Equatable, Sendable {
+        var osName: String?         // PRETTY_NAME（如 Ubuntu 22.04.4 LTS）
+        var kernelRelease: String?  // uname -r
+        var hostname: String?
+        var arch: String?           // uname -m
+        var bootTime: String?       // uptime -s（如 2026-01-21 16:55:30）
+    }
+
     struct Metrics: Equatable, Sendable {
         var load1: Double?
         var load5: Double?
         var load15: Double?
         var memUsedBytes: UInt64?
         var memTotalBytes: UInt64?
+        /// 缓存内存（v0.28.1：Cached+Buffers+SReclaimable——分段条中段）
+        var memCachedBytes: UInt64?
         var swapUsedBytes: UInt64?
         var swapTotalBytes: UInt64?
         var diskUsedPercent: Double?
         var uptimeSeconds: Int?
         var cpuPercent: Double?
         var cpuCount: Int?
+        /// 主机静态信息（v0.28.1）
+        var host = HostInfo()
         /// 网络累计字节（不含 lo）
         var netRxBytes: UInt64?
         var netTxBytes: UInt64?
         /// 网络速率（字节/秒；首轮预热无值）
         var netRxRate: Double?
         var netTxRate: Double?
+        /// 磁盘 I/O 速率（字节/秒；首轮预热无值；v0.28.1）
+        var diskReadRate: Double?
+        var diskWriteRate: Double?
         /// 磁盘用量（v0.19.0：df -kP 多挂载点；根目录优先，伪文件系统过滤，上限 8）
         var disks: [DiskUsage] = []
         /// CPU 占用榜（前 8）
         var topByCPU: [ProcessSample] = []
         /// 内存占用榜（前 8）
         var topByMem: [ProcessSample] = []
+        /// 全量进程列表（按 CPU 降序，上限 50；v0.28.1）
+        var processes: [ProcessSample] = []
+        /// 运行中进程总数（v0.28.1）
+        var processCount: Int?
 
         static func == (lhs: Metrics, rhs: Metrics) -> Bool {
             lhs.load1 == rhs.load1 && lhs.memTotalBytes == rhs.memTotalBytes
@@ -109,6 +129,7 @@ final class MonitorSession: ObservableObject, Identifiable {
                 && lhs.cpuPercent == rhs.cpuPercent && lhs.cpuCount == rhs.cpuCount
                 && lhs.swapTotalBytes == rhs.swapTotalBytes
                 && lhs.netRxBytes == rhs.netRxBytes && lhs.netRxRate == rhs.netRxRate
+                && lhs.processCount == rhs.processCount
         }
     }
 
@@ -121,6 +142,8 @@ final class MonitorSession: ObservableObject, Identifiable {
     @Published private(set) var cpuHistory: [Double] = []
     /// 网络速率历史（(rx, tx) 字节/秒，最近 60 点）
     @Published private(set) var netHistory: [(rx: Double, tx: Double)] = []
+    /// 磁盘 I-O 速率历史（(read, write) 字节/秒，最近 60 点；v0.28.1）
+    @Published private(set) var diskIOHistory: [(read: Double, write: Double)] = []
 
     nonisolated let id = UUID()
     nonisolated let config: SessionConfig
@@ -154,6 +177,8 @@ final class MonitorSession: ObservableObject, Identifiable {
     /// 差分基线（采集任务串行访问；网络域 nonisolated(unsafe)，与 sshClient 同模式）
     private nonisolated(unsafe) var lastCpu: (total: UInt64, idle: UInt64)?
     private nonisolated(unsafe) var lastNet: (rx: UInt64, tx: UInt64)?
+    /// 磁盘 I-O 差分基线（v0.28.1）
+    private nonisolated(unsafe) var lastDiskIO: (read: UInt64, write: UInt64)?
     private nonisolated(unsafe) var lastSampleInstant: ContinuousClock.Instant?
     /// 连续采集失败计数（采集任务串行访问；连接重建时清零）
     private nonisolated(unsafe) var consecutiveFailures = 0
@@ -264,6 +289,20 @@ final class MonitorSession: ObservableObject, Identifiable {
         // 连接由 runLoop 统一退出路径关闭（不在 MainActor 捕获 SSHClient）
     }
 
+    #if DEBUG
+    /// 快照测试注入（渲染验证用）：跳过真实采集直接呈现样例指标与历史
+    func debugInjectMetrics(_ sample: Metrics,
+                            cpu: [Double], net: [(rx: Double, tx: Double)],
+                            diskIO: [(read: Double, write: Double)]) {
+        phase = .connected
+        metrics = sample
+        lastUpdated = Date()
+        cpuHistory = cpu
+        netHistory = net
+        diskIOHistory = diskIO
+    }
+    #endif
+
     private func apply(_ sample: Metrics) {
         metrics = sample
         lastUpdated = Date()
@@ -279,6 +318,10 @@ final class MonitorSession: ObservableObject, Identifiable {
             netHistory.append((rx, tx))
             if netHistory.count > 60 { netHistory.removeFirst(netHistory.count - 60) }
         }
+        if let read = sample.diskReadRate, let write = sample.diskWriteRate {
+            diskIOHistory.append((read, write))
+            if diskIOHistory.count > 60 { diskIOHistory.removeFirst(diskIOHistory.count - 60) }
+        }
     }
 
     // MARK: - nonisolated 采集域
@@ -292,6 +335,7 @@ final class MonitorSession: ObservableObject, Identifiable {
         bastions = conn.bastions
         lastCpu = nil
         lastNet = nil
+        lastDiskIO = nil
         lastSampleInstant = nil
         consecutiveFailures = 0
     }
@@ -347,10 +391,11 @@ final class MonitorSession: ObservableObject, Identifiable {
             m.uptimeSeconds = seconds
         }
 
-        // 3：/proc/meminfo（内存 + Swap）
+        // 3：/proc/meminfo（内存 + 缓存 + Swap；v0.28.1 扩展 Cached/Buffers/SReclaimable）
         if let text = sections[3] {
             let (used, total) = Self.parseMeminfo(text)
             m.memUsedBytes = used; m.memTotalBytes = total
+            m.memCachedBytes = Self.parseMemCached(text)
             let (sUsed, sTotal) = Self.parseSwap(text)
             m.swapUsedBytes = sUsed; m.swapTotalBytes = sTotal
         }
@@ -397,6 +442,34 @@ final class MonitorSession: ObservableObject, Identifiable {
             m.topByMem = Self.parseTopProcesses(text, limit: 8, sortByMem: true)
         }
 
+        // 9：主机静态信息（v0.28.1：os-release / 内核 / 主机名 / 架构 / 启动时间）
+        if let text = sections[9] {
+            m.host = Self.parseHostInfo(text)
+        }
+
+        // 10：/proc/diskstats → 磁盘 I/O 差分速率（v0.28.1；首轮仅记基线）
+        if let text = sections[10], let (read, write) = Self.parseDiskStats(text) {
+            let now = ContinuousClock.now
+            if let last = lastDiskIO, let lastAt = lastSampleInstant {
+                let c = lastAt.duration(to: now).components
+                let dt = Double(c.seconds) + Double(c.attoseconds) * 1e-18
+                if dt >= 1, read >= last.read, write >= last.write {
+                    m.diskReadRate = Double(read - last.read) / dt
+                    m.diskWriteRate = Double(write - last.write) / dt
+                }
+            }
+            lastDiskIO = (read, write)
+        } else {
+            lastDiskIO = nil
+        }
+
+        // 11：全量进程列表 + 总数（v0.28.1；首行 XT_TOTAL_n，其后 ps 表）
+        if let text = sections[11], !text.isEmpty {
+            let (count, list) = Self.parseProcessList(text)
+            m.processCount = count
+            m.processes = list
+        }
+
         Self.log.notice("单轮采集完成 load1=\(m.load1.map { String($0) } ?? "nil") cpu=\(m.cpuPercent.map { String(format: "%.1f", $0) } ?? "nil") disks=\(m.disks.count) cpuTop=\(m.topByCPU.count) memTop=\(m.topByMem.count)")
         return m
     }
@@ -438,9 +511,11 @@ final class MonitorSession: ObservableObject, Identifiable {
     /// 2. 尾部 `|| true`：无论内部如何失败，退出码恒为 0——Citadel 的 executeCommand
     ///    对非零退出码抛 CommandFailed，裸脚本任何一段非零退出都会丢弃整轮数据；
     ///    真实失败改由“分段标记为空”判定。
-    /// 各段：0=/proc/stat 聚合行；1=uptime；2=/proc/uptime；3=meminfo(内存+Swap)；
+    /// 各段：0=/proc/stat 聚合行；1=uptime；2=/proc/uptime；3=meminfo(内存+缓存+Swap)；
     /// 4=全量 df -kP（多挂载点，本地过滤伪文件系统）；5=/proc/net/dev；6=CPU 核心数；
-    /// 7=CPU 进程榜（--sort=-pcpu，受限环境回退全量本地排）；8=内存进程榜（--sort=-pmem）
+    /// 7=CPU 进程榜（--sort=-pcpu，受限环境回退全量本地排）；8=内存进程榜（--sort=-pmem）；
+    /// 9=主机静态信息（v0.28.1）；10=/proc/diskstats（v0.28.1 磁盘 I/O 差分）；
+    /// 11=全量进程列表 + 总数（v0.28.1）
     nonisolated static let probeScript = "sh -c '" + """
     echo ___XT_0___
     head -1 /proc/stat 2>/dev/null
@@ -449,7 +524,7 @@ final class MonitorSession: ObservableObject, Identifiable {
     echo ___XT_2___
     cat /proc/uptime 2>/dev/null
     echo ___XT_3___
-    grep -E "MemTotal|MemAvailable|SwapTotal|SwapFree" /proc/meminfo 2>/dev/null
+    grep -E "MemTotal|MemAvailable|SwapTotal|SwapFree|Cached:|Buffers:|SReclaimable" /proc/meminfo 2>/dev/null
     echo ___XT_4___
     df -kP 2>/dev/null || df -k 2>/dev/null
     echo ___XT_5___
@@ -461,6 +536,17 @@ final class MonitorSession: ObservableObject, Identifiable {
     out=$(ps -Ao pid,pcpu,pmem,comm --sort=-pcpu 2>/dev/null | head -10); if [ -n "$out" ]; then echo "$out"; else ps -Ao pid,pcpu,pmem,comm 2>/dev/null | head -100; fi
     echo ___XT_8___
     out=$(ps -Ao pid,pcpu,pmem,comm --sort=-pmem 2>/dev/null | head -10); if [ -n "$out" ]; then echo "$out"; else ps -Ao pid,pcpu,pmem,comm 2>/dev/null | head -100; fi
+    echo ___XT_9___
+    echo "XT_OS_$(grep PRETTY_NAME /etc/os-release 2>/dev/null)"
+    echo "XT_KERNEL_$(uname -r 2>/dev/null)"
+    echo "XT_HOST_$(hostname 2>/dev/null)"
+    echo "XT_ARCH_$(uname -m 2>/dev/null)"
+    echo "XT_BOOT_$(uptime -s 2>/dev/null)"
+    echo ___XT_10___
+    cat /proc/diskstats 2>/dev/null
+    echo ___XT_11___
+    echo "XT_TOTAL_$(ps -A --no-headers 2>/dev/null | wc -l)"
+    ps -Ao pid,pcpu,pmem,comm --sort=-pcpu 2>/dev/null | head -51
     true
     """ + "' || true"
 
@@ -629,6 +715,125 @@ final class MonitorSession: ObservableObject, Identifiable {
         }
         let sorted = samples.sorted { sortByMem ? $0.mem > $1.mem : $0.cpu > $1.cpu }
         return Array(sorted.prefix(limit))
+    }
+
+    /// meminfo：Cached + Buffers + SReclaimable（kB → 字节；v0.28.1 分段条缓存段）
+    /// 行首精确前缀匹配（SwapCached 不误伤）
+    nonisolated static func parseMemCached(_ text: String) -> UInt64? {
+        var total: UInt64 = 0
+        var found = false
+        for line in text.split(separator: "\n") {
+            let prefixes: Set<String> = ["Cached:", "Buffers:", "SReclaimable:"]
+            guard let hit = prefixes.first(where: { line.hasPrefix($0) }),
+                  let v = firstNumber(line) else { continue }
+            _ = hit
+            total += v * 1024
+            found = true
+        }
+        return found ? total : nil
+    }
+
+    /// 主机静态信息段（v0.28.1）：每行带 XT_OS_/XT_KERNEL_/XT_HOST_/XT_ARCH_/XT_BOOT_
+    /// 前缀标记——缺项（无 os-release / 非 Linux 无 uptime -s）只影响该项，不会错位
+    nonisolated static func parseHostInfo(_ text: String) -> HostInfo {
+        var info = HostInfo()
+        for raw in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("XT_OS_") {
+                // 原始形如 XT_OS_PRETTY_NAME="Ubuntu 22.04.4 LTS" → 去键去引号
+                if let v = parseHostValue(line, after: "XT_OS_") {
+                    if v.hasPrefix("PRETTY_NAME=") {
+                        let value = v.dropFirst("PRETTY_NAME=".count)
+                            .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+                        if !value.isEmpty { info.osName = value }
+                    } else {
+                        info.osName = v   // 容错：直接跟版本串的写法
+                    }
+                }
+            } else if line.hasPrefix("XT_KERNEL_"), let v = parseHostValue(line, after: "XT_KERNEL_") {
+                info.kernelRelease = v
+            } else if line.hasPrefix("XT_HOST_"), let v = parseHostValue(line, after: "XT_HOST_") {
+                info.hostname = v
+            } else if line.hasPrefix("XT_ARCH_"), let v = parseHostValue(line, after: "XT_ARCH_") {
+                info.arch = v
+            } else if line.hasPrefix("XT_BOOT_"), let v = parseHostValue(line, after: "XT_BOOT_") {
+                info.bootTime = v
+            }
+        }
+        return info
+    }
+
+    private nonisolated static func parseHostValue(_ line: String, after prefix: String) -> String? {
+        let value = String(line.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+        return value.isEmpty ? nil : value
+    }
+
+    /// /proc/diskstats → 物理设备扇区读写累计（v0.28.1；差分速率的累计基线）
+    /// 格式：major minor name reads_completed reads_merged sectors_read ms_reading
+    ///        writes_completed writes_merged sectors_written ms_writing ...
+    /// 设备过滤：物理盘（sd*/nvme*n*/vd*/xvd*/hd*，不含分区尾号）；无匹配时回退
+    /// 聚合全部非 loop/ram/dm 设备（虚拟环境磁盘命名千差万别，宁可多算不可漏算）。
+    /// 返回 (读取字节, 写入字节)（扇区 ×512）。
+    nonisolated static func parseDiskStats(_ text: String) -> (read: UInt64, write: UInt64)? {
+        var physicalRead: UInt64 = 0, physicalWrite: UInt64 = 0
+        var fallbackRead: UInt64 = 0, fallbackWrite: UInt64 = 0
+        var physicalFound = false, anyFound = false
+        for line in text.split(separator: "\n") {
+            let fields = line.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+            guard fields.count >= 10, let sectorsRead = UInt64(fields[5]),
+                  let sectorsWritten = UInt64(fields[9]) else { continue }
+            let name = fields[2]
+            anyFound = true
+            if isPhysicalDevice(name) {
+                physicalRead += sectorsRead * 512
+                physicalWrite += sectorsWritten * 512
+                physicalFound = true
+            } else if !name.hasPrefix("loop") && !name.hasPrefix("ram") && !name.hasPrefix("dm-") {
+                fallbackRead += sectorsRead * 512
+                fallbackWrite += sectorsWritten * 512
+            }
+        }
+        guard anyFound else { return nil }
+        return physicalFound ? (physicalRead, physicalWrite) : (fallbackRead, fallbackWrite)
+    }
+
+    /// 物理整盘判定（无分区尾号：sda ✓ sda1 ✗ nvme0n1 ✓ nvme0n1p2 ✗ vda ✓ vda2 ✗）
+    nonisolated private static func isPhysicalDevice(_ name: String) -> Bool {
+        let patterns: [(prefix: String, maxBody: Int)] = [
+            ("sd", 3),    // sda / sdb / sdaa
+            ("vd", 1),    // vda
+            ("xvd", 1),   // xvda
+            ("hd", 1),    // hda
+        ]
+        for (prefix, maxBody) in patterns where name.hasPrefix(prefix) {
+            let body = name.dropFirst(prefix.count)
+            guard body.count <= maxBody, body.allSatisfy({ $0.isLetter }) else { continue }
+            return true
+        }
+        // nvme0n1（nvme + 数字 + n + 数字，无 p 分区尾）
+        if name.hasPrefix("nvme") {
+            let tail = name.dropFirst(4)
+            if tail.allSatisfy({ $0.isNumber || $0 == "n" }), tail.contains("n"), !tail.hasSuffix("p") {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 进程列表段（v0.28.1）：首行 XT_TOTAL_<n>（总数），其后 ps 表（表头 + 行）
+    /// 返回 (总数, 列表)。总数解析失败时退化为列表行数。
+    nonisolated static func parseProcessList(_ text: String) -> (count: Int?, list: [ProcessSample]) {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: true)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        var count: Int?
+        var tableLines = lines
+        if let first = lines.first, first.hasPrefix("XT_TOTAL_"),
+           let n = Int(first.dropFirst("XT_TOTAL_".count)) {
+            count = n
+            tableLines = Array(lines.dropFirst())
+        }
+        let list = parseTopProcesses(tableLines.joined(separator: "\n"), limit: 50)
+        return (count, list)
     }
 
     private nonisolated static func firstNumber<S: StringProtocol>(_ line: S) -> UInt64? {

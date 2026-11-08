@@ -83,6 +83,18 @@ struct MainWorkspaceView: View {
                 )
             }
         }
+        // v0.28.1：连接过程浮层（非 sheet，避免与凭据/TOFU 弹窗冲突）
+        .overlay {
+            if let flow = appState.activeConnect {
+                ConnectProgressOverlay(
+                    flow: flow,
+                    onAbort: { appState.endConnectFlow(abort: true) },
+                    onDismiss: { appState.endConnectFlow(abort: false) },
+                    onRetry: { appState.retryConnectFlow() }
+                )
+                .transition(.opacity)
+            }
+        }
         // ⌘K 命令面板（隐藏按钮承载快捷键）
         .background(
             Button("") { showCommandPalette.toggle() }

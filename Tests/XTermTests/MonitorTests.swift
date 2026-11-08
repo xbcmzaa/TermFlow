@@ -378,4 +378,127 @@ struct MonitorTests {
         nonisolated(unsafe) let s = server
         try? await s.close()
     }
+
+    // MARK: - v0.28.1 新增采集（主机信息 / 内存缓存 / 磁盘 I/O / 全量进程）
+
+    @Test func 解析主机信息_前缀标记全字段() {
+        let text = """
+        XT_OS_PRETTY_NAME="Ubuntu 22.04.4 LTS"
+        XT_KERNEL_5.15.0-125-generic
+        XT_HOST_0422454
+        XT_ARCH_x86_64
+        XT_BOOT_2026-01-21 16:55:30
+        """
+        let info = MonitorSession.parseHostInfo(text)
+        #expect(info.osName == "Ubuntu 22.04.4 LTS")
+        #expect(info.kernelRelease == "5.15.0-125-generic")
+        #expect(info.hostname == "0422454")
+        #expect(info.arch == "x86_64")
+        #expect(info.bootTime == "2026-01-21 16:55:30")
+    }
+
+    @Test func 解析主机信息_缺项不错位() {
+        // 无 os-release（裸内核系统）→ XT_OS_ 空尾；其余字段按前缀各就各位
+        let text = """
+        XT_OS_
+        XT_KERNEL_6.1.0
+        XT_HOST_buildbox
+        XT_ARCH_aarch64
+        """
+        let info = MonitorSession.parseHostInfo(text)
+        #expect(info.osName == nil)
+        #expect(info.kernelRelease == "6.1.0")
+        #expect(info.hostname == "buildbox")
+        #expect(info.arch == "aarch64")
+        #expect(info.bootTime == nil)
+    }
+
+    @Test func 解析内存缓存_SwapCached不误伤() {
+        let text = """
+        MemTotal:        3997 kB
+        MemAvailable:    2738 kB
+        Cached:          1936 kB
+        SwapCached:        12 kB
+        Buffers:          160 kB
+        SReclaimable:      54 kB
+        """
+        // Cached+Buffers+SReclaimable = 1936+160+54 = 2150 kB → 字节
+        let cached = MonitorSession.parseMemCached(text)
+        #expect(cached == 2150 * 1024)
+    }
+
+    @Test func 解析磁盘IO_物理盘聚合分区排除() {
+        let text = """
+        8       0 sda 12345 678 975488 34567 876 54 210944 1234 0 0
+        8       1 sda1 9999 678 111111 34567 876 54 22222 1234 0 0
+        259     0 nvme0n1 1000 0 2000000 1000 0 0 3000000 2000 0 0
+        259     2 nvme0n1p2 500 0 999999 500 0 0 999999 1000 0 0
+        7       0 loop0 10 0 100 1 0 0 100 1 0 0
+        """
+        let io = MonitorSession.parseDiskStats(text)
+        #expect(io != nil)
+        // 只聚合整盘（sda + nvme0n1）：读 (975488+2000000)*512、写 (210944+3000000)*512
+        #expect(io!.read == (975488 + 2_000_000) * 512)
+        #expect(io!.write == (210_944 + 3_000_000) * 512)
+    }
+
+    @Test func 解析磁盘IO_无物理盘时回退聚合() {
+        // 虚拟化环境无 sd/nvme → 回退聚合非 loop/ram/dm 设备
+        let text = """
+        253     0 vda1 5000 0 800000 5000 0 0 900000 500 0 0
+        7       0 loop0 10 0 100 1 0 0 100 1 0 0
+        253     1 dm-0 200 0 300 200 0 0 400 20 0 0
+        """
+        let io = MonitorSession.parseDiskStats(text)
+        #expect(io != nil)
+        #expect(io!.read == 800_000 * 512)
+        #expect(io!.write == 900_000 * 512)
+    }
+
+    @Test func 解析进程列表_总数与表格() {
+        let text = """
+        XT_TOTAL_29
+          PID %CPU %MEM COMMAND
+            1  0.0  0.2 systemd
+         2775293  0.2  0.1 secAgent
+         1302038  0.1  0.1 sshd
+        """
+        let (count, list) = MonitorSession.parseProcessList(text)
+        #expect(count == 29)
+        #expect(list.count == 3)
+        // parseTopProcesses 按 CPU 降序：secAgent(0.2) > sshd(0.1) > systemd(0.0)
+        #expect(list[0].pid == 2_775_293)
+        #expect(list[0].command == "secAgent")
+        #expect(list[0].cpu == 0.2)
+        #expect(list[1].command == "sshd")
+        #expect(list[2].pid == 1)
+        #expect(list[2].command == "systemd")
+    }
+
+    @Test func 解析进程列表_无总数行时回退() {
+        // 老格式（无 XT_TOTAL_）：count 退化为 nil，列表照常解析
+        let text = """
+          PID %CPU %MEM COMMAND
+            1  0.0  0.2 systemd
+        """
+        let (count, list) = MonitorSession.parseProcessList(text)
+        #expect(count == nil)
+        #expect(list.count == 1)
+    }
+
+    @Test func 探测脚本_分段与标记结构() {
+        let script = MonitorSession.probeScript
+        // v0.28.1：12 段（0-11）
+        for n in 0...11 {
+            #expect(script.contains("___XT_\(n)___"), "探测脚本缺段 \(n)")
+        }
+        // 主机信息段：前缀标记齐全（缺项安全解析的依赖）
+        for prefix in ["XT_OS_", "XT_KERNEL_", "XT_HOST_", "XT_ARCH_", "XT_BOOT_"] {
+            #expect(script.contains(prefix), "探测脚本缺主机信息标记 \(prefix)")
+        }
+        #expect(script.contains("XT_TOTAL_"), "探测脚本缺进程总数标记")
+        #expect(script.contains("/proc/diskstats"), "探测脚本缺磁盘 I/O 采集")
+        // meminfo 扩展（缓存段数据源）
+        #expect(script.contains("SReclaimable"), "探测脚本缺缓存内存采集")
+    }
 }

@@ -50,6 +50,8 @@ enum TermFlowPalette {
     static let chartGreen = dyn(0x1DA75B, 0x3FBE7E)
     static let chartYellow = dyn(0xD98A06, 0xF5A623)
     static let chartPurple = dyn(0x7C5CD6, 0x9B7EF2)
+    /// 橙（v0.28.1：监控网络上行/磁盘写入折线）
+    static let chartOrange = dyn(0xD97706, 0xF59E0B)
 
     // 尺寸（V2.0 §2.2：全屏宽优先保中央；左右栏允许用户调整并持久化）
     static let railWidth: CGFloat = 50          // 紧凑侧栏（HIG：macOS 侧栏可收起）

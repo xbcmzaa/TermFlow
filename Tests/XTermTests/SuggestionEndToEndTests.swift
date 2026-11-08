@@ -1,7 +1,7 @@
 import Testing
 import Foundation
 import AppKit
-import SwiftTerm
+@testable import SwiftTerm
 import Citadel
 import Crypto
 import NIO
@@ -23,6 +23,13 @@ import NIOSSH
 ///   契约一：回显（小包 ≤32B）后立即 refresh 必须出候选（击键回显不算 shell 忙）；
 ///   契约二：命令输出（大包）把候选收起；空 prompt 停手后重查不复活；再键入恢复候选
 ///           （hide 清指纹，不被短路固化）。
+///
+/// 帧驱动说明（v0.27.3）：生产链路 feed → markDirty → display link（由窗口提供，
+/// viewDidMoveToWindow 时 bind 安装）→ frameTick → applyFrameSideEffects →
+/// rangeChanged → refresh。测试 view 不进窗口 → 无节拍后端 → frameTick 永不执行
+/// → rangeChanged 永不触发（无窗口环境断链）。故 sink 内以 requestImmediateFrame()
+/// 驱动同一 frameTick → rangeChanged → refresh 链（走生产同一条代码路径，仅节拍源
+/// 由 vsync 换成立即帧）——若契约仍红，断点必在链路本身而非测试环境。
 @MainActor
 struct SuggestionEndToEndTests {
 
@@ -92,6 +99,8 @@ struct SuggestionEndToEndTests {
     // MARK: - 空委托与环境搭具
 
     private final class NullViewDelegate: TerminalViewDelegate {
+        /// 与生产 Coordinator 同构的转发（rangeChanged → MainActor refresh）
+        var onRangeChanged: (@MainActor () -> Void)?
         func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {}
         func setTerminalTitle(source: TerminalView, title: String) {}
         func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
@@ -107,16 +116,22 @@ struct SuggestionEndToEndTests {
         func kittyClipboardWrite(source: TerminalView, location: KittyClipboardLocation, content: KittyClipboardWriteContent) -> KittyClipboardWriteResult { .unsupported }
         func kittyClipboardRequestPermission(source: TerminalView, request: KittyClipboardPermissionRequest) -> KittyClipboardPermissionResult { .deny }
         func iTermContent(source: TerminalView, content: ArraySlice<UInt8>) {}
-        func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
+        func rangeChanged(source: TerminalView, startY: Int, endY: Int) {
+            Task { @MainActor [weak self] in
+                self?.onRangeChanged?()
+            }
+        }
     }
 
-    /// 完整接线的一套环境：真实 session（连接回显服务器）+ 真实 view + 补全控制器
-    /// ——与生产同构：sink → feed + 打点；refresh 由 rangeChanged 时机驱动（测试手动模拟）
+    /// 完整接线的一套环境：真实 session（连接回显服务器）+ 真实 view + 补全控制器。
+    /// 与生产同构：sink → feed + 打点；rangeChanged → MainActor refresh 自动链
+    /// （不再手动调 refresh——v0.27.2 用户反馈后补上的生产链路验证）
     @MainActor
     private final class Harness {
         let session: TerminalSession
         let view: TermFlowTerminalView
         let controller: SuggestionController
+        private let delegate = NullViewDelegate()
 
         init(port: Int) {
             var config = SessionConfig()
@@ -135,14 +150,22 @@ struct SuggestionEndToEndTests {
                 font: NSFont.monospacedSystemFont(ofSize: 12, weight: .regular),
                 options: options
             )
-            view.terminalDelegate = NullViewDelegate()
+            view.terminalDelegate = delegate
             let controller = SuggestionController(engine: .shared)
+            delegate.onRangeChanged = { [weak controller] in
+                controller?.refresh()
+            }
             view.suggestionController = controller
             controller.attach(view: view, session: session)
             view.notifyUpdateChanges = true
             session.attachOutputSink { [weak view] bytes in
                 view?.feed(byteArray: bytes)
                 controller.noteOutput(byteCount: bytes.count)
+                // 帧驱动（v0.27.3）：生产由 display link 消费 markDirty；测试 view 无窗口
+                // 无后端，用立即帧驱动同一条 frameTick → rangeChanged 链路
+                Task { @MainActor [weak view] in
+                    view?.requestImmediateFrame()
+                }
             }
             self.session = session
             self.view = view
@@ -190,18 +213,16 @@ struct SuggestionEndToEndTests {
         let connected = await waitUntil { harness.session.phase == .connected }
         #expect(connected, "应连上回显服务器，实际: \(harness.session.phase)")
 
-        // 模拟已渲染 prompt（登录 banner 之后的稳态），键入 "d" 经真实 SSH 回显
+        // 模拟已渲染 prompt（登录 banner 之后的稳态），键入 "d" 经真实 SSH 回显。
+        // 全自动链：回显 → feed → frame 副作用 rangeChanged → coordinator 同构转发 → refresh → 候选呈现。
+        // 修复前（回显悖论）：回显即输出 → 打点重置空闲计时 → 150ms 守卫必然失败 → 候选永远出不来
         harness.view.feed(byteArray: Array("root@0422454:~# ".utf8)[...])
         harness.session.send(Array("d".utf8))
-        let echoed = await waitUntil {
-            harness.view.termFlowCursorLineSnapshot()?.lineText.contains("~# d") == true
+        let appeared = await waitUntil {
+            harness.controller.isVisible
+                && harness.controller.candidates.map(\.displayName).contains("df")
         }
-        #expect(echoed, "击键回显应到达终端（光标行应含输入），实际: \(harness.view.termFlowCursorLineSnapshot()?.lineText ?? "nil")")
-
-        // 回显（小包）后【立即】refresh 必须出候选——
-        // 修复前：回显即输出 → 打点重置空闲计时 → 150ms 守卫必然失败 → 候选永远出不来
-        harness.controller.refresh()
-        #expect(harness.controller.isVisible, "击键回显不算 shell 忙，回显后立即刷新应出候选")
+        #expect(appeared, "回显驱动的自动链应呈现候选（无任何手动触发），实际 isVisible=\(harness.controller.isVisible)")
         let names = harness.controller.candidates.map(\.displayName)
         // 锚定非 requiresRemoteValidation 命令（df 不受远程存在性过滤影响）
         #expect(names.contains("df"), "输入 d 应出 df 等命令候选，实际: \(names)")
@@ -224,42 +245,33 @@ struct SuggestionEndToEndTests {
         let connected = await waitUntil { harness.session.phase == .connected }
         #expect(connected, "应连上回显服务器，实际: \(harness.session.phase)")
 
-        // 前置：先呈现候选（prompt + 回显 d，同契约一路径）
+        // 前置：全自动链出候选（prompt + 回显 d）
         harness.view.feed(byteArray: Array("root@0422454:~# ".utf8)[...])
         harness.session.send(Array("d".utf8))
-        let echoed = await waitUntil {
-            harness.view.termFlowCursorLineSnapshot()?.lineText.contains("~# d") == true
-        }
-        #expect(echoed, "回显应到达")
-        harness.controller.refresh()
-        #expect(harness.controller.isVisible, "前置：先呈现候选")
+        let appeared = await waitUntil { harness.controller.isVisible }
+        #expect(appeared, "前置：自动链应先呈现候选")
 
-        // 命令执行输出（大包 + CRLF 重绘光标行为空 prompt）→ 候选应被撤下
-        // 先跨过 30ms 频控窗口：前置 refresh 刚更新频控时间戳，紧邻的 refresh 会被直接跳过
-        // （生产中 rangeChanged 由输出自然驱动，间隔远大于窗口，无此人为竞态）
-        try? await Task.sleep(for: .milliseconds(60))
+        // 命令执行输出（大包 + CRLF 重绘光标行为空 prompt）→ 候选应被自动链撤下
+        // （自动刷新被频控拦时由 ~180ms busyRecheck 兜底）
         harness.controller.noteOutput(byteCount: 500)
         harness.view.feed(byteArray: Array("\r\nlog output line\r\nroot@0422454:~# ".utf8)[...])
-        harness.controller.refresh()
-        #expect(!harness.controller.isVisible, "命令输出后光标行已重绘为空 prompt，候选应被撤下")
+        // 直接 feed 绕过 sink（无帧驱动）——手动补一次立即帧，等价 sink 的帧驱动行为
+        harness.view.requestImmediateFrame()
+        let withdrawn = await waitUntil { !harness.controller.isVisible }
+        #expect(withdrawn, "命令输出后光标行已重绘为空 prompt，候选应被撤下")
 
         // 停手后的延迟重查不复活候选（token 已空）
         try? await Task.sleep(for: .milliseconds(400))   // busyRecheck ~180ms 后自动重查
         #expect(!harness.controller.isVisible, "空 prompt 无输入，重查后也不应复活候选")
 
-        // 再键入 → 回显 → 候选恢复（hide 已清指纹，不被短路固化隐藏态）
+        // 再键入 → 回显 → 自动链恢复候选（hide 已清指纹，不被短路固化）
         // 判定用光标列内容：回显 d 写在 prompt 后的第 16 列，行尾有终端填充空格，suffix 判定会失真
         harness.session.send(Array("d".utf8))
-        let echoedAgain = await waitUntil {
-            guard let snap = harness.view.termFlowCursorLineSnapshot() else { return false }
-            let units = Array(snap.lineText)
-            return units.count > 16 && units[16] == "d"
+        let recovered = await waitUntil {
+            harness.controller.isVisible
+                && harness.controller.candidates.map(\.displayName).contains("df")
         }
-        #expect(echoedAgain, "再次键入的回显应到达（第 16 列）")
-        harness.controller.refresh()
-        #expect(harness.controller.isVisible, "输出停止后再键入应恢复候选（指纹不固化隐藏态）")
-        #expect(harness.controller.candidates.map(\.displayName).contains("df"),
-                "恢复的候选应含非标记命令 df")
+        #expect(recovered, "输出停止后再键入应自动恢复候选（指纹不固化隐藏态）")
 
         harness.session.disconnect()
     }

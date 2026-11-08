@@ -23,12 +23,14 @@ struct RealTerminalPane: View {
     /// 本格独立的补全控制器（P2：分屏/多服务器上下文隔离）
     @StateObject private var suggestion: SuggestionController
 
-    init(session: TerminalSession, appState: AppState, onConnectRestored: (() -> Void)? = nil) {
+    init(session: TerminalSession, appState: AppState, onConnectRestored: (() -> Void)? = nil,
+         suggestion: SuggestionController? = nil) {
         self.session = session
         self.appState = appState
         self.onConnectRestored = onConnectRestored
-        // StateObject wrappedValue 为 autoclosure：首次 body 访问时才建控制器
-        _suggestion = StateObject(wrappedValue: SuggestionController(engine: .shared))
+        // StateObject wrappedValue 为 autoclosure：首次 body 访问时才建控制器；
+        // 测试可注入已呈现候选的实例（v0.27.3 弹窗挂载层级渲染回归测试），生产不传
+        _suggestion = StateObject(wrappedValue: suggestion ?? SuggestionController(engine: .shared))
     }
 
     /// 生效主题：会话临时 > 服务器 > 全局
@@ -47,11 +49,16 @@ struct RealTerminalPane: View {
                 suggestionController: suggestion
             )
             stateOverlay
-            // P2：补全弹窗（左上原点 overlay，不抢焦点；终端保持 first responder）
-            .overlay(alignment: .topLeading) {
-                if suggestion.isVisible {
-                    CommandSuggestionPopup(controller: suggestion)
-                }
+        }
+        // P2：补全弹窗（左上原点 overlay，不抢焦点；终端保持 first responder）。
+        // v0.27.3 修复：overlay 必须挂在 ZStack（pane 全域坐标系）上——v0.27.2 删状态栏
+        // 行重构时误把它挪进 ZStack 内部、挂在 stateOverlay 之后（.connected 时是
+        // EmptyView，零尺寸宿主），锚点坐标系随之失效：控制器 isVisible=true、候选
+        // 就绪，弹窗却不可见（用户实机 v0.27.2 仍不弹的根因；端到端测试只断言控制器
+        // 状态，视图层挂载回归漏检——已补整格渲染差分回归测试）。
+        .overlay(alignment: .topLeading) {
+            if suggestion.isVisible {
+                CommandSuggestionPopup(controller: suggestion)
             }
         }
         .frame(minWidth: 240, minHeight: 120)

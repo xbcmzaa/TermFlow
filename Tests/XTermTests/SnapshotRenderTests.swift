@@ -336,6 +336,107 @@ struct SnapshotRenderTests {
         }
     }
 
+    // MARK: - v0.27.3 弹窗挂载层级回归（overlay 误挂 EmptyView 宿主事故）
+
+    /// v0.27.2 事故：删状态栏行重构时补全弹窗的 .overlay 被挪进 ZStack 内部、挂在
+    /// stateOverlay 之后——.connected（及非恢复 .idle）时 stateOverlay 是 EmptyView（零
+    /// 尺寸宿主），弹窗坐标系随之失效：控制器 isVisible=true、候选就绪，用户却看不到。
+    /// 控制器层端到端测试全绿（只断言控制器状态），视图层挂载回归是单测盲区——本测试
+    /// 离屏渲染整个终端格，用「弹窗可见/隐藏」两版像素差分定位弹窗实际落点：
+    ///   修复形态：差分包围盒应从锚点 (36,130)+offset 附近开始（左上区域）；
+    ///   回归形态：overlay 挂 EmptyView → 弹窗落在 pane 中心（差分 minX≈1/2 宽度）
+    ///           或被整体吞掉（无差分）——两种形态都让断言失败。
+    @Test("补全弹窗·终端格挂载层级回归（overlay 宿主必须是 pane 全域 ZStack）")
+    func renderPanePopupAttachment() throws {
+        // 隔离 AppState + 未启动会话：phase=.idle 且非恢复 → stateOverlay=EmptyView，
+        // 与生产 .connected 态同宿主形态（v0.27.2 回归正是在 EmptyView 宿主下丢坐标）
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("termflow-pane-snap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let db = try #require(try? AppDatabase.openDatabase(at: dir.appendingPathComponent("snap.sqlite").path),
+                              "测试库打开失败")
+        let appState = AppState(store: SessionStore(database: db))
+        let session = TerminalSession(config: SessionConfig(), credentials: .password(""),
+                                      hostKeyDecider: { _ in true })
+        #expect(session.phase == .idle, "未启动会话应为 idle（stateOverlay=EmptyView 形态）")
+
+        let engine = CommandSuggestionEngine.shared
+        let candidates = CommandMatcher.candidates(for: "ls", in: engine.catalog, maxCount: 3)
+        #expect(!candidates.isEmpty, "知识库应有 ls 候选")
+
+        let size = CGSize(width: 460, height: 320)
+
+        // 可见版：注入已呈现候选的控制器（锚点 (36,130) → 弹窗左上角应落在 (34,133) 附近）
+        let visibleController = SuggestionController(engine: engine)
+        visibleController.debugPresent(candidates: candidates,
+                                        anchor: CGPoint(x: 36, y: 130), flippedUp: false)
+        let visiblePNG = try #require(
+            renderViewPNG(
+                RealTerminalPane(session: session, appState: appState, suggestion: visibleController)
+                    .frame(width: size.width, height: size.height),
+                size: size
+            ),
+            "终端格（弹窗可见）离屏渲染失败"
+        )
+
+        // 隐藏版：同构布局、弹窗不可见 → 两版像素差分区域即弹窗实际渲染位置
+        let hiddenController = SuggestionController(engine: engine)
+        let hiddenPNG = try #require(
+            renderViewPNG(
+                RealTerminalPane(session: session, appState: appState, suggestion: hiddenController)
+                    .frame(width: size.width, height: size.height),
+                size: size
+            ),
+            "终端格（弹窗隐藏）离屏渲染失败"
+        )
+
+        let bbox = try #require(
+            Self.pixelDiffBounds(visiblePNG, hiddenPNG),
+            "可见/隐藏两版应有像素差异——弹窗被 EmptyView 宿主整体吞掉（挂载层级回归）"
+        )
+        // 修复形态：弹窗含阴影从 (22,121) 附近开始；回归形态（EmptyView 中心宿主）
+        // 差分 minX 会落到 pane 中心（≈230+），或差分整体缺失
+        #expect(bbox.minX < 80,
+                "弹窗应在锚点 x≈34 附近渲染（差分 minX=\(bbox.minX)）——overlay 误挂非 pane 全域宿主")
+        #expect(bbox.minY > 100 && bbox.minY < 175,
+                "弹窗应在锚点 y≈133 附近渲染（差分 minY=\(bbox.minY)）")
+        if let dir = Self.archiveDir() {
+            try? visiblePNG.write(to: dir.appendingPathComponent("suggestion-pane-attachment.png"))
+        }
+    }
+
+    /// 两张同尺寸 PNG 的差异像素包围盒（renderViewPNG 产物：8bit/4样本/非平面）。
+    /// 弹窗区域大面积像素差异，无抗锯齿噪声顾虑；返回 nil 表示两图完全一致。
+    private static func pixelDiffBounds(_ a: Data, _ b: Data) -> CGRect? {
+        guard let repA = NSBitmapImageRep(data: a), let repB = NSBitmapImageRep(data: b) else { return nil }
+        let width = repA.pixelsWide, height = repA.pixelsHigh
+        guard width > 0, height > 0,
+              width == repB.pixelsWide, height == repB.pixelsHigh,
+              repA.bitsPerSample == 8, repA.samplesPerPixel == 4,
+              repB.bitsPerSample == 8, repB.samplesPerPixel == 4,
+              repA.isPlanar == false, repB.isPlanar == false,
+              let dataA = repA.bitmapData, let dataB = repB.bitmapData else { return nil }
+        let rowA = repA.bytesPerRow, rowB = repB.bytesPerRow
+        var minX = Int.max, minY = Int.max, maxX = 0, maxY = 0
+        var found = false
+        for y in 0..<height {
+            let rowOffA = y * rowA, rowOffB = y * rowB
+            for x in 0..<width {
+                let offA = rowOffA + x * 4, offB = rowOffB + x * 4
+                if dataA[offA] != dataB[offB] || dataA[offA + 1] != dataB[offB + 1]
+                    || dataA[offA + 2] != dataB[offB + 2] || dataA[offA + 3] != dataB[offB + 3] {
+                    found = true
+                    if x < minX { minX = x }
+                    if x > maxX { maxX = x }
+                    if y < minY { minY = y }
+                    if y > maxY { maxY = y }
+                }
+            }
+        }
+        guard found else { return nil }
+        return CGRect(x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1)
+    }
+
     // MARK: - v0.15.0 终端外观设置
 
     @Test("设置页离屏渲染（左导航 + 通用/关于）")

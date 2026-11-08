@@ -208,6 +208,11 @@ final class SuggestionController: ObservableObject {
         candidates = suggestions
         if changed { selectedIndex = 0 }
         isVisible = true
+        // 用户侧诊断锚点（v0.27.3）：实机若仍不见弹窗，此日志区分「控制器已呈现」
+        //（视图层问题）与「未呈现」（触发链问题）——Console.app 按 subsystem 过滤
+        if changed {
+            Self.log.notice("补全弹窗呈现 \(suggestions.count) 条（模式 \(self.inputMode == .integrated ? "集成" : "启发式", privacy: .public)）")
+        }
         updateAnchor()
     }
 

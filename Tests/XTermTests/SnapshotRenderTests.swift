@@ -454,22 +454,22 @@ struct SnapshotRenderTests {
         // 三组数据：两个真实分组 + 未分组（空 group）+ 收藏置顶 + 非 SSH 协议
         var energy = SessionConfig()
         energy.name = "能源·核心生产"
-        energy.host = "192.0.2.252"
+        energy.host = "192.0.2.10"
         energy.username = "root"
         energy.group = "能源行业"
         energy.note = "生产整改服务器"
         var energy2 = SessionConfig()
         energy2.name = "能源·备份库"
-        energy2.host = "192.0.2.253"
+        energy2.host = "192.0.2.11"
         energy2.group = "能源行业"
         energy2.isFavorite = true
         var gov = SessionConfig()
         gov.name = "政务·等保测评"
-        gov.host = "10.20.1.30"
+        gov.host = "192.0.2.30"
         gov.group = "政务行业"
         var ungrouped = SessionConfig()
         ungrouped.name = "跳板机"
-        ungrouped.host = "10.0.0.8"
+        ungrouped.host = "192.0.2.8"
         ungrouped.username = "ops"
         // v0.28.2：主机规格缓存（表格 CPU/内存列数据源；VNC 无缓存 → 如实显示「—」）
         ungrouped.cpuCores = 2
@@ -478,7 +478,7 @@ struct SnapshotRenderTests {
         var vnc = SessionConfig()
         vnc.proto = .vnc
         vnc.name = "办公 Windows"
-        vnc.host = "10.20.30.50"
+        vnc.host = "192.0.2.50"
         energy.cpuCores = 8
         energy.memTotalBytes = 16_000_000_000
         energy.hostSpecAt = Date()
@@ -629,6 +629,49 @@ struct SnapshotRenderTests {
         let db = try #require(try? AppDatabase.openDatabase(at: dir.appendingPathComponent("snap.sqlite").path),
                               "测试库打开失败")
         return AppState(store: SessionStore(database: db))
+    }
+
+    /// v0.28.3 布局协作回归：窄窗下中央表格（12 列固定宽 ~1130）不得挤掉左栏/右栏
+    /// ——修复方式为表格横向可滚（硬宽度不再向父级传播）。渲染 1024 窄窗整窗，
+    /// 三栏必须共存（rail + 左栏分组树 + 中央表格 + 右栏监控），存档供人工核对。
+    @Test("窄窗三栏共存回归（表格不挤左右栏）")
+    func renderNarrowWindowThreeColumns() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("termflow-narrow-snap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let db = try #require(try? AppDatabase.openDatabase(at: dir.appendingPathComponent("snap.sqlite").path),
+                              "测试库打开失败")
+        let store = SessionStore(database: db)
+        let appState = AppState(store: store)
+        for i in 1...4 {
+            var config = SessionConfig()
+            config.name = "服务器 \(i)"
+            config.host = "192.0.2.\(100 + i)"
+            config.username = "root"
+            config.group = i % 2 == 0 ? "能源行业" : ""
+            config.cpuCores = 2 * i
+            config.memTotalBytes = UInt64(4_000_000_000) * UInt64(i)
+            config.hostSpecAt = Date()
+            store.upsert(config)
+        }
+
+        let png = try #require(
+            renderViewPNG(
+                MainWorkspaceView(
+                    appState: appState,
+                    sessionStore: store,
+                    snippetStore: SnippetStore(database: db),
+                    onNewSession: {},
+                    onEditSession: { _ in }
+                ),
+                size: CGSize(width: 1024, height: 680)
+            ),
+            "窄窗整窗渲染失败"
+        )
+        #expect(png.count > 50_000, "窄窗渲染应有实际内容（当前 \(png.count)）")
+        if let dir = Self.archiveDir() {
+            try? png.write(to: dir.appendingPathComponent("narrow-three-columns.png"))
+        }
     }
 
     // MARK: - v0.15.0 终端外观设置

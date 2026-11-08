@@ -370,6 +370,8 @@ struct ServerHubView: View {
     var onNewSession: () -> Void
     var onEditSession: (SessionConfig) -> Void
     var onConnect: (SessionConfig) -> Void
+    /// 出现时是否自动 TCP 探活（产品 true；离屏渲染测试传 false——测试不碰真实网络）
+    var probeOnAppear: Bool = true
 
     @State private var searchText = ""
     @State private var connectingID: UUID?
@@ -410,6 +412,7 @@ struct ServerHubView: View {
         }
         .background(TermFlowPalette.terminalBackground)
         .task(id: probeTick) {
+            guard probeOnAppear else { return }
             reachability.probeAll(filtered)
         }
     }
@@ -485,7 +488,10 @@ struct ServerHubView: View {
     // MARK: 表格
 
     private var table: some View {
-        ScrollView([.vertical]) {
+        // v0.28.3：横向可滚——表格固定列宽（~1130）不再向父级传播最小宽度需求，
+        // 窄窗/左右栏展开时中央区不会被撑爆挤掉兄弟栏（布局协作：左右栏保持
+        // 用户设定宽，表格内容在中央区内横向滚动）
+        ScrollView([.vertical, .horizontal]) {
             VStack(spacing: 0) {
                 tableHeader
                 LazyVStack(spacing: 0) {

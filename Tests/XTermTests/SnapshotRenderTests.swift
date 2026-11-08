@@ -437,6 +437,67 @@ struct SnapshotRenderTests {
         return CGRect(x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1)
     }
 
+    // MARK: - v0.28.0 会话导航新布局（分组树 + 服务器列表）
+
+    /// 概览已移除（导航首项为会话）；会话导航 = 左栏分组树 + 中央服务器列表。
+    /// 带分组数据渲染整窗：防概览复活 / 左栏分组结构 / 中央列表卡片三层回归。
+    @Test("会话导航布局：左栏分组树 + 中央服务器列表（概览已移除）")
+    func renderGroupedSessionHub() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("termflow-hub-snap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let db = try #require(try? AppDatabase.openDatabase(at: dir.appendingPathComponent("snap.sqlite").path),
+                              "测试库打开失败")
+        let store = SessionStore(database: db)
+        let appState = AppState(store: store)
+
+        // 三组数据：两个真实分组 + 未分组（空 group）+ 收藏置顶 + 非 SSH 协议
+        var energy = SessionConfig()
+        energy.name = "能源·核心生产"
+        energy.host = "192.0.2.252"
+        energy.username = "root"
+        energy.group = "能源行业"
+        energy.note = "生产整改服务器"
+        var energy2 = SessionConfig()
+        energy2.name = "能源·备份库"
+        energy2.host = "192.0.2.253"
+        energy2.group = "能源行业"
+        energy2.isFavorite = true
+        var gov = SessionConfig()
+        gov.name = "政务·等保测评"
+        gov.host = "10.20.1.30"
+        gov.group = "政务行业"
+        var ungrouped = SessionConfig()
+        ungrouped.name = "跳板机"
+        ungrouped.host = "10.0.0.8"
+        ungrouped.username = "ops"
+        var vnc = SessionConfig()
+        vnc.proto = .vnc
+        vnc.name = "办公 Windows"
+        vnc.host = "10.20.30.50"
+        for config in [energy, energy2, gov, ungrouped, vnc] {
+            store.upsert(config)
+        }
+
+        let png = try #require(
+            renderViewPNG(
+                MainWorkspaceView(
+                    appState: appState,
+                    sessionStore: store,
+                    snippetStore: SnippetStore(database: db),
+                    onNewSession: {},
+                    onEditSession: { _ in }
+                ),
+                size: CGSize(width: 1280, height: 760)
+            ),
+            "会话导航整窗离屏渲染失败"
+        )
+        #expect(png.count > 50_000, "整窗渲染应有实际内容（当前 \(png.count) 字节）")
+        if let dir = Self.archiveDir() {
+            try? png.write(to: dir.appendingPathComponent("session-hub-grouped.png"))
+        }
+    }
+
     // MARK: - v0.15.0 终端外观设置
 
     @Test("设置页离屏渲染（左导航 + 通用/关于）")

@@ -8,7 +8,7 @@ struct GlobalNavigationRail: View {
     @Binding var selection: RailItem
     @ObservedObject var context: WorkspaceContextModel
     @Environment(\.openSettings) private var openSettings
-    private let primaryItems: [RailItem] = [.overview, .connections, .files, .snippets]
+    private let primaryItems: [RailItem] = [.connections, .files, .snippets]
 
     var body: some View {
         VStack(spacing: 4) {

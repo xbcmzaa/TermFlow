@@ -1,9 +1,12 @@
 import SwiftUI
 
-// MARK: - 左栏备选内容（全局导航切换）：连接列表 / 片段管理 / Workspace 概览 / 设置
-// Phase 2（v0.9.0）：连接与片段面板接真实 SQLite 库；终端/监控仍为 Mock（Phase 3 接真实会话）
+// MARK: - 左栏备选内容（全局导航切换）：会话分组树 / 片段管理
+// v0.28.0：概览移除（信息并入会话统计行）；会话面板改分组树（空分组归「未分组」殿后）
+// Phase 2（v0.9.0）：连接与片段面板接真实 SQLite 库；Phase 3（v0.10.0）起连接为真实 SSH
 
 // MARK: 连接面板（真实会话库 CRUD；v0.12.0 起无演示区）
+// v0.28.0：按分组树展示——组头可折叠，组内服务器行点击连接；
+// 无分组（group 为空）统一归「未分组」段且排在最后
 
 struct ConnectionsPane: View {
     @ObservedObject var context: WorkspaceContextModel
@@ -15,6 +18,11 @@ struct ConnectionsPane: View {
 
     @State private var hint: String?
     @State private var searchText = ""
+    /// 折叠的分组名（组头点击切换；不持久化，与 v0.7 布局口径一致）
+    @State private var collapsedGroups: Set<String> = []
+
+    /// 分组展示键：空 group → 「未分组」
+    static let ungroupedLabel = "未分组"
 
     private var filteredSessions: [SessionConfig] {
         let keyword = searchText.trimmingCharacters(in: .whitespaces)
@@ -27,12 +35,23 @@ struct ConnectionsPane: View {
         }
     }
 
-    /// 收藏置顶 → 其余按分组稳定排序
-    private var orderedSessions: [SessionConfig] {
-        let favorites = filteredSessions.filter(\.isFavorite)
-        let rest = filteredSessions.filter { !$0.isFavorite }
-            .sorted { ($0.group, $0.name) < ($1.group, $1.name) }
-        return favorites + rest
+    /// 分组结构：普通组按名排序在前，「未分组」殿后；组内收藏置顶 → 名称排序
+    private var groupedSessions: [(name: String, sessions: [SessionConfig])] {
+        let byGroup = Dictionary(grouping: filteredSessions) {
+            $0.group.trimmingCharacters(in: .whitespaces).isEmpty ? Self.ungroupedLabel : $0.group
+        }
+        return byGroup.keys.sorted { a, b in
+            let aU = a == Self.ungroupedLabel, bU = b == Self.ungroupedLabel
+            if aU != bU { return !aU }              // 「未分组」永远排最后
+            return a.localizedStandardCompare(b) == .orderedAscending
+        }
+        .map { name in
+            let items = (byGroup[name] ?? []).sorted {
+                if $0.isFavorite != $1.isFavorite { return $0.isFavorite }
+                return $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending
+            }
+            return (name, items)
+        }
     }
 
     var body: some View {
@@ -40,23 +59,28 @@ struct ConnectionsPane: View {
             header
             searchBar
             ScrollView {
-                VStack(spacing: 2) {
-                    if orderedSessions.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    if groupedSessions.isEmpty {
                         emptyState
                     } else {
-                        ForEach(orderedSessions) { config in
-                            SessionConfigRow(config: config) {
-                                select(config)
-                            } onEdit: {
-                                onEditSession(config)
-                            } onDuplicate: {
-                                if let copy = sessionStore.duplicate(config.id) {
-                                    onEditSession(copy)
+                        ForEach(groupedSessions, id: \.name) { group in
+                            groupHeader(group.name, count: group.sessions.count)
+                            if !collapsedGroups.contains(group.name) {
+                                ForEach(group.sessions) { config in
+                                    SessionConfigRow(config: config) {
+                                        select(config)
+                                    } onEdit: {
+                                        onEditSession(config)
+                                    } onDuplicate: {
+                                        if let copy = sessionStore.duplicate(config.id) {
+                                            onEditSession(copy)
+                                        }
+                                    } onDelete: {
+                                        sessionStore.delete(id: config.id)
+                                    } onToggleFavorite: {
+                                        sessionStore.toggleFavorite(config.id)
+                                    }
                                 }
-                            } onDelete: {
-                                sessionStore.delete(id: config.id)
-                            } onToggleFavorite: {
-                                sessionStore.toggleFavorite(config.id)
                             }
                         }
                     }
@@ -69,6 +93,37 @@ struct ConnectionsPane: View {
                 HintBar(text: hint)
             }
         }
+    }
+
+    /// 组头：折叠箭头 + 组名 + 数量；点击整行切换折叠
+    private func groupHeader(_ name: String, count: Int) -> some View {
+        let collapsed = collapsedGroups.contains(name)
+        return HStack(spacing: 5) {
+            Image(systemName: collapsed ? "chevron.right" : "chevron.down")
+                .font(.system(size: 8, weight: .semibold))
+                .foregroundStyle(TermFlowPalette.textTertiary)
+                .frame(width: 10)
+            Text(name)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(name == Self.ungroupedLabel
+                                 ? TermFlowPalette.textTertiary : TermFlowPalette.textPrimary)
+                .lineLimit(1)
+            Spacer()
+            Text("\(count)")
+                .font(.system(size: 9, weight: .medium))
+                .foregroundStyle(TermFlowPalette.textTertiary)
+        }
+        .padding(.horizontal, 6)
+        .frame(height: 24)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if collapsedGroups.contains(name) {
+                collapsedGroups.remove(name)
+            } else {
+                collapsedGroups.insert(name)
+            }
+        }
+        .help(name == Self.ungroupedLabel ? "未指定分组的会话（点击折叠/展开）" : "分组「\(name)」（点击折叠/展开）")
     }
 
     private func select(_ config: SessionConfig) {
@@ -98,7 +153,7 @@ struct ConnectionsPane: View {
             }
             .padding(.horizontal, 10)
             .frame(height: 44)
-            Text("\(sessionStore.sessions.count) 个会话 · \(sessionStore.sessions.filter(\.isFavorite).count) 个收藏")
+            Text("\(sessionStore.sessions.count) 个会话 · \(groupedSessions.count) 个分组 · \(sessionStore.sessions.filter(\.isFavorite).count) 个收藏")
                 .font(.system(size: 10))
                 .foregroundStyle(TermFlowPalette.textSecondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -176,15 +231,7 @@ struct SessionConfigRow: View {
                             .background(TermFlowPalette.accent.opacity(0.12))
                             .clipShape(Capsule())
                     }
-                    if !config.group.isEmpty {
-                        Text(config.group)
-                            .font(.system(size: 8))
-                            .foregroundStyle(TermFlowPalette.textTertiary)
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(TermFlowPalette.panelSubBackground)
-                            .clipShape(Capsule())
-                    }
+                    // v0.28.0：组徽标移除（左栏分组头已表达归属，行内重复）
                 }
                 Text(config.authSummary)
                     .font(.system(size: 9, design: .monospaced))
@@ -421,70 +468,6 @@ struct TermFlowSnippetEditor: View {
                 .font(.system(size: 11))
                 .foregroundStyle(TermFlowPalette.textSecondary)
             field()
-        }
-    }
-}
-
-// MARK: 概览（真实库统计；v0.14.0 去除“工作台”概念）
-
-struct OverviewPane: View {
-    @ObservedObject var sessionStore: SessionStore
-    @ObservedObject var snippetStore: SnippetStore
-    @ObservedObject var appState: AppState
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text("概览")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(TermFlowPalette.textPrimary)
-                Spacer()
-            }
-            .padding(.horizontal, 10)
-            .frame(height: 44)
-            .background(TermFlowPalette.panelSubBackground)
-
-            VStack(alignment: .leading, spacing: 10) {
-                overviewCard
-                Spacer()
-            }
-            .padding(10)
-        }
-    }
-
-    /// v0.12.0：全部为真实统计（原演示服务器/终端/传输计数已移除）
-    private var overviewCard: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            statLine(icon: "person.crop.circle.badge.checkmark", label: "已保存会话",
-                     value: "\(sessionStore.sessions.count) 个 · \(sessionStore.sessions.filter(\.isFavorite).count) 收藏")
-            statLine(icon: "terminal", label: "打开标签",
-                     value: "\(appState.openTabs.count) 个 · \(connectedCount) 在线")
-            statLine(icon: "text.badge.star", label: "片段库",
-                     value: "\(snippetStore.snippets.count) 条")
-        }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(TermFlowPalette.cardBackground)
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(TermFlowPalette.divider))
-    }
-
-    private var connectedCount: Int {
-        appState.openTabs.filter(\.isConnected).count
-    }
-
-    private func statLine(icon: String, label: String, value: String) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: icon)
-                .font(.system(size: 11))
-                .foregroundStyle(TermFlowPalette.accent)
-                .frame(width: 16)
-            Text(label)
-                .font(.system(size: 11))
-                .foregroundStyle(TermFlowPalette.textSecondary)
-            Spacer()
-            Text(value)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(TermFlowPalette.textPrimary)
         }
     }
 }

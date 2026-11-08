@@ -14,10 +14,16 @@ import SwiftUI
 
 struct TerminalWorkspaceView: View {
     @ObservedObject var context: WorkspaceContextModel
+    /// v0.28.0：空态服务器列表数据源（无打开标签时中央区展示服务器列表）
+    @ObservedObject var sessionStore: SessionStore
     @ObservedObject var snippetStore: SnippetStore
     @ObservedObject var appState: AppState
     var onOpenSnippets: () -> Void
     var onNewSession: () -> Void
+    /// v0.28.0：空态服务器列表的编辑入口（右键菜单）
+    var onEditSession: (SessionConfig) -> Void
+    /// v0.28.0：空态服务器列表点击连接（凭据缺失弹输入框，TOFU 首连弹确认）
+    var onConnect: (SessionConfig) -> Void
     /// 填入当前激活终端（真实优先；不带换行，回车才执行 §7.5）。返回 false = 无可用终端
     var fillActiveTerminal: (_ name: String, _ command: String) -> Bool
 
@@ -337,25 +343,242 @@ struct TerminalWorkspaceView: View {
 
     private static func clamp(_ f: CGFloat) -> CGFloat { min(0.8, max(0.2, f)) }
 
-    // MARK: 空态（无任何真实会话）
+    // MARK: 空态（无任何真实会话）：v0.28.0 起为服务器列表（按分组分节；点击连接）
 
     private var emptyPane: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "terminal")
-                .font(.system(size: 34, weight: .light))
-                .foregroundStyle(TermFlowPalette.textTertiary)
-            Text("暂无终端会话")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(TermFlowPalette.textSecondary)
-            Text("从左侧「会话」选择已保存会话，或新建一个 SSH 会话")
-                .font(.system(size: 11))
-                .foregroundStyle(TermFlowPalette.textTertiary)
+        ServerHubView(sessionStore: sessionStore,
+                      onNewSession: onNewSession,
+                      onEditSession: onEditSession,
+                      onConnect: onConnect)
+    }
+}
+
+// MARK: - 中央服务器列表（v0.28.0：会话导航新逻辑的右侧展示）
+//
+// 无任何打开标签时的中央区内容：搜索 + 按分组分节的服务器卡片列表，点击即连接；
+// 分组口径与左栏 ConnectionsPane 一致（空 group → 「未分组」殿后）。打开终端后
+// 中央区自然切回终端工作台，关闭全部标签回到本列表。
+
+struct ServerHubView: View {
+    @ObservedObject var sessionStore: SessionStore
+    var onNewSession: () -> Void
+    var onEditSession: (SessionConfig) -> Void
+    var onConnect: (SessionConfig) -> Void
+
+    @State private var searchText = ""
+    @State private var connectingID: UUID?
+
+    private var filtered: [SessionConfig] {
+        let keyword = searchText.trimmingCharacters(in: .whitespaces)
+        guard !keyword.isEmpty else { return sessionStore.sessions }
+        return sessionStore.sessions.filter {
+            $0.name.localizedStandardContains(keyword)
+                || $0.host.localizedStandardContains(keyword)
+                || $0.username.localizedStandardContains(keyword)
+                || $0.group.localizedStandardContains(keyword)
+                || $0.note.localizedStandardContains(keyword)
+        }
+    }
+
+    /// 分组结构（口径与 ConnectionsPane 一致；逻辑独立维护，避免左/右耦合）
+    private var groups: [(name: String, sessions: [SessionConfig])] {
+        let byGroup = Dictionary(grouping: filtered) {
+            $0.group.trimmingCharacters(in: .whitespaces).isEmpty
+                ? ConnectionsPane.ungroupedLabel : $0.group
+        }
+        return byGroup.keys.sorted { a, b in
+            let aU = a == ConnectionsPane.ungroupedLabel, bU = b == ConnectionsPane.ungroupedLabel
+            if aU != bU { return !aU }
+            return a.localizedStandardCompare(b) == .orderedAscending
+        }
+        .map { name in
+            let items = (byGroup[name] ?? []).sorted {
+                if $0.isFavorite != $1.isFavorite { return $0.isFavorite }
+                return $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending
+            }
+            return (name, items)
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            toolbar
+            if groups.isEmpty {
+                emptyState
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        ForEach(groups, id: \.name) { group in
+                            sectionHeader(group.name, count: group.sessions.count)
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 320), spacing: 10)],
+                                      spacing: 8) {
+                                ForEach(group.sessions) { config in
+                                    serverCard(config)
+                                }
+                            }
+                        }
+                    }
+                    .padding(16)
+                }
+            }
+        }
+        .background(TermFlowPalette.terminalBackground)
+    }
+
+    // 顶部：标题 + 统计 + 搜索 + 新建
+    private var toolbar: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text("服务器")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(TermFlowPalette.textPrimary)
+                Text("\(sessionStore.sessions.count) 台 · \(groups.count) 个分组 · 点击卡片连接")
+                    .font(.system(size: 10))
+                    .foregroundStyle(TermFlowPalette.textSecondary)
+            }
+            Spacer()
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 10))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                TextField("搜索名称 / 主机 / 分组", text: $searchText)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11))
+                    .frame(width: 180)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(TermFlowPalette.divider))
             Button("新建会话", action: onNewSession)
                 .buttonStyle(TermFlowPrimaryButtonStyle())
-                .padding(.top, 2)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(TermFlowPalette.panelSubBackground.opacity(0.6))
+    }
+
+    private func sectionHeader(_ name: String, count: Int) -> some View {
+        HStack(spacing: 6) {
+            Text(name)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(name == ConnectionsPane.ungroupedLabel
+                                 ? TermFlowPalette.textTertiary : TermFlowPalette.textPrimary)
+            Text("\(count)")
+                .font(.system(size: 9, weight: .medium))
+                .foregroundStyle(TermFlowPalette.textTertiary)
+        }
+    }
+
+    /// 服务器卡片：名称/协议徽标/收藏 + 认证摘要 + 最近使用；点击连接，右键管理
+    private func serverCard(_ config: SessionConfig) -> some View {
+        let isConnecting = connectingID == config.id
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                if config.isFavorite {
+                    Image(systemName: "star.fill")
+                        .font(.system(size: 9))
+                        .foregroundStyle(TermFlowPalette.statusWarn)
+                }
+                Text(config.displayName)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(TermFlowPalette.textPrimary)
+                    .lineLimit(1)
+                if config.proto != .ssh {
+                    Text(config.proto.label)
+                        .font(.system(size: 8, weight: .medium))
+                        .foregroundStyle(TermFlowPalette.accent)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(TermFlowPalette.accent.opacity(0.12))
+                        .clipShape(Capsule())
+                }
+                Spacer(minLength: 0)
+                if isConnecting {
+                    ProgressView()
+                        .controlSize(.small)
+                } else if let lastUsed = config.lastUsed {
+                    Text(lastUsed.formatted(.relative(presentation: .named)))
+                        .font(.system(size: 9))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                }
+            }
+            Text(config.authSummary)
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(TermFlowPalette.textSecondary)
+                .lineLimit(1)
+            if !config.note.isEmpty {
+                Text(config.note)
+                    .font(.system(size: 9))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                    .lineLimit(1)
+            }
+            HStack(spacing: 4) {
+                Image(systemName: "bolt.horizontal")
+                    .font(.system(size: 9))
+                    .foregroundStyle(isConnecting ? TermFlowPalette.accent : TermFlowPalette.textTertiary)
+                Text(isConnecting ? "连接中…" : "点击连接")
+                    .font(.system(size: 9, weight: isConnecting ? .medium : .regular))
+                    .foregroundStyle(isConnecting ? TermFlowPalette.accent : TermFlowPalette.textTertiary)
+                Spacer()
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(TermFlowPalette.cardBackground)
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(
+            isConnecting ? TermFlowPalette.accent.opacity(0.6) : TermFlowPalette.divider))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .contentShape(RoundedRectangle(cornerRadius: 10))
+        .onTapGesture { connect(config) }
+        .contextMenu {
+            Button("连接") { connect(config) }
+            Button("编辑…") { onEditSession(config) }
+            Button(config.isFavorite ? "取消收藏" : "收藏") {
+                sessionStore.toggleFavorite(config.id)
+            }
+            Button("复制会话…") {
+                if let copy = sessionStore.duplicate(config.id) { onEditSession(copy) }
+            }
+            Divider()
+            Button("删除", role: .destructive) { sessionStore.delete(id: config.id) }
+        }
+        .help("""
+        \(config.displayName) · \(config.authSummary)
+        \(config.note.isEmpty ? "" : "备注：\(config.note)\n")点击连接；右键编辑/收藏/复制/删除
+        """)
+    }
+
+    private func connect(_ config: SessionConfig) {
+        guard connectingID == nil else { return }
+        connectingID = config.id
+        onConnect(config)
+        // 过渡态短暂保留：凭据确认/建连由全局接管，卡片态自动随库/标签变化刷新
+        Task {
+            try? await Task.sleep(for: .seconds(2))
+            if connectingID == config.id { connectingID = nil }
+        }
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "server.rack")
+                .font(.system(size: 34, weight: .light))
+                .foregroundStyle(TermFlowPalette.textTertiary)
+            Text(searchText.isEmpty ? "还没有服务器" : "没有匹配的服务器")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(TermFlowPalette.textSecondary)
+            Text(searchText.isEmpty
+                 ? "新建一个会话：名称 / 主机 / 认证 / 跳板均可配置"
+                 : "换个关键词，或清空搜索")
+                .font(.system(size: 11))
+                .foregroundStyle(TermFlowPalette.textTertiary)
+            if searchText.isEmpty {
+                Button("新建会话", action: onNewSession)
+                    .buttonStyle(TermFlowPrimaryButtonStyle())
+                    .padding(.top, 2)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(TermFlowPalette.terminalBackground)
     }
 }
 

@@ -16,7 +16,8 @@ struct MainWorkspaceView: View {
 
     @StateObject private var context = WorkspaceContextModel()
     @StateObject private var settings = TerminalSettings.shared
-    @State private var railSelection: RailItem = .files
+    // v0.28.0：概览已移除；会话成为主入口（左栏分组树 + 中央服务器列表）
+    @State private var railSelection: RailItem = .connections
     @State private var showCommandPalette = false
     @Environment(\.openWindow) private var openWindow
 
@@ -38,10 +39,13 @@ struct MainWorkspaceView: View {
                 }
 
                 // 中央终端工作区：窗口宽度不足时优先保证此区域（V2.0 §2.2）
-                TerminalWorkspaceView(context: context, snippetStore: snippetStore,
+                TerminalWorkspaceView(context: context, sessionStore: sessionStore,
+                                      snippetStore: snippetStore,
                                       appState: appState,
                                       onOpenSnippets: { railSelection = .snippets },
                                       onNewSession: onNewSession,
+                                      onEditSession: onEditSession,
+                                      onConnect: { config in appState.connect(config) },
                                       fillActiveTerminal: fillActiveTerminal)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(TermFlowPalette.panelBackground)
@@ -97,13 +101,11 @@ struct MainWorkspaceView: View {
         ))
     }
 
-    // MARK: 左栏（导航项决定内容：文件 / 连接 / 片段 / Workspace 概览）
+    // MARK: 左栏（导航项决定内容：会话分组 / 文件 / 片段；v0.28.0 概览已移除）
 
     private var leftColumn: some View {
         Group {
             switch railSelection {
-            case .overview:
-                OverviewPane(sessionStore: sessionStore, snippetStore: snippetStore, appState: appState)
             case .connections:
                 ConnectionsPane(context: context, sessionStore: sessionStore,
                                 onNewSession: onNewSession, onEditSession: onEditSession,
@@ -180,26 +182,24 @@ struct MainWorkspaceView: View {
 // MARK: - 全局导航栏项
 
 enum RailItem: String, CaseIterable, Identifiable {
-    case overview
     case connections
     case files
     case snippets
-    // v0.11.2：settings 不再是导航项（改独立设置窗口），从枚举移除
+    // v0.28.0：overview 移除（会话成为主入口：左栏分组树 + 中央服务器列表）；
+    // v0.11.2：settings 不再是导航项（改独立设置窗口）
 
     var id: String { rawValue }
 
     var icon: String {
         switch self {
-        case .overview: return "square.grid.2x2"
         case .connections: return "network"
          case .files: return "folder"
          case .snippets: return "text.badge.star"
-         }
+          }
     }
 
     var label: String {
         switch self {
-        case .overview: return "概览"
         case .connections: return "会话"
         case .files: return "文件"
         case .snippets: return "片段"

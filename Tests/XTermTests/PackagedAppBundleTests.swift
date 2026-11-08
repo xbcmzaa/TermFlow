@@ -34,12 +34,21 @@ struct PackagedAppBundleTests {
             return
         }
         let specs = CommandSpecRepository.loadBuiltins(bundle: bundle)
-        #expect(specs.count == 72, "打包内知识库应完整（72 条），当前 \(specs.count)——资源分发不完整将导致 release 首次连接即崩")
+        // 72（任务书 3.1）+ 34（v0.27.3 security 扩充）——新文件 security.json 未随包分发时这里会缺口
+        #expect(specs.count == 106, "打包内知识库应完整（106 条），当前 \(specs.count)——资源分发不完整将导致 release 首次连接即崩")
         #expect(CommandSpecRepository.invalidEntries(in: specs).isEmpty)
         // 抽查 v0.27.1 新增能力在包内可用（引号感知/valueType 驱动依赖的数据）
         #expect(specs.contains { $0.name == "tar" && ($0.options?.count ?? 0) >= 8 })
         #expect(specs.contains { spec in
             spec.name == "git" && (spec.options ?? []).contains { $0.valueType == .directory }
+        })
+        // v0.27.3 security 扩充在包内可用抽查（kill 选项/openssl 子命令/valueType 深补全数据）
+        #expect(specs.contains { $0.name == "kill" && ($0.options?.count ?? 0) >= 3 })
+        #expect(specs.contains { spec in
+            spec.name == "openssl" && (spec.subcommands ?? []).contains { $0.name == "x509" }
+        })
+        #expect(specs.contains { spec in
+            spec.name == "tcpdump" && (spec.options ?? []).contains { $0.valueType == .file }
         })
     }
 }

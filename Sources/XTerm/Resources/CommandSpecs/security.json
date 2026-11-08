@@ -1,0 +1,404 @@
+{
+  "commands": [
+    {
+      "name": "kill",
+      "summary": "按 PID 终止进程",
+      "summary_en": "terminate a process by PID",
+      "category": "system",
+      "keywords": ["进程", "终止", "杀", "kill"],
+      "options": [
+        { "name": "-9", "summary": "SIGKILL 强制终止（不可捕获）", "requiresValue": false },
+        { "name": "-15", "summary": "SIGTERM 优雅终止（默认）", "requiresValue": false },
+        { "name": "-HUP", "summary": "SIGHUP 重载配置（如 nginx）", "requiresValue": false },
+        { "name": "-l", "summary": "列出全部信号名", "requiresValue": false }
+      ]
+    },
+    {
+      "name": "pkill",
+      "summary": "按命令名终止进程",
+      "summary_en": "kill processes by name",
+      "category": "system",
+      "keywords": ["进程", "按名", "终止", "pkill"],
+      "options": [
+        { "name": "-f", "summary": "匹配完整命令行", "requiresValue": false },
+        { "name": "-9", "summary": "强制终止", "requiresValue": false },
+        { "name": "-u", "summary": "限定用户", "requiresValue": true, "valueType": "custom" },
+        { "name": "-l", "summary": "只列出匹配不执行", "requiresValue": false }
+      ]
+    },
+    {
+      "name": "pgrep",
+      "summary": "按命令名查找进程 PID",
+      "summary_en": "look up processes by name",
+      "category": "system",
+      "keywords": ["进程", "查找", "PID", "pgrep"],
+      "options": [
+        { "name": "-f", "summary": "匹配完整命令行", "requiresValue": false },
+        { "name": "-a", "summary": "同时显示命令行", "requiresValue": false },
+        { "name": "-u", "summary": "限定用户", "requiresValue": true, "valueType": "custom" }
+      ]
+    },
+    {
+      "name": "watch",
+      "summary": "周期性重复执行命令（默认 2 秒）",
+      "summary_en": "execute a program periodically",
+      "category": "system",
+      "keywords": ["监控", "循环", "周期", "watch"],
+      "options": [
+        { "name": "-n", "summary": "间隔秒数", "requiresValue": true, "valueType": "custom" },
+        { "name": "-d", "summary": "高亮变化部分", "requiresValue": false }
+      ]
+    },
+    {
+      "name": "nohup",
+      "summary": "脱离终端后台运行命令",
+      "summary_en": "run a command immune to hangups",
+      "category": "system",
+      "keywords": ["后台", "挂断", "退出", "nohup"],
+      "options": []
+    },
+    {
+      "name": "timeout",
+      "summary": "限时执行命令，超时自动终止",
+      "summary_en": "run a command with a time limit",
+      "category": "system",
+      "keywords": ["超时", "限时", "timeout"],
+      "options": [
+        { "name": "-k", "summary": "宽限期后强制 KILL", "requiresValue": true, "valueType": "custom" },
+        { "name": "-s", "summary": "超时发送的信号", "requiresValue": true, "valueType": "custom" }
+      ]
+    },
+    {
+      "name": "tmux",
+      "summary": "终端复用器：会话保持/分屏（断线不丢现场）",
+      "summary_en": "terminal multiplexer",
+      "category": "system",
+      "keywords": ["会话", "分屏", "复用", "tmux"],
+      "requires_remote_validation": true,
+      "subcommands": [
+        { "name": "new-session", "summary": "新建会话", "options": [ { "name": "-s", "summary": "会话名", "requiresValue": true, "valueType": "custom" } ] },
+        { "name": "attach-session", "summary": "接入已有会话", "options": [ { "name": "-t", "summary": "目标会话名", "requiresValue": true, "valueType": "custom" } ] },
+        { "name": "list-sessions", "summary": "列出全部会话", "options": [] },
+        { "name": "kill-session", "summary": "结束会话", "options": [ { "name": "-t", "summary": "目标会话名", "requiresValue": true, "valueType": "custom" } ] },
+        { "name": "split-window", "summary": "当前会话分屏", "options": [ { "name": "-h", "summary": "左右分", "requiresValue": false } ] }
+      ],
+      "options": []
+    },
+    {
+      "name": "screen",
+      "summary": "会话保持工具（telnet/SSH 断线恢复）",
+      "summary_en": "screen manager with VT100/ANSI terminal emulation",
+      "category": "system",
+      "keywords": ["会话", "保持", "恢复", "screen"],
+      "requires_remote_validation": true,
+      "options": [
+        { "name": "-ls", "summary": "列出全部会话", "requiresValue": false },
+        { "name": "-r", "summary": "恢复会话", "requiresValue": true, "valueType": "custom" },
+        { "name": "-S", "summary": "新建并命名会话", "requiresValue": true, "valueType": "custom" },
+        { "name": "-d", "summary": "使远端会话离线", "requiresValue": false }
+      ]
+    },
+    {
+      "name": "chmod",
+      "summary": "修改文件/目录权限",
+      "summary_en": "change file mode bits",
+      "category": "system",
+      "keywords": ["权限", "755", "644", "chmod"],
+      "options": [
+        { "name": "-R", "summary": "递归处理目录", "requiresValue": false },
+        { "name": "+x", "summary": "添加可执行权限", "requiresValue": false }
+      ]
+    },
+    {
+      "name": "chown",
+      "summary": "修改文件/目录属主与属组",
+      "summary_en": "change file owner and group",
+      "category": "system",
+      "keywords": ["属主", "用户", "权限", "chown"],
+      "options": [
+        { "name": "-R", "summary": "递归处理目录", "requiresValue": false }
+      ]
+    },
+    {
+      "name": "ln",
+      "summary": "创建链接（-s 软链接）",
+      "summary_en": "make links between files",
+      "category": "system",
+      "keywords": ["链接", "软链", "硬链", "ln"],
+      "options": [
+        { "name": "-s", "summary": "符号链接（软链）", "requiresValue": false },
+        { "name": "-f", "summary": "覆盖已存在目标", "requiresValue": false }
+      ]
+    },
+    {
+      "name": "stat",
+      "summary": "查看文件元数据（大小/权限/三个时间戳）",
+      "summary_en": "display file status",
+      "category": "system",
+      "keywords": ["时间", "元数据", "ctime", "stat"],
+      "options": [
+        { "name": "-c", "summary": "自定义输出格式", "requiresValue": true, "valueType": "custom" }
+      ]
+    },
+    {
+      "name": "file",
+      "summary": "识别文件真实类型（Webshell/文本/二进制）",
+      "summary_en": "determine file type",
+      "category": "system",
+      "keywords": ["类型", "识别", "webshell", "file"],
+      "options": [
+        { "name": "-b", "summary": "只显示类型不显示文件名", "requiresValue": false },
+        { "name": "-z", "summary": "探查压缩包内文件", "requiresValue": false }
+      ]
+    },
+    {
+      "name": "last",
+      "summary": "查看登录审计记录（成功登录历史）",
+      "summary_en": "show a listing of last logged in users",
+      "category": "system",
+      "keywords": ["登录", "审计", "历史", "last"],
+      "options": [
+        { "name": "-n", "summary": "只显示最近 N 条", "requiresValue": true, "valueType": "custom" },
+        { "name": "-x", "summary": "含关机/重启记录", "requiresValue": false }
+      ]
+    },
+    {
+      "name": "id",
+      "summary": "查看用户身份（UID/GID/所属组）",
+      "summary_en": "print user identity",
+      "category": "system",
+      "keywords": ["用户", "身份", "组", "id"],
+      "options": [
+        { "name": "-u", "summary": "只显示 UID", "requiresValue": false },
+        { "name": "-g", "summary": "只显示 GID", "requiresValue": false },
+        { "name": "-n", "summary": "显示名称而非数字", "requiresValue": false }
+      ]
+    },
+    {
+      "name": "passwd",
+      "summary": "修改用户密码（整改高频：锁定/检查弱口令）",
+      "summary_en": "change user password",
+      "category": "system",
+      "keywords": ["密码", "口令", "锁定", "passwd"],
+      "options": [
+        { "name": "-l", "summary": "锁定账户密码", "requiresValue": false },
+        { "name": "-S", "summary": "查看密码状态", "requiresValue": false }
+      ]
+    },
+    {
+      "name": "useradd",
+      "summary": "创建新用户",
+      "summary_en": "create a new user",
+      "category": "system",
+      "keywords": ["用户", "创建", "账号", "useradd"],
+      "options": [
+        { "name": "-m", "summary": "创建主目录", "requiresValue": false },
+        { "name": "-s", "summary": "指定登录 shell", "requiresValue": true, "valueType": "file" },
+        { "name": "-d", "summary": "指定主目录", "requiresValue": true, "valueType": "directory" }
+      ]
+    },
+    {
+      "name": "usermod",
+      "summary": "修改用户属性（整改高频：锁定可疑账号）",
+      "summary_en": "modify a user account",
+      "category": "system",
+      "keywords": ["用户", "修改", "锁定", "usermod"],
+      "options": [
+        { "name": "-L", "summary": "锁定用户密码", "requiresValue": false },
+        { "name": "-U", "summary": "解锁用户密码", "requiresValue": false },
+        { "name": "-aG", "summary": "追加附加组（配合 -G 使用）", "requiresValue": true, "valueType": "custom" }
+      ]
+    },
+    {
+      "name": "getenforce",
+      "summary": "查看 SELinux 当前模式（Enforcing/Permissive）",
+      "summary_en": "get the current mode of SELinux",
+      "category": "system",
+      "keywords": ["SELinux", "安全", "模式", "getenforce"],
+      "requires_remote_validation": true,
+      "options": []
+    },
+    {
+      "name": "md5sum",
+      "summary": "计算/校验文件 MD5（完整性核查）",
+      "summary_en": "compute and check MD5 message digest",
+      "category": "system",
+      "keywords": ["校验", "哈希", "完整性", "md5"],
+      "options": [
+        { "name": "-c", "summary": "按清单文件校验", "requiresValue": true, "valueType": "file" }
+      ]
+    },
+    {
+      "name": "sha256sum",
+      "summary": "计算/校验文件 SHA-256（比 MD5 更安全的完整性核查）",
+      "summary_en": "compute and check SHA256 message digest",
+      "category": "system",
+      "keywords": ["校验", "哈希", "完整性", "sha256"],
+      "options": [
+        { "name": "-c", "summary": "按清单文件校验", "requiresValue": true, "valueType": "file" }
+      ]
+    },
+    {
+      "name": "which",
+      "summary": "查找命令的可执行文件路径",
+      "summary_en": "locate a command",
+      "category": "system",
+      "keywords": ["路径", "查找", "命令", "which"],
+      "options": [
+        { "name": "-a", "summary": "列出全部匹配", "requiresValue": false }
+      ]
+    },
+    {
+      "name": "tee",
+      "summary": "同时输出到屏幕与文件（日志留档）",
+      "summary_en": "read from stdin and write to stdout and files",
+      "category": "system",
+      "keywords": ["分流", "日志", "保存", "tee"],
+      "options": [
+        { "name": "-a", "summary": "追加而非覆盖", "requiresValue": false }
+      ]
+    },
+    {
+      "name": "openssl",
+      "summary": "加密/证书工具箱（证书检查、TLS 排查）",
+      "summary_en": "cryptography and SSL/TLS toolkit",
+      "category": "system",
+      "keywords": ["证书", "加密", "TLS", "ssl"],
+      "subcommands": [
+        { "name": "x509", "summary": "解析 X.509 证书（有效期/颁发者）", "options": [
+          { "name": "-dates", "summary": "显示有效期", "requiresValue": false },
+          { "name": "-subject", "summary": "显示主体", "requiresValue": false },
+          { "name": "-issuer", "summary": "显示颁发者", "requiresValue": false },
+          { "name": "-noout", "summary": "不输出证书原文", "requiresValue": false }
+        ] },
+        { "name": "s_client", "summary": "测试 TLS 连接（证书链/握手排查）", "options": [
+          { "name": "-connect", "summary": "目标 host:port", "requiresValue": true, "valueType": "host" },
+          { "name": "-showcerts", "summary": "显示完整证书链", "requiresValue": false }
+        ] },
+        { "name": "dgst", "summary": "计算哈希（-sha256）", "options": [] },
+        { "name": "enc", "summary": "对称加解密", "options": [] }
+      ],
+      "options": []
+    },
+    {
+      "name": "nmap",
+      "summary": "端口扫描与服务识别（安全自查/整改核查）",
+      "summary_en": "network exploration tool and security scanner",
+      "category": "network",
+      "keywords": ["扫描", "端口", "探测", "nmap"],
+      "requires_remote_validation": true,
+      "options": [
+        { "name": "-sV", "summary": "探测服务版本", "requiresValue": false },
+        { "name": "-p", "summary": "指定端口（如 -p 1-1000）", "requiresValue": true, "valueType": "custom" },
+        { "name": "-sn", "summary": "只 ping 不扫端口", "requiresValue": false },
+        { "name": "-Pn", "summary": "跳过主机发现直接扫", "requiresValue": false }
+      ]
+    },
+    {
+      "name": "tcpdump",
+      "summary": "命令行抓包（流量分析/安全取证）",
+      "summary_en": "dump traffic on a network",
+      "category": "network",
+      "keywords": ["抓包", "流量", "网卡", "tcpdump"],
+      "requires_remote_validation": true,
+      "options": [
+        { "name": "-i", "summary": "指定网卡（any 全部）", "requiresValue": true, "valueType": "custom" },
+        { "name": "-n", "summary": "不做域名反解析", "requiresValue": false },
+        { "name": "-c", "summary": "抓 N 个包后停止", "requiresValue": true, "valueType": "custom" },
+        { "name": "-w", "summary": "保存为 pcap 文件", "requiresValue": true, "valueType": "file" },
+        { "name": "-r", "summary": "读取 pcap 文件", "requiresValue": true, "valueType": "file" }
+      ]
+    },
+    {
+      "name": "mtr",
+      "summary": "路由质量检测（ping+traceroute 合体，看丢包在哪一跳）",
+      "summary_en": "my traceroute",
+      "category": "network",
+      "keywords": ["路由", "丢包", "质量", "mtr"],
+      "requires_remote_validation": true,
+      "options": [
+        { "name": "-r", "summary": "报告模式（跑 N 轮后输出）", "requiresValue": false },
+        { "name": "-c", "summary": "每跳探测次数", "requiresValue": true, "valueType": "custom" }
+      ]
+    },
+    {
+      "name": "ethtool",
+      "summary": "查看网卡驱动/速率/链路状态",
+      "summary_en": "query or control network driver and hardware settings",
+      "category": "network",
+      "keywords": ["网卡", "驱动", "速率", "ethtool"],
+      "requires_remote_validation": true,
+      "options": [
+        { "name": "-i", "summary": "驱动与固件版本", "requiresValue": false },
+        { "name": "-S", "summary": "收发统计（含错误包）", "requiresValue": false }
+      ]
+    },
+    {
+      "name": "arp",
+      "summary": "查看/管理 ARP 表（内网 IP 冲突/欺骗排查）",
+      "summary_en": "manipulate the system ARP cache",
+      "category": "network",
+      "keywords": ["ARP", "内网", "欺骗", "arp"],
+      "options": [
+        { "name": "-n", "summary": "数字地址不解析名称", "requiresValue": false },
+        { "name": "-d", "summary": "删除指定表项", "requiresValue": true, "valueType": "host" }
+      ]
+    },
+    {
+      "name": "telnet",
+      "summary": "测试 TCP 端口连通性（裸端口探测）",
+      "summary_en": "user interface to the TELNET protocol",
+      "category": "network",
+      "keywords": ["端口", "连通", "测试", "telnet"],
+      "requires_remote_validation": true,
+      "options": []
+    },
+    {
+      "name": "iperf3",
+      "summary": "带宽压测（服务器侧 -s / 客户端 -c）",
+      "summary_en": "perform network throughput tests",
+      "category": "network",
+      "keywords": ["带宽", "压测", "吞吐", "iperf"],
+      "requires_remote_validation": true,
+      "options": [
+        { "name": "-s", "summary": "以服务端模式监听", "requiresValue": false },
+        { "name": "-c", "summary": "连接目标主机测速", "requiresValue": true, "valueType": "host" },
+        { "name": "-p", "summary": "端口（默认 5201）", "requiresValue": true, "valueType": "custom" }
+      ]
+    },
+    {
+      "name": "sftp",
+      "summary": "SSH 加密文件传输（交互式 put/get）",
+      "summary_en": "secure file transfer program",
+      "category": "network",
+      "keywords": ["传输", "文件", "加密", "sftp"],
+      "options": [
+        { "name": "-P", "summary": "SSH 端口", "requiresValue": true, "valueType": "custom" },
+        { "name": "-i", "summary": "私钥文件", "requiresValue": true, "valueType": "file" }
+      ]
+    },
+    {
+      "name": "ssh-keygen",
+      "summary": "生成/管理 SSH 密钥对",
+      "summary_en": "authentication key generation tool",
+      "category": "network",
+      "keywords": ["密钥", "公钥", "生成", "keygen"],
+      "options": [
+        { "name": "-t", "summary": "密钥类型（ed25519/rsa）", "requiresValue": true, "valueType": "custom" },
+        { "name": "-b", "summary": "密钥位数（rsa 用）", "requiresValue": true, "valueType": "custom" },
+        { "name": "-f", "summary": "输出文件路径", "requiresValue": true, "valueType": "file" }
+      ]
+    },
+    {
+      "name": "ssh-copy-id",
+      "summary": "把公钥安装到远端实现免密登录",
+      "summary_en": "install identity on a remote machine",
+      "category": "network",
+      "keywords": ["免密", "公钥", "分发", "copy"],
+      "options": [
+        { "name": "-i", "summary": "指定公钥文件", "requiresValue": true, "valueType": "file" },
+        { "name": "-p", "summary": "SSH 端口", "requiresValue": true, "valueType": "custom" }
+      ]
+    }
+  ]
+}

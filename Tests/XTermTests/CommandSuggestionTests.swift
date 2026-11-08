@@ -8,11 +8,11 @@ import Foundation
 @Suite("命令补全·知识库")
 struct CommandSpecRepositoryTests {
 
-    @Test("内置知识库加载完整（任务书 3.1 全清单 73 条，字段健全无重复）")
+    @Test("内置知识库加载完整（任务书 3.1 清单 + security 扩充，字段健全无重复）")
     func builtinCatalogIntegrity() {
         let specs = CommandSpecRepository.loadBuiltins()
-        // 任务书 3.1 清单合计：基础 22 + 系统信息 21 + 网络 13 + 服务管理 5 + 开发容器 10
-        #expect(specs.count == 72, "知识库应为 72 条，当前 \(specs.count)")
+        // 任务书 3.1 清单 72 条 + v0.27.3 security 扩充 34 条（安全运营/整改/运维刚需）
+        #expect(specs.count == 106, "知识库应为 106 条，当前 \(specs.count)")
         let problems = CommandSpecRepository.invalidEntries(in: specs)
         #expect(problems.isEmpty, "数据问题：\(problems)")
 
@@ -20,14 +20,16 @@ struct CommandSpecRepositoryTests {
         let categories = Set(specs.map(\.category))
         #expect(categories == Set(CommandCategory.allCases))
 
-        // 任务书 3.1 明确点名的抽样核对
+        // 任务书 3.1 明确点名的抽样核对 + v0.27.3 security 新增抽样
         for name in ["ls", "lsof", "lsblk", "lscpu", "lsmod", "lspci", "lsusb",
-                     "systemctl", "journalctl", "docker-compose", "traceroute", "xargs"] {
+                     "systemctl", "journalctl", "docker-compose", "traceroute", "xargs",
+                     "kill", "tmux", "chmod", "openssl", "nmap", "tcpdump", "sha256sum"] {
             #expect(specs.contains { $0.name == name }, "知识库缺命令：\(name)")
         }
-        // 需要远程验证的命令已正确标注
+        // 需要远程验证的命令已正确标注（v0.27.3 新增：服务器常缺失的安全排查工具）
         let remoteRequired = Set(specs.filter(\.requiresRemoteValidation).map(\.name))
-        #expect(remoteRequired.isSuperset(of: ["systemctl", "service", "journalctl", "docker", "podman"]))
+        #expect(remoteRequired.isSuperset(of: ["systemctl", "service", "journalctl", "docker", "podman",
+                                                "nmap", "tcpdump", "mtr", "tmux"]))
         #expect(!remoteRequired.contains("ls"), "基础命令不应要求远程验证")
     }
 

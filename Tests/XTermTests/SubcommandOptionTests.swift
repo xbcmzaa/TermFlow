@@ -149,7 +149,8 @@ struct SubcommandOptionTests {
     @Test("知识库完整性回归：P4 数据加载不破坏 P1 断言")
     func catalogRegression() {
         let specs = CommandSpecRepository.loadBuiltins()
-        #expect(specs.count == 72)
+        // 72（任务书 3.1）+ 34（v0.27.3 security 扩充）
+        #expect(specs.count == 106)
         let problems = CommandSpecRepository.invalidEntries(in: specs)
         #expect(problems.isEmpty, "数据问题：\(problems)")
         // 子命令/参数数据抽查

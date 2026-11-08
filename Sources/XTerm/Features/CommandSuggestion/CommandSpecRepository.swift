@@ -12,7 +12,9 @@ enum CommandSpecRepository {
     private static let log = Logger(subsystem: "com.xterm.mac", category: "suggestion")
 
     /// 内置知识库文件（分类拆分，便于维护；加载时合并）
-    static let builtinFileNames = ["core", "linux", "network", "devops"]
+    /// security（v0.27.3 新增）：安全运营/整改/运维刚需——进程与会话管理、权限与账号
+    /// 审计、完整性校验、证书与抓包排查等
+    static let builtinFileNames = ["core", "linux", "network", "devops", "security"]
 
     /// 加载全部内置命令（主线程调用一次即可；结果不可变，可随意共享）
     static func loadBuiltins(bundle: Bundle = .module) -> [CommandSpec] {

@@ -102,7 +102,7 @@ final class SessionStore: ObservableObject {
             """
             SELECT id, name, host, port, username, auth, keyPath, groupName, lastUsed, sortKey, isFavorite,
                    jumpSessionID, themeID, forwardsJSON, note, loginCommand, connectTimeoutSeconds,
-                   proto, protoSettingsJSON
+                   proto, protoSettingsJSON, cpuCores, memTotalBytes, hostSpecAt
             FROM session ORDER BY sortKey
             """,
             map: SessionStore.rowToConfig
@@ -110,13 +110,32 @@ final class SessionStore: ObservableObject {
         nextSortKey = ((try? db.scalarInt("SELECT COALESCE(MAX(sortKey), -1) + 1 FROM session")) ?? 0)
     }
 
+    /// 主机规格缓存回写（v0.28.2：监控采集到 CPU/内存后回写，表格在未连接时也能展示）
+    func updateHostSpec(id: UUID, cpuCores: Int?, memTotalBytes: UInt64?) {
+        guard cpuCores != nil || memTotalBytes != nil else { return }
+        guard let idx = sessions.firstIndex(where: { $0.id == id }) else { return }
+        // 与库中一致且新鲜（5 分钟内）则不重复写——采集每轮都会调
+        if sessions[idx].cpuCores == cpuCores, sessions[idx].memTotalBytes == memTotalBytes,
+           let at = sessions[idx].hostSpecAt, Date().timeIntervalSince(at) < 300 { return }
+        sessions[idx].cpuCores = cpuCores
+        sessions[idx].memTotalBytes = memTotalBytes
+        sessions[idx].hostSpecAt = Date()
+        try? db.run(
+            "UPDATE session SET cpuCores = ?, memTotalBytes = ?, hostSpecAt = ? WHERE id = ?",
+            [cpuCores.map { SQLValue.int(Int64($0)) } ?? .null,
+             memTotalBytes.map { SQLValue.real(Double($0)) } ?? .null,
+             .real(Date().timeIntervalSince1970),
+             .text(id.uuidString)]
+        )
+    }
+
     private func write(_ config: SessionConfig, sortKey: Int64) {
         try? db.run(
             """
             INSERT INTO session (id, name, host, port, username, auth, keyPath, groupName, lastUsed, sortKey, isFavorite,
                                  jumpSessionID, themeID, forwardsJSON, note, loginCommand, connectTimeoutSeconds,
-                                 proto, protoSettingsJSON)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                 proto, protoSettingsJSON, cpuCores, memTotalBytes, hostSpecAt)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name, host = excluded.host, port = excluded.port,
                 username = excluded.username, auth = excluded.auth, keyPath = excluded.keyPath,
@@ -126,7 +145,9 @@ final class SessionStore: ObservableObject {
                 forwardsJSON = excluded.forwardsJSON, note = excluded.note,
                 loginCommand = excluded.loginCommand,
                 connectTimeoutSeconds = excluded.connectTimeoutSeconds,
-                proto = excluded.proto, protoSettingsJSON = excluded.protoSettingsJSON
+                proto = excluded.proto, protoSettingsJSON = excluded.protoSettingsJSON,
+                cpuCores = excluded.cpuCores, memTotalBytes = excluded.memTotalBytes,
+                hostSpecAt = excluded.hostSpecAt
             """,
             [
                 .text(config.id.uuidString),
@@ -179,6 +200,12 @@ final class SessionStore: ObservableObject {
            let settings = try? JSONDecoder().decode(ProtocolSettings.self, from: data) {
             config.protoSettings = settings
         }
+        // v0.28.2：主机规格缓存（列可空，老库/未连接过 → nil）
+        let cores = row.int(19)
+        config.cpuCores = cores > 0 ? Int(cores) : nil
+        let mem = row.double(20)
+        config.memTotalBytes = mem > 0 ? UInt64(mem) : nil
+        config.hostSpecAt = row.double(21) > 0 ? Date(timeIntervalSince1970: row.double(21)) : nil
         return config
     }
 
@@ -193,6 +220,10 @@ final class SessionStore: ObservableObject {
             .int(Int64(config.connectTimeoutSeconds)),
             .text(config.proto.rawValue),
             .text(encodeProtoSettings(config.protoSettings)),
+            // v0.28.2：主机规格缓存
+            config.cpuCores.map { SQLValue.int(Int64($0)) } ?? .null,
+            config.memTotalBytes.map { SQLValue.real(Double($0)) } ?? .null,
+            config.hostSpecAt.map { SQLValue.real($0.timeIntervalSince1970) } ?? .null,
         ]
     }
 
@@ -219,8 +250,8 @@ final class SessionStore: ObservableObject {
             """
             INSERT INTO session (id, name, host, port, username, auth, keyPath, groupName, lastUsed, sortKey, isFavorite,
                                  jumpSessionID, themeID, forwardsJSON, note, loginCommand, connectTimeoutSeconds,
-                                 proto, protoSettingsJSON)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                 proto, protoSettingsJSON, cpuCores, memTotalBytes, hostSpecAt)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO NOTHING
             """,
             [

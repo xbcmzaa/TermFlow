@@ -8,7 +8,7 @@ import Foundation
 /// - 测试路径 `openDatabase(at:legacyJSONDir:)` 显式注入，绝不触碰真实用户数据
 enum AppDatabase {
 
-    private static let schemaVersion: Int64 = 5
+    private static let schemaVersion: Int64 = 6
 
     /// 惰性单例（生产路径）
     nonisolated(unsafe) private static var cached: SQLiteDatabase?
@@ -119,6 +119,13 @@ enum AppDatabase {
             // v0.26.0：多协议会话（Telnet / 串口 / RDP / VNC）
             try? db.exec("ALTER TABLE session ADD COLUMN proto TEXT NOT NULL DEFAULT 'ssh'")
             try? db.exec("ALTER TABLE session ADD COLUMN protoSettingsJSON TEXT NOT NULL DEFAULT '{}'")
+        }
+
+        if current < 6 {
+            // v0.28.2：主机规格缓存（最近一次监控采集的 CPU 核数/内存总量，未连接过 = NULL）
+            try? db.exec("ALTER TABLE session ADD COLUMN cpuCores INTEGER")
+            try? db.exec("ALTER TABLE session ADD COLUMN memTotalBytes REAL")
+            try? db.exec("ALTER TABLE session ADD COLUMN hostSpecAt REAL")
         }
 
         try db.run("PRAGMA user_version = \(schemaVersion)")

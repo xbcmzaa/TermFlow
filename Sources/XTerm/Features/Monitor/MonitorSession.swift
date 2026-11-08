@@ -152,6 +152,10 @@ final class MonitorSession: ObservableObject, Identifiable {
     /// 跳板连接计划（v0.7.0；默认直连）
     nonisolated let jumpPlan: SSHJumpPlan
 
+    /// 主机规格捕获回调（v0.28.2：cpuCount/memTotal 齐备且变化时触发一次，
+    /// UI 层回写会话库——中央服务器表格未连接时展示缓存规格的数据源）
+    var onHostSpecCaptured: (@MainActor (Int, UInt64) -> Void)?
+
     /// 采集间隔（秒）
     var interval: TimeInterval = 5
     /// 单轮采集超时（秒）：exec 通道在受限 shell / 网络黑洞下可能永不返回，
@@ -182,6 +186,8 @@ final class MonitorSession: ObservableObject, Identifiable {
     private nonisolated(unsafe) var lastSampleInstant: ContinuousClock.Instant?
     /// 连续采集失败计数（采集任务串行访问；连接重建时清零）
     private nonisolated(unsafe) var consecutiveFailures = 0
+    /// 最近上报过的规格（去重；采集任务串行访问）
+    private nonisolated(unsafe) var lastReportedSpec: (Int, UInt64)?
 
     init(config: SessionConfig, credentials: TerminalSession.Credentials,
          hostKeyDecider: @Sendable @escaping (HostKeyChallenge) async -> Bool,
@@ -317,6 +323,12 @@ final class MonitorSession: ObservableObject, Identifiable {
         if let rx = sample.netRxRate, let tx = sample.netTxRate {
             netHistory.append((rx, tx))
             if netHistory.count > 60 { netHistory.removeFirst(netHistory.count - 60) }
+        }
+        // v0.28.2：规格首次齐全（或变化）时上报——CPU 核数 + 内存总量
+        if let cores = sample.cpuCount, let mem = sample.memTotalBytes,
+           lastReportedSpec?.0 != cores || lastReportedSpec?.1 != mem {
+            lastReportedSpec = (cores, mem)
+            onHostSpecCaptured?(cores, mem)
         }
         if let read = sample.diskReadRate, let write = sample.diskWriteRate {
             diskIOHistory.append((read, write))

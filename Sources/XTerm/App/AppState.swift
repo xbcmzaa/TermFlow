@@ -292,7 +292,8 @@ final class AppState: ObservableObject {
     /// 4. 解析凭据（读取加密库）→ 必填凭据为空（库中未存）→ 转手动输入
     /// 5. 安装标签并启动
     func connectFlow(_ config: SessionConfig, intent: CredentialPromptModel.Intent,
-                     overridePassword: String?, replaceID: UUID? = nil, paneCount: Int = 0) async {
+                     overridePassword: String?, replaceID: UUID? = nil, paneCount: Int = 0,
+                     showProgress: Bool = true) async {
         var insertIndex: Int? = nil
         if let replaceID {
             if let at = openTabs.firstIndex(where: { $0.id == replaceID }) {
@@ -327,11 +328,29 @@ final class AppState: ObservableObject {
         case .terminal:
             let session = installTerminal(config, credentials: credentials, restored: false, insertAt: insertIndex, jumpPlan: jumpPlan)
             attachPanes(to: session, count: paneCount, credentials: credentials, jumpPlan: jumpPlan)
-            beginConnectFlow(for: session)
+            if showProgress { beginConnectFlow(for: session) }
             session.start()
         case .files:
             installFileBrowser(config, credentials: credentials, restored: false, insertAt: insertIndex, jumpPlan: jumpPlan).connect()
         }
+    }
+
+    /// 批量连接（v0.28.2：中央服务器表格多选后发起）——逐台连接不逐个弹过程窗，
+    /// 凭据缺失/首连 TOFU 仍按各自 sheet 流程处理
+    func connectBatch(_ configs: [SessionConfig]) {
+        for config in configs {
+            switch config.proto {
+            case .ssh:
+                Task { await connectFlow(config, intent: .terminal, overridePassword: nil, showProgress: false) }
+            default:
+                connect(config)
+            }
+        }
+    }
+
+    /// 主机规格回写（v0.28.2：MonitorSession 采集 → SessionStore，表格缓存展示）
+    func updateSessionHostSpec(configID: UUID, cpuCores: Int, memTotalBytes: UInt64) {
+        store.updateHostSpec(id: configID, cpuCores: cpuCores, memTotalBytes: memTotalBytes)
     }
 
     // MARK: - 连接过程可视化（v0.28.1：connectFlow → 弹窗 → 就绪自动关/失败重试）

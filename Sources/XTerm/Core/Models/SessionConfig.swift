@@ -116,10 +116,15 @@ struct SessionConfig: Codable, Identifiable, Hashable {
     var connectTimeoutSeconds: Int = 30
     /// 协议专属参数（v0.26.0；JSON 落库）
     var protoSettings: ProtocolSettings = ProtocolSettings()
+    /// 主机规格缓存（v0.28.2：最近一次监控采集回写；未连接过 = nil，表格如实显示「—」）
+    var cpuCores: Int?
+    var memTotalBytes: UInt64?
+    var hostSpecAt: Date?
 
     enum CodingKeys: String, CodingKey {
         case id, name, host, port, username, auth, keyPath, group, lastUsed, isFavorite, forwards, jumpSessionID, themeID
         case note, loginCommand, connectTimeoutSeconds, proto, protoSettings
+        case cpuCores, memTotalBytes, hostSpecAt
     }
 
     /// 默认构造（自定义 init(from:) 会抑制默认构造器，须显式补回）
@@ -146,6 +151,9 @@ struct SessionConfig: Codable, Identifiable, Hashable {
         connectTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .connectTimeoutSeconds) ?? 30
         proto = try c.decodeIfPresent(SessionProtocol.self, forKey: .proto) ?? .ssh
         protoSettings = try c.decodeIfPresent(ProtocolSettings.self, forKey: .protoSettings) ?? ProtocolSettings()
+        cpuCores = try c.decodeIfPresent(Int.self, forKey: .cpuCores)
+        memTotalBytes = try c.decodeIfPresent(UInt64.self, forKey: .memTotalBytes)
+        hostSpecAt = try c.decodeIfPresent(Date.self, forKey: .hostSpecAt)
     }
 
     var displayName: String {

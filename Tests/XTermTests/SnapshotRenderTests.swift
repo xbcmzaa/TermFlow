@@ -471,10 +471,17 @@ struct SnapshotRenderTests {
         ungrouped.name = "跳板机"
         ungrouped.host = "10.0.0.8"
         ungrouped.username = "ops"
+        // v0.28.2：主机规格缓存（表格 CPU/内存列数据源；VNC 无缓存 → 如实显示「—」）
+        ungrouped.cpuCores = 2
+        ungrouped.memTotalBytes = 4_081_000_000
+        ungrouped.hostSpecAt = Date()
         var vnc = SessionConfig()
         vnc.proto = .vnc
         vnc.name = "办公 Windows"
         vnc.host = "10.20.30.50"
+        energy.cpuCores = 8
+        energy.memTotalBytes = 16_000_000_000
+        energy.hostSpecAt = Date()
         for config in [energy, energy2, gov, ungrouped, vnc] {
             store.upsert(config)
         }

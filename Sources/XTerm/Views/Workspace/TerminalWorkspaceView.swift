@@ -347,26 +347,36 @@ struct TerminalWorkspaceView: View {
 
     private var emptyPane: some View {
         ServerHubView(sessionStore: sessionStore,
+                      appState: appState,
                       onNewSession: onNewSession,
                       onEditSession: onEditSession,
                       onConnect: onConnect)
     }
 }
 
-// MARK: - 中央服务器列表（v0.28.0：会话导航新逻辑的右侧展示）
+// MARK: - 中央服务器表格（v0.28.0 引入；v0.28.2 参照用户参考图重做）
 //
-// 无任何打开标签时的中央区内容：搜索 + 按分组分节的服务器卡片列表，点击即连接；
-// 分组口径与左栏 ConnectionsPane 一致（空 group → 「未分组」殿后）。打开终端后
-// 中央区自然切回终端工作台，关闭全部标签回到本列表。
+// 无任何打开标签时的中央区内容：顶部「未连接」状态 + 统计/批量连接 + 服务器表格
+// （复选框多选 / 橙色服务器图标 / 蓝色分组 / 协议 / 主机 / 端口 / 用户 / 在线状态 /
+// CPU / 内存缓存 / 标签 / 备注 / 连接操作）。
+// 数据口径（不伪造）：
+// - 在线状态：活跃终端连接 → 绿点；否则 TCP 端口探活（无凭据/无认证，30s 缓存）；
+// - CPU/内存：最近一次监控采集的规格缓存（hostSpecAt 落库），未连接过显示「—」；
+// - 标签：模型暂无该字段，如实占位「—」。
 
 struct ServerHubView: View {
     @ObservedObject var sessionStore: SessionStore
+    @ObservedObject var appState: AppState
     var onNewSession: () -> Void
     var onEditSession: (SessionConfig) -> Void
     var onConnect: (SessionConfig) -> Void
 
     @State private var searchText = ""
     @State private var connectingID: UUID?
+    @State private var selectedIDs: Set<UUID> = []
+    @StateObject private var reachability = ServerReachability()
+    /// 手动刷新序列（触发重探）
+    @State private var probeTick = 0
 
     private var filtered: [SessionConfig] {
         let keyword = searchText.trimmingCharacters(in: .whitespaces)
@@ -380,61 +390,41 @@ struct ServerHubView: View {
         }
     }
 
-    /// 分组结构（口径与 ConnectionsPane 一致；逻辑独立维护，避免左/右耦合）
-    private var groups: [(name: String, sessions: [SessionConfig])] {
-        let byGroup = Dictionary(grouping: filtered) {
-            $0.group.trimmingCharacters(in: .whitespaces).isEmpty
-                ? ConnectionsPane.ungroupedLabel : $0.group
-        }
-        return byGroup.keys.sorted { a, b in
-            let aU = a == ConnectionsPane.ungroupedLabel, bU = b == ConnectionsPane.ungroupedLabel
-            if aU != bU { return !aU }
-            return a.localizedStandardCompare(b) == .orderedAscending
-        }
-        .map { name in
-            let items = (byGroup[name] ?? []).sorted {
-                if $0.isFavorite != $1.isFavorite { return $0.isFavorite }
-                return $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending
-            }
-            return (name, items)
+    /// 展示顺序：收藏置顶 → 名称稳定排序
+    private var displayList: [SessionConfig] {
+        filtered.sorted {
+            if $0.isFavorite != $1.isFavorite { return $0.isFavorite }
+            return $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending
         }
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            toolbar
-            if groups.isEmpty {
+            header
+            statsBar
+            if displayList.isEmpty {
                 emptyState
             } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        ForEach(groups, id: \.name) { group in
-                            sectionHeader(group.name, count: group.sessions.count)
-                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 320), spacing: 10)],
-                                      spacing: 8) {
-                                ForEach(group.sessions) { config in
-                                    serverCard(config)
-                                }
-                            }
-                        }
-                    }
-                    .padding(16)
-                }
+                table
             }
         }
         .background(TermFlowPalette.terminalBackground)
+        .task(id: probeTick) {
+            reachability.probeAll(filtered)
+        }
     }
 
-    // 顶部：标题 + 统计 + 搜索 + 新建
-    private var toolbar: some View {
+    // MARK: 顶部状态行（未连接 + 搜索 + 新建）
+
+    private var header: some View {
         HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text("服务器")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(TermFlowPalette.textPrimary)
-                Text("\(sessionStore.sessions.count) 台 · \(groups.count) 个分组 · 点击卡片连接")
-                    .font(.system(size: 10))
-                    .foregroundStyle(TermFlowPalette.textSecondary)
+            HStack(spacing: 5) {
+                Image(systemName: "antenna.radiowaves.left.and.right.slash")
+                    .font(.system(size: 12))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                Text("未连接")
+                    .font(.system(size: 11))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
             }
             Spacer()
             HStack(spacing: 6) {
@@ -444,7 +434,7 @@ struct ServerHubView: View {
                 TextField("搜索名称 / 主机 / 分组", text: $searchText)
                     .textFieldStyle(.plain)
                     .font(.system(size: 11))
-                    .frame(width: 180)
+                    .frame(width: 170)
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
@@ -452,107 +442,167 @@ struct ServerHubView: View {
             Button("新建会话", action: onNewSession)
                 .buttonStyle(TermFlowPrimaryButtonStyle())
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(TermFlowPalette.panelSubBackground.opacity(0.6))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
     }
 
-    private func sectionHeader(_ name: String, count: Int) -> some View {
-        HStack(spacing: 6) {
-            Text(name)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(name == ConnectionsPane.ungroupedLabel
-                                 ? TermFlowPalette.textTertiary : TermFlowPalette.textPrimary)
-            Text("\(count)")
-                .font(.system(size: 9, weight: .medium))
-                .foregroundStyle(TermFlowPalette.textTertiary)
-        }
-    }
+    // MARK: 统计行（台数/已选 + 批量连接 + 探活刷新）
 
-    /// 服务器卡片：名称/协议徽标/收藏 + 认证摘要 + 最近使用；点击连接，右键管理
-    private func serverCard(_ config: SessionConfig) -> some View {
-        let isConnecting = connectingID == config.id
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                if config.isFavorite {
-                    Image(systemName: "star.fill")
-                        .font(.system(size: 9))
-                        .foregroundStyle(TermFlowPalette.statusWarn)
-                }
-                Text(config.displayName)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(TermFlowPalette.textPrimary)
-                    .lineLimit(1)
-                if config.proto != .ssh {
-                    Text(config.proto.label)
-                        .font(.system(size: 8, weight: .medium))
-                        .foregroundStyle(TermFlowPalette.accent)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1)
-                        .background(TermFlowPalette.accent.opacity(0.12))
-                        .clipShape(Capsule())
-                }
-                Spacer(minLength: 0)
-                if isConnecting {
-                    ProgressView()
-                        .controlSize(.small)
-                } else if let lastUsed = config.lastUsed {
-                    Text(lastUsed.formatted(.relative(presentation: .named)))
-                        .font(.system(size: 9))
-                        .foregroundStyle(TermFlowPalette.textTertiary)
-                }
-            }
-            Text(config.authSummary)
-                .font(.system(size: 10, design: .monospaced))
+    private var statsBar: some View {
+        HStack(spacing: 8) {
+            Text("服务器 \(sessionStore.sessions.count) 台 · 已选 \(selectedIDs.count) 台")
+                .font(.system(size: 10))
                 .foregroundStyle(TermFlowPalette.textSecondary)
-                .lineLimit(1)
-            if !config.note.isEmpty {
-                Text(config.note)
-                    .font(.system(size: 9))
-                    .foregroundStyle(TermFlowPalette.textTertiary)
-                    .lineLimit(1)
+            Spacer()
+            Button {
+                probeTick += 1
+                reachability.invalidate()
+            } label: {
+                Label("刷新状态", systemImage: "arrow.clockwise")
+                    .font(.system(size: 10))
             }
-            HStack(spacing: 4) {
-                Image(systemName: "bolt.horizontal")
-                    .font(.system(size: 9))
-                    .foregroundStyle(isConnecting ? TermFlowPalette.accent : TermFlowPalette.textTertiary)
-                Text(isConnecting ? "连接中…" : "点击连接")
-                    .font(.system(size: 9, weight: isConnecting ? .medium : .regular))
-                    .foregroundStyle(isConnecting ? TermFlowPalette.accent : TermFlowPalette.textTertiary)
-                Spacer()
+            .controlSize(.small)
+            .buttonStyle(.borderless)
+            .foregroundStyle(TermFlowPalette.textSecondary)
+            .help("重新探测全部服务器的端口可达性（TCP）")
+            Button {
+                let picked = displayList.filter { selectedIDs.contains($0.id) }
+                for config in picked { selectedIDs.remove(config.id) }
+                appState.connectBatch(picked)
+            } label: {
+                Label("批量连接", systemImage: "square.stack.3d.up")
+                    .font(.system(size: 11, weight: .medium))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
+            .disabled(selectedIDs.isEmpty)
+            .help(selectedIDs.isEmpty ? "勾选服务器后批量连接" : "连接选中的 \(selectedIDs.count) 台（凭据/密钥确认按各自流程）")
+        }
+        .padding(.horizontal, 14)
+        .padding(.bottom, 8)
+    }
+
+    // MARK: 表格
+
+    private var table: some View {
+        ScrollView([.vertical]) {
+            VStack(spacing: 0) {
+                tableHeader
+                LazyVStack(spacing: 0) {
+                    ForEach(displayList) { config in
+                        row(config)
+                    }
+                }
+            }
+            .padding(.bottom, 10)
+        }
+    }
+
+    private var tableHeader: some View {
+        HStack(spacing: 0) {
+            headerCheck
+            headerCell("名称", width: 150)
+            headerCell("分组", width: 110)
+            headerCell("协议", width: 54)
+            headerCell("主机", width: 132)
+            headerCell("端口", width: 52)
+            headerCell("用户", width: 92)
+            headerCell("状态", width: 74)
+            headerCell("CPU", width: 58)
+            headerCell("内存", width: 84)
+            headerCell("标签", width: 44)
+            headerCell("备注", width: 130)
+            headerCell("操作", width: 60, align: .center)
+            Spacer(minLength: 12)
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 26)
+        .background(TermFlowPalette.panelSubBackground)
+        .overlay(alignment: .bottom) { Rectangle().fill(TermFlowPalette.divider).frame(height: 1) }
+    }
+
+    /// 表头复选框：全选/全不选（部分选中画「-」）
+    private var headerCheck: some View {
+        let allPicked = !displayList.isEmpty && selectedIDs.isSuperset(of: displayList.map(\.id))
+        let somePicked = !selectedIDs.isEmpty && !allPicked
+        return Button {
+            if allPicked {
+                selectedIDs.subtract(displayList.map(\.id))
+            } else {
+                selectedIDs.formUnion(displayList.map(\.id))
+            }
+        } label: {
+            ZStack {
+                RoundedRectangle(cornerRadius: 4)
+                    .strokeBorder(allPicked ? TermFlowPalette.accent : TermFlowPalette.divider, lineWidth: 1)
+                    .background(RoundedRectangle(cornerRadius: 4).fill(allPicked ? TermFlowPalette.accent : Color.clear))
+                    .frame(width: 14, height: 14)
+                if allPicked {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(.white)
+                } else if somePicked {
+                    Image(systemName: "minus")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(TermFlowPalette.accent)
+                }
             }
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(TermFlowPalette.cardBackground)
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(
-            isConnecting ? TermFlowPalette.accent.opacity(0.6) : TermFlowPalette.divider))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-        .contentShape(RoundedRectangle(cornerRadius: 10))
-        .onTapGesture { connect(config) }
-        .contextMenu {
-            Button("连接") { connect(config) }
-            Button("编辑…") { onEditSession(config) }
-            Button(config.isFavorite ? "取消收藏" : "收藏") {
-                sessionStore.toggleFavorite(config.id)
-            }
-            Button("复制会话…") {
+        .buttonStyle(.plain)
+        .frame(width: 34)
+        .help("全选 / 取消全选")
+    }
+
+    private func headerCell(_ title: String, width: CGFloat, align: TextAlignment = .leading) -> some View {
+        Text(title)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(TermFlowPalette.textTertiary)
+            .frame(width: width, alignment: align == .center ? .center : .leading)
+    }
+
+    // MARK: 行
+
+    @ViewBuilder
+    private func row(_ config: SessionConfig) -> some View {
+        let picked = selectedIDs.contains(config.id)
+        let connecting = connectingID == config.id
+        ServerRow(
+            config: config,
+            picked: picked,
+            connecting: connecting,
+            isLive: isLive(config),
+            reachability: reachability.results[config.id],
+            onTogglePick: { togglePick(config) },
+            onConnect: { connect(config) },
+            onEdit: { onEditSession(config) },
+            onDuplicate: {
                 if let copy = sessionStore.duplicate(config.id) { onEditSession(copy) }
-            }
-            Divider()
-            Button("删除", role: .destructive) { sessionStore.delete(id: config.id) }
+            },
+            onDelete: { sessionStore.delete(id: config.id) },
+            onToggleFavorite: { sessionStore.toggleFavorite(config.id) }
+        )
+    }
+
+    /// 活跃终端（同配置已连接 → 直接判在线，优先于探活）
+    private func isLive(_ config: SessionConfig) -> Bool {
+        appState.openTabs.contains {
+            if case .terminal(let t) = $0, t.config.id == config.id, t.phase == .connected { return true }
+            return false
         }
-        .help("""
-        \(config.displayName) · \(config.authSummary)
-        \(config.note.isEmpty ? "" : "备注：\(config.note)\n")点击连接；右键编辑/收藏/复制/删除
-        """)
+    }
+
+    private func togglePick(_ config: SessionConfig) {
+        if selectedIDs.contains(config.id) {
+            selectedIDs.remove(config.id)
+        } else {
+            selectedIDs.insert(config.id)
+        }
     }
 
     private func connect(_ config: SessionConfig) {
         guard connectingID == nil else { return }
         connectingID = config.id
         onConnect(config)
-        // 过渡态短暂保留：凭据确认/建连由全局接管，卡片态自动随库/标签变化刷新
         Task {
             try? await Task.sleep(for: .seconds(2))
             if connectingID == config.id { connectingID = nil }
@@ -579,6 +629,197 @@ struct ServerHubView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+// MARK: - 表格行（v0.28.2：参照参考图——橙色服务器图标/蓝色分组/状态点/规格缓存）
+
+private struct ServerRow: View {
+    let config: SessionConfig
+    let picked: Bool
+    let connecting: Bool
+    let isLive: Bool
+    let reachability: Bool?
+    var onTogglePick: () -> Void
+    var onConnect: () -> Void
+    var onEdit: () -> Void
+    var onDuplicate: () -> Void
+    var onDelete: () -> Void
+    var onToggleFavorite: () -> Void
+    @State private var hovering = false
+
+    /// 状态列：(颜色, 文字)——活跃连接 > 探活结果 > 探测中
+    private var status: (color: Color, text: String) {
+        if isLive { return (TermFlowPalette.statusOK, "在线") }
+        if let reachable = reachability {
+            return reachable ? (TermFlowPalette.statusOK, "在线")
+                             : (TermFlowPalette.textTertiary, "不可达")
+        }
+        return (TermFlowPalette.statusWarn, "探测中")
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            checkBox
+            cell(nameCell, width: 150)
+            cell(groupCell, width: 110)
+            cell(
+                Text(config.proto.label)
+                    .foregroundStyle(TermFlowPalette.textPrimary), width: 54
+            )
+            cell(
+                Text(config.host)
+                    .foregroundStyle(TermFlowPalette.textPrimary), width: 132
+            )
+            cell(
+                Text(String(config.port))
+                    .foregroundStyle(TermFlowPalette.textPrimary), width: 52
+            )
+            cell(
+                HStack(spacing: 3) {
+                    Image(systemName: "person.crop.circle")
+                        .font(.system(size: 9))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                    Text(config.username.isEmpty ? "—" : config.username)
+                        .foregroundStyle(TermFlowPalette.textPrimary)
+                }, width: 92
+            )
+            cell(statusCell, width: 74)
+            cell(
+                Text(config.cpuCores.map { "\($0) 核" } ?? "—")
+                    .foregroundStyle(config.cpuCores == nil ? TermFlowPalette.textTertiary : TermFlowPalette.textPrimary), width: 58
+            )
+            cell(
+                Text(config.memTotalBytes.map { MonitorFormatting.bytesText($0) } ?? "—")
+                    .foregroundStyle(config.memTotalBytes == nil ? TermFlowPalette.textTertiary : TermFlowPalette.textPrimary), width: 84
+            )
+            cell(
+                Text("—")
+                    .foregroundStyle(TermFlowPalette.textTertiary), width: 44
+            )
+            cell(
+                Text(config.note.isEmpty ? "—" : config.note)
+                    .foregroundStyle(config.note.isEmpty ? TermFlowPalette.textTertiary : TermFlowPalette.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.tail), width: 130
+            )
+            actionCell
+            Spacer(minLength: 12)
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 40)
+        .background(rowBackground)
+        .contentShape(Rectangle())
+        .onTapGesture { onConnect() }
+        .onHover { hovering = $0 }
+        .contextMenu {
+            Button("连接") { onConnect() }
+            Button("编辑…") { onEdit() }
+            Button(config.isFavorite ? "取消收藏" : "收藏") { onToggleFavorite() }
+            Button("复制会话…") { onDuplicate() }
+            Divider()
+            Button("删除", role: .destructive) { onDelete() }
+        }
+    }
+
+    private var rowBackground: Color {
+        if picked { return TermFlowPalette.accent.opacity(0.10) }
+        if hovering { return TermFlowPalette.rowHover }
+        return Color.clear
+    }
+
+    private var checkBox: some View {
+        Button(action: onTogglePick) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 4)
+                    .strokeBorder(picked ? TermFlowPalette.accent : TermFlowPalette.divider, lineWidth: 1)
+                    .background(RoundedRectangle(cornerRadius: 4).fill(picked ? TermFlowPalette.accent : Color.clear))
+                    .frame(width: 14, height: 14)
+                if picked {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(.white)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .frame(width: 34)
+    }
+
+    /// 名称列：橙色服务器图标 + 名称（收藏星标）
+    private var nameCell: some View {
+        HStack(spacing: 6) {
+            ZStack {
+                Circle()
+                    .fill(TermFlowPalette.chartOrange.opacity(0.85))
+                    .frame(width: 20, height: 20)
+                Image(systemName: "server.rack")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+            Text(config.displayName)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(TermFlowPalette.textPrimary)
+                .lineLimit(1)
+            if config.isFavorite {
+                Image(systemName: "star.fill")
+                    .font(.system(size: 8))
+                    .foregroundStyle(TermFlowPalette.statusWarn)
+            }
+        }
+    }
+
+    /// 分组列：蓝色文件夹图标 + 蓝字
+    private var groupCell: some View {
+        HStack(spacing: 3) {
+            Image(systemName: "folder")
+                .font(.system(size: 9))
+                .foregroundStyle(TermFlowPalette.accent)
+            Text(config.group.trimmingCharacters(in: .whitespaces).isEmpty
+                 ? ConnectionsPane.ungroupedLabel : config.group)
+                .foregroundStyle(TermFlowPalette.accent)
+                .lineLimit(1)
+        }
+    }
+
+    private var statusCell: some View {
+        HStack(spacing: 4) {
+            if isLive || reachability != nil {
+                Circle().fill(status.color).frame(width: 6, height: 6)
+            } else {
+                ProgressView().controlSize(.mini).frame(width: 6)
+            }
+            Text(status.text)
+                .foregroundStyle(status.color == TermFlowPalette.textTertiary
+                                 ? TermFlowPalette.textTertiary : status.color)
+        }
+    }
+
+    /// 操作列：连接中转圈，否则蓝色「连接」文字按钮
+    @ViewBuilder
+    private var actionCell: some View {
+        if connecting {
+            HStack(spacing: 4) {
+                ProgressView().controlSize(.small)
+                Text("连接中")
+                    .font(.system(size: 9))
+                    .foregroundStyle(TermFlowPalette.accent)
+            }
+            .frame(width: 60)
+        } else {
+            Button("连接", action: onConnect)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(TermFlowPalette.accent)
+                .buttonStyle(.plain)
+                .frame(width: 60)
+        }
+    }
+
+    private func cell<Content: View>(_ content: Content, width: CGFloat) -> some View {
+        content
+            .font(.system(size: 10))
+            .frame(width: width, alignment: .leading)
+            .lineLimit(1)
     }
 }
 

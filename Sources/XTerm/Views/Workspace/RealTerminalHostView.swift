@@ -10,7 +10,9 @@ import SwiftTerm
 // - OSC 0/2：SwiftTerm 解析 → setTerminalTitle → session.setTitle（标签标题随远端变化）
 // - OSC 7：SwiftTerm 解析 → hostCurrentDirectoryUpdate → session.setCurrentDirectory（SFTP/文件栏跟随）
 
-/// 真实终端格：格头（会话/状态/OSC 7 目录）+ SwiftTerm 宿主 + 连接状态浮层 + 补全弹窗
+    /// 真实终端格：SwiftTerm 宿主 + 连接状态浮层 + 补全弹窗。
+    /// v0.27.2：移除原格内状态栏行（色点/标题/OSC7 目录/尺寸/主题菜单）——信息已由
+    /// 二级标签（远端标题）与右键菜单（主题）承载，重复展示去掉。
 struct RealTerminalPane: View {
     @ObservedObject var session: TerminalSession
     /// 广播调度（v0.11.0：输入同步）
@@ -36,18 +38,15 @@ struct RealTerminalPane: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            paneHeader
-            ZStack {
-                RealTerminalSurface(
-                    session: session,
-                    appState: appState,
-                    settings: settings,
-                    theme: effectiveTheme,
-                    suggestionController: suggestion
-                )
-                stateOverlay
-            }
+        ZStack {
+            RealTerminalSurface(
+                session: session,
+                appState: appState,
+                settings: settings,
+                theme: effectiveTheme,
+                suggestionController: suggestion
+            )
+            stateOverlay
             // P2：补全弹窗（左上原点 overlay，不抢焦点；终端保持 first responder）
             .overlay(alignment: .topLeading) {
                 if suggestion.isVisible {
@@ -59,70 +58,6 @@ struct RealTerminalPane: View {
         .background(TermFlowPalette.terminalBackground)
     }
 
-    // MARK: 格头（与 Mock pane 同构：色点 + 标识 + 目录）
-
-    private var paneHeader: some View {
-        HStack(spacing: 6) {
-            Circle().fill(phaseColor).frame(width: 5, height: 5)
-            Text(paneTitle)
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(TermFlowPalette.textSecondary)
-                .lineLimit(1)
-            Spacer()
-            Text(session.currentDirectory ?? "")
-                .font(.system(size: 9, design: .monospaced))
-                .foregroundStyle(TermFlowPalette.textTertiary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-            Text("\(session.columns)×\(session.rows)")
-                .font(.system(size: 8, design: .monospaced))
-                .foregroundStyle(TermFlowPalette.textTertiary)
-
-            Menu {
-                Button("跟随服务器 / 全局") { session.themeOverrideID = nil }
-                Divider()
-                ForEach(TerminalTheme.builtins) { theme in
-                    Button {
-                        session.themeOverrideID = theme.id
-                    } label: {
-                        if effectiveTheme.id == theme.id {
-                            Label(theme.name, systemImage: "checkmark")
-                        } else {
-                            Text(theme.name)
-                        }
-                    }
-                }
-            } label: {
-                Image(systemName: "paintpalette")
-                    .font(.system(size: 10))
-                    .foregroundStyle(TermFlowPalette.textTertiary)
-                    .frame(width: 18, height: 18)
-                    .contentShape(Rectangle())
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .menuIndicator(.hidden)
-            .help("本会话临时主题（优先于服务器与全局设置）")
-        }
-        .padding(.horizontal, 10)
-        .frame(height: 22)
-        .background(TermFlowPalette.panelSubBackground)
-        .help("\(session.config.displayName) · \(session.config.authSummary)")
-    }
-
-    private var paneTitle: String {
-        let base = session.isRestored ? "\(session.title)（恢复）" : session.title
-        return base
-    }
-
-    private var phaseColor: SwiftUI.Color {
-        switch session.phase {
-        case .connected: return TermFlowPalette.statusOK
-        case .connecting, .reconnecting: return TermFlowPalette.statusWarn
-        case .failed: return TermFlowPalette.statusError
-        case .idle, .closed: return TermFlowPalette.textTertiary
-        }
-    }
 
     // MARK: 连接状态浮层（连接中/失败/恢复待连/已结束）
 
@@ -228,7 +163,8 @@ struct RealTerminalSurface: NSViewRepresentable {
         // 输出桥：挂载 sink（backlog flush 由 TerminalSession 负责）
         session.attachOutputSink { [weak view] bytes in
             view?.feed(byteArray: bytes)
-            suggestionController.noteOutput()
+            // 补全判活打点：传包大小（小包=击键回显不重置空闲计时，大包=命令输出）
+            suggestionController.noteOutput(byteCount: bytes.count)
         }
         return view
     }

@@ -167,7 +167,9 @@ struct TerminalWorkspaceView: View {
         HStack(spacing: 2) {
             ForEach(Array(allPanes(of: session).enumerated()), id: \.element.id) { index, pane in
                 TerminalTab(
-                    title: index == 0 ? "shell" : "shell \(index + 1)",
+                    // v0.27.2：主格显示会话名/远端标题（OSC 0/2 上报后自动更新，如 root@host:~），
+                    // 不再硬编码 "shell"；分屏格保留 shell 序号（同配置多格需可区分）
+                    title: index == 0 ? pane.title : "shell \(index + 1)",
                     isActive: activePaneID(of: session) == pane.id,
                     onSelect: { context.activeTerminalID = pane.id },
                     onClose: {
@@ -181,6 +183,22 @@ struct TerminalWorkspaceView: View {
                     },
                     menu: {
                         Button("新开同级会话") { appState.connect(session.config) }
+                        Divider()
+                        // v0.27.2：本会话临时主题（原终端格状态栏入口，随状态栏移除迁来）
+                        Menu("本会话主题") {
+                            Button("跟随服务器 / 全局") { pane.themeOverrideID = nil }
+                            ForEach(TerminalTheme.builtins) { theme in
+                                Button {
+                                    pane.themeOverrideID = theme.id
+                                } label: {
+                                    if pane.themeOverrideID == theme.id {
+                                        Label(theme.name, systemImage: "checkmark")
+                                    } else {
+                                        Text(theme.name)
+                                    }
+                                }
+                            }
+                        }
                         Divider()
                         Button("关闭", role: .destructive) {
                             if index == 0 {

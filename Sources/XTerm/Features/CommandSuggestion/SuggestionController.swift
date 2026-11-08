@@ -50,8 +50,14 @@ final class SuggestionController: ObservableObject {
 
     /// 集成状态收集（P3：OSC 133 vs 启发式；P6 设置页展示用）
     let integration = ShellIntegrationManager()
-    /// 降级判活：最近一次收到 PTY 输出的时间（150ms 内视为 shell 忙，不弹窗）
+    /// 降级判活：最近一次「命令输出级」PTY 输出的时间（150ms 内视为 shell 忙，不弹窗）。
+    /// 击键回显（小包）不重置——否则打字回显会永远把自己挡在 150ms 守卫外
+    /// （v0.27.2 修复：回显即输出，输出即触发 refresh，守卫必然失败且停手后无后续驱动，
+    /// 启发式模式候选永远出不来）。
     private var lastOutputAt = Date.distantPast
+    /// 忙时延迟重查：rangeChanged 只在输出时驱动，命令输出期间刷新被守卫拦下后，
+    /// 停止输出将无任何后续驱动——补一个定时重查让候选在输出停止后出现。
+    private var busyRecheckTask: Task<Void, Never>?
     /// Esc 抑制：被用户显式关闭后，同一 token 不再自动弹出
     private var dismissedToken: String?
     /// 输出打点节流：refresh 由 rangeChanged 驱动，输出高峰期限频
@@ -105,9 +111,26 @@ final class SuggestionController: ObservableObject {
         })
     }
 
-    /// PTY 输出打点（降级模式的 shell 空闲判定）
-    func noteOutput() {
-        lastOutputAt = Date()
+    /// PTY 输出打点（降级模式的 shell 空闲判定）。
+    /// - Parameter byteCount: 本包字节数；击键回显/短行重绘（≤32 字节）视为输入活动
+    ///   不重置计时，命令输出级大包才视为 shell 忙（150ms 内不出候选）。
+    func noteOutput(byteCount: Int = .max) {
+        if byteCount > 32 {
+            lastOutputAt = Date()
+            // 大输出刚到：现有候选可能已过期（命令已执行等）——定时重查
+            scheduleBusyRecheck(after: 0.18)
+        }
+    }
+
+    /// 忙时延迟重查（一次 pending 即可；新输出重排不叠加）
+    private func scheduleBusyRecheck(after delay: TimeInterval) {
+        guard busyRecheckTask == nil else { return }
+        busyRecheckTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard let self else { return }
+            self.busyRecheckTask = nil
+            self.refresh()
+        }
     }
 
     // MARK: - 刷新（buffer 变化 / 键盘输入后由 rangeChanged 驱动）
@@ -130,6 +153,11 @@ final class SuggestionController: ObservableObject {
 
         guard let parsed = resolveInputContext() else {
             hide()
+            // 忙窗口内（命令输出后 150ms）：安排延迟重查——停手后无新输出就无 rangeChanged 驱动，
+            // 不补这一手启发式候选永远出不来
+            if Date().timeIntervalSince(lastOutputAt) <= 0.15 {
+                scheduleBusyRecheck(after: 0.18)
+            }
             return
         }
         context = parsed.context
@@ -484,6 +512,10 @@ final class SuggestionController: ObservableObject {
         selectedIndex = 0
         context = nil
         inputMode = .none
+        // 清除输入指纹：隐藏是终态——同输入再来（如命令执行后重新打同样的字）必须重走
+        // 全流程评估，否则「曾呈现过该指纹」的短路会把隐藏状态错误固化（候选再也不出）。
+        // 输出高峰的短路收益不受影响：候选呈现期间（present）指纹仍生效。
+        activeFingerprint = nil
     }
 
     /// Esc：关闭且记住当前 token，输入变化前不再自动弹出

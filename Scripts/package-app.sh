@@ -119,8 +119,12 @@ fi
 
 codesign --force --deep -s - "$APP" >/dev/null 2>&1
 
-# v0.27.1：分发完整性校验——知识库资源随包（缺失会让 release 首次点击连接即崩）
-if [ ! -f "$APP/Contents/Resources/XTerm_XTerm.bundle/Contents/Resources/CommandSpecs/core.json" ]; then
+# v0.27.1：分发完整性校验——知识库资源随包（缺失会让 release 首次点击连接即崩）。
+# 两种构建后端的 bundle 内部结构不同：Xcode 后端扁平（Contents/Resources/core.json），
+# SPM 原生后端带子目录（Contents/Resources/CommandSpecs/core.json）；Repository 的
+# url(forResource:) 不带子目录，两者皆可定位，校验同样兼容。
+PKG_RESOURCES="$APP/Contents/Resources/XTerm_XTerm.bundle/Contents/Resources"
+if [ ! -f "$PKG_RESOURCES/CommandSpecs/core.json" ] && [ ! -f "$PKG_RESOURCES/core.json" ]; then
     echo "❌ 校验失败：缺少 SPM 资源 bundle（XTerm_XTerm.bundle），禁止分发"
     exit 1
 fi

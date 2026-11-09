@@ -120,11 +120,14 @@ struct SessionConfig: Codable, Identifiable, Hashable {
     var cpuCores: Int?
     var memTotalBytes: UInt64?
     var hostSpecAt: Date?
+    /// 操作系统名（v0.28.5：监控采集的 /etc/os-release PRETTY_NAME 回写；
+    /// 表格名称列按此展示对应 OS 图标；未连接过 = nil）
+    var osName: String?
 
     enum CodingKeys: String, CodingKey {
         case id, name, host, port, username, auth, keyPath, group, lastUsed, isFavorite, forwards, jumpSessionID, themeID
         case note, loginCommand, connectTimeoutSeconds, proto, protoSettings
-        case cpuCores, memTotalBytes, hostSpecAt
+        case cpuCores, memTotalBytes, hostSpecAt, osName
     }
 
     /// 默认构造（自定义 init(from:) 会抑制默认构造器，须显式补回）
@@ -154,6 +157,7 @@ struct SessionConfig: Codable, Identifiable, Hashable {
         cpuCores = try c.decodeIfPresent(Int.self, forKey: .cpuCores)
         memTotalBytes = try c.decodeIfPresent(UInt64.self, forKey: .memTotalBytes)
         hostSpecAt = try c.decodeIfPresent(Date.self, forKey: .hostSpecAt)
+        osName = try c.decodeIfPresent(String.self, forKey: .osName)
     }
 
     var displayName: String {

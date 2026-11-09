@@ -269,6 +269,76 @@ struct SessionStoreTests {
         #expect(FileManager.default.fileExists(atPath: f.dir.appendingPathComponent("sessions.json").path),
                "表非空时不应再次导入归档")
     }
+
+    // MARK: - v0.28.5 操作系统名（osName 列 / schema v7 / 表格 OS 图标数据源）
+
+    @Test func 主机规格回写含osName并可重载() throws {
+        let f = try makeFixture()
+        defer { teardown(f) }
+
+        let store = try makeStore(f)
+        var config = SessionConfig(host: "10.0.0.10")
+        config.name = "规格机"
+        store.upsert(config)
+
+        // 监控采集回写：CPU/内存 + osName
+        store.updateHostSpec(id: config.id, cpuCores: 8, memTotalBytes: 4_294_967_296, osName: "Ubuntu 22.04.4 LTS")
+        #expect(store.sessions.first?.cpuCores == 8)
+        #expect(store.sessions.first?.memTotalBytes == 4_294_967_296)
+        #expect(store.sessions.first?.osName == "Ubuntu 22.04.4 LTS")
+
+        // 重载持久化验证
+        let reloaded = try makeStore(f)
+        #expect(reloaded.sessions.first?.osName == "Ubuntu 22.04.4 LTS")
+
+        // 5 分钟去重内不重复写库；osName 传 nil 不清除既有值（SQL COALESCE）
+        let db = try AppDatabase.openDatabase(at: f.dbPath)
+        let before = ((try? db.query(
+            "SELECT hostSpecAt FROM session WHERE host = '10.0.0.10'",
+            map: { $0.double(0) })) ?? []).first ?? 0
+        store.updateHostSpec(id: config.id, cpuCores: 8, memTotalBytes: 4_294_967_296, osName: "Ubuntu 22.04.4 LTS")
+        let after = ((try? db.query(
+            "SELECT hostSpecAt FROM session WHERE host = '10.0.0.10'",
+            map: { $0.double(0) })) ?? []).first ?? 0
+        #expect(before == after, "规格未变化时 5 分钟内不应重复写库")
+
+        store.updateHostSpec(id: config.id, cpuCores: 16, memTotalBytes: 8_589_934_592, osName: nil)
+        #expect(store.sessions.first?.osName == "Ubuntu 22.04.4 LTS", "osName 传 nil 不清除既有值")
+        #expect(store.sessions.first?.cpuCores == 16)
+    }
+
+    @Test func v6库升级v7自动补osName列() throws {
+        let f = try makeFixture()
+        defer { teardown(f) }
+
+        // 先建到 v7 再降回 v6 形态（DROP 列 + 降版本），模拟老库
+        let db = try AppDatabase.openDatabase(at: f.dbPath)
+        try db.run("ALTER TABLE session DROP COLUMN osName")
+        try db.run("PRAGMA user_version = 6")
+        let hasColumn = try db.scalarInt(
+            "SELECT COUNT(*) FROM pragma_table_info('session') WHERE name = 'osName'"
+        )
+        #expect(hasColumn == 0, "前提：v6 库不应有 osName 列")
+        #expect(try db.scalarInt("PRAGMA user_version") == 6)
+
+        // 重新打开 → 迁移到 v7 → 列补齐
+        let db2 = try AppDatabase.openDatabase(at: f.dbPath)
+        let migrated = try db2.scalarInt(
+            "SELECT COUNT(*) FROM pragma_table_info('session') WHERE name = 'osName'"
+        )
+        let version = try db2.scalarInt("PRAGMA user_version")
+        #expect(migrated == 1, "迁移后应补 osName 列")
+        #expect(version == 7, "schema 版本应升到 7")
+
+        // 补列后读写正常（旧行 osName 为 NULL → 读出 nil）
+        let store = SessionStore(database: db2)
+        #expect(store.sessions.isEmpty)
+        var config = SessionConfig(host: "migrated-host")
+        store.upsert(config)
+        store.updateHostSpec(id: config.id, cpuCores: 4, memTotalBytes: 2_147_483_648, osName: "CentOS Linux 7.9.2009")
+        let reloaded = try makeStore(f)
+        #expect(reloaded.sessions.first?.osName == "CentOS Linux 7.9.2009")
+    }
 }
 
 /// 便捷构造

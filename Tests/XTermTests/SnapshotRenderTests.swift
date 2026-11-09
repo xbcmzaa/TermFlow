@@ -646,15 +646,20 @@ struct SnapshotRenderTests {
                               "测试库打开失败")
         let store = SessionStore(database: db)
         let appState = AppState(store: store)
-        for i in 1...4 {
+        // v0.28.5：osName 覆盖多发行版 + RDP 推断 Windows + 未知（OS 图标回归数据）
+        let osNames: [String?] = ["Ubuntu 22.04.4 LTS", nil, "CentOS Linux 7.9.2009", "Debian GNU/Linux 12"]
+        let protos: [SessionProtocol] = [.ssh, .rdp, .ssh, .ssh]
+        for (i, host) in ["192.0.2.101", "192.0.2.102", "192.0.2.103", "192.0.2.104"].enumerated() {
             var config = SessionConfig()
-            config.name = "服务器 \(i)"
-            config.host = "192.0.2.\(100 + i)"
+            config.name = "服务器 \(i + 1)"
+            config.host = host
             config.username = "root"
             config.group = i % 2 == 0 ? "能源行业" : ""
-            config.cpuCores = 2 * i
-            config.memTotalBytes = UInt64(4_000_000_000) * UInt64(i)
+            config.cpuCores = 2 * (i + 1)
+            config.memTotalBytes = UInt64(4_000_000_000) * UInt64(i + 1)
             config.hostSpecAt = Date()
+            config.osName = osNames[i]
+            config.proto = protos[i]
             store.upsert(config)
         }
 
@@ -674,6 +679,76 @@ struct SnapshotRenderTests {
         #expect(png.count > 50_000, "窄窗渲染应有实际内容（当前 \(png.count)）")
         if let dir = Self.archiveDir() {
             try? png.write(to: dir.appendingPathComponent("narrow-two-columns.png"))
+        }
+    }
+
+    // MARK: - v0.28.5 操作系统品牌徽标（表格名称列图标）
+
+    @Test("OS 品牌检测：osName 映射 + RDP 协议推断")
+    func osBrandDetect() {
+        // osName（/etc/os-release PRETTY_NAME）→ 品牌
+        #expect(OSBrand.detect(osName: "Ubuntu 22.04.4 LTS", proto: .ssh) == .ubuntu)
+        #expect(OSBrand.detect(osName: "ubuntu 24.04 LTS", proto: .ssh) == .ubuntu)       // 大小写不敏感
+        #expect(OSBrand.detect(osName: "Debian GNU/Linux 12 (bookworm)", proto: .ssh) == .debian)
+        #expect(OSBrand.detect(osName: "CentOS Linux 7.9.2009 (Core)", proto: .ssh) == .centos)
+        #expect(OSBrand.detect(osName: "Red Hat Enterprise Linux Server 9.4", proto: .ssh) == .rhel)
+        #expect(OSBrand.detect(osName: "Rocky Linux 9.4", proto: .ssh) == .rocky)
+        #expect(OSBrand.detect(osName: "AlmaLinux 9.4", proto: .ssh) == .alma)
+        #expect(OSBrand.detect(osName: "Fedora Linux 40", proto: .ssh) == .fedora)
+        #expect(OSBrand.detect(osName: "openSUSE Leap 15.6", proto: .ssh) == .suse)
+        #expect(OSBrand.detect(osName: "Arch Linux", proto: .ssh) == .arch)
+        #expect(OSBrand.detect(osName: "Microsoft Windows Server 2019", proto: .ssh) == .windows)
+        #expect(OSBrand.detect(osName: "macOS 15.2", proto: .ssh) == .macos)
+        #expect(OSBrand.detect(osName: "Darwin Kernel Version 24", proto: .ssh) == .macos)
+        #expect(OSBrand.detect(osName: "Gentoo Linux", proto: .ssh) == .linux)           // 未列发行版 → 通用 Linux
+
+        // osName 未知 → 协议推断（RDP 基本只有 Windows 用）；SSH 未知 → unknown
+        #expect(OSBrand.detect(osName: nil, proto: .rdp) == .windows)
+        #expect(OSBrand.detect(osName: nil, proto: .vnc) == .unknown)
+        #expect(OSBrand.detect(osName: nil, proto: .ssh) == .unknown)
+        #expect(OSBrand.detect(osName: "", proto: .ssh) == .unknown)
+    }
+
+    @Test("OS 品牌徽标渲染（全系列条带 + 差异校验）")
+    func renderOSBrandBadges() throws {
+        // 全品牌横向条带（含名称标签），存档供人工核对形状与品牌色
+        let strip = HStack(spacing: 14) {
+            ForEach(Array(OSBrand.allCases.enumerated()), id: \.element) { _, brand in
+                VStack(spacing: 6) {
+                    OSBrandBadge(kind: brand)
+                    Text(brand.rawValue)
+                        .font(.system(size: 8, design: .monospaced))
+                        .foregroundStyle(.black)
+                }
+            }
+        }
+        .padding(20)
+        .background(.white)
+
+        let png = try #require(
+            renderViewPNG(strip, size: CGSize(width: 720, height: 90)),
+            "OS 徽标条带渲染失败"
+        )
+        #expect(png.count > 5_000, "徽标条带应有实际内容（当前 \(png.count)）")
+        if let dir = Self.archiveDir() {
+            try? png.write(to: dir.appendingPathComponent("os-brand-badges.png"))
+        }
+
+        // 逐徽标渲染：非空且各不相同（颜色/形状差异即不同 PNG）
+        var seen: [Data] = []
+        for brand in OSBrand.allCases {
+            let single = try #require(
+                renderViewPNG(
+                    OSBrandBadge(kind: brand).background(.white).padding(8),
+                    size: CGSize(width: 44, height: 44)
+                ),
+                "\(brand.rawValue) 徽标渲染失败"
+            )
+            #expect(single.count > 200, "\(brand.rawValue) 徽标应有实际像素")
+            for other in seen {
+                #expect(single != other, "\(brand.rawValue) 徽标应与其他品牌可区分")
+            }
+            seen.append(single)
         }
     }
 

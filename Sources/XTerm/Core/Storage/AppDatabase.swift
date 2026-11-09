@@ -8,7 +8,7 @@ import Foundation
 /// - 测试路径 `openDatabase(at:legacyJSONDir:)` 显式注入，绝不触碰真实用户数据
 enum AppDatabase {
 
-    private static let schemaVersion: Int64 = 6
+    private static let schemaVersion: Int64 = 7
 
     /// 惰性单例（生产路径）
     nonisolated(unsafe) private static var cached: SQLiteDatabase?
@@ -126,6 +126,11 @@ enum AppDatabase {
             try? db.exec("ALTER TABLE session ADD COLUMN cpuCores INTEGER")
             try? db.exec("ALTER TABLE session ADD COLUMN memTotalBytes REAL")
             try? db.exec("ALTER TABLE session ADD COLUMN hostSpecAt REAL")
+        }
+
+        if current < 7 {
+            // v0.28.5：操作系统名（监控采集的 PRETTY_NAME 回写，表格名称列 OS 图标数据源）
+            try? db.exec("ALTER TABLE session ADD COLUMN osName TEXT")
         }
 
         try db.run("PRAGMA user_version = \(schemaVersion)")

@@ -203,8 +203,9 @@ final class RealMonitorBinder: ObservableObject {
         }
         m.interval = interval
         // v0.28.2：规格回写（CPU 核数/内存总量 → 会话库，中央服务器表格展示缓存）
-        m.onHostSpecCaptured = { [weak appState] cores, mem in
-            appState?.updateSessionHostSpec(configID: session.config.id, cpuCores: cores, memTotalBytes: mem)
+        // v0.28.5：osName 一并回写（表格名称列 OS 图标数据源）
+        m.onHostSpecCaptured = { [weak appState] cores, mem, osName in
+            appState?.updateSessionHostSpec(configID: session.config.id, cpuCores: cores, memTotalBytes: mem, osName: osName)
         }
         monitor = m
         if !isPaused { m.start() }

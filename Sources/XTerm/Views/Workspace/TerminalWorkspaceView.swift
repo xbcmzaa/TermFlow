@@ -99,7 +99,11 @@ struct TerminalWorkspaceView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            serverTabs
+            // v0.28.5：无任何打开标签时隐藏一级标签行——整行只剩右侧「+ 新建会话」
+            // 文字按钮，与下方服务器页头部的蓝色「新建会话」主按钮重复（用户反馈多余）
+            if !realSessions.isEmpty || !fileSessions.isEmpty {
+                serverTabs
+            }
             if let real = activeRealSession {
                 realPaneTabs(for: real)
                 realPaneArea(for: real)
@@ -794,17 +798,13 @@ private struct ServerRow: View {
         .frame(width: 34)
     }
 
-    /// 名称列：橙色服务器图标 + 名称（收藏星标）
+    /// 名称列：OS 品牌徽标 + 名称（收藏星标）
+    /// v0.28.5：按操作系统展示对应图标（监控采集 osName 回写；RDP 无采集按协议推断 Windows；
+    /// 未连接过且非 RDP → 橙色 server.rack）
     private var nameCell: some View {
         HStack(spacing: 6) {
-            ZStack {
-                Circle()
-                    .fill(TermFlowPalette.chartOrange.opacity(0.85))
-                    .frame(width: 20, height: 20)
-                Image(systemName: "server.rack")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.white)
-            }
+            OSBrandBadge(kind: OSBrand.detect(osName: config.osName, proto: config.proto))
+                .help(config.osName ?? OSBrand.detect(osName: config.osName, proto: config.proto).label)
             Text(config.displayName)
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(TermFlowPalette.textPrimary)

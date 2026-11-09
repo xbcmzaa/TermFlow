@@ -153,8 +153,9 @@ final class MonitorSession: ObservableObject, Identifiable {
     nonisolated let jumpPlan: SSHJumpPlan
 
     /// 主机规格捕获回调（v0.28.2：cpuCount/memTotal 齐备且变化时触发一次，
-    /// UI 层回写会话库——中央服务器表格未连接时展示缓存规格的数据源）
-    var onHostSpecCaptured: (@MainActor (Int, UInt64) -> Void)?
+    /// UI 层回写会话库——中央服务器表格未连接时展示缓存规格的数据源；
+    /// v0.28.5：追加 osName——表格名称列 OS 图标数据源）
+    var onHostSpecCaptured: (@MainActor (Int, UInt64, String?) -> Void)?
 
     /// 采集间隔（秒）
     var interval: TimeInterval = 5
@@ -186,8 +187,8 @@ final class MonitorSession: ObservableObject, Identifiable {
     private nonisolated(unsafe) var lastSampleInstant: ContinuousClock.Instant?
     /// 连续采集失败计数（采集任务串行访问；连接重建时清零）
     private nonisolated(unsafe) var consecutiveFailures = 0
-    /// 最近上报过的规格（去重；采集任务串行访问）
-    private nonisolated(unsafe) var lastReportedSpec: (Int, UInt64)?
+    /// 最近上报过的规格（去重；采集任务串行访问；v0.28.5 含 osName）
+    private nonisolated(unsafe) var lastReportedSpec: (Int, UInt64, String?)?
 
     init(config: SessionConfig, credentials: TerminalSession.Credentials,
          hostKeyDecider: @Sendable @escaping (HostKeyChallenge) async -> Bool,
@@ -324,11 +325,12 @@ final class MonitorSession: ObservableObject, Identifiable {
             netHistory.append((rx, tx))
             if netHistory.count > 60 { netHistory.removeFirst(netHistory.count - 60) }
         }
-        // v0.28.2：规格首次齐全（或变化）时上报——CPU 核数 + 内存总量
+        // v0.28.2：规格首次齐全（或变化）时上报——CPU 核数 + 内存总量；
+        // v0.28.5：osName 同批上报（PRETTY_NAME 常见迟于首轮，到达即补报）
         if let cores = sample.cpuCount, let mem = sample.memTotalBytes,
-           lastReportedSpec?.0 != cores || lastReportedSpec?.1 != mem {
-            lastReportedSpec = (cores, mem)
-            onHostSpecCaptured?(cores, mem)
+           lastReportedSpec?.0 != cores || lastReportedSpec?.1 != mem || lastReportedSpec?.2 != sample.host.osName {
+            lastReportedSpec = (cores, mem, sample.host.osName)
+            onHostSpecCaptured?(cores, mem, sample.host.osName)
         }
         if let read = sample.diskReadRate, let write = sample.diskWriteRate {
             diskIOHistory.append((read, write))

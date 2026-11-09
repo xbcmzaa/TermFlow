@@ -348,9 +348,10 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// 主机规格回写（v0.28.2：MonitorSession 采集 → SessionStore，表格缓存展示）
-    func updateSessionHostSpec(configID: UUID, cpuCores: Int, memTotalBytes: UInt64) {
-        store.updateHostSpec(id: configID, cpuCores: cpuCores, memTotalBytes: memTotalBytes)
+    /// 主机规格回写（v0.28.2：MonitorSession 采集 → SessionStore，表格缓存展示；
+    /// v0.28.5：osName 同步回写——表格名称列 OS 图标数据源）
+    func updateSessionHostSpec(configID: UUID, cpuCores: Int, memTotalBytes: UInt64, osName: String?) {
+        store.updateHostSpec(id: configID, cpuCores: cpuCores, memTotalBytes: memTotalBytes, osName: osName)
     }
 
     // MARK: - 连接过程可视化（v0.28.1：connectFlow → 弹窗 → 就绪自动关/失败重试）

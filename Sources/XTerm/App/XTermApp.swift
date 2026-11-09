@@ -354,6 +354,11 @@ struct XTermApp: App {
                 }
 #if DEBUG
                 .onAppear {
+                    // 调试：XTERM_AUTOCONNECT="host|port|user|password[|proto]" 启动后自动连接
+                    //      （真机全链路排查通道——RDP 走探针/证书/askpass 完整编排）
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                        appState.autoConnectForDebugIfRequested()
+                    }
                     // 调试：TERMFLOW_OPEN_EDITOR=1 启动后打开「新建会话」sheet（真实窗口截图核对用）
                     //      TERMFLOW_EDITOR_PROTO=vnc 可指定初始协议页
                     guard ProcessInfo.processInfo.environment["TERMFLOW_OPEN_EDITOR"] == "1" else { return }

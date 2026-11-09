@@ -320,8 +320,9 @@ struct RDPAuthP2Tests {
                 "探针不挂 askpass（密码经 :force 解析期读入 settings）")
         #expect(probeLauncher.lastLaunchEnvironment["XDG_CONFIG_HOME"] != RDPLauncher.rdpConfigHome.path,
                 "探针用全新临时 XDG（保证 TOFU 首用必写 PEM）")
-        // cat 退出码 1（参数被当文件名）→ connectFailed；无 PEM 收割
-        #expect(result.outcome == .connectFailed)
+        // cat 退出码 1（参数被当文件名）→ v0.28.16 白名单 DISCONNECT=1 属良性结束；
+        // 无 PEM 收割（替身引擎不产生证书）
+        #expect(result.outcome == .exitedCleanly)
         #expect(result.harvestedPEM == nil, "替身引擎不产生证书")
     }
 
@@ -358,14 +359,53 @@ struct RDPAuthP2Tests {
         ]
         #expect(RDPLauncher.classify(terminationReason: .uncaughtSignal, exitStatus: 134,
                                      stderrLines: rejected) == .credentialsRejected)
-        // 成功：auth-only 正常退出（exit 0）→ exitedCleanly（P2 事件化成功判定的依据）
-        #expect(RDPLauncher.classify(terminationReason: .exit, exitStatus: 0,
-                                     stderrLines: ["[INFO] Authentication only, exit status SUCCESS [0]"])
-                == .exitedCleanly)
+        #expect(RDPLauncher.classify(terminationReason: .exit, exitStatus: 134,
+                                     stderrLines: rejected) == .credentialsRejected)
+        // 成功（v0.28.16 修正为源码实证的真实形态）：auth-only 成功时
+        // exitCode()=SUCCESS(0) 不覆盖 main 的 sdl_run rc——进程以 **1** 退出（不能只认
+        // exit==0）；判据改用 thread_connect 的 WLOG_ERROR 定论行（cleanup 的 INFO 行
+        // 在 Homebrew 构建中实证被过滤，不可依赖；"exit status 0" 核心行成败均出现，
+        // 不可作判据）
+        let succeeded = [
+            "[ERROR][com.freerdp.core] - [freerdp_connect_begin]: Authentication only, exit status 0",
+            "[ERROR][com.freerdp.client.SDL] - [sdl_client_thread_connect]: Authentication only, ERRCONNECT_SUCCESS [0x00000000] Success",
+        ]
+        #expect(RDPLauncher.classify(terminationReason: .exit, exitStatus: 1,
+                                     stderrLines: succeeded) == .exitedCleanly)
+        // 成功定论行优先于残留凭据标记（成功为最终状态定论）
+        #expect(RDPLauncher.classify(
+            terminationReason: .exit, exitStatus: 1,
+            stderrLines: succeeded + ["[ERROR] ... ERRCONNECT_LOGON_FAILURE [0x00020014]"]
+        ) == .exitedCleanly)
         // 证书被拒（错误指纹 + deny 的 TLS 阶段失败形态）
         let denied = ["[ERROR] ... ERRCONNECT_SECURITY_NEGO_CONNECT_FAILED [0x0000000C]"]
         #expect(RDPLauncher.classify(terminationReason: .uncaughtSignal, exitStatus: 134,
                                      stderrLines: denied) == .securityNegotiationFailed)
+    }
+
+    @Test("会话良性结束白名单：正常断开不弹失败卡（v0.28.16，sdl::error 枚举实证）")
+    func classifySessionBenignEnds() {
+        // 本地关窗/干净结束：error_info==0 → exitCode()=0 → main 返回 sdl_run rc=1
+        #expect(RDPLauncher.classify(terminationReason: .exit, exitStatus: 1,
+                                     stderrLines: []) == .exitedCleanly)
+        // 用户注销：ERRINFO_LOGOFF_BY_USER → DISCONNECT_BY_USER(11)
+        #expect(RDPLauncher.classify(terminationReason: .exit, exitStatus: 11,
+                                     stderrLines: []) == .exitedCleanly)
+        // LOGOFF 特例（上游 XP 断言修正路径）→ 2
+        #expect(RDPLauncher.classify(terminationReason: .exit, exitStatus: 2,
+                                     stderrLines: []) == .exitedCleanly)
+        // 失败码不得进白名单：CONN_FAILED=131（未映射错误缺省）、
+        // CONNECT_TRANSPORT_FAILED=147、LOGON_FAILURE=134（探针实证）
+        #expect(RDPLauncher.classify(terminationReason: .exit, exitStatus: 131,
+                                     stderrLines: []) == .connectFailed)
+        #expect(RDPLauncher.classify(terminationReason: .exit, exitStatus: 147,
+                                     stderrLines: []) == .connectFailed)
+        #expect(RDPLauncher.classify(terminationReason: .exit, exitStatus: 134,
+                                     stderrLines: ["ERRCONNECT_LOGON_FAILURE [0x00020014]"]
+        ) == .credentialsRejected)
+        // 白名单不吞信号崩溃（.uncaughtSignal 仍按标记归因）
+        #expect(RDPLauncher.classify(terminationReason: .uncaughtSignal, exitStatus: 11,
+                                     stderrLines: []) == .connectFailed)
     }
 
     // MARK: 8) 证书卡模型 + 重认证卡变体

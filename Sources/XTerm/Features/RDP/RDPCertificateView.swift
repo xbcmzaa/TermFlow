@@ -265,6 +265,8 @@ struct RDPCertificateView: View {
     let model: RDPCertCardModel
     var onTrust: () -> Void
     var onDeny: () -> Void
+    /// 外观跟随 TermFlow 全局设置（与主窗/认证卡一致）
+    @ObservedObject private var settings = TerminalSettings.shared
 
     var body: some View {
         VStack(spacing: 0) {
@@ -277,7 +279,8 @@ struct RDPCertificateView: View {
         }
         .frame(width: 460)
         .background(TermFlowPalette.windowBackground)
-        .preferredColorScheme(nil)
+        // v0.28.16：跟随应用内外观设置（原 nil=跟随系统，与认证卡同步修复）
+        .preferredColorScheme(settings.colorScheme)
     }
 
     // MARK: 头部

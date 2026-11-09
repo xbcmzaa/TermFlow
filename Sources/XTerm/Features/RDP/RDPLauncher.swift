@@ -73,12 +73,20 @@ final class RDPLauncher {
 
     // MARK: 引擎探测
 
-    /// 候选路径：内置 → Homebrew(arm64) → Homebrew(intel) → 系统 PATH
+    /// 候选路径：内置 → 可执行文件同目录（debug 裸二进制实验形态）→ Homebrew(arm64)
+    /// → Homebrew(intel) → 系统 PATH
     static var executableURL: URL? {
         var candidates: [String] = []
         if let bundled = Bundle.main.resourceURL?
             .appendingPathComponent("freerdp/sdl-freerdp") {
             candidates.append(bundled.path)
+        }
+        // debug 裸二进制（.build/…/Debug/XTerm）：Bundle.resourceURL 指向可执行目录，
+        // 无 freerdp 子目录——补"可执行文件同目录"候选，实验时把 Vendor 引擎拷入
+        // <exeDir>/freerdp/ 即可复现打包版内嵌链路（打包版 .app 下此路径不命中，无影响）
+        if let exeSibling = Bundle.main.executableURL?.deletingLastPathComponent()
+            .appendingPathComponent("freerdp/sdl-freerdp") {
+            candidates.append(exeSibling.path)
         }
         candidates.append(contentsOf: [
             "/opt/homebrew/opt/freerdp/bin/sdl-freerdp",
@@ -236,10 +244,13 @@ final class RDPLauncher {
                 self.lastErrorLines = errorLines
                 self.askpassServer?.stop()
                 self.askpassServer = nil
-                // 日志只记分类结论，不回放 stderr 原文（纵深防御）
-                if finalOutcome != .exitedCleanly && finalOutcome != .cancelled {
-                    NSLog("TermFlow RDP：会话 %@ 退出分类=%@",
-                          self.config.id.uuidString, String(describing: finalOutcome))
+                // 日志只记分类结论，不回放 stderr 原文（纵深防御）；
+                // probe 成败均记（真机排障依赖——成功静默曾使 v0.28.13-15 缺陷定位困难），
+                // session 仅记失败（正常断开每次连接都发生，避免刷屏）
+                if isProbe || (finalOutcome != .exitedCleanly && finalOutcome != .cancelled) {
+                    NSLog("TermFlow RDP：会话 %@ 退出分类=%@（%@）",
+                          self.config.id.uuidString, String(describing: finalOutcome),
+                          isProbe ? "probe" : "session")
                 }
                 if isProbe, let cont = self.probeContinuation {
                     self.probeContinuation = nil
@@ -445,6 +456,17 @@ final class RDPLauncher {
     /// 纪律（需求红线 5）：只认凭据专属错误码——不把未分类失败归因为"密码错误"；
     /// 证书首连的 TOFU 模板告警（"HOST IDENTIFICATION HAS CHANGED" 等）是正常
     /// 路径输出，不作为失败依据。
+    ///
+    /// 退出码语义（FreeRDP 3.33.0 源码实证，client/SDL/SDL3/sdl_utils.hpp 枚举 +
+    /// sdl_utils.cpp 映射表 + sdl_freerdp.cpp main 收尾）：
+    /// · auth-only 探针成功 → `sdl::error::SUCCESS==0`，main 仅在 exitCode()!=0 时
+    ///   覆盖 rc，故进程以 `sdl_run` 正常收尾的 rc=**1** 退出——**不能只认 exit==0**；
+    ///   成功判据改用 SDL 客户端 thread_connect 的 WLOG_ERROR 标记行
+    ///   "Authentication only, ERRCONNECT_SUCCESS [0x00000000]"（先于任何收尾必达；
+    ///   cleanup 的 INFO 行在 Homebrew 构建中实证被过滤，不可依赖）
+    /// · 真连会话正常结束同为非零枚举退出码：本地关窗/干净断开=1（error_info==0）、
+    ///   用户注销=11（ERRINFO_LOGOFF_BY_USER）、LOGOFF=2（上游 XP 特例）——与上游
+    ///   cleanup"不弹错误窗"的良性集合一致；凭据/安全标记仍优先于白名单归因。
     /// （nonisolated 纯函数：terminationHandler 后台线程直接调用，无状态）
     nonisolated static func classify(terminationReason: Process.TerminationReason,
                          exitStatus: Int32,
@@ -453,10 +475,22 @@ final class RDPLauncher {
         if terminationReason == .uncaughtSignal && exitStatus == SIGTERM {
             return .cancelled
         }
-        if terminationReason == .exit && exitStatus == 0 {
+        let joined = stderrLines.joined(separator: "\n")
+        // auth-only 成功标记（thread_connect auth-only 分支对最终 last_error 的定论行，
+        // 成功时 code==0 → ERRCONNECT_SUCCESS；错误密码路径实证为 ERRCONNECT_LOGON_FAILURE）
+        if joined.contains("Authentication only, ERRCONNECT_SUCCESS") {
             return .exitedCleanly
         }
-        let joined = stderrLines.joined(separator: "\n")
+        if terminationReason == .exit {
+            if exitStatus == 0 {
+                return .exitedCleanly
+            }
+            // 真连良性结束白名单（sdl::error 枚举：DISCONNECT=1 / LOGOFF=2 /
+            // DISCONNECT_BY_USER=11）——正常断开不弹失败卡
+            if exitStatus == 1 || exitStatus == 2 || exitStatus == 11 {
+                return .exitedCleanly
+            }
+        }
         // 凭据被拒（FreeRDP error.h 凭据专属码 + NLA 失败实证标记）
         let credentialMarkers = [
             "ERRCONNECT_LOGON_FAILURE",            // 0x20014：NLA 登录失败（实测 192.0.2.10 错误密码）

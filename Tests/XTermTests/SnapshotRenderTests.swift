@@ -118,6 +118,34 @@ struct SnapshotRenderTests {
         return rep.representation(using: .png, properties: [:])
     }
 
+    /// PNG 平均亮度（Rec.709 灰度，网格抽样）——v0.28.16 外观方向性断言用
+    private static func meanLuminance(of png: Data) -> Double? {
+        guard let rep = NSBitmapImageRep(data: png) else { return nil }
+        let w = rep.pixelsWide, h = rep.pixelsHigh
+        guard w > 0, h > 0 else { return nil }
+        var total = 0.0
+        var samples = 0
+        let stride = max(1, min(w, h) / 24)
+        var y = 0
+        while y < h {
+            var x = 0
+            while x < w {
+                if let c = rep.colorAt(x: x, y: y) {
+                    var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+                    c.getRed(&r, green: &g, blue: &b, alpha: &a)
+                    // Rec.709 加权，alpha 权重摊平透明区（按黑计入），换算 0-255 标度
+                    total += (0.2126 * Double(r) + 0.7152 * Double(g) + 0.0722 * Double(b))
+                        * Double(a) * 255.0
+                    samples += 1
+                }
+                x += stride
+            }
+            y += stride
+        }
+        guard samples > 0 else { return nil }
+        return total / Double(samples)
+    }
+
     // MARK: - Phase 4 新视图冒烟（SFTP 浏览器）
 
     /// Phase 4（v0.11.0）：中央区 SFTP 浏览器（SFTPBrowserView）离屏渲染——
@@ -924,6 +952,11 @@ struct SnapshotRenderTests {
     @Test("RDP 认证卡渲染（表单深浅色 + 错误 + 连接中）")
     func renderRDPAuthenticationCard() throws {
         _ = NSApplication.shared
+        // v0.28.16：卡片改为跟随应用外观设置——钉住「跟随系统」确保外层注入生效（确定性），
+        // 避免宿主环境预设浅/深时内外偏好冲突导致深浅断言失效
+        let savedAppearance = TerminalSettings.shared.appearance
+        defer { TerminalSettings.shared.appearance = savedAppearance }
+        TerminalSettings.shared.appearance = "system"
 
         func authCardModel() -> RDPAuthFormModel {
             var config = SessionConfig()
@@ -1002,6 +1035,10 @@ struct SnapshotRenderTests {
     @Test("RDP 证书确认卡渲染（首连深浅色 + 变更警告）与重认证卡")
     func renderRDPCertificateAndReauthCards() throws {
         _ = NSApplication.shared
+        // v0.28.16：同认证卡——钉住「跟随系统」确保外层注入生效（确定性）
+        let savedAppearance = TerminalSettings.shared.appearance
+        defer { TerminalSettings.shared.appearance = savedAppearance }
+        TerminalSettings.shared.appearance = "system"
 
         let cert = try #require(
             RDPServerCertificate(pemData: RDPAuthP2Fixtures.fixturePEMData),
@@ -1067,6 +1104,79 @@ struct SnapshotRenderTests {
             try firstUseLight.write(to: dir.appendingPathComponent("rdp-cert-firstuse-light.png"))
             try changedPNG.write(to: dir.appendingPathComponent("rdp-cert-changed.png"))
             try reauthPNG.write(to: dir.appendingPathComponent("rdp-auth-reauth.png"))
+        }
+    }
+
+    // MARK: - v0.28.16 RDP 卡片外观跟随应用设置（用户反馈：全局浅色时认证卡误呈深色）
+
+    /// 认证卡/证书卡为独立 NSWindow，修复前 `.preferredColorScheme(nil)` 跟随
+    /// **系统**外观（系统深色 + 应用浅色 → 卡片深色）；修复后跟随 TermFlow 外观
+    /// 设置（与主窗/设置页/SFTP 一致）。断言含方向性：设置浅色时平均亮度应显著
+    /// 高于设置深色（卡片背景为大面 TermFlowPalette.windowBackground 动态色）。
+    @Test("RDP 认证卡/证书卡外观跟随应用外观设置（v0.28.16 修复回归）")
+    func renderRDPCardsFollowAppAppearance() throws {
+        _ = NSApplication.shared
+        let settings = TerminalSettings.shared
+        let saved = settings.appearance
+        defer { settings.appearance = saved }
+
+        func authCard() -> some View {
+            var config = SessionConfig()
+            config.host = "192.0.2.10"
+            config.port = 3389
+            config.username = "Administrator"
+            config.proto = .rdp
+            let model = RDPAuthFormModel(config: config, savedCredentialExists: false)
+            return RDPAuthenticationView(model: model, onSubmit: {}, onCancel: {})
+                .background(TermFlowPalette.windowBackground)
+                .padding(20)
+        }
+
+        settings.appearance = "light"
+        let authLight = try #require(
+            renderViewPNG(authCard(), size: CGSize(width: 500, height: 460)),
+            "认证卡（应用浅色）渲染失败"
+        )
+        settings.appearance = "dark"
+        let authDark = try #require(
+            renderViewPNG(authCard(), size: CGSize(width: 500, height: 460)),
+            "认证卡（应用深色）渲染失败"
+        )
+        #expect(authLight != authDark, "应用外观浅色/深色应产出不同渲染（跟随未生效则完全一致）")
+        let lightLum = try #require(Self.meanLuminance(of: authLight), "浅色渲染应可解码")
+        let darkLum = try #require(Self.meanLuminance(of: authDark), "深色渲染应可解码")
+        #expect(lightLum > darkLum + 40,
+                "应用浅色平均亮度应显著高于深色（当前 \(lightLum) vs \(darkLum)）")
+
+        // 证书卡同窗口形态，一并验证跟随
+        let cert = try #require(
+            RDPServerCertificate(pemData: RDPAuthP2Fixtures.fixturePEMData),
+            "夹具证书应可解析"
+        )
+        func certCard() -> some View {
+            RDPCertificateView(
+                model: RDPCertCardModel(mode: .firstUse, hostDisplay: "192.0.2.10:3389", cert: cert),
+                onTrust: {}, onDeny: {}
+            )
+            .background(TermFlowPalette.windowBackground)
+            .padding(20)
+        }
+        settings.appearance = "light"
+        let certLight = try #require(
+            renderViewPNG(certCard(), size: CGSize(width: 500, height: 560)),
+            "证书卡（应用浅色）渲染失败"
+        )
+        settings.appearance = "dark"
+        let certDark = try #require(
+            renderViewPNG(certCard(), size: CGSize(width: 500, height: 560)),
+            "证书卡（应用深色）渲染失败"
+        )
+        #expect(certLight != certDark, "证书卡应跟随应用外观设置")
+
+        if let dir = Self.archiveDir() {
+            try authLight.write(to: dir.appendingPathComponent("rdp-auth-follow-light.png"))
+            try authDark.write(to: dir.appendingPathComponent("rdp-auth-follow-dark.png"))
+            try certLight.write(to: dir.appendingPathComponent("rdp-cert-follow-light.png"))
         }
     }
 

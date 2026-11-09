@@ -1117,9 +1117,11 @@ final class AppState: ObservableObject {
         guard !didAutoConnect else { return }
         didAutoConnect = true
         guard let spec = ProcessInfo.processInfo.environment["XTERM_AUTOCONNECT"] else { return }
+        // 不打 spec 原文（含密码），只确认通道触发（真机排查观测点）
+        NSLog("XTerm 调试：XTERM_AUTOCONNECT 已触发（段数=%d）", spec.split(separator: "|").count)
         let parts = spec.split(separator: "|").map(String.init)
-        guard parts.count == 4, let port = Int(parts[1]) else {
-            NSLog("XTerm 调试：XTERM_AUTOCONNECT 格式应为 host|port|user|password")
+        guard parts.count >= 4, let port = Int(parts[1]) else {
+            NSLog("XTerm 调试：XTERM_AUTOCONNECT 格式应为 host|port|user|password[|proto]")
             return
         }
         var config = SessionConfig()
@@ -1129,7 +1131,16 @@ final class AppState: ObservableObject {
         config.name = "调试自动连接"
         config.group = "调试"
         config.auth = .password
-        store.upsert(config)
+        // 可选第 5 段：协议（rdp/vnc/ssh…）——RDP 走探针/证书/askpass 全链路（真机排查用）
+        if parts.count >= 5, let proto = SessionProtocol(rawValue: parts[4]) {
+            config.proto = proto
+            if proto.defaultPort == port { config.port = port } else if port == 0, let def = proto.defaultPort {
+                config.port = def
+            }
+        }
+        // 注意：调试通道不落库（debug 裸二进制与打包版共享 ~/…/XTerm/xterm.sqlite，
+        // upsert 会污染用户真实会话列表）——凭据写 SecretStore（debug 进程 UserDefaults
+        // 域与打包版相互独立，不触用户域）
         try? secretVault.save(parts[3], account: sessionAccount(config.id))
         connect(config)
     }

@@ -120,6 +120,8 @@ struct RDPAuthenticationView: View {
     /// 提交（用户名/域/密码/记住凭据）
     var onSubmit: () -> Void
     var onCancel: () -> Void
+    /// 外观跟随 TermFlow 全局设置（与主窗/设置页一致；独立 NSWindow 不会自动继承）
+    @ObservedObject private var settings = TerminalSettings.shared
 
     private enum FieldFocus: Hashable {
         case username, domain, password
@@ -137,7 +139,8 @@ struct RDPAuthenticationView: View {
         }
         .frame(width: 460)
         .background(TermFlowPalette.windowBackground)
-        .preferredColorScheme(nil)
+        // v0.28.16：跟随应用内外观设置（原 nil=跟随系统，用户全局浅色时误呈深色）
+        .preferredColorScheme(settings.colorScheme)
         .onAppear {
             // 需求 7.2：首次自动聚焦（有用户名 → 密码；否则用户名）
             focus = model.preferPasswordFocus ? .password : .username

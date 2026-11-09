@@ -166,10 +166,20 @@ struct RDPAuthP1Tests {
 
     // MARK: 启动器 onOutcome 回调（替身引擎端到端）
 
-    @Test("启动器：进程退出触发 onOutcome 回调（/bin/cat 替身）")
+    @Test("启动器：进程退出触发 onOutcome 回调（替身引擎端到端）")
     func launcherOutcomeCallbackFires() async throws {
+        // v0.28.16：退出码 1（DISCONNECT）归入良性白名单——/bin/cat 将命中 exitedCleanly，
+        // 改用临时脚本以 CONN_FAILED=131（未映射错误缺省码）退出，保持「失败回执通路」原意
+        let stubDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tfrdp-stub-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: stubDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: stubDir) }
+        let stub = stubDir.appendingPathComponent("fail-stub")
+        try "#!/bin/sh\nexit 131\n".write(to: stub, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stub.path)
+
         let config = makeConfig()
-        let launcher = RDPLauncher(config: config, executableURL: URL(fileURLWithPath: "/bin/cat"))
+        let launcher = RDPLauncher(config: config, executableURL: stub)
 
         var outcomes: [RDPConnectionOutcome] = []
         launcher.onOutcome = { outcome in
@@ -185,7 +195,7 @@ struct RDPAuthP1Tests {
             try? await Task.sleep(for: .milliseconds(30))
         }
         #expect(!launcher.isRunning, "替身应已退出")
-        #expect(outcomes == [.connectFailed], "cat 退出码 1 → connectFailed（实证回执通路）")
+        #expect(outcomes == [.connectFailed], "脚本退出码 131 → connectFailed（失败回执通路）")
     }
 
     @Test("启动器参数：原生 UI 接管后关闭 SDL 连接窗")

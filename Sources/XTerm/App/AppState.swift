@@ -156,20 +156,24 @@ final class AppState: ObservableObject {
         if let running = rdpLaunchers[config.id], running.isRunning {
             return
         }
-        var password = await secretVault.readSecretAsync(account: sessionAccount(config.id)) ?? ""
+        // v0.28.10 P0：RDP 凭据读写经统一抽象（CredentialStoring → 当前 SecretVault 实现）
+        let credentials: CredentialStoring = secretVault
+        var password = await credentials.readCredential(sessionID: config.id) ?? ""
         if password.isEmpty {
             guard let typed = SessionPasswordPrompt.ask(
                 title: "RDP 认证",
                 message: "请输入 \(config.host) 的登录密码",
                 confirmTitle: "连接"
             ) else { return }
+            // P0：空密码不进入子进程——stdin 无凭据会使 FreeRDP 退回 SDL 英文认证窗
+            // （本次改造要消灭的界面）；原生认证卡（P1）将带校验与重试
+            guard !typed.isEmpty else { return }
             password = typed
-            if !typed.isEmpty {
-                try? await secretVault.saveAsync(typed, account: sessionAccount(config.id))
-            }
+            try? await credentials.saveCredential(typed, sessionID: config.id)
         }
-        let launcher = RDPLauncher(config: config, password: password)
-        if let error = launcher.launch() {
+        // P0：启动器不再持有密码属性——launch(password:) 写入 stdin 管道后即出作用域
+        let launcher = RDPLauncher(config: config)
+        if let error = launcher.launch(password: password) {
             let alert = NSAlert()
             alert.alertStyle = .warning
             alert.messageText = "RDP 启动失败"

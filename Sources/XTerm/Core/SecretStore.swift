@@ -302,14 +302,40 @@ final class SecretVault: @unchecked Sendable {
         return key
     }
 
-    /// 主密钥写文件：目录 0700 / 文件 0600 / 原子写
+    /// 主密钥写文件：目录 0700 / 文件 0600
+    ///
+    /// v0.28.10（P0 安全审计加固）：改用 POSIX open(O_CREAT|O_EXCL, 0600) + write + fsync
+    /// ——原实现 `Data.write(.atomic)` 先写同目录临时文件（新文件默认 0644）再 rename、
+    /// 之后才 chmod 0600，存在短暂全局可读窗口；密钥文件只在"首次生成/迁移"时写入一次
+    /// （存在即读路径不重写），O_EXCL 单次小写入（32 字节）崩溃时只会留下 0 字节文件，
+    /// 次次启动的长度校验（!=32 重建）会自愈，无部分写残留风险。
     private func writeMasterKeyFileLocked(_ data: Data) throws {
         let dir = masterKeyFileURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(
             at: dir, withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
-        try data.write(to: masterKeyFileURL, options: .atomic)
+        try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) throws in
+            let fd = open(masterKeyFileURL.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+            guard fd >= 0 else {
+                throw CocoaError(.fileWriteUnknown, userInfo: [
+                    NSFilePathErrorKey: masterKeyFileURL.path,
+                ])
+            }
+            defer { close(fd) }
+            var offset = 0
+            while offset < raw.count {
+                let written = write(fd, raw.baseAddress!.advanced(by: offset), raw.count - offset)
+                guard written > 0 else {
+                    throw CocoaError(.fileWriteUnknown)
+                }
+                offset += written
+            }
+            guard fsync(fd) == 0 else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+        }
+        // 幂等兜底（O_EXCL 已保证新建即 0600；对极旧版本遗留的可写位做一次收口）
         try? FileManager.default.setAttributes([.posixPermissions: 0o600],
                                                 ofItemAtPath: masterKeyFileURL.path)
     }

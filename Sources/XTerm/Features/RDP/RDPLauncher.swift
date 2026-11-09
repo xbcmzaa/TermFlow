@@ -158,7 +158,9 @@ final class RDPLauncher {
             probeXDGHome = Self.makeTempProbeXDG()
             env["XDG_CONFIG_HOME"] = probeXDGHome
         case .session:
-            // P0：TOFU/证书存储位置钉死（legacy 模式使用；fingerprint/deny 模式不写）
+            // P0：TOFU/证书存储位置钉死（legacy 模式使用；fingerprint/deny 模式不写）；
+            // v0.28.15：连接前确保存储树存在（幂等——真机实证缺树时 tofu 首用 TLS 即 abort）
+            Self.ensureCertificateStoreTree(at: Self.rdpConfigHome)
             env["XDG_CONFIG_HOME"] = Self.rdpConfigHome.path
             // P2：FREERDP_ASKPASS 通道（legacy 模式不接——严格 P0 行为）
             if !legacy, let appBinary = Bundle.main.executableURL?.path {
@@ -294,13 +296,35 @@ final class RDPLauncher {
     private var probeContinuation: CheckedContinuation<ProbeResult, Never>?
     private var probeTimedOut = false
 
+    /// 确保证书存储目录树存在（幂等）：`<root>/freerdp/server`（0700）。
+    ///
+    /// 真机整合验证实证（192.0.2.10，FreeRDP 3.33.0）：`/cert:tofu` 首用要求
+    /// freerdp/server 子树已存在——缺树时 PEM 写不进/读不回，TLS 阶段即
+    /// abort（certificate not trusted, ERRCONNECT_TLS_CONNECT_FAILED），
+    /// 探针永远连不上真实服务器；预建树后首用即写 PEM 并放行到 NLA。
+    /// 产品真连路径（rdpConfigHome）历史上从未由代码建树（App Support 下现存
+    /// 树为手工产物），同样纳入本函数保障。
+    static func ensureCertificateStoreTree(at root: URL) {
+        let store = root.appendingPathComponent("freerdp/server", isDirectory: true)
+        try? FileManager.default.createDirectory(at: store, withIntermediateDirectories: true)
+        // 0700：目录下存服务器证书材料（与 P0 钉死存储 0700/0600 权限规范一致）
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: store.path)
+    }
+
     private static func makeTempProbeXDG() -> String {
         let template = NSTemporaryDirectory() + "tfrdp-probe-XXXXXX"
         var bytes = Array(template.utf8CString)
-        guard mkdtemp(&bytes) != nil else {
-            return NSTemporaryDirectory() + "tfrdp-probe-fallback-\(UUID().uuidString)"
+        let root: String
+        if mkdtemp(&bytes) != nil {
+            root = String(cString: bytes)
+        } else {
+            root = NSTemporaryDirectory() + "tfrdp-probe-fallback-\(UUID().uuidString)"
+            try? FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
         }
-        return String(cString: bytes)
+        // v0.28.15 修复：预建 freerdp/server 树（见 ensureCertificateStoreTree 文档）
+        ensureCertificateStoreTree(at: URL(fileURLWithPath: root, isDirectory: true))
+        return root
     }
 
     /// 收割探针写入的服务器证书 PEM（临时 XDG 下 TOFU 首用即写；缺失 = 系统信任）

@@ -325,6 +325,31 @@ struct RDPAuthP2Tests {
         #expect(result.harvestedPEM == nil, "替身引擎不产生证书")
     }
 
+    @Test("探针 XDG 目录树：freerdp/server 预建 0700（真机实证 tofu 缺树即 TLS abort）")
+    func probeXDGPrecreatesStoreTree() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tfrdp-probe-tree-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        RDPLauncher.ensureCertificateStoreTree(at: root)
+
+        let store = root.appendingPathComponent("freerdp/server", isDirectory: true)
+        var isDir: ObjCBool = false
+        #expect(FileManager.default.fileExists(atPath: store.path, isDirectory: &isDir) && isDir.boolValue,
+                "freerdp/server 子树必须预建（FreeRDP 3.33.0 /cert:tofu 首用要求；缺树时 PEM 写不进、TLS 即 abort——192.0.2.10 真机整合验证实证）")
+        let storePerms = try FileManager.default.attributesOfItem(atPath: store.path)[.posixPermissions] as? Int
+        #expect(storePerms == 0o700, "证书材料目录须 0700")
+        let rootPerms = try FileManager.default.attributesOfItem(atPath: root.path)[.posixPermissions] as? Int
+        #expect(rootPerms == 0o700, "探针 XDG 根须 0700")
+
+        // 幂等：重复应用不报错、不改权限、不破坏结构
+        RDPLauncher.ensureCertificateStoreTree(at: root)
+        #expect(FileManager.default.fileExists(atPath: store.path, isDirectory: &isDir) && isDir.boolValue)
+        let storePerms2 = try FileManager.default.attributesOfItem(atPath: store.path)[.posixPermissions] as? Int
+        #expect(storePerms2 == 0o700)
+    }
+
     @Test("探针退出分类：auth-only 标记行归入既有凭据/失败分类")
     func probeOutcomeClassification() {
         // 错误密码（真实服务器实证的 auth-only stderr 形态：sdl_context.cpp:714）

@@ -740,6 +740,36 @@ struct SnapshotRenderTests {
         }
     }
 
+    // MARK: - v0.28.9 传输中心浮层
+
+    /// 传输中心空态渲染（无任何 SFTP 会话/任务）：核对标题区（图标+标题+统计+关闭）、
+    /// 筛选标签行（全部/传输中/等待中/已完成/失败 + 倒序）、空态（文件夹图标+提示）、
+    /// 底部统计（完成/失败/累计 + 清空历史）。任务行样式与 SFTP 浏览器队列一致
+    /// （复用同一 TransferJob 模型），真实任务列表留待真机传文件验收。
+    @Test("传输中心浮层空态渲染（标题/筛选/空态/底部统计）")
+    func renderTransferCenterEmpty() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("termflow-tc-snap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let db = try #require(try? AppDatabase.openDatabase(at: dir.appendingPathComponent("snap.sqlite").path),
+                              "测试库打开失败")
+        let appState = AppState(store: SessionStore(database: db))
+
+        let png = try #require(
+            renderViewPNG(
+                TransferCenterView(appState: appState, onClose: {})
+                    .background(TermFlowPalette.windowBackground)
+                    .padding(20),
+                size: CGSize(width: 460, height: 360)
+            ),
+            "传输中心空态渲染失败"
+        )
+        #expect(png.count > 15_000, "传输中心渲染应有实际内容（当前 \(png.count)）")
+        if let dir = Self.archiveDir() {
+            try? png.write(to: dir.appendingPathComponent("transfer-center-empty.png"))
+        }
+    }
+
     // MARK: - v0.28.5 操作系统品牌徽标（表格名称列图标）
 
     @Test("OS 品牌检测：osName 映射 + RDP 协议推断")

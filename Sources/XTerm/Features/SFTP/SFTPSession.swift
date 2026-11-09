@@ -438,6 +438,16 @@ final class SFTPSession: ObservableObject, Identifiable {
         mutate(&transfers[idx])
     }
 
+    /// v0.28.9 传输中心「清空历史」：移除已完成/失败任务（排队/传输中的保留）
+    func clearFinishedTransfers() {
+        transfers.removeAll { job in
+            switch job.state {
+            case .done, .failed: return true
+            default: return false
+            }
+        }
+    }
+
     /// 供 nonisolated 传输域回报进度（进度是 Sendable 数值）
     nonisolated private func pushProgress(jobId: UUID, bytes: UInt64) async {
         await updateJobOnMain(jobId, bytes)

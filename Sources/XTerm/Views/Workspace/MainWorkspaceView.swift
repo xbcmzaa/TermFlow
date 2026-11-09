@@ -1,11 +1,13 @@
 import SwiftUI
 
 // MARK: - TermFlow 主工作台（V2.0 §2 三栏布局）
-// 结构：GlobalToolbar + (GlobalNavigationRail | FileWorkspace | TerminalWorkspace | MonitorWorkspace) + GlobalBottomBar
+// 结构：GlobalToolbar + (GlobalNavigationRail | FileWorkspace | TerminalWorkspace | MonitorWorkspace)
 // 布局状态：WorkspaceContextModel（宽度/可见性持久化）；红绿灯融合沿用 v0.7.1 titleBarReserve
 // Phase 2：连接/片段面板接真实 SQLite 库
 // Phase 3（v0.10.0）：真实终端会话接入中央区/监控/底栏/文件栏（OSC 7）；
 //         appState（v0.7 会话编排层）经依赖注入进入工作台
+// v0.28.9：底部全局状态条与快捷命令栏移除（用户反馈不需要）；传输入口改左
+//         导航栏「传输」按钮 → 传输中心浮层；右栏拖拽方向修正（向右拖=缩小）
 
 struct MainWorkspaceView: View {
     @ObservedObject var appState: AppState
@@ -19,6 +21,8 @@ struct MainWorkspaceView: View {
     // v0.28.0：概览已移除；会话成为主入口（左栏分组树 + 中央服务器列表）
     @State private var railSelection: RailItem = .connections
     @State private var showCommandPalette = false
+    /// v0.28.9：传输中心浮层（左导航栏「传输」按钮触发）
+    @State private var showTransferCenter = false
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -34,7 +38,9 @@ struct MainWorkspaceView: View {
             )
 
             HStack(spacing: 0) {
-                GlobalNavigationRail(selection: $railSelection, context: context)
+                GlobalNavigationRail(selection: $railSelection, context: context,
+                                     onOpenTransfers: { showTransferCenter.toggle() },
+                                     activeTransferCount: activeTransferCount)
 
                 if context.layout.leftPanelVisible {
                     leftColumn
@@ -42,9 +48,7 @@ struct MainWorkspaceView: View {
 
                 // 中央终端工作区：窗口宽度不足时优先保证此区域（V2.0 §2.2）
                 TerminalWorkspaceView(context: context, sessionStore: sessionStore,
-                                      snippetStore: snippetStore,
                                       appState: appState,
-                                      onOpenSnippets: { railSelection = .snippets },
                                       onNewSession: onNewSession,
                                       onEditSession: onEditSession,
                                       onConnect: { config in appState.connect(config) },
@@ -54,14 +58,31 @@ struct MainWorkspaceView: View {
 
                 if context.layout.rightPanelVisible {
                     TermFlowResizeDivider { delta in
-                        context.setRightPanelWidth(context.layout.rightPanelWidth + Double(delta))
+                        // v0.28.9：方向修正——分隔条在监控栏左侧、监控栏贴窗口右缘，
+                        // 向右拖（delta>0）应缩小右栏；原实现 +delta 导致「向右缩小实际向左放大」
+                        context.setRightPanelWidth(context.layout.rightPanelWidth - Double(delta))
                     }
                     monitorColumn
                 }
             }
             .frame(maxHeight: .infinity)
-
-            GlobalBottomBar(context: context, appState: appState)
+        }
+        // v0.28.9：传输中心浮层（左下角锚定导航栏「传输」按钮向上展开；
+        // 点击浮层外关闭——背景按钮捕获点击）
+        .overlay {
+            if showTransferCenter {
+                ZStack(alignment: .bottomLeading) {
+                    // 透明的点击关闭层（不拦截键盘——Esc 由浮层内隐藏按钮处理）
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture { showTransferCenter = false }
+                    TransferCenterView(appState: appState,
+                                       onClose: { showTransferCenter = false })
+                        .padding(.leading, TermFlowPalette.railWidth + 12)
+                        .padding(.bottom, 12)
+                }
+                .transition(.opacity)
+            }
         }
         // 裸 ignoresSafeArea（v0.8.1 修正：带 .container 参数时布局不扩展进标题栏，
         // 顶部会留 28pt 系统底色带；裸调用 + 顺序前置让工具栏真正从 y=0 铺满）
@@ -157,6 +178,22 @@ struct MainWorkspaceView: View {
         MonitorWorkspaceView(context: context, appState: appState)
             .frame(width: CGFloat(context.layout.rightPanelWidth))
             .background(TermFlowPalette.panelBackground)
+    }
+
+    /// v0.28.9：进行中的传输任务数（主窗口 tabs + SFTP 独立窗口会话去重聚合；
+    /// 导航栏「传输」按钮角标）
+    private var activeTransferCount: Int {
+        let fromTabs = appState.openTabs.compactMap {
+            if case .files(let s) = $0 { return s } else { return nil }
+        }
+        let fromWindows = Array(appState.sidebarFileSessions.values)
+        var seen = Set<UUID>()
+        var sessions: [SFTPSession] = []
+        for session in fromTabs + fromWindows where !seen.contains(session.id) {
+            seen.insert(session.id)
+            sessions.append(session)
+        }
+        return sessions.flatMap(\.transfers).filter { $0.state == .running }.count
     }
 
     /// v0.28.4：是否存在已连接的终端会话（主格或分屏格；决定右栏监控展开权限）

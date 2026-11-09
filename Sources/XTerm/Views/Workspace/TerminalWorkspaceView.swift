@@ -49,17 +49,15 @@ struct TerminalWorkspaceView: View {
     @ObservedObject var context: WorkspaceContextModel
     /// v0.28.0：空态服务器列表数据源（无打开标签时中央区展示服务器列表）
     @ObservedObject var sessionStore: SessionStore
-    @ObservedObject var snippetStore: SnippetStore
     @ObservedObject var appState: AppState
-    var onOpenSnippets: () -> Void
     var onNewSession: () -> Void
     /// v0.28.0：空态服务器列表的编辑入口（右键菜单）
     var onEditSession: (SessionConfig) -> Void
     /// v0.28.0：空态服务器列表点击连接（凭据缺失弹输入框，TOFU 首连弹确认）
     var onConnect: (SessionConfig) -> Void
     /// 填入当前激活终端（真实优先；不带换行，回车才执行 §7.5）。返回 false = 无可用终端
+    /// （v0.28.9：快捷命令栏移除后由命令面板 ⌘K 片段填入使用）
     var fillActiveTerminal: (_ name: String, _ command: String) -> Bool
-
     // MARK: 分屏布局状态（工作区级；不持久化——跨启动恢复为等分，与 v0.7 口径一致）
 
     /// 2 格：左右占比
@@ -116,9 +114,8 @@ struct TerminalWorkspaceView: View {
             } else {
                 emptyPane
             }
-            QuickCommandsBar(snippetStore: snippetStore,
-                             onOpenSnippets: onOpenSnippets,
-                             fill: fillActiveTerminal)
+            // v0.28.9：底部快捷命令栏移除（用户反馈不需要——片段功能保留在
+            // 左栏片段面板与命令面板 ⌘K，快捷 chips 不再常驻终端区下方）
         }
         // 连接/恢复/关闭引起 appState.activeTabID 变化 → 一级标签跟随（新连接自动聚焦）
         .onChange(of: appState.activeTabID) { _, newID in

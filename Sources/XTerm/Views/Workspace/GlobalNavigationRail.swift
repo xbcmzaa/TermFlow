@@ -3,11 +3,17 @@ import SwiftUI
 // MARK: - 全局导航栏（V2.0 §2.3：Workspace / 连接 / 文件 / 片段，底部设置）
 // 入口克制：只放一级导航，不给所有功能都放图标
 // v0.11.2：底部设置改开独立设置窗口（不再切换左栏内容，无选中态）
+// v0.28.9：底部增设「传输」按钮（打开传输中心浮层，非导航项；带进行中任务角标）
+//          ——原底部全局状态条移除，传输入口移到这里（用户截图指定）
 
 struct GlobalNavigationRail: View {
     @Binding var selection: RailItem
     @ObservedObject var context: WorkspaceContextModel
     @Environment(\.openSettings) private var openSettings
+    /// v0.28.9：打开传输中心浮层（非导航项——不切换左栏内容）
+    var onOpenTransfers: () -> Void = {}
+    /// v0.28.9：进行中的传输任务数（角标；>0 时显示）
+    var activeTransferCount: Int = 0
     private let primaryItems: [RailItem] = [.connections, .files, .snippets]
 
     var body: some View {
@@ -16,6 +22,7 @@ struct GlobalNavigationRail: View {
                 railButton(item)
             }
             Spacer()
+            transfersButton
             settingsButton
         }
         .padding(.top, 4)
@@ -25,6 +32,37 @@ struct GlobalNavigationRail: View {
         .overlay(alignment: .trailing) {
             Rectangle().fill(TermFlowPalette.divider).frame(width: 1)
         }
+    }
+
+    /// 左下角传输：打开传输中心浮层（非导航项，永不选中）
+    private var transfersButton: some View {
+        Button(action: onOpenTransfers) {
+            VStack(spacing: 3) {
+                Image(systemName: "arrow.up.arrow.down")
+                    .font(.system(size: 15, weight: .regular))
+                Text("传输")
+                    .font(.system(size: 9))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .foregroundStyle(TermFlowPalette.textSecondary)
+            .frame(maxWidth: .infinity)
+            .frame(height: 44)
+            .contentShape(Rectangle())
+            .overlay(alignment: .topTrailing) {
+                if activeTransferCount > 0 {
+                    Text("\(min(activeTransferCount, 99))")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 4)
+                        .frame(minWidth: 14, minHeight: 14)
+                        .background(Capsule().fill(TermFlowPalette.accent))
+                        .offset(x: -8, y: 5)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .help("传输中心（SFTP 上传/下载任务与实时进度）")
     }
 
     /// 左下角设置：打开独立设置窗口（非导航项，永不选中）

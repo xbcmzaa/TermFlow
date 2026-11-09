@@ -16,6 +16,9 @@ final class XTermAppDelegate: NSObject, NSApplicationDelegate {
 #endif
     /// SFTP 浏览器窗口标题（与 WindowGroup 名保持同步，红绿灯融合识别用）
     static let sftpBrowserWindowTitle = "SFTP 浏览器"
+    /// v0.28.11：设置窗口标题（SwiftUI Settings 场景按系统区域给出；中文环境实测为「设置」，
+    /// 英文环境为 Settings——isFusedWindow 双标题匹配）
+    static let settingsWindowTitle = "设置"
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         applyFusedTitleBar()
@@ -144,17 +147,24 @@ final class XTermAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// 融合式窗口识别：主工作台或 SFTP 浏览器（标题或宿主视图类型；SwiftUI
-    /// 首次变 key 之后才赋标题，双条件防错过首个时机）
+    /// 融合式窗口识别：主工作台、SFTP 浏览器或设置窗口（标题或宿主视图类型；SwiftUI
+    /// 首次变 key 之后才赋标题，双条件防错过首个时机）。v0.28.11：设置窗口纳入
+    /// 融合式——用户要求对齐 macOS 26/27 设计（侧栏通顶、红绿灯悬浮其上，
+    /// 系统设置 App 形态；SwiftUI Settings 场景默认带旧式标题栏条）
     private func isFusedWindow(_ window: NSWindow) -> Bool {
-        if window.title == Self.mainWindowTitle || window.title == Self.sftpBrowserWindowTitle {
+        if window.title == Self.mainWindowTitle
+            || window.title == Self.sftpBrowserWindowTitle
+            || window.title == Self.settingsWindowTitle
+            || window.title == "Settings" {   // 英文系统环境回退标题
             return true
         }
         let contentTypeName = String(describing: type(of: window.contentView))
-        return contentTypeName.contains("MainWorkspaceView") || contentTypeName.contains("SFTPDualPaneWindow")
+        return contentTypeName.contains("MainWorkspaceView")
+            || contentTypeName.contains("SFTPDualPaneWindow")
+            || contentTypeName.contains("SettingsView")
     }
 
-    /// 主工作台与 SFTP 浏览器窗口融合处理（Settings 等场景窗口保持系统原生样式）
+    /// 主工作台 / SFTP 浏览器 / 设置窗口融合处理（其余场景窗口保持系统原生样式）
     private func fusedTitleBar(_ window: NSWindow) {
         guard isFusedWindow(window) else { return }
         window.titlebarAppearsTransparent = true

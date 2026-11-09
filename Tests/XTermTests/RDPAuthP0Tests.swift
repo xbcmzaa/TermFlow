@@ -1,6 +1,8 @@
 import Testing
 import Foundation
 import Security
+import AppKit
+import SwiftUI
 @testable import XTerm
 
 // MARK: - RDP 认证改造 P0：安全整改证据测试
@@ -118,6 +120,61 @@ struct RDPAuthP0Tests {
         // TLS/安全协商失败单独归类（证书问题主要落点）
         #expect(RDPLauncher.classify(terminationReason: .uncaughtSignal, exitStatus: 134,
                                      stderrLines: ["ERRCONNECT_SECURITY_NEGO_CONNECT_FAILED [0x0000000C]"]) == .securityNegotiationFailed)
+    }
+}
+
+// MARK: - v0.28.11 设置窗口融合标题栏（真实 AppDelegate 识别链路）
+
+@MainActor
+struct SettingsFusedWindowTests {
+
+    /// AppDelegate.isFusedWindow 经 didFinishLaunching → applyFusedTitleBar 全链路：
+    /// 标题「设置」（SwiftUI Settings 场景中文环境标题）+ SettingsView 宿主的窗口
+    /// 应被融合（透明标题栏 + 隐藏标题 + fullSizeContentView）；无关窗口不受影响。
+    @Test("设置窗口纳入融合式标题栏（标题识别 + 无关窗口不误伤）")
+    func settingsWindowGetsFusedTitleBar() {
+        let delegate = XTermAppDelegate()
+
+        // ① 模拟 Settings 场景窗口：标题「设置」+ NSHostingView<SettingsView>
+        let settingsWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 980, height: 760),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        settingsWindow.title = XTermAppDelegate.settingsWindowTitle
+        settingsWindow.contentView = NSHostingView(rootView: SettingsView())
+        settingsWindow.isReleasedWhenClosed = false
+
+        // ② 无关窗口（不得误伤）
+        let otherWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        otherWindow.title = "关于本机"
+        otherWindow.isReleasedWhenClosed = false
+
+        delegate.applicationDidFinishLaunching(
+            Notification(name: NSApplication.didFinishLaunchingNotification, object: nil)
+        )
+
+        #expect(settingsWindow.titleVisibility == .hidden, "设置窗口标题应隐藏")
+        #expect(settingsWindow.titlebarAppearsTransparent, "设置窗口标题栏应透明")
+        #expect(settingsWindow.styleMask.contains(.fullSizeContentView),
+                "设置窗口应内容铺满标题栏区（红绿灯悬浮）")
+        #expect(otherWindow.styleMask.contains(.fullSizeContentView) == false,
+                "无关窗口不应被融合")
+        #expect(otherWindow.titleVisibility != .hidden, "无关窗口标题保持原生")
+
+        // ③ 英文环境回退标题
+        settingsWindow.title = "Settings"
+        delegate.applicationDidFinishLaunching(
+            Notification(name: NSApplication.didFinishLaunchingNotification, object: nil)
+        )
+        #expect(settingsWindow.styleMask.contains(.fullSizeContentView),
+                "英文标题 Settings 也应识别（系统区域回退）")
     }
 }
 

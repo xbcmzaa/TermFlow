@@ -69,6 +69,10 @@ struct SettingsView: View {
             content
         }
         .frame(minWidth: 880, minHeight: 720)
+        // v0.28.11：设置窗口改融合式标题栏（用户要求对齐 macOS 26/27 设计）——
+        // 内容铺满标题栏区，红绿灯浮于侧栏顶部（系统设置 App 形态）；
+        // AppDelegate.isFusedWindow 按标题识别本窗口并插入 fullSizeContentView
+        .ignoresSafeArea()
         .preferredColorScheme(settings.colorScheme)
         .onAppear {
             loadFonts()
@@ -106,6 +110,11 @@ struct SettingsView: View {
         }
         .listStyle(.sidebar)
         .frame(width: 216)
+        // v0.28.11：红绿灯让位（同主窗口工具条模式）——融合标题栏后侧栏玻璃材质通顶，
+        // 系统按钮悬浮于列表上方；行内容下移避开（safeAreaInset 不缩侧栏材质范围）
+        .safeAreaInset(edge: .top, spacing: 0) {
+            Color.clear.frame(height: 34)
+        }
     }
 
     // MARK: 右：具体内容（面包屑 + 表单）
@@ -419,25 +428,14 @@ struct SettingsView: View {
         }
     }
 
-    /// 应用徽章：macOS 26+ 液态玻璃，15/25 回退实色
-    @ViewBuilder
+    /// 应用徽章：v0.28.11 改用真实应用图标（与 Dock/安装包同源，即 v0.28.6 品牌图标
+    /// 「深炭底 >_ 提示符」）——此前用 SF Symbol terminal 通用图标，用户反馈关于页 logo 未换。
+    /// NSApp.applicationIconImage 始终返回当前构建实际使用的图标（开发运行/打包安装两态一致）
     private var appBadge: some View {
-        if #available(macOS 26.0, *) {
-            Image(systemName: "terminal")
-                .font(.system(size: 24, weight: .semibold))
-                .foregroundStyle(TermFlowPalette.accent)
-                .frame(width: 56, height: 56)
-                .glassEffect(.regular.tint(TermFlowPalette.accent.opacity(0.22)), in: RoundedRectangle(cornerRadius: 14))
-        } else {
-            RoundedRectangle(cornerRadius: 14)
-                .fill(TermFlowPalette.accent)
-                .frame(width: 56, height: 56)
-                .overlay(
-                    Image(systemName: "terminal")
-                        .font(.system(size: 24, weight: .semibold))
-                        .foregroundStyle(.white)
-                )
-        }
+        Image(nsImage: NSApp.applicationIconImage)
+            .resizable()
+            .scaledToFit()
+            .frame(width: 56, height: 56)
     }
 
     private var openSourceSection: some View {

@@ -874,6 +874,61 @@ struct SnapshotRenderTests {
         }
     }
 
+    // MARK: - v0.28.11 设置窗口融合标题栏 + 关于页真实图标
+
+    /// 融合式设置窗口渲染：真实 NSWindow（fullSizeContentView + 透明标题栏 + 隐藏标题，
+    /// 与 AppDelegate.fusedTitleBar 产物一致）承载 SettingsView——验证 ①侧栏玻璃材质
+    /// 通顶（内容铺满标题栏区）②侧栏行内容下移避开红绿灯区（safeAreaInset 34pt 保留带）
+    /// ③关于页 appBadge 显示真实应用图标（NSApp.applicationIconImage，非 SF Symbol
+    /// terminal——用户反馈关于页 logo 未换）。存档供人工核对。
+    @Test("设置窗口融合标题栏渲染（侧栏通顶 + 红绿灯让位 + 关于页真实图标）")
+    func renderFusedSettingsWindow() throws {
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 980, height: 760),
+            styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = XTermAppDelegate.settingsWindowTitle
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.isReleasedWhenClosed = false
+
+        SettingsView.pendingSection = .about
+        let hosting = NSHostingView(rootView: SettingsView()
+            .frame(width: 980, height: 760)
+            .preferredColorScheme(.dark))
+        window.contentView = hosting
+        window.setFrame(NSRect(x: 0, y: 0, width: 980, height: 760), display: true)
+        window.display()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        window.displayIfNeeded()
+
+        let rep = try #require(
+            NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: 980, pixelsHigh: 760,
+                bitsPerSample: 8, samplesPerPixel: 4,
+                hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: 0, bitsPerPixel: 0
+            ),
+            "位图创建失败"
+        )
+        rep.size = CGSize(width: 980, height: 760)
+        hosting.cacheDisplay(in: hosting.bounds, to: rep)
+        Self.windowKeepAlive.append(window)
+        let png = try #require(
+            rep.representation(using: .png, properties: [:]),
+            "融合式设置窗口渲染失败"
+        )
+        #expect(png.count > 20_000, "融合式设置窗渲染应有实际内容（当前 \(png.count)）")
+        if let dir = Self.archiveDir() {
+            try png.write(to: dir.appendingPathComponent("settings-fused-about.png"))
+        }
+    }
+
     // MARK: - v0.13.0 双栏快照
 
     /// 真实 SFTP 连接下的双栏窗口离屏渲染：验证左右栏、传输队列与工具栏布局可正常绘制，

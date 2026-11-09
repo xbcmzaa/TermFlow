@@ -198,6 +198,37 @@ struct RDPAuthP1Tests {
         #expect(outcomes == [.connectFailed], "脚本退出码 131 → connectFailed（失败回执通路）")
     }
 
+    @Test("启动器：会话建立宽限后结束不上报失败（v0.28.17 关窗弹卡修复）")
+    func launcherSuppressesOutcomeAfterEstablishedGrace() async throws {
+        // 替身：睡 1.2s 后以 CONN_FAILED=131 退出（模拟"已建立会话后的异常结束"）
+        let stubDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tfrdp-stub-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: stubDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: stubDir) }
+        let stub = stubDir.appendingPathComponent("grace-stub")
+        try "#!/bin/sh\nsleep 1.2\nexit 131\n".write(to: stub, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stub.path)
+
+        let launcher = RDPLauncher(config: makeConfig(), executableURL: stub)
+        // 实例级宽限覆盖（默认 30s；此处 0.5s 触发"已建立"判定）
+        launcher.sessionEstablishedGrace = 0.5
+
+        var outcomes: [RDPConnectionOutcome] = []
+        launcher.onOutcome = { outcome in outcomes.append(outcome) }
+
+        #expect(launcher.launch(password: "P1-grace-probe") == nil, "替身应能启动")
+
+        let deadline = Date().addingTimeInterval(8)
+        while (launcher.isRunning || outcomes.isEmpty) && Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(!launcher.isRunning, "替身应已退出")
+        #expect(outcomes == [.exitedCleanly],
+                "已建立会话（≥宽限）的结束不得上报失败——编排方收 exitedCleanly 静默，不弹失败卡")
+        #expect(launcher.lastOutcome == .connectFailed,
+                "真实分类保留在 lastOutcome（诊断数据不因静默丢失）")
+    }
+
     @Test("启动器参数：原生 UI 接管后关闭 SDL 连接窗")
     func launcherDisablesSDLConnectionDialog() {
         let args = RDPLauncher.arguments(for: makeConfig())

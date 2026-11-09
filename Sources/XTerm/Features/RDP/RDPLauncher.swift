@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import os
 
 /// RDP 会话启动器：委托 FreeRDP（Apache-2.0）的 SDL 客户端。
 ///
@@ -49,6 +50,19 @@ final class RDPLauncher {
     /// P1：退出分类回调（MainActor；AppState 编排原生认证卡：凭据被拒→弹卡重试）。
     /// 在终止处理 Task 内与 lastOutcome 同帧调用，保证调用方读到的是最终态
     var onOutcome: (@MainActor (RDPConnectionOutcome) -> Void)?
+
+    /// v0.28.17：会话建立宽限（秒）——session 运行 ≥ 此时长后的结束不再作为失败上报
+    /// （关窗/断开/服务器断开均属已建立会话的生命周期；上游退出码随服务器响应
+    /// 形态漂移，与“连接失败”同码异义，白名单无法全覆盖——真机实证：关窗退出码
+    /// 145 落 connectFailed 弹“无法连接”卡。probe 不适用：探针失败发生在秒级）。
+    /// 实例属性便于测试覆盖（避免跨测试竞争）
+    var sessionEstablishedGrace: TimeInterval = 30
+    /// 本次启动时刻（宽限计时基准）
+    private var launchedAt: Date?
+
+    /// 分类日志（os.Logger public 插值——NSLog 的动态串在 unified log 被 <private>
+    /// 遮蔽，真机两次 log show 均不可见，排障断粮；改用显式 public 标记）
+    private static let rdpLog = Logger(subsystem: "com.xterm.mac", category: "rdp")
 
     init(config: SessionConfig, executableURL: URL? = nil) {
         self.config = config
@@ -203,6 +217,9 @@ final class RDPLauncher {
             }
         }
 
+        // v0.28.17：记录启动时刻（会话建立宽限计时基准）
+        launchedAt = Date()
+
         do {
             try process.run()
         } catch {
@@ -228,7 +245,8 @@ final class RDPLauncher {
             let lines = capture.snapshot
             let outcome = Self.classify(terminationReason: finished.terminationReason,
                                         exitStatus: finished.terminationStatus,
-                                        stderrLines: lines)
+                                        stderrLines: lines,
+                                        isProbe: isProbe)
             let errorLines = Self.errorDetail(from: lines)
             Task { @MainActor in
                 guard let self else { return }
@@ -244,14 +262,14 @@ final class RDPLauncher {
                 self.lastErrorLines = errorLines
                 self.askpassServer?.stop()
                 self.askpassServer = nil
-                // 日志只记分类结论，不回放 stderr 原文（纵深防御）；
-                // probe 成败均记（真机排障依赖——成功静默曾使 v0.28.13-15 缺陷定位困难），
-                // session 仅记失败（正常断开每次连接都发生，避免刷屏）
-                if isProbe || (finalOutcome != .exitedCleanly && finalOutcome != .cancelled) {
-                    NSLog("TermFlow RDP：会话 %@ 退出分类=%@（%@）",
-                          self.config.id.uuidString, String(describing: finalOutcome),
-                          isProbe ? "probe" : "session")
-                }
+                // v0.28.17：会话建立宽限——session 运行 ≥ 宽限后的结束不再上报失败
+                //（关窗/断开/服务器断开均属生命周期；lastOutcome 保留真实分类供诊断，
+                // 上报路径收 exitedCleanly 编排方静默；连接失败均在秒级发生，不受影响）
+                let duration = self.launchedAt.map { Date().timeIntervalSince($0) } ?? 0
+                let established = !isProbe && duration >= self.sessionEstablishedGrace
+                // 分类日志：os.Logger public 插值（含 reason/status/时长——v0.28.16
+                // 真机弹卡后统一日志不可见，本次补齐观测；不回放 stderr 原文，纵深防御）
+                Self.rdpLog.notice("会话 \(self.config.id.uuidString, privacy: .public) 退出分类=\(String(describing: finalOutcome), privacy: .public)（\(isProbe ? "probe" : "session", privacy: .public)）reason=\(String(describing: finished.terminationReason), privacy: .public) status=\(finished.terminationStatus, privacy: .public) 时长=\(String(format: "%.1f", duration), privacy: .public)s\(established ? " 已建立会话结束→不上报失败" : "", privacy: .public)")
                 if isProbe, let cont = self.probeContinuation {
                     self.probeContinuation = nil
                     cont.resume(returning: ProbeResult(
@@ -260,9 +278,10 @@ final class RDPLauncher {
                         stderrTail: Array(lines.suffix(10))
                     ))
                 }
-                // session 模式：通知编排方（AppState → 原生认证卡错误展示/重试）
+                // session 模式：通知编排方（AppState → 原生认证卡错误展示/重试）；
+                // 已建立会话的结束收 exitedCleanly（编排方 guard 静默，不弹失败卡）
                 if !isProbe {
-                    self.onOutcome?(finalOutcome)
+                    self.onOutcome?(established ? .exitedCleanly : finalOutcome)
                 }
             }
         }
@@ -465,19 +484,27 @@ final class RDPLauncher {
     ///   "Authentication only, ERRCONNECT_SUCCESS [0x00000000]"（先于任何收尾必达；
     ///   cleanup 的 INFO 行在 Homebrew 构建中实证被过滤，不可依赖）
     /// · 真连会话正常结束同为非零枚举退出码：本地关窗/干净断开=1（error_info==0）、
-    ///   用户注销=11（ERRINFO_LOGOFF_BY_USER）、LOGOFF=2（上游 XP 特例）——与上游
-    ///   cleanup"不弹错误窗"的良性集合一致；凭据/安全标记仍优先于白名单归因。
+    ///   用户注销=11（ERRINFO_LOGOFF_BY_USER）、LOGOFF=2（上游 XP 特例）、
+    ///   **关窗中止=145（CONNECT_CANCELLED）**——真机实证 v0.28.16 后关窗仍弹
+    ///   "无法连接"卡的根因：abort 使 LastError=ERRCONNECT_CONNECT_CANCELLED，
+    ///   client.c auto_reconnect 判 "Connection aborted by user" 返回 FALSE，
+    ///   thread_run error_info==0 → exit_code=errorToExitCode(…)=145，v0.28.16
+    ///   白名单为保探针语义刻意排除 145 → 会话关窗落 connectFailed。
+    ///   **同码异义**：145 对 probe=中止未验证（须失败），对 session=用户关窗（须
+    ///   静默）——故按 isProbe 区分白名单（145 属上游 cleanup"不弹错误窗"良性集合）
     /// （nonisolated 纯函数：terminationHandler 后台线程直接调用，无状态）
     nonisolated static func classify(terminationReason: Process.TerminationReason,
                          exitStatus: Int32,
-                         stderrLines: [String]) -> RDPConnectionOutcome {
+                         stderrLines: [String],
+                         isProbe: Bool = true) -> RDPConnectionOutcome {
         // 被我方 terminate()（SIGTERM）= 用户取消/复用清理，非错误
         if terminationReason == .uncaughtSignal && exitStatus == SIGTERM {
             return .cancelled
         }
         let joined = stderrLines.joined(separator: "\n")
         // auth-only 成功标记（thread_connect auth-only 分支对最终 last_error 的定论行，
-        // 成功时 code==0 → ERRCONNECT_SUCCESS；错误密码路径实证为 ERRCONNECT_LOGON_FAILURE）
+        // 成功时 code==0 → ERRCONNECT_SUCCESS；错误密码路径实证为 ERRCONNECT_LOGON_FAILURE；
+        // 探针成功若遇 abort 时序竞态退出 145，本行先于 abort 必达仍保成功判定）
         if joined.contains("Authentication only, ERRCONNECT_SUCCESS") {
             return .exitedCleanly
         }
@@ -485,10 +512,16 @@ final class RDPLauncher {
             if exitStatus == 0 {
                 return .exitedCleanly
             }
-            // 真连良性结束白名单（sdl::error 枚举：DISCONNECT=1 / LOGOFF=2 /
-            // DISCONNECT_BY_USER=11）——正常断开不弹失败卡
-            if exitStatus == 1 || exitStatus == 2 || exitStatus == 11 {
-                return .exitedCleanly
+            if isProbe {
+                // 探针：退出码 1 = exitCode()==SUCCESS(0) 经 main rc=1 退出（成功形态）
+                if exitStatus == 1 { return .exitedCleanly }
+            } else {
+                // 会话良性结束白名单（sdl::error 枚举，与上游 cleanup 不弹错误窗
+                // 集合一致）：DISCONNECT=1 / LOGOFF=2 / DISCONNECT_BY_USER=11 /
+                // CONNECT_CANCELLED=145（关窗中止）；145 对探针须保持失败语义
+                if exitStatus == 1 || exitStatus == 2 || exitStatus == 11 || exitStatus == 145 {
+                    return .exitedCleanly
+                }
             }
         }
         // 凭据被拒（FreeRDP error.h 凭据专属码 + NLA 失败实证标记）

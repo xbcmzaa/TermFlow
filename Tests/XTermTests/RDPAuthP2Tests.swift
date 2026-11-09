@@ -366,9 +366,9 @@ struct RDPAuthP2Tests {
             "[ERROR][com.freerdp.client.SDL] - Authentication only, ERRCONNECT_LOGON_FAILURE [0x00020014] Logon failed.",
         ]
         #expect(RDPLauncher.classify(terminationReason: .uncaughtSignal, exitStatus: 134,
-                                     stderrLines: rejected) == .credentialsRejected)
+                                     stderrLines: rejected, isProbe: true) == .credentialsRejected)
         #expect(RDPLauncher.classify(terminationReason: .exit, exitStatus: 134,
-                                     stderrLines: rejected) == .credentialsRejected)
+                                     stderrLines: rejected, isProbe: true) == .credentialsRejected)
         // 成功（v0.28.16 修正为源码实证的真实形态）：auth-only 成功时
         // exitCode()=SUCCESS(0) 不覆盖 main 的 sdl_run rc——进程以 **1** 退出（不能只认
         // exit==0）；判据改用 thread_connect 的 WLOG_ERROR 定论行（cleanup 的 INFO 行
@@ -379,41 +379,55 @@ struct RDPAuthP2Tests {
             "[ERROR][com.freerdp.client.SDL] - [sdl_client_thread_connect]: Authentication only, ERRCONNECT_SUCCESS [0x00000000] Success",
         ]
         #expect(RDPLauncher.classify(terminationReason: .exit, exitStatus: 1,
-                                     stderrLines: succeeded) == .exitedCleanly)
+                                     stderrLines: succeeded, isProbe: true) == .exitedCleanly)
         // 成功定论行优先于残留凭据标记（成功为最终状态定论）
         #expect(RDPLauncher.classify(
             terminationReason: .exit, exitStatus: 1,
-            stderrLines: succeeded + ["[ERROR] ... ERRCONNECT_LOGON_FAILURE [0x00020014]"]
+            stderrLines: succeeded + ["[ERROR] ... ERRCONNECT_LOGON_FAILURE [0x00020014]"],
+            isProbe: true
         ) == .exitedCleanly)
         // 证书被拒（错误指纹 + deny 的 TLS 阶段失败形态）
         let denied = ["[ERROR] ... ERRCONNECT_SECURITY_NEGO_CONNECT_FAILED [0x0000000C]"]
         #expect(RDPLauncher.classify(terminationReason: .uncaughtSignal, exitStatus: 134,
-                                     stderrLines: denied) == .securityNegotiationFailed)
+                                     stderrLines: denied, isProbe: true) == .securityNegotiationFailed)
     }
 
-    @Test("会话良性结束白名单：正常断开不弹失败卡（v0.28.16，sdl::error 枚举实证）")
+    @Test("会话良性结束白名单：正常断开不弹失败卡（v0.28.16/17，sdl::error 枚举实证）")
     func classifySessionBenignEnds() {
         // 本地关窗/干净结束：error_info==0 → exitCode()=0 → main 返回 sdl_run rc=1
         #expect(RDPLauncher.classify(terminationReason: .exit, exitStatus: 1,
-                                     stderrLines: []) == .exitedCleanly)
+                                     stderrLines: [], isProbe: false) == .exitedCleanly)
         // 用户注销：ERRINFO_LOGOFF_BY_USER → DISCONNECT_BY_USER(11)
         #expect(RDPLauncher.classify(terminationReason: .exit, exitStatus: 11,
-                                     stderrLines: []) == .exitedCleanly)
+                                     stderrLines: [], isProbe: false) == .exitedCleanly)
         // LOGOFF 特例（上游 XP 断言修正路径）→ 2
         #expect(RDPLauncher.classify(terminationReason: .exit, exitStatus: 2,
-                                     stderrLines: []) == .exitedCleanly)
+                                     stderrLines: [], isProbe: false) == .exitedCleanly)
+        // v0.28.17：关窗中止 CONNECT_CANCELLED=145（client.c "Connection aborted by
+        // user" 真机实证关窗路径）——**同码异义**按 isProbe 区分：
+        #expect(RDPLauncher.classify(terminationReason: .exit, exitStatus: 145,
+                                     stderrLines: [], isProbe: false) == .exitedCleanly)
+        #expect(RDPLauncher.classify(terminationReason: .exit, exitStatus: 145,
+                                     stderrLines: [], isProbe: true) == .connectFailed,
+                "探针语义下 145=中止未验证，必须失败（凭据未验证不得当成功）")
+        // 探针成功标记优先于 145 时序竞态（abort 唤醒等待 → 145 退出但定论行已在）
+        #expect(RDPLauncher.classify(
+            terminationReason: .exit, exitStatus: 145,
+            stderrLines: ["[ERROR] ... Authentication only, ERRCONNECT_SUCCESS [0x00000000] Success"],
+            isProbe: true
+        ) == .exitedCleanly)
         // 失败码不得进白名单：CONN_FAILED=131（未映射错误缺省）、
         // CONNECT_TRANSPORT_FAILED=147、LOGON_FAILURE=134（探针实证）
         #expect(RDPLauncher.classify(terminationReason: .exit, exitStatus: 131,
-                                     stderrLines: []) == .connectFailed)
+                                     stderrLines: [], isProbe: false) == .connectFailed)
         #expect(RDPLauncher.classify(terminationReason: .exit, exitStatus: 147,
-                                     stderrLines: []) == .connectFailed)
+                                     stderrLines: [], isProbe: false) == .connectFailed)
         #expect(RDPLauncher.classify(terminationReason: .exit, exitStatus: 134,
-                                     stderrLines: ["ERRCONNECT_LOGON_FAILURE [0x00020014]"]
-        ) == .credentialsRejected)
+                                     stderrLines: ["ERRCONNECT_LOGON_FAILURE [0x00020014]"],
+                                     isProbe: false) == .credentialsRejected)
         // 白名单不吞信号崩溃（.uncaughtSignal 仍按标记归因）
         #expect(RDPLauncher.classify(terminationReason: .uncaughtSignal, exitStatus: 11,
-                                     stderrLines: []) == .connectFailed)
+                                     stderrLines: [], isProbe: false) == .connectFailed)
     }
 
     // MARK: 8) 证书卡模型 + 重认证卡变体

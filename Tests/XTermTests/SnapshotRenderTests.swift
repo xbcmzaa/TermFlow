@@ -682,11 +682,12 @@ struct SnapshotRenderTests {
         }
     }
 
-    /// v0.28.7 操作列吸右回归：表格结构由双轴 ScrollView 拆为「垂直滚动 + 横向滚动
-    /// （前 12 列）+ 固定操作列（右 60pt）」。窄窗（上一测试）下超宽列横向滚出画面
-    /// 但操作列恒可见；本测试渲染宽窗（1500，中央区 ≥ 表格自然宽 1170）——
-    /// 全部列无需滚动即完整呈现，操作列收在表格最右端。两形态存档供人工核对
-    /// 吸右列与滚动行的高度/背景连续性。
+    /// v0.28.7 操作列吸右 + v0.28.8 宽窗铺满回归：表格结构由双轴 ScrollView 拆为
+    /// 「垂直滚动 + 横向滚动（前 12 列）+ 固定操作列（右 60pt）」。窄窗（上一测试）
+    /// 下超宽列横向滚出画面但操作列恒可见；本测试渲染两种宽窗（1800 大屏 /
+    /// 1440 常见宽窗）——v0.28.8 全列等比伸缩：可用宽超过基准宽时 11 列按富余
+    /// 等比变宽恰好铺满到操作列，不出现集中于末列与操作列间的空白带（用户
+    /// 截图反馈的「分割」）。存档供人工核对铺满/吸右/背景连续性。
     @Test("宽窗操作列吸右回归（全列可见时操作列收末尾）")
     func renderWideWindowActionColumn() throws {
         let dir = FileManager.default.temporaryDirectory
@@ -713,22 +714,29 @@ struct SnapshotRenderTests {
             store.upsert(config)
         }
 
-        let png = try #require(
-            renderViewPNG(
-                MainWorkspaceView(
-                    appState: appState,
-                    sessionStore: store,
-                    snippetStore: SnippetStore(database: db),
-                    onNewSession: {},
-                    onEditSession: { _ in }
+        // v0.28.8：两种宽窗形态——1800（大屏）与 1440（常见宽窗）均须铺满：
+        // 全列等比伸缩后内容恰好到操作列，不出现集中于末列的空白带
+        for (name, size) in [
+            ("hub-wide-action-column", CGSize(width: 1800, height: 800)),
+            ("hub-mid-action-column", CGSize(width: 1440, height: 760)),
+        ] {
+            let png = try #require(
+                renderViewPNG(
+                    MainWorkspaceView(
+                        appState: appState,
+                        sessionStore: store,
+                        snippetStore: SnippetStore(database: db),
+                        onNewSession: {},
+                        onEditSession: { _ in }
+                    ),
+                    size: size
                 ),
-                size: CGSize(width: 1500, height: 760)
-            ),
-            "宽窗整窗渲染失败"
-        )
-        #expect(png.count > 50_000, "宽窗渲染应有实际内容（当前 \(png.count)）")
-        if let dir = Self.archiveDir() {
-            try? png.write(to: dir.appendingPathComponent("hub-wide-action-column.png"))
+                "\(name) 整窗渲染失败"
+            )
+            #expect(png.count > 50_000, "\(name) 渲染应有实际内容（当前 \(png.count)）")
+            if let dir = Self.archiveDir() {
+                try? png.write(to: dir.appendingPathComponent("\(name).png"))
+            }
         }
     }
 

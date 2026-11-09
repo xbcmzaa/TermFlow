@@ -526,8 +526,20 @@ struct ServerHubView: View {
 
     // MARK: 表格
 
+    /// 基准列宽（v0.28.8 等比伸缩的基准；列宽调整时改 ServerColumnWidths）
+    private static let columnBase = ServerColumnWidths()
+
+    /// 按视口计算列宽：可用宽（视口 − 操作列 60 − 行左右内边距 24）宽于基准宽时，
+    /// 复选框列外 11 列等比放大恰好铺满到操作列（空白分散到各列文字后）；不足时
+    /// 保持基准宽参与横向滚动
+    private func columnWidths(viewport: CGFloat) -> ServerColumnWidths {
+        let available = viewport - 60 - 24
+        let factor = (available - Self.columnBase.check) / Self.columnBase.scalableTotal
+        return Self.columnBase.scaled(factor: factor)
+    }
+
     private var table: some View {
-        // v0.28.3：横向可滚——表格固定列宽（~1110）不再向父级传播最小宽度需求，
+        // v0.28.3：横向可滚——表格固定列宽不再向父级传播最小宽度需求，
         // 窄窗/左右栏展开时中央区不会被撑爆挤掉兄弟栏（布局协作：左右栏保持
         // 用户设定宽，表格内容在中央区内横向滚动）
         // v0.28.4：真实窗口（macOS 26 WindowGroup 宿主）下双轴 ScrollView 会把
@@ -536,18 +548,22 @@ struct ServerHubView: View {
         // v0.28.7：双轴拆为「垂直滚动（外）+ 横向滚动（内，前 12 列）+ 固定操作列（右）」
         // ——操作列不随横向滚动移动（Excel 冻结列式），任意窗口宽度下连接按钮始终
         // 可见；左右两块同在垂直滚动内容里 → 垂直天然同步；行高/表头高两侧一致对齐。
-        // 宽窗接缝修复：内容放得下时若自然宽 < 视口宽，两块间会出现空白带、表头
-        // 底部分隔线在接缝处断开——minWidth 恰好填满视口（表头/行尾都有 Spacer
-        // 吸收富余），分隔线与行背景贯通至操作列；放不下时 minWidth 不构成约束。
+        // v0.28.8：宽窗「分割感」根治（用户截图反馈备注与操作列间大段空白带）——
+        // 两种弹性方案实测均无效/治标：横向 ScrollView 沿滚动轴给内容无界提案，
+        // maxWidth ∞ 弹性列不拉伸；即便定值 frame 强制拉伸，左对齐文字后仍是
+        // 空白（弹性列无可见边界，视觉与空白带无异）。改为纯算术等比伸缩
+        // （Finder 原生表格行为）：放得下时 11 列按富余等比变宽恰好铺满到
+        // 操作列，空白分散各列；放不下时保持基准宽参与横滚。
         GeometryReader { geo in
+            let widths = columnWidths(viewport: geo.size.width)
             ScrollView(.vertical) {
                 HStack(spacing: 0) {
                     ScrollView(.horizontal) {
                         VStack(spacing: 0) {
-                            headerScrollCells
+                            headerScrollCells(widths: widths)
                             LazyVStack(spacing: 0) {
                                 ForEach(displayList) { config in
-                                    rowScrollCells(config)
+                                    rowScrollCells(config, widths: widths)
                                 }
                             }
                         }
@@ -589,21 +605,21 @@ struct ServerHubView: View {
     // MARK: 表头
 
     /// 横向滚动区表头（前 12 列；操作列表头在吸右固定区）
-    private var headerScrollCells: some View {
+    /// v0.28.8：列宽经 columnWidths(viewport:) 等比伸缩——宽窗铺满到操作列
+    private func headerScrollCells(widths: ServerColumnWidths) -> some View {
         HStack(spacing: 0) {
             headerCheck
-            headerCell("名称", width: 150)
-            headerCell("分组", width: 110)
-            headerCell("协议", width: 54)
-            headerCell("主机", width: 132)
-            headerCell("端口", width: 52)
-            headerCell("用户", width: 92)
-            headerCell("状态", width: 74)
-            headerCell("CPU", width: 58)
-            headerCell("内存", width: 84)
-            headerCell("标签", width: 44)
-            headerCell("备注", width: 130)
-            Spacer(minLength: 12)
+            headerCell("名称", width: widths.name)
+            headerCell("分组", width: widths.group)
+            headerCell("协议", width: widths.proto)
+            headerCell("主机", width: widths.host)
+            headerCell("端口", width: widths.port)
+            headerCell("用户", width: widths.user)
+            headerCell("状态", width: widths.status)
+            headerCell("CPU", width: widths.cpu)
+            headerCell("内存", width: widths.mem)
+            headerCell("标签", width: widths.tags)
+            headerCell("备注", width: widths.note)
         }
         .padding(.horizontal, 12)
         .frame(height: 26)
@@ -653,9 +669,11 @@ struct ServerHubView: View {
     // MARK: 行（v0.28.7 拆为滚动行 + 吸右操作格；背景规则两侧一致保持视觉连续）
 
     /// 横向滚动区行（前 12 列）：单击选中 / 双击连接 / 右键菜单
-    private func rowScrollCells(_ config: SessionConfig) -> some View {
+    /// v0.28.8：列宽由 columnWidths(viewport:) 计算传入（宽窗等比铺满）
+    private func rowScrollCells(_ config: SessionConfig, widths: ServerColumnWidths) -> some View {
         ServerRowScrollCells(
             config: config,
+            widths: widths,
             picked: selectedIDs.contains(config.id),
             selected: selectedRowID == config.id,
             isLive: isLive(config),
@@ -738,6 +756,41 @@ struct ServerHubView: View {
 // MARK: - 表格行（v0.28.2：参照参考图——橙色服务器图标/蓝色分组/状态点/规格缓存；
 // v0.28.5：OS 品牌徽标；v0.28.7 拆为滚动行 + 吸右操作格，行背景规则两侧一致保持视觉连续）
 
+/// v0.28.8 表格列宽：基准宽 + 视口等比伸缩（Finder 原生表格行为）——
+/// 放得下时复选框列外 11 列按富余等比变宽恰好铺满到操作列，空白分散到
+/// 各列文字后，不出现集中于末列与操作列间的大段空白带；放不下时保持
+/// 基准宽参与横向滚动。纯算术计算传入定值 frame(width:)——规避横向
+/// ScrollView 无界提案下 maxWidth ∞ 弹性视图不拉伸的 SwiftUI 行为。
+private struct ServerColumnWidths {
+    var check: CGFloat = 34
+    var name: CGFloat = 150
+    var group: CGFloat = 110
+    var proto: CGFloat = 54
+    var host: CGFloat = 132
+    var port: CGFloat = 52
+    var user: CGFloat = 92
+    var status: CGFloat = 74
+    var cpu: CGFloat = 58
+    var mem: CGFloat = 84
+    var tags: CGFloat = 44
+    var note: CGFloat = 130
+
+    /// 可伸缩列宽合计（复选框列固定不缩放；视图内硬编码 34 与之对应）
+    var scalableTotal: CGFloat { name + group + proto + host + port + user + status + cpu + mem + tags + note }
+
+    /// 全列宽合计（不含行/表头左右内边距 24）
+    var total: CGFloat { check + scalableTotal }
+
+    /// 等比伸缩（factor < 1 时保持基准宽——窄窗不压缩列宽以保证可读性）
+    func scaled(factor: CGFloat) -> ServerColumnWidths {
+        let f = max(1, factor)
+        var w = self
+        w.name *= f; w.group *= f; w.proto *= f; w.host *= f; w.port *= f
+        w.user *= f; w.status *= f; w.cpu *= f; w.mem *= f; w.tags *= f; w.note *= f
+        return w
+    }
+}
+
 /// 行背景规则（复选选中 > 单击选中 > 悬停 > 透明；滚动行与吸右操作格共用）
 private enum ServerRowStyles {
     static func background(picked: Bool, selected: Bool, hovering: Bool) -> Color {
@@ -751,6 +804,8 @@ private enum ServerRowStyles {
 /// 横向滚动区行（前 12 列）：单击选中 / 双击连接 / 右键菜单
 private struct ServerRowScrollCells: View {
     let config: SessionConfig
+    /// v0.28.8：列宽（等比伸缩后，由 ServerHubView 按视口计算传入）
+    let widths: ServerColumnWidths
     let picked: Bool
     let selected: Bool
     let isLive: Bool
@@ -777,19 +832,19 @@ private struct ServerRowScrollCells: View {
     var body: some View {
         HStack(spacing: 0) {
             checkBox
-            cell(nameCell, width: 150)
-            cell(groupCell, width: 110)
+            cell(nameCell, width: widths.name)
+            cell(groupCell, width: widths.group)
             cell(
                 Text(config.proto.label)
-                    .foregroundStyle(TermFlowPalette.textPrimary), width: 54
+                    .foregroundStyle(TermFlowPalette.textPrimary), width: widths.proto
             )
             cell(
                 Text(config.host)
-                    .foregroundStyle(TermFlowPalette.textPrimary), width: 132
+                    .foregroundStyle(TermFlowPalette.textPrimary), width: widths.host
             )
             cell(
                 Text(String(config.port))
-                    .foregroundStyle(TermFlowPalette.textPrimary), width: 52
+                    .foregroundStyle(TermFlowPalette.textPrimary), width: widths.port
             )
             cell(
                 HStack(spacing: 3) {
@@ -798,28 +853,27 @@ private struct ServerRowScrollCells: View {
                         .foregroundStyle(TermFlowPalette.textTertiary)
                     Text(config.username.isEmpty ? "—" : config.username)
                         .foregroundStyle(TermFlowPalette.textPrimary)
-                }, width: 92
+                }, width: widths.user
             )
-            cell(statusCell, width: 74)
+            cell(statusCell, width: widths.status)
             cell(
                 Text(config.cpuCores.map { "\($0) 核" } ?? "—")
-                    .foregroundStyle(config.cpuCores == nil ? TermFlowPalette.textTertiary : TermFlowPalette.textPrimary), width: 58
+                    .foregroundStyle(config.cpuCores == nil ? TermFlowPalette.textTertiary : TermFlowPalette.textPrimary), width: widths.cpu
             )
             cell(
                 Text(config.memTotalBytes.map { MonitorFormatting.bytesText($0) } ?? "—")
-                    .foregroundStyle(config.memTotalBytes == nil ? TermFlowPalette.textTertiary : TermFlowPalette.textPrimary), width: 84
+                    .foregroundStyle(config.memTotalBytes == nil ? TermFlowPalette.textTertiary : TermFlowPalette.textPrimary), width: widths.mem
             )
             cell(
                 Text("—")
-                    .foregroundStyle(TermFlowPalette.textTertiary), width: 44
+                    .foregroundStyle(TermFlowPalette.textTertiary), width: widths.tags
             )
             cell(
                 Text(config.note.isEmpty ? "—" : config.note)
                     .foregroundStyle(config.note.isEmpty ? TermFlowPalette.textTertiary : TermFlowPalette.textPrimary)
                     .lineLimit(1)
-                    .truncationMode(.tail), width: 130
+                    .truncationMode(.tail), width: widths.note
             )
-            Spacer(minLength: 12)
         }
         .padding(.horizontal, 12)
         .frame(height: 40)

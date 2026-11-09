@@ -7,17 +7,20 @@ import AppKit
 //   RDPAuthenticationWindow（NSWindow 控制器，VNCWindowController 同模式）
 //     └─ RDPAuthenticationView（SwiftUI 居中卡片：品牌规范深浅色）
 //          └─ RDPAuthFormModel（表单状态机：预填/校验/错误分类/重试语义，独立可测）
-//   编排方 AppState.openRDPWindow：
-//     已存凭据 → 直连；失败(onOutcome) → 弹卡（带错误分类）
-//     无凭据   → 直接弹卡 → 提交 → 保存(勾选) → 重启进程 → 连接中
-//               → 失败回卡（保留用户名/域、清空密码、聚焦密码）
-//               → 10s 无失败 → 视为已连上自动关卡（SDL 桌面窗已出现）
+//   编排方 AppState.openRDPWindow（v0.28.13 P2 事件化成功判定）：
+//     提交 → 探针（+auth-only 确定性验证凭据 + 收割证书）→ 证书判定 → 真启动
+//     → 关卡退场（closeAsSuccess 由 AppState 在真实会话拉起后调用——P1 的 10s
+//     无失败启发式已整体移除，成功不再依赖猜测）；
+//     已存凭据 → 同样先探针；失败（探针/真会话 onOutcome）→ 弹卡/回卡重试
 //
 // 安全语义（P0 决策延续）：
-// - 密码仅经子进程 stdin（/from-stdin）；卡片提交后即出作用域，不持久化到视图层
+// - 密码仅经子进程 stdin / UDS；卡片提交后即出作用域，不持久化到视图层
 // - 勾选「记住凭据」→ CredentialStoring（SecretStore）保存；未勾选提交 → 删除已存
 //   （需求 3.2：用户取消保存时不得擅自保留）
 // - 用户名/域为非机密配置项：提交时写回会话配置（需求 六：支持修改用户名、域）
+//
+// P2 重认证变体（isReauth）：askpass 第 2+ 次请求经 RDPAskpassServer.onReauthRequest
+// 呈现——隐藏「记住凭据」（会话内临时凭据不入库）并标注请求来源（网关/主机）。
 
 // MARK: - 表单状态机
 
@@ -37,6 +40,8 @@ final class RDPAuthFormModel: ObservableObject {
     }
 
     let hostDisplay: String
+    /// P2：重认证变体（askpass 第 2+ 次请求；隐藏记住凭据、标注请求来源）
+    let isReauth: Bool
 
     @Published var username: String
     @Published var domain: String
@@ -47,20 +52,31 @@ final class RDPAuthFormModel: ObservableObject {
     @Published var phase: Phase = .form
     @Published var error: AuthError?
 
-    init(config: SessionConfig, savedCredentialExists: Bool, initialOutcome: RDPConnectionOutcome? = nil) {
+    init(config: SessionConfig, savedCredentialExists: Bool, initialOutcome: RDPConnectionOutcome? = nil,
+         reauthTarget: String? = nil) {
         let port = config.port == 0 ? 3389 : config.port
-        hostDisplay = "\(config.host):\(port)"
+        if let reauthTarget {
+            isReauth = true
+            hostDisplay = reauthTarget
+            // 会话内临时凭据不入库（需求 §7.3：网关凭据/重认证凭据不与主凭据混淆）
+            rememberCredential = false
+        } else {
+            isReauth = false
+            hostDisplay = "\(config.host):\(port)"
+            // 曾主动保存过凭据 → 默认勾选；首连未勾选（用户主动决定，需求 3.2）
+            rememberCredential = savedCredentialExists
+        }
         username = config.username
         domain = config.protoSettings.domain
         // 有预填域则展开；空则折叠（需求 3.1：Domain 可选，默认折叠）
         domainExpanded = !config.protoSettings.domain.isEmpty
         password = ""
-        // 曾主动保存过凭据 → 默认勾选；首连未勾选（用户主动决定，需求 3.2）
-        rememberCredential = savedCredentialExists
         if let initialOutcome {
             error = Self.errorPresentation(for: initialOutcome, hostDisplay: hostDisplay)
         }
     }
+
+    var titleText: String { isReauth ? "需要重新认证" : "连接远程桌面" }
 
     /// 需求 3.1.3：用户名为空不能提交（密码允许为空——空行密码照常送达 NLA，
     /// 由服务器裁决并回执错误，即需求 3.1.4 的「合理提示」）
@@ -140,12 +156,13 @@ struct RDPAuthenticationView: View {
                 .resizable()
                 .scaledToFit()
                 .frame(width: 44, height: 44)
-            Text("连接远程桌面")
+            Text(model.titleText)
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(TermFlowPalette.textPrimary)
-            Text(model.hostDisplay)
+            Text(model.isReauth ? "远程连接要求重新提供凭据：\(model.hostDisplay)" : model.hostDisplay)
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(TermFlowPalette.textSecondary)
+                .multilineTextAlignment(.center)
         }
         .padding(.top, 30)
         .padding(.bottom, 16)
@@ -169,10 +186,22 @@ struct RDPAuthenticationView: View {
                 .disabled(model.phase == .connecting)
                 .onSubmit(model.canSubmit ? onSubmit : {})
 
-            rememberToggle
+            rememberSection
         }
         .padding(.horizontal, 22)
         .padding(.vertical, 16)
+    }
+
+    /// 「记住凭据」仅主认证卡展示（重认证变体为会话内临时凭据，不入库）
+    @ViewBuilder
+    private var rememberSection: some View {
+        if !model.isReauth {
+            rememberToggle
+        } else {
+            Text("此凭据仅用于本次连接，不会保存")
+                .font(.system(size: 10))
+                .foregroundStyle(TermFlowPalette.textTertiary)
+        }
     }
 
     /// 域（可选）：默认折叠；有预填值自动展开；折叠时展示展开入口
@@ -377,24 +406,20 @@ private struct AuthSecureField: View {
 @MainActor
 final class RDPAuthenticationWindow: NSWindowController, NSWindowDelegate {
 
-    /// 提交成功（连接无失败回执）后自动关卡的启发式时限：NLA 拒绝在真实服务器
-    /// 实测 <2s 返回；超时仍存活 → 视为已连上（SDL 桌面窗已出现），关卡退场
-    static let successAutoCloseDelay: TimeInterval = 10
-
     /// 表单模型（internal：测试直接断言重试语义——保留用户名/域、清空密码）
     let model: RDPAuthFormModel
     private let config: SessionConfig
     private let onSubmitRequest: (String, String, String, Bool) -> Void
     private let onCancelRequest: () -> Void
     private let onClosed: () -> Void
-    private var successCloseTask: Task<Void, Never>?
-    /// 程序化关闭（成功超时/取消流程内部）不再触发 windowShouldClose 的用户取消路径
+    /// 程序化关闭（成功关卡/被证书卡取代/取消流程内部）不再触发 windowShouldClose 的用户取消路径
     private var suppressCancelOnClose = false
     private(set) var isClosed = false
 
     init(config: SessionConfig,
          savedCredentialExists: Bool,
          initialOutcome: RDPConnectionOutcome? = nil,
+         reauthTarget: String? = nil,
          onSubmitRequest: @escaping (String, String, String, Bool) -> Void,
          onCancelRequest: @escaping () -> Void,
          onClosed: @escaping () -> Void) {
@@ -402,7 +427,8 @@ final class RDPAuthenticationWindow: NSWindowController, NSWindowDelegate {
         self.model = RDPAuthFormModel(
             config: config,
             savedCredentialExists: savedCredentialExists,
-            initialOutcome: initialOutcome
+            initialOutcome: initialOutcome,
+            reauthTarget: reauthTarget
         )
         self.onSubmitRequest = onSubmitRequest
         self.onCancelRequest = onCancelRequest
@@ -448,34 +474,18 @@ final class RDPAuthenticationWindow: NSWindowController, NSWindowDelegate {
     private func handleSubmit() {
         guard model.canSubmit else { return }
         // 需求 3.1.7/3.1.8：连接中 Loading + 防重复提交
+        //（关卡退场不再靠启发式——P2：探针确定性验证后由 AppState closeAsSuccess）
         model.phase = .connecting
         model.error = nil
         onSubmitRequest(model.username.trimmingCharacters(in: .whitespaces),
                         model.domain.trimmingCharacters(in: .whitespaces),
                         model.password,
                         model.rememberCredential)
-        scheduleSuccessAutoClose()
-    }
-
-    /// 提交后调用（进程已拉起）：超时仍无失败回执 → 视为成功关卡
-    func noteConnecting() {
-        guard model.phase == .connecting else { return }
-        scheduleSuccessAutoClose()
-    }
-
-    private func scheduleSuccessAutoClose() {
-        successCloseTask?.cancel()
-        successCloseTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(Self.successAutoCloseDelay))
-            guard !Task.isCancelled, let self, self.model.phase == .connecting else { return }
-            self.closeAsSuccess()
-        }
     }
 
     /// 失败回执（onOutcome → AppState 转发）：错误上卡、回表单态；
     /// 需求 7.2.3：保留用户名和域、密码清空；视图层 onChange(error) 聚焦密码
     func presentFailure(_ outcome: RDPConnectionOutcome) {
-        successCloseTask?.cancel()
         model.phase = .form
         model.password = ""
         model.error = RDPAuthFormModel.errorPresentation(for: outcome, hostDisplay: model.hostDisplay)
@@ -492,8 +502,13 @@ final class RDPAuthenticationWindow: NSWindowController, NSWindowDelegate {
         finishClose()
     }
 
-    /// 连接成功（超时启发式）关卡退场——不触发取消语义
+    /// 连接成功关卡退场（P2：AppState 在探针验证 + 真实会话拉起后调用）——不触发取消语义
     func closeAsSuccess() {
+        dismiss()
+    }
+
+    /// 程序化退场：流程被取代（如证书确认卡接管）——不触发取消语义、不代表连接成功
+    func dismiss() {
         guard !isClosed else { return }
         suppressCancelOnClose = true
         finishClose()
@@ -502,7 +517,6 @@ final class RDPAuthenticationWindow: NSWindowController, NSWindowDelegate {
     private func finishClose() {
         guard !isClosed else { return }
         isClosed = true
-        successCloseTask?.cancel()
         window?.close()
         onClosed()
     }

@@ -123,6 +123,14 @@ final class AppState: ObservableObject {
     private var rdpLaunchers: [UUID: RDPLauncher] = [:]
     /// RDP 原生认证窗口（v0.28.12 P1：按会话隔离；与 rdpLaunchers 同键）
     private var rdpAuthWindows: [UUID: RDPAuthenticationWindow] = [:]
+    /// RDP 证书确认窗口（v0.28.13 P2：探针收割证书后由用户决策信任，需求 §3.5）
+    private var rdpCertWindows: [UUID: RDPCertificateWindow] = [:]
+    /// RDP 探针进程（P2：+auth-only 凭据验证 + 证书收割；与真实会话分离管理）
+    private var rdpProbeLaunchers: [UUID: RDPLauncher] = [:]
+    /// 探针在飞标记：防止探针期间重复点击连接造成双连
+    private var rdpConnectInFlight: Set<UUID> = []
+    /// RDP 服务器证书信任库（P2：host:port → SHA256 指纹；真实会话钉死用）
+    private let rdpCertTrustStore = RDPCertificateTrustStore()
 
     private func openVNCWindow(_ config: SessionConfig) async {
         if let existing = vncWindows[config.id] {
@@ -163,34 +171,105 @@ final class AppState: ObservableObject {
             authWindow.show()
             return
         }
+        // 证书卡已在显示：前置
+        if let certWindow = rdpCertWindows[config.id], !certWindow.isClosed {
+            certWindow.show()
+            return
+        }
+        // 探针在飞（双击防护）：等本次流程出结果
+        if rdpConnectInFlight.contains(config.id) { return }
 
         // v0.28.10 P0：RDP 凭据读写经统一抽象（CredentialStoring → 当前 SecretVault 实现）
         let credentials: CredentialStoring = secretVault
         let saved = await credentials.readCredential(sessionID: config.id) ?? ""
-        if saved.isEmpty {
-            // 无凭据：弹 TermFlow 原生认证卡（P1 替代 NSAlert 密码框）
+
+        if RDPLauncher.isLegacyModeEnabled {
+            // P2 回退开关（TERMFLOW_RDP_LEGACY=1）：严格 P0/P1 行为——无探针、无证书卡，
+            // 直接拉起真实会话（/cert:tofu + 纯 stdin）
+            if saved.isEmpty {
+                presentRDPAuthentication(config: config, initialOutcome: nil)
+            } else {
+                rdpLaunchRealSession(config, password: saved, pinnedFingerprintSHA256: nil)
+            }
+            return
+        }
+
+        if saved.isEmpty || config.username.isEmpty {
+            // 无凭据/无用户名：弹 TermFlow 原生认证卡（探针需用户名 + settings 密码）
             presentRDPAuthentication(config: config, initialOutcome: nil)
         } else {
-            // 已保存凭据：直连；失败（凭据被拒等）经 onOutcome 弹认证卡重试
-            rdpLaunchProcess(config, password: saved)
+            // P2：已存凭据也先探针——凭据确定性验证 + 证书变更检测（成功判定事件化的
+            // 基石：验证通过才拉起真实会话，不再依赖 P1 的 10s 启发式）
+            rdpConnectInFlight.insert(config.id)
+            await rdpProbeAndConnect(config, password: saved, hasAuthCard: false)
         }
     }
 
-    // MARK: RDP 原生认证编排（P1）
+    // MARK: RDP 原生认证编排（P1 布局 → P2 探针事件化）
 
-    /// 拉起子进程并挂失败回执路由（onOutcome → 已有认证卡则原卡展示错误，
-    /// 否则新弹——覆盖「已存凭据直连失败」与「提交后失败重试」两条路径）
-    private func rdpLaunchProcess(_ config: SessionConfig, password: String) {
+    /// 探针验证凭据 → 证书判定 → 真启动。失败按来源回卡/弹卡；取消静默。
+    private func rdpProbeAndConnect(_ config: SessionConfig, password: String, hasAuthCard: Bool) async {
+        defer { rdpConnectInFlight.remove(config.id) }
+        let probe = RDPLauncher(config: config)
+        rdpProbeLaunchers[config.id] = probe
+        defer { rdpProbeLaunchers[config.id] = nil }
+        let result = await probe.runProbe(password: password)
+
+        switch result.outcome {
+        case .exitedCleanly:
+            // 凭据验证通过（auth-only 确定性退出码 + stderr 无错误标记）→ 证书判定
+            guard let pem = result.harvestedPEM,
+                  let cert = RDPServerCertificate(pemData: pem) else {
+                // 无 PEM = 证书经系统信任链验证通过（tls.c:1881，未写 store）→ 直连
+                rdpLaunchRealSession(config, password: password, pinnedFingerprintSHA256: nil)
+                return
+            }
+            let port = config.port == 0 ? 3389 : config.port
+            let record = rdpCertTrustStore.trusted(host: config.host, port: port)
+            if let record, record.fingerprintSHA256 == cert.fingerprintSHA256 {
+                // 已信任且指纹一致 → 静默直连（指纹钉死）
+                rdpLaunchRealSession(config, password: password,
+                                     pinnedFingerprintSHA256: cert.fingerprintSHA256)
+            } else if let record {
+                // §3.5：已信任证书变化不得自动放行——变更警告卡（认证卡让位）
+                rdpAuthWindows[config.id]?.dismiss()
+                presentRDPCertificateCard(config, cert: cert, hasAuthCard: hasAuthCard,
+                                          mode: .changed(oldFingerprint: record.fingerprintSHA256),
+                                          password: password)
+            } else {
+                // 首次遇到：信任确认卡（认证卡让位）
+                rdpAuthWindows[config.id]?.dismiss()
+                presentRDPCertificateCard(config, cert: cert, hasAuthCard: hasAuthCard,
+                                          mode: .firstUse, password: password)
+            }
+        case .credentialsRejected, .securityNegotiationFailed, .connectFailed:
+            // 失败上卡：在屏原卡回错误，否则新弹（覆盖已存凭据直连/提交重试两路）
+            rdpPresentFailure(config, outcome: result.outcome)
+        case .cancelled:
+            break   // 用户取消（关卡/杀探针）：不再回弹
+        }
+    }
+
+    /// 失败回执统一路由：在屏认证卡 → 原卡错误展示；否则新弹带错误分类
+    private func rdpPresentFailure(_ config: SessionConfig, outcome: RDPConnectionOutcome) {
+        if let authWindow = rdpAuthWindows[config.id], !authWindow.isClosed {
+            authWindow.presentFailure(outcome)
+        } else {
+            presentRDPAuthentication(config: config, initialOutcome: outcome)
+        }
+    }
+
+    /// 拉起真实会话并挂失败回执路由（P2：探针验证后调用；askpass 通道随进程创建）
+    private func rdpLaunchRealSession(_ config: SessionConfig,
+                                      password: String,
+                                      pinnedFingerprintSHA256: String?) {
         let launcher = RDPLauncher(config: config)
         launcher.onOutcome = { [weak self] outcome in
             guard let self, outcome != .exitedCleanly, outcome != .cancelled else { return }
-            if let authWindow = self.rdpAuthWindows[config.id], !authWindow.isClosed {
-                authWindow.presentFailure(outcome)
-            } else {
-                self.presentRDPAuthentication(config: config, initialOutcome: outcome)
-            }
+            self.rdpPresentFailure(config, outcome: outcome)
         }
-        if let error = launcher.launch(password: password) {
+        if let error = launcher.launch(password: password,
+                                        mode: .session(pinnedFingerprintSHA256: pinnedFingerprintSHA256)) {
             // 认证卡在屏时错误上卡（如引擎启动失败），否则 NSAlert 兜底
             if let authWindow = rdpAuthWindows[config.id], !authWindow.isClosed {
                 authWindow.presentFailure(.connectFailed)
@@ -206,8 +285,80 @@ final class AppState: ObservableObject {
             return
         }
         rdpLaunchers[config.id] = launcher
-        // 提交路径的认证卡进入「连接中」（成功超时关卡在卡内）
-        rdpAuthWindows[config.id]?.noteConnecting()
+        // P2：askpass 第 2+ 次请求 → 原生重认证卡（上游门闩限制见 P2 报告；
+        // 机制就绪，上游放开即生效）
+        launcher.askpassServer?.onReauthRequest = { [weak self] prompt in
+            guard let self else { return .deny }
+            return await self.rdpServeReauthRequest(sessionID: config.id, prompt: prompt)
+        }
+        // P2 事件化成功判定：探针已确定性验证凭据，真实会话已拉起 → 关卡退场
+        //（P1 的 10s 无失败启发式已移除）
+        rdpAuthWindows[config.id]?.closeAsSuccess()
+    }
+
+    /// askpass 第 2+ 次凭据请求：呈原生重认证卡（区分网关/主机目标），
+    /// 提交 → 应答密码；取消 → 应答 DENY（进程认证失败退出）
+    private func rdpServeReauthRequest(sessionID: UUID, prompt: String) async -> RDPAskpassDecision {
+        guard let launcher = rdpLaunchers[sessionID] else { return .deny }
+        let config = launcher.config
+        let target = RDPAskpassProtocol.target(from: prompt)
+        return await withCheckedContinuation { (cont: CheckedContinuation<RDPAskpassDecision, Never>) in
+            rdpAuthWindows[sessionID]?.dismiss()
+            let window = RDPAuthenticationWindow(
+                config: config,
+                savedCredentialExists: false,
+                reauthTarget: target.isEmpty ? prompt : target,
+                onSubmitRequest: { [weak self] _, _, password, _ in
+                    cont.resume(returning: .password(password))
+                    self?.rdpAuthWindows[sessionID]?.dismiss()
+                },
+                onCancelRequest: {
+                    cont.resume(returning: .deny)   // 窗口自行走取消关闭路径
+                },
+                onClosed: { [weak self] in
+                    self?.rdpAuthWindows[sessionID] = nil
+                }
+            )
+            rdpAuthWindows[sessionID] = window
+            window.show()
+        }
+    }
+
+    /// 证书确认卡（P2 需求 §3.5：首连信任/变更警告两态；信任 → 记库 → 真启动）
+    private func presentRDPCertificateCard(_ config: SessionConfig,
+                                            cert: RDPServerCertificate,
+                                            hasAuthCard: Bool,
+                                            mode: RDPCertCardModel.Mode,
+                                            password: String) {
+        let port = config.port == 0 ? 3389 : config.port
+        let cardModel = RDPCertCardModel(
+            mode: mode,
+            hostDisplay: "\(config.host):\(port)",
+            cert: cert
+        )
+        let window = RDPCertificateWindow(
+            model: cardModel,
+            onTrustRequest: { [weak self] in
+                // 信任并记住（首连）/ 信任新证书（变更）：覆盖式记库 → 真实会话
+                self?.rdpCertTrustStore.trust(
+                    host: config.host,
+                    port: port,
+                    fingerprintSHA256: cert.fingerprintSHA256,
+                    subjectSummary: cert.subjectSummary
+                )
+                self?.rdpLaunchRealSession(config, password: password,
+                                            pinnedFingerprintSHA256: cert.fingerprintSHA256)
+            },
+            onDenyRequest: {
+                // 不信任/中止：探针已退出、真实会话未拉起——无进程需清理；
+                // 认证卡已被证书卡取代（dismiss），用户可重新发起连接
+            },
+            onClosed: { [weak self] in
+                self?.rdpCertWindows[config.id] = nil
+            }
+        )
+        rdpCertWindows[config.id] = window
+        window.show()
     }
 
     /// 弹出（或重弹）原生认证卡
@@ -234,7 +385,8 @@ final class AppState: ObservableObject {
         authWindow.show()
     }
 
-    /// 认证卡提交：写回用户名/域（非机密配置项）→ 按勾选保存/删除凭据 → 重启进程
+    /// 认证卡提交：写回用户名/域（非机密配置项）→ 按勾选保存/删除凭据 → 探针流程
+    ///（P2：提交后先探针验证，验证通过才拉起真实会话；回退开关则直连）
     private func rdpHandleAuthenticationSubmit(_ originalConfig: SessionConfig,
                                                username: String,
                                                domain: String,
@@ -264,12 +416,23 @@ final class AppState: ObservableObject {
             credentials.deleteCredential(sessionID: config.id)
         }
 
-        rdpLaunchProcess(config, password: password)
+        if RDPLauncher.isLegacyModeEnabled {
+            // 回退开关：直连（P0/P1 行为）
+            rdpLaunchRealSession(config, password: password, pinnedFingerprintSHA256: nil)
+            return
+        }
+        rdpConnectInFlight.insert(config.id)
+        Task { @MainActor in
+            await self.rdpProbeAndConnect(config, password: password, hasAuthCard: true)
+        }
     }
 
-    /// 认证卡取消（按钮/Esc/红绿灯）：终止本次连接进程（无遗留等待线程——
-    /// 子进程被 SIGTERM，onOutcome 分类为 cancelled 不回弹）
+    /// 认证卡取消（按钮/Esc/红绿灯）：终止探针/真实会话进程（探针被杀 → 探针流程
+    /// 静默终止不回弹；子进程被 SIGTERM，onOutcome 分类为 cancelled 不回弹）
     private func rdpHandleAuthenticationCancel(configID: UUID) {
+        if let probe = rdpProbeLaunchers[configID], probe.isRunning {
+            probe.terminate()
+        }
         if let launcher = rdpLaunchers[configID], launcher.isRunning {
             launcher.terminate()
         }

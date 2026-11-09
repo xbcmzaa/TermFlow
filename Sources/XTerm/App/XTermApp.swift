@@ -181,6 +181,14 @@ struct XTermApp: App {
     @StateObject private var appState = AppState()
     @StateObject private var snippetStore = SnippetStore()
 
+    init() {
+        // P2（RDP 认证改造）：askpass helper 模式拦截——本进程被 FreeRDP popen 拉起
+        //（FREERDP_ASKPASS 契约，argv 含 --askpass）时，完成 UDS 问答后直接退出，
+        // 绝不进入 AppKit/SwiftUI 启动路径。必须在任何应用状态构造前执行；
+        // 非 helper 形态安静返回，正常启动不受影响。
+        RDPAskpassHelper.interceptIfRequested()
+    }
+
     var body: some Scene {
         // V2.0 UI Phase 1/2：TermFlow 三栏工作台（终端/监控 Mock 至 Phase 3）；
         // 左栏连接/片段已接真实 SQLite 库；服务层（Session/SFTP/Monitor/Tunnel）全部保留复用

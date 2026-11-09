@@ -321,14 +321,14 @@ struct SessionStoreTests {
         #expect(hasColumn == 0, "前提：v6 库不应有 osName 列")
         #expect(try db.scalarInt("PRAGMA user_version") == 6)
 
-        // 重新打开 → 迁移到 v7 → 列补齐
+        // 重新打开 → 迁移到当前 schema（v0.28.13 P2 时为 8：含 rdp_trusted_cert 表）→ 列补齐
         let db2 = try AppDatabase.openDatabase(at: f.dbPath)
         let migrated = try db2.scalarInt(
             "SELECT COUNT(*) FROM pragma_table_info('session') WHERE name = 'osName'"
         )
         let version = try db2.scalarInt("PRAGMA user_version")
         #expect(migrated == 1, "迁移后应补 osName 列")
-        #expect(version == 7, "schema 版本应升到 7")
+        #expect(version == 8, "schema 版本应升到 8（v0.28.13 P2：rdp_trusted_cert 表）")
 
         // 补列后读写正常（旧行 osName 为 NULL → 读出 nil）
         let store = SessionStore(database: db2)

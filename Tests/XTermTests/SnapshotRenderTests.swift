@@ -1006,6 +1006,83 @@ struct SnapshotRenderTests {
         }
     }
 
+    // MARK: - v0.28.13 RDP 证书确认卡 + 重认证卡（P2）
+
+    /// P2 新增两类卡片渲染：证书确认卡（§3.5 六字段：服务器地址/主体/颁发者/有效期/
+    /// 指纹/验证失败原因；首连信任与变更警告两态、深浅色）与 askpass 重认证卡
+    /// （§7.3：标注请求来源、隐藏记住凭据）。证书数据用 openssl 自签名夹具
+    /// （CN=p2-test-cert），存档供人工核对。
+    @Test("RDP 证书确认卡渲染（首连深浅色 + 变更警告）与重认证卡")
+    func renderRDPCertificateAndReauthCards() throws {
+        _ = NSApplication.shared
+
+        let cert = try #require(
+            RDPServerCertificate(pemData: RDPAuthP2Fixtures.fixturePEMData),
+            "夹具证书应可解析"
+        )
+
+        func certCard(_ model: RDPCertCardModel, scheme: ColorScheme) -> some View {
+            RDPCertificateView(model: model, onTrust: {}, onDeny: {})
+                .background(TermFlowPalette.windowBackground)
+                .preferredColorScheme(scheme)
+                .padding(20)
+        }
+
+        // 首连信任 · 深色
+        let firstUseDark = try #require(
+            renderViewPNG(certCard(
+                RDPCertCardModel(mode: .firstUse, hostDisplay: "192.0.2.10:3389", cert: cert),
+                scheme: .dark), size: CGSize(width: 500, height: 560)),
+            "证书卡（首连·深色）渲染失败"
+        )
+        #expect(firstUseDark.count > 15_000, "首连深色渲染应有实际内容（当前 \(firstUseDark.count)）")
+
+        // 首连信任 · 浅色
+        let firstUseLight = try #require(
+            renderViewPNG(certCard(
+                RDPCertCardModel(mode: .firstUse, hostDisplay: "192.0.2.10:3389", cert: cert),
+                scheme: .light), size: CGSize(width: 500, height: 560)),
+            "证书卡（首连·浅色）渲染失败"
+        )
+        #expect(firstUseLight != firstUseDark, "深浅色应产出不同渲染")
+
+        // 变更警告（含旧/新指纹对比块 + 中止语义）
+        let changedPNG = try #require(
+            renderViewPNG(certCard(
+                RDPCertCardModel(mode: .changed(oldFingerprint: "aabbccddeeff00112233"),
+                                  hostDisplay: "192.0.2.10:3389", cert: cert),
+                scheme: .dark), size: CGSize(width: 500, height: 620)),
+            "证书卡（变更警告）渲染失败"
+        )
+        #expect(changedPNG != firstUseDark, "变更态应与首连态不同")
+
+        // askpass 重认证卡（§7.3：来源标注 + 不保存凭据说明）
+        var config = SessionConfig()
+        config.host = "192.0.2.10"
+        config.port = 3389
+        config.username = "Administrator"
+        config.proto = .rdp
+        let reauthModel = RDPAuthFormModel(config: config, savedCredentialExists: false,
+                                           reauthTarget: "gw.example.com")
+        let reauthPNG = try #require(
+            renderViewPNG(
+                RDPAuthenticationView(model: reauthModel, onSubmit: {}, onCancel: {})
+                    .background(TermFlowPalette.windowBackground)
+                    .preferredColorScheme(.dark)
+                    .padding(20),
+                size: CGSize(width: 500, height: 460)),
+            "重认证卡渲染失败"
+        )
+        #expect(reauthPNG.count > 15_000, "重认证卡渲染应有实际内容")
+
+        if let dir = Self.archiveDir() {
+            try firstUseDark.write(to: dir.appendingPathComponent("rdp-cert-firstuse-dark.png"))
+            try firstUseLight.write(to: dir.appendingPathComponent("rdp-cert-firstuse-light.png"))
+            try changedPNG.write(to: dir.appendingPathComponent("rdp-cert-changed.png"))
+            try reauthPNG.write(to: dir.appendingPathComponent("rdp-auth-reauth.png"))
+        }
+    }
+
     // MARK: - v0.13.0 双栏快照
 
     /// 真实 SFTP 连接下的双栏窗口离屏渲染：验证左右栏、传输队列与工具栏布局可正常绘制，

@@ -73,10 +73,14 @@ struct RDPAuthP0Tests {
 
     // MARK: 红线 2：证书策略
 
-    @Test("RDP 证书：TOFU 替代无条件信任（/cert:ignore 移除）")
-    func certificatePolicyIsTofuNotIgnore() {
+    @Test("RDP 证书：P2 起显式信任决策（deny 兜底 + 无条件信任/常规 tofu 均移除）")
+    func certificatePolicyIsPinnedOrDenyNotIgnore() {
+        // v0.28.13 P2：常规会话无钉指纹 → /cert:deny（系统信任证书静默通过、
+        // 未信任证书干净拒绝——首次信任经 TermFlow 证书卡决策后改指纹钉死）。
+        // （P0 过渡期曾用 /cert:tofu；P2 起 tofu 仅存在于探针（收割）与 legacy 回退）
         let args = RDPLauncher.arguments(for: makeConfig())
-        #expect(args.contains("/cert:tofu"), "应启用 TOFU（首连记录、变化必确认）")
+        #expect(args.contains("/cert:deny"), "未信任证书应被干净拒绝（默认不信任）")
+        #expect(!args.contains("/cert:tofu"), "常规会话不再自动信任（TOFU 已由原生证书卡接管）")
         #expect(!args.contains("/cert:ignore"), "不得无条件信任任意证书")
         #expect(!args.contains { $0.contains("cert:ignore") })
     }

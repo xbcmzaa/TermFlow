@@ -8,7 +8,7 @@ import Foundation
 /// - 测试路径 `openDatabase(at:legacyJSONDir:)` 显式注入，绝不触碰真实用户数据
 enum AppDatabase {
 
-    private static let schemaVersion: Int64 = 7
+    private static let schemaVersion: Int64 = 8
 
     /// 惰性单例（生产路径）
     nonisolated(unsafe) private static var cached: SQLiteDatabase?
@@ -131,6 +131,21 @@ enum AppDatabase {
         if current < 7 {
             // v0.28.5：操作系统名（监控采集的 PRETTY_NAME 回写，表格名称列 OS 图标数据源）
             try? db.exec("ALTER TABLE session ADD COLUMN osName TEXT")
+        }
+
+        if current < 8 {
+            // v0.28.13（RDP 认证改造 P2）：服务器证书信任库——TermFlow 自有信任决策
+            // （host:port → SHA256 指纹；真实会话经 /cert:fingerprint 钉死）
+            try db.exec("""
+            CREATE TABLE IF NOT EXISTS rdp_trusted_cert (
+                host              TEXT NOT NULL,
+                port              INTEGER NOT NULL,
+                fingerprintSHA256 TEXT NOT NULL,
+                subjectSummary    TEXT NOT NULL DEFAULT '',
+                firstTrustedAt    REAL NOT NULL,
+                PRIMARY KEY (host, port)
+            );
+            """)
         }
 
         try db.run("PRAGMA user_version = \(schemaVersion)")

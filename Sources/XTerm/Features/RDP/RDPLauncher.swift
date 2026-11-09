@@ -3,30 +3,28 @@ import Foundation
 
 /// RDP 会话启动器：委托 FreeRDP（Apache-2.0）的 SDL 客户端。
 ///
-/// 说明：
-/// - FreeRDP 不在 macOS 系统内，需通过 Homebrew 安装（`brew install freerdp`），
-///   或由安装包内置（`TermFlow.app/Contents/Resources/freerdp/sdl-freerdp`）。
-/// - 未检测到引擎时给出可执行的安装指引，不静默失败。
-/// - SDL 客户端使用独立窗口，TermFlow 只负责凭据与参数拼装及生命周期回收。
+/// v0.28.10（P0 安全整改）：
+/// - **命令行明文密码移除**：`/p:` → stdin 管道（进程参数对 ps 不可见）
+/// - **无条件证书信任移除**：`/cert:ignore` → 证书策略由 TermFlow 显式决策
+/// - **stderr 管道捕获 + 退出分类**：凭据被拒/安全协商/连接失败/正常/取消
 ///
-/// v0.28.10（RDP 认证改造 P0 安全整改）：
-/// - **命令行明文密码移除**：原 `/p:<密码>` 会出现在进程参数中（`ps` 同机同用户
-///   可见）。改为 `/from-stdin`——密码经子进程 stdin 管道传递（一行 + EOF），
-///   FreeRDP 在 NLA/CredSSP 认证回调中读取（sdl_authenticate_ex 的取凭据链：
-///   FREERDP_ASKPASS → /from-stdin → SDL 弹窗；前两级生效时 SDL 英文认证窗不出现）。
-/// - **无条件证书信任移除**：原 `/cert:ignore` 接受任意证书（含中间人替换）。
-///   改 `/cert:tofu`（FreeRDP 3.33.0 实证语义）：首连记录服务器证书指纹并放行、
-///   再连指纹匹配静默通过、**指纹变化时拒绝并弹出确认**（tls.c：match==-1 →
-///   VerifyChangedCertificateEx）。P1 起由 TermFlow 原生证书确认卡接管。
-/// - **stderr 管道捕获 + 退出分类**：原 stderr 弃入 nullDevice，认证失败原因全部
-///   丢失。现捕获（环形缓冲）并在进程退出后按退出码 + WLog 标记分类
-///   （凭据被拒/安全协商失败/连接失败/正常/取消），供 P1 原生认证 UI 展示。
-/// - **密码生命周期收窄**：本类型不再持有 `password` 存储属性——launch(password:)
-///   参数写入 stdin 管道后即出作用域（Swift String 无法清零是已知限制，但存活
-///   时间已缩至最短，见需求文档 5.1 节）。
-/// - **子进程证书存储路径钉死**：FreeRDP 的 TOFU 存储位置随 XDG_CONFIG_HOME
-///   环境漂移（终端启动 vs GUI 启动路径不同）。统一钉到
-///   `~/Library/Application Support/TermFlow/rdp`（与其他 TermFlow 数据同区）。
+/// v0.28.13（P2 认证兼容性）：
+/// - **probe 模式（凭据确定性验证 + 证书收割）**：`+auth-only /from-stdin:force`
+///   + 全新临时 XDG + 无头（SDL_VIDEODRIVER=dummy）。机制（全部源码实证）：
+///   · cmdline.c:6039-6051——`:force` 在命令行解析期读 stdin 一行写入 settings
+///     FreeRDP_Password（auth-only 的 pre_connect 密码检查由此通过，密码仍不进 argv）
+///   · nla.c:318-337——settings 同时有 Username+Password 时 PromptPassword=FALSE，
+///     认证回调不触发，身份直接取自 settings——probe 全程无窗、结果即凭据真伪
+///   · tls.c:1774-2090——`/cert:tofu` + 全新临时 XDG：未信任证书在 TLS 阶段首用
+///     即写 PEM（认证失败也先写）→ 探针结束后从临时 store 收割证书
+///   · PEM 缺失 ⇒ 证书经系统信任链验证通过（tls.c:1881，未写 store）——免证书卡
+/// - **session 模式证书钉死**：已信任指纹 → `/cert:fingerprint:sha256:<fp>,deny`
+///   （tls.c:1812 is_accepted_fingerprint 在 deny 之前判定，命中穿透）；
+///   无钉指纹（系统信任证书）→ `/cert:deny`（未信任证书被干净拒绝，无英文窗）
+/// - **FREERDP_ASKPASS 通道**（session 模式）：RDPAskpassServer（UDS）承载运行中
+///   凭据请求；stdin 管道保留为兜底（helper 失败时 freerdp 自动回落，belt-and-suspenders）
+/// - **TERMFLOW_RDP_LEGACY=1 回退开关**：恢复 P0 行为（/cert:tofu + 无 askpass +
+///   跳过 probe）——「原 SDL 方案回退」验收项
 @MainActor
 final class RDPLauncher {
     let config: SessionConfig
@@ -35,12 +33,19 @@ final class RDPLauncher {
     private let injectedExecutableURL: URL?
     private var process: Process?
 
-    /// 最近一次进程退出分类（P0 groundwork：P1 原生认证 UI 的错误展示数据源）
+    /// 最近一次进程退出分类（错误展示数据源）
     private(set) var lastOutcome: RDPConnectionOutcome?
     /// 分类依据的关键 stderr 行（截尾 3 行；不含密码——FreeRDP 日志不回显凭据）
     private(set) var lastErrorLines: [String] = []
     /// 最近一次启动的实际子进程参数（诊断/测试：证明 argv 无密码）
     private(set) var lastLaunchArguments: [String] = []
+    /// 最近一次启动的 RDP 相关环境变量（测试断言 askpass/XDG/无头接线；不含机密）
+    private(set) var lastLaunchEnvironment: [String: String] = [:]
+    /// P2：运行中凭据请求服务器（session 模式创建；生命周期与子进程绑定，
+    /// terminate/退出时自动 stop）。AppState 经 askpassServer?.onReauthRequest 接
+    /// 原生重认证卡
+    private(set) var askpassServer: RDPAskpassServer?
+
     /// P1：退出分类回调（MainActor；AppState 编排原生认证卡：凭据被拒→弹卡重试）。
     /// 在终止处理 Task 内与 lastOutcome 同帧调用，保证调用方读到的是最终态
     var onOutcome: (@MainActor (RDPConnectionOutcome) -> Void)?
@@ -48,6 +53,22 @@ final class RDPLauncher {
     init(config: SessionConfig, executableURL: URL? = nil) {
         self.config = config
         self.injectedExecutableURL = executableURL
+    }
+
+    // MARK: 启动模式（P2）
+
+    enum LaunchMode: Equatable {
+        /// 探针：凭据验证 + 证书收割（一次性；无头、临时 XDG、全程无窗）
+        case probe
+        /// 真实会话：askpass 通道 + stdin 兜底；pinned 非空则指纹钉死证书
+        case session(pinnedFingerprintSHA256: String?)
+    }
+
+    /// 探针结果（runProbe 产出）：凭据验证结论 + 收割的证书 PEM（可 nil = 系统信任）
+    struct ProbeResult: Equatable {
+        let outcome: RDPConnectionOutcome
+        let harvestedPEM: Data?
+        let stderrTail: [String]
     }
 
     // MARK: 引擎探测
@@ -76,20 +97,26 @@ final class RDPLauncher {
 
     static let installCommand = "brew install freerdp"
 
-    /// 子进程 XDG 配置根（TOFU 证书存储钉死处：<此目录>/freerdp/server/<host>_<port>.pem）
+    /// 子进程 XDG 配置根（P0：TOFU 存储钉死 <此目录>/freerdp/server/<host>_<port>.pem）
     static var rdpConfigHome: URL {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return support.appendingPathComponent("TermFlow/rdp", isDirectory: true)
     }
 
+    /// P2 回退开关：TERMFLOW_RDP_LEGACY=1 → 恢复 P0 行为（tofu + 无 askpass + 跳过 probe）
+    static var isLegacyModeEnabled: Bool {
+        ProcessInfo.processInfo.environment["TERMFLOW_RDP_LEGACY"] == "1"
+    }
+
     // MARK: 启动
 
-    /// 启动 RDP 会话；返回错误信息（nil 表示已启动）。
+    /// 启动子进程；返回错误信息（nil 表示已启动）。
     ///
-    /// - Parameter password: 登录密码——经 stdin 管道传递给子进程（/from-stdin），
-    ///   **绝不进入命令行参数**。写入后立即关闭写端（EOF=不再提供更多凭据）。
+    /// - Parameter password: 密码——probe/session 两种模式均经 stdin 管道传递，
+    ///   **绝不进入命令行参数**（probe 由 `:force` 解析期读取；session 由
+    ///   askpass/认证回调读取）
     @discardableResult
-    func launch(password: String) -> String? {
+    func launch(password: String, mode: LaunchMode = .session(pinnedFingerprintSHA256: nil)) -> String? {
         guard let executable = injectedExecutableURL ?? Self.executableURL else {
             return "未检测到 FreeRDP 引擎"
         }
@@ -98,12 +125,20 @@ final class RDPLauncher {
             self.process = nil
         }
 
+        let legacy = Self.isLegacyModeEnabled && mode != .probe
         let process = Process()
         process.executableURL = executable
-        process.arguments = Self.arguments(for: config)
+        switch mode {
+        case .probe:
+            process.arguments = Self.probeArguments(for: config)
+        case .session(let pinned):
+            process.arguments = Self.sessionArguments(for: config,
+                                                       pinnedFingerprintSHA256: pinned,
+                                                       legacy: legacy)
+        }
         lastLaunchArguments = process.arguments ?? []
 
-        // 密码通道：stdin 管道（/from-stdin 由子进程在 NLA 认证时读取）
+        // 密码通道：stdin 管道（probe：`:force` 解析期读取；session：askpass 失败兜底）
         let stdinPipe = Pipe()
         process.standardInput = stdinPipe
         // 错误通道：stderr 管道（退出分类数据源；FreeRDP WLog 不输出凭据明文）
@@ -111,12 +146,38 @@ final class RDPLauncher {
         process.standardError = stderrPipe
         process.standardOutput = FileHandle.nullDevice
 
-        // Homebrew 安装位置可能不在默认 PATH 内，补齐运行环境
         var env = ProcessInfo.processInfo.environment
         let extraPaths = ["/opt/homebrew/bin", "/usr/local/bin", "/opt/homebrew/opt/freerdp/bin"]
         env["PATH"] = (extraPaths + [env["PATH"] ?? "/usr/bin:/bin"]).joined(separator: ":")
-        // P0：钉死证书存储位置——不随启动环境的 XDG_CONFIG_HOME 漂移
-        env["XDG_CONFIG_HOME"] = Self.rdpConfigHome.path
+
+        switch mode {
+        case .probe:
+            // 无头 + 全新临时 XDG（TOFU 首用必写 PEM = 收割点；复用旧目录会命中
+            // 既有指纹 match==0 临时接受而不落盘）
+            env["SDL_VIDEODRIVER"] = "dummy"
+            probeXDGHome = Self.makeTempProbeXDG()
+            env["XDG_CONFIG_HOME"] = probeXDGHome
+        case .session:
+            // P0：TOFU/证书存储位置钉死（legacy 模式使用；fingerprint/deny 模式不写）
+            env["XDG_CONFIG_HOME"] = Self.rdpConfigHome.path
+            // P2：FREERDP_ASKPASS 通道（legacy 模式不接——严格 P0 行为）
+            if !legacy, let appBinary = Bundle.main.executableURL?.path {
+                let server = try? RDPAskpassServer(firstPassword: password)
+                if let server {
+                    askpassServer = server
+                    env["FREERDP_ASKPASS"] = Self.askpassEnvironmentValue(
+                        socketPath: server.socketPath,
+                        executablePath: appBinary
+                    )
+                }
+            }
+        }
+        // 记录 RDP 相关环境（测试断言；无机密值）
+        lastLaunchEnvironment = [
+            "XDG_CONFIG_HOME": env["XDG_CONFIG_HOME"] ?? "",
+            "SDL_VIDEODRIVER": env["SDL_VIDEODRIVER"] ?? "",
+            "FREERDP_ASKPASS": env["FREERDP_ASKPASS"] ?? "",
+        ]
         process.environment = env
 
         // stderr 连续读取（避免管道缓冲写满阻塞子进程）+ 环形缓冲（尾部 400 行）
@@ -135,41 +196,85 @@ final class RDPLauncher {
         do {
             try process.run()
         } catch {
+            cleanupProbeTemp()
+            askpassServer?.stop()
+            askpassServer = nil
             return "无法启动 FreeRDP：\(error.localizedDescription)"
         }
         self.process = process
 
-        // 凭据写入 stdin：一行密码 + EOF（数据滞留管道缓冲直至子进程 NLA 时读取；
-        // 32KB 管道缓冲远大于密码长度，写端不阻塞）。
-        // P1 细节：密码为空也必须写入空行——若什么都不写即关写端，FreeRDP 读到 EOF
-        // 会放弃 /from-stdin 退回 SDL 英文认证窗（本次改造要消灭的界面）；
-        // 空行 = 空密码，照常送达 NLA 由服务器裁决（需求 3.1.4 的合理提示路径）
+        // 凭据写入 stdin：一行密码 + EOF
+        // · probe：`/from-stdin:force` 在解析期消费（空行 = 空密码照常送达）
+        // · session：askpass 失败时认证回调消费（belt-and-suspenders 兜底）
         try? stdinPipe.fileHandleForWriting.write(contentsOf: Data((password + "\n").utf8))
         try? stdinPipe.fileHandleForWriting.close()
 
-        // 退出分类（terminationHandler 在后台线程回调 → 切主线程落状态）
+        // P2：askpass 服务器随子进程就绪（freerdp NLA 回调时回连）
+        askpassServer?.start()
+
+        // 退出分类（terminationHandler 后台线程 → 切主线程落状态）
+        let isProbe = mode == .probe
         process.terminationHandler = { [weak self] finished in
             let lines = capture.snapshot
             let outcome = Self.classify(terminationReason: finished.terminationReason,
                                         exitStatus: finished.terminationStatus,
                                         stderrLines: lines)
             let errorLines = Self.errorDetail(from: lines)
-            let sessionID = self?.config.id.uuidString ?? ""
             Task { @MainActor in
                 guard let self else { return }
-                self.lastOutcome = outcome
-                self.lastErrorLines = errorLines
-                // 日志只记分类结论，不回放 stderr 原文（纵深防御：即便上游行为
-                // 变化也不经我方日志泄露）
-                if outcome != .exitedCleanly && outcome != .cancelled {
-                    NSLog("TermFlow RDP：会话 %@ 退出分类=%@",
-                          sessionID, String(describing: outcome))
+                // probe：收割 PEM → 清理临时目录 → 唤醒 runProbe
+                var harvested: Data?
+                if isProbe {
+                    harvested = self.harvestProbePEM()
+                    self.cleanupProbeTemp()
                 }
-                // P1：通知编排方（AppState → 原生认证卡错误展示/重试）
-                self.onOutcome?(outcome)
+                let finalOutcome = (isProbe && self.probeTimedOut) ? .connectFailed : outcome
+                self.probeTimedOut = false
+                self.lastOutcome = finalOutcome
+                self.lastErrorLines = errorLines
+                self.askpassServer?.stop()
+                self.askpassServer = nil
+                // 日志只记分类结论，不回放 stderr 原文（纵深防御）
+                if finalOutcome != .exitedCleanly && finalOutcome != .cancelled {
+                    NSLog("TermFlow RDP：会话 %@ 退出分类=%@",
+                          self.config.id.uuidString, String(describing: finalOutcome))
+                }
+                if isProbe, let cont = self.probeContinuation {
+                    self.probeContinuation = nil
+                    cont.resume(returning: ProbeResult(
+                        outcome: finalOutcome,
+                        harvestedPEM: harvested,
+                        stderrTail: Array(lines.suffix(10))
+                    ))
+                }
+                // session 模式：通知编排方（AppState → 原生认证卡错误展示/重试）
+                if !isProbe {
+                    self.onOutcome?(finalOutcome)
+                }
             }
         }
         return nil
+    }
+
+    // MARK: probe 异步运行
+
+    /// 运行一次性探针：await 进程退出（超时自动终止并归类 connectFailed）。
+    /// 调用方（认证卡「连接中」态）期间可经 terminate() 取消 → outcome == .cancelled
+    func runProbe(password: String, timeout: TimeInterval = 20) async -> ProbeResult {
+        if let error = launch(password: password, mode: .probe) {
+            return ProbeResult(outcome: .connectFailed, harvestedPEM: nil, stderrTail: [error])
+        }
+        let watchdog = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(timeout))
+            guard !Task.isCancelled, let self, self.isRunning else { return }
+            self.probeTimedOut = true
+            self.terminate()
+        }
+        let result = await withCheckedContinuation { (cont: CheckedContinuation<ProbeResult, Never>) in
+            probeContinuation = cont
+        }
+        watchdog.cancel()
+        return result
     }
 
     func terminate() {
@@ -177,13 +282,48 @@ final class RDPLauncher {
             process.terminate()
         }
         process = nil
+        askpassServer?.stop()
+        askpassServer = nil
     }
 
     var isRunning: Bool { process?.isRunning ?? false }
 
+    // MARK: probe 内部状态（MainActor）
+
+    private var probeXDGHome: String?
+    private var probeContinuation: CheckedContinuation<ProbeResult, Never>?
+    private var probeTimedOut = false
+
+    private static func makeTempProbeXDG() -> String {
+        let template = NSTemporaryDirectory() + "tfrdp-probe-XXXXXX"
+        var bytes = Array(template.utf8CString)
+        guard mkdtemp(&bytes) != nil else {
+            return NSTemporaryDirectory() + "tfrdp-probe-fallback-\(UUID().uuidString)"
+        }
+        return String(cString: bytes)
+    }
+
+    /// 收割探针写入的服务器证书 PEM（临时 XDG 下 TOFU 首用即写；缺失 = 系统信任）
+    private func harvestProbePEM() -> Data? {
+        guard let xdg = probeXDGHome else { return nil }
+        let port = config.port == 0 ? 3389 : config.port
+        let pemPath = xdg + "/freerdp/server/\(config.host)_\(port).pem"
+        return try? Data(contentsOf: URL(fileURLWithPath: pemPath))
+    }
+
+    private func cleanupProbeTemp() {
+        if let xdg = probeXDGHome {
+            try? FileManager.default.removeItem(atPath: xdg)
+            probeXDGHome = nil
+        }
+    }
+
     // MARK: 参数拼装
 
-    static func arguments(for config: SessionConfig) -> [String] {
+    /// 真实会话参数（P2：证书策略按钉死指纹/回退开关三态）
+    static func sessionArguments(for config: SessionConfig,
+                                 pinnedFingerprintSHA256: String?,
+                                 legacy: Bool) -> [String] {
         var args: [String] = []
 
         let host = config.host
@@ -197,8 +337,7 @@ final class RDPLauncher {
         if !config.protoSettings.domain.isEmpty {
             args.append("/d:\(config.protoSettings.domain)")
         }
-        // P0 安全整改：/p:<明文密码> 移除——密码经 stdin 传递（launch(password:)），
-        // 进程参数（ps 同机同用户可见）不再包含凭据
+        // P0 安全整改：/p:<明文密码> 移除——密码经 stdin 传递（askpass 通道 + 兜底）
         args.append("/from-stdin")
 
         switch config.protoSettings.resolution {
@@ -219,18 +358,60 @@ final class RDPLauncher {
             ? config.protoSettings.colorDepth : 32
         args.append("/bpp:\(depth)")
 
-        // P0 安全整改：/cert:ignore（无条件信任，中间人替换证书也被接受）移除——
-        // 改 TOFU：首连记录指纹、再连匹配放行、变化必须确认（拒绝自动放行）。
-        // P1 起由 TermFlow 原生证书确认卡 + /cert:fingerprint: 接管（用户决策信任）
-        args.append("/cert:tofu")
+        // P2 证书策略三态（替代 P0 过渡的 /cert:tofu）：
+        // · legacy：TERMFLOW_RDP_LEGACY=1 回退（P0 行为，验收表「原 SDL 方案回退」）
+        // · 钉死指纹：/cert:fingerprint:sha256:<hex>,deny——命中穿透 deny 静默放行
+        //   （tls.c:1812 is_accepted_fingerprint 在 deny 之前）；未命中干净拒绝
+        // · 无钉指纹（探针判定系统信任证书）：/cert:deny——未信任证书被干净
+        //   拒绝，无英文证书窗
+        if legacy {
+            args.append("/cert:tofu")
+        } else if let fp = pinnedFingerprintSHA256, !fp.isEmpty {
+            args.append("/cert:fingerprint:sha256:\(fp.lowercased()),deny")
+        } else {
+            args.append("/cert:deny")
+        }
         args.append("/clipboard")
         args.append("+auto-reconnect")
         // P1：关闭 SDL 连接进度/错误窗（英文）——加载与错误反馈由 TermFlow 原生
-        // 认证卡接管（加载态/错误分类/重试）；凭据经 /from-stdin 提供，SDL 认证窗
-        // 本就不触发（sdl_authenticate_ex 取凭据链前两级生效）
+        // 认证卡接管；凭据经 askpass/stdin 提供，SDL 认证窗本就不触发
         args.append("-sdl-connection-dialog")
 
         return args
+    }
+
+    /// 兼容入口（P0/P1 测试沿用）：默认非 legacy、无钉指纹 → /cert:deny
+    static func arguments(for config: SessionConfig) -> [String] {
+        sessionArguments(for: config, pinnedFingerprintSHA256: nil, legacy: false)
+    }
+
+    /// 探针参数：凭据确定性验证 + 证书收割（无分辨率/剪贴板/重连——auth-only 不需要）
+    static func probeArguments(for config: SessionConfig) -> [String] {
+        var args: [String] = []
+        let port = config.port == 0 ? 3389 : config.port
+        args.append(port == 3389 ? "/v:\(config.host)" : "/v:\(config.host):\(port)")
+        if !config.username.isEmpty {
+            args.append("/u:\(config.username)")
+        }
+        if !config.protoSettings.domain.isEmpty {
+            args.append("/d:\(config.protoSettings.domain)")
+        }
+        // 密码经 stdin（解析期读取，密码不进 argv）；auth-only 要求 settings 有密码
+        // （sdl_context.cpp:226 pre_connect 检查）——`:force` 正是为此存在
+        args.append("/from-stdin:force")
+        args.append("+auth-only")
+        // 全新临时 XDG 下 TOFU 首用即写 PEM（tls.c:1938-1942）= 证书收割点
+        args.append("/cert:tofu")
+        args.append("-sdl-connection-dialog")
+        // INFO 级诊断行（"Authentication only, exit status ..."，sdl_context.cpp:662）
+        args.append("/log-level:INFO")
+        return args
+    }
+
+    /// FREERDP_ASKPASS 环境值（FreeRDP 以 popen 执行：<本值> 'FreeRDP authentication
+    /// \n<prompt>'；本值即 TermFlow 自身 helper 形态命令行，路径含空格安全）
+    static func askpassEnvironmentValue(socketPath: String, executablePath: String) -> String {
+        "\"\(executablePath)\" --askpass --socket \"\(socketPath)\""
     }
 
     // MARK: 退出分类

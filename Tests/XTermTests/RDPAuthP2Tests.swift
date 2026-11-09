@@ -63,11 +63,19 @@ struct RDPAuthP2Tests {
 
     // MARK: 1) 证书信任库
 
+    /// 临时 sqlite fixture 清理：主库 + WAL 副产物（-shm/-wal）一并移除
+    ///（v0.28.16 收尾排查：漏删 -shm/-wal 在 TMPDIR 遗留数十个 32KB 文件）
+    private func removeSQLiteFixture(at path: String) {
+        try? FileManager.default.removeItem(atPath: path)
+        try? FileManager.default.removeItem(atPath: path + "-shm")
+        try? FileManager.default.removeItem(atPath: path + "-wal")
+    }
+
     @Test("信任库：host:port → SHA256 指纹增查删 + 覆盖式更新 + 小写归一")
     func trustStoreCRUDAndUpsert() throws {
         // 临时文件库（SQLiteDatabase 初始化会建父目录，:memory: 路径不适用）
         let path = NSTemporaryDirectory() + "tfrdp-p2-crud-\(UUID().uuidString).sqlite"
-        defer { try? FileManager.default.removeItem(atPath: path) }
+        defer { removeSQLiteFixture(at: path) }
         let db = try SQLiteDatabase(path: path)
         let store = RDPCertificateTrustStore(database: db)
 
@@ -96,7 +104,7 @@ struct RDPAuthP2Tests {
     @Test("信任库：schema v8 持久化（落盘重开可读）")
     func trustStorePersistsAcrossReopen() throws {
         let path = NSTemporaryDirectory() + "tfrdp-p2-trust-\(UUID().uuidString).sqlite"
-        defer { try? FileManager.default.removeItem(atPath: path) }
+        defer { removeSQLiteFixture(at: path) }
         let db = try AppDatabase.openDatabase(at: path)
         #expect(try db.scalarInt("PRAGMA user_version") == 8, "schema 应升到 v8（rdp_trusted_cert 表）")
 

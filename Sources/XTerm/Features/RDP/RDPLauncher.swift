@@ -41,6 +41,9 @@ final class RDPLauncher {
     private(set) var lastErrorLines: [String] = []
     /// 最近一次启动的实际子进程参数（诊断/测试：证明 argv 无密码）
     private(set) var lastLaunchArguments: [String] = []
+    /// P1：退出分类回调（MainActor；AppState 编排原生认证卡：凭据被拒→弹卡重试）。
+    /// 在终止处理 Task 内与 lastOutcome 同帧调用，保证调用方读到的是最终态
+    var onOutcome: (@MainActor (RDPConnectionOutcome) -> Void)?
 
     init(config: SessionConfig, executableURL: URL? = nil) {
         self.config = config
@@ -137,10 +140,11 @@ final class RDPLauncher {
         self.process = process
 
         // 凭据写入 stdin：一行密码 + EOF（数据滞留管道缓冲直至子进程 NLA 时读取；
-        // 32KB 管道缓冲远大于密码长度，写端不阻塞）
-        if !password.isEmpty {
-            try? stdinPipe.fileHandleForWriting.write(contentsOf: Data((password + "\n").utf8))
-        }
+        // 32KB 管道缓冲远大于密码长度，写端不阻塞）。
+        // P1 细节：密码为空也必须写入空行——若什么都不写即关写端，FreeRDP 读到 EOF
+        // 会放弃 /from-stdin 退回 SDL 英文认证窗（本次改造要消灭的界面）；
+        // 空行 = 空密码，照常送达 NLA 由服务器裁决（需求 3.1.4 的合理提示路径）
+        try? stdinPipe.fileHandleForWriting.write(contentsOf: Data((password + "\n").utf8))
         try? stdinPipe.fileHandleForWriting.close()
 
         // 退出分类（terminationHandler 在后台线程回调 → 切主线程落状态）
@@ -161,6 +165,8 @@ final class RDPLauncher {
                     NSLog("TermFlow RDP：会话 %@ 退出分类=%@",
                           sessionID, String(describing: outcome))
                 }
+                // P1：通知编排方（AppState → 原生认证卡错误展示/重试）
+                self.onOutcome?(outcome)
             }
         }
         return nil
@@ -219,6 +225,10 @@ final class RDPLauncher {
         args.append("/cert:tofu")
         args.append("/clipboard")
         args.append("+auto-reconnect")
+        // P1：关闭 SDL 连接进度/错误窗（英文）——加载与错误反馈由 TermFlow 原生
+        // 认证卡接管（加载态/错误分类/重试）；凭据经 /from-stdin 提供，SDL 认证窗
+        // 本就不触发（sdl_authenticate_ex 取凭据链前两级生效）
+        args.append("-sdl-connection-dialog")
 
         return args
     }

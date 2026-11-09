@@ -121,6 +121,8 @@ final class AppState: ObservableObject {
     private var vncWindows: [UUID: VNCWindowController] = [:]
     /// RDP 外部进程（FreeRDP SDL 客户端，独立窗口）
     private var rdpLaunchers: [UUID: RDPLauncher] = [:]
+    /// RDP 原生认证窗口（v0.28.12 P1：按会话隔离；与 rdpLaunchers 同键）
+    private var rdpAuthWindows: [UUID: RDPAuthenticationWindow] = [:]
 
     private func openVNCWindow(_ config: SessionConfig) async {
         if let existing = vncWindows[config.id] {
@@ -156,33 +158,121 @@ final class AppState: ObservableObject {
         if let running = rdpLaunchers[config.id], running.isRunning {
             return
         }
+        // 认证卡已在显示：前置（用户可能切走了焦点）
+        if let authWindow = rdpAuthWindows[config.id], !authWindow.isClosed {
+            authWindow.show()
+            return
+        }
+
         // v0.28.10 P0：RDP 凭据读写经统一抽象（CredentialStoring → 当前 SecretVault 实现）
         let credentials: CredentialStoring = secretVault
-        var password = await credentials.readCredential(sessionID: config.id) ?? ""
-        if password.isEmpty {
-            guard let typed = SessionPasswordPrompt.ask(
-                title: "RDP 认证",
-                message: "请输入 \(config.host) 的登录密码",
-                confirmTitle: "连接"
-            ) else { return }
-            // P0：空密码不进入子进程——stdin 无凭据会使 FreeRDP 退回 SDL 英文认证窗
-            // （本次改造要消灭的界面）；原生认证卡（P1）将带校验与重试
-            guard !typed.isEmpty else { return }
-            password = typed
-            try? await credentials.saveCredential(typed, sessionID: config.id)
+        let saved = await credentials.readCredential(sessionID: config.id) ?? ""
+        if saved.isEmpty {
+            // 无凭据：弹 TermFlow 原生认证卡（P1 替代 NSAlert 密码框）
+            presentRDPAuthentication(config: config, initialOutcome: nil)
+        } else {
+            // 已保存凭据：直连；失败（凭据被拒等）经 onOutcome 弹认证卡重试
+            rdpLaunchProcess(config, password: saved)
         }
-        // P0：启动器不再持有密码属性——launch(password:) 写入 stdin 管道后即出作用域
+    }
+
+    // MARK: RDP 原生认证编排（P1）
+
+    /// 拉起子进程并挂失败回执路由（onOutcome → 已有认证卡则原卡展示错误，
+    /// 否则新弹——覆盖「已存凭据直连失败」与「提交后失败重试」两条路径）
+    private func rdpLaunchProcess(_ config: SessionConfig, password: String) {
         let launcher = RDPLauncher(config: config)
+        launcher.onOutcome = { [weak self] outcome in
+            guard let self, outcome != .exitedCleanly, outcome != .cancelled else { return }
+            if let authWindow = self.rdpAuthWindows[config.id], !authWindow.isClosed {
+                authWindow.presentFailure(outcome)
+            } else {
+                self.presentRDPAuthentication(config: config, initialOutcome: outcome)
+            }
+        }
         if let error = launcher.launch(password: password) {
-            let alert = NSAlert()
-            alert.alertStyle = .warning
-            alert.messageText = "RDP 启动失败"
-            alert.informativeText = error
-            alert.addButton(withTitle: "好")
-            alert.runModal()
+            // 认证卡在屏时错误上卡（如引擎启动失败），否则 NSAlert 兜底
+            if let authWindow = rdpAuthWindows[config.id], !authWindow.isClosed {
+                authWindow.presentFailure(.connectFailed)
+                authWindow.show()
+            } else {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "RDP 启动失败"
+                alert.informativeText = error
+                alert.addButton(withTitle: "好")
+                alert.runModal()
+            }
             return
         }
         rdpLaunchers[config.id] = launcher
+        // 提交路径的认证卡进入「连接中」（成功超时关卡在卡内）
+        rdpAuthWindows[config.id]?.noteConnecting()
+    }
+
+    /// 弹出（或重弹）原生认证卡
+    private func presentRDPAuthentication(config: SessionConfig, initialOutcome: RDPConnectionOutcome?) {
+        let credentials: CredentialStoring = secretVault
+        let authWindow = RDPAuthenticationWindow(
+            config: config,
+            savedCredentialExists: credentials.hasCredential(sessionID: config.id),
+            initialOutcome: initialOutcome,
+            onSubmitRequest: { [weak self] username, domain, password, remember in
+                self?.rdpHandleAuthenticationSubmit(
+                    config, username: username, domain: domain,
+                    password: password, remember: remember
+                )
+            },
+            onCancelRequest: { [weak self] in
+                self?.rdpHandleAuthenticationCancel(configID: config.id)
+            },
+            onClosed: { [weak self] in
+                self?.rdpAuthWindows[config.id] = nil
+            }
+        )
+        rdpAuthWindows[config.id] = authWindow
+        authWindow.show()
+    }
+
+    /// 认证卡提交：写回用户名/域（非机密配置项）→ 按勾选保存/删除凭据 → 重启进程
+    private func rdpHandleAuthenticationSubmit(_ originalConfig: SessionConfig,
+                                               username: String,
+                                               domain: String,
+                                               password: String,
+                                               remember: Bool) {
+        // 需求 六：支持修改用户名、域（持久化到会话配置）
+        var config = originalConfig
+        if config.username != username {
+            config.username = username
+        }
+        if config.protoSettings.domain != domain {
+            config.protoSettings.domain = domain
+        }
+        if config != originalConfig {
+            store.upsert(config)
+        }
+
+        let credentials: CredentialStoring = secretVault
+        if remember {
+            // 勾选：保存（与既有路径行为一致——提交即存；若密码有误，失败回卡
+            // 修正后重存覆盖，最终留存的是最后提交值）
+            Task { @MainActor in
+                try? await credentials.saveCredential(password, sessionID: config.id)
+            }
+        } else {
+            // 未勾选：不得擅自保留旧凭据（需求 3.2）——删除已存，下次连接重新询问
+            credentials.deleteCredential(sessionID: config.id)
+        }
+
+        rdpLaunchProcess(config, password: password)
+    }
+
+    /// 认证卡取消（按钮/Esc/红绿灯）：终止本次连接进程（无遗留等待线程——
+    /// 子进程被 SIGTERM，onOutcome 分类为 cancelled 不回弹）
+    private func rdpHandleAuthenticationCancel(configID: UUID) {
+        if let launcher = rdpLaunchers[configID], launcher.isRunning {
+            launcher.terminate()
+        }
     }
 
     /// 打开文件管理（SFTP）

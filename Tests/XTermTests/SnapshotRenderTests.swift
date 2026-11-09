@@ -929,6 +929,83 @@ struct SnapshotRenderTests {
         }
     }
 
+    // MARK: - v0.28.12 RDP 原生认证卡（P1）
+
+    /// RDP 认证卡四形态渲染：表单（深/浅色）、错误回执、连接中 Loading。
+    /// 样式对齐需求 §2.2（居中卡片：图标+标题+服务器地址/用户名/域(折叠)/密码/
+    /// 记住凭据/取消+连接）；错误卡按 P0 退出分类文案（需求 §3.4）。
+    @Test("RDP 认证卡渲染（表单深浅色 + 错误 + 连接中）")
+    func renderRDPAuthenticationCard() throws {
+        _ = NSApplication.shared
+
+        func authCardModel() -> RDPAuthFormModel {
+            var config = SessionConfig()
+            config.name = "渲染机"
+            config.host = "192.0.2.10"
+            config.port = 3389
+            config.username = "Administrator"
+            config.proto = .rdp
+            return RDPAuthFormModel(config: config, savedCredentialExists: false)
+        }
+
+        func card(_ model: RDPAuthFormModel, scheme: ColorScheme) -> some View {
+            RDPAuthenticationView(model: model, onSubmit: {}, onCancel: {})
+                .background(TermFlowPalette.windowBackground)
+                .preferredColorScheme(scheme)
+                .padding(20)
+        }
+
+        // 表单 · 深色（默认色）
+        let formDark = try #require(
+            renderViewPNG(card(authCardModel(), scheme: .dark), size: CGSize(width: 500, height: 460)),
+            "认证卡（表单·深色）渲染失败"
+        )
+        #expect(formDark.count > 15_000, "表单深色渲染应有实际内容（当前 \(formDark.count)）")
+
+        // 表单 · 浅色
+        let formLight = try #require(
+            renderViewPNG(card(authCardModel(), scheme: .light), size: CGSize(width: 500, height: 460)),
+            "认证卡（表单·浅色）渲染失败"
+        )
+        #expect(formLight.count > 15_000, "表单浅色渲染应有实际内容（当前 \(formLight.count)）")
+        #expect(formDark != formLight, "深浅色应产出不同渲染")
+
+        // 错误回执（凭据被拒）
+        let errorModel = RDPAuthFormModel(
+            config: {
+                var config = SessionConfig()
+                config.host = "192.0.2.10"
+                config.port = 3389
+                config.username = "Administrator"
+                config.proto = .rdp
+                return config
+            }(),
+            savedCredentialExists: false,
+            initialOutcome: .credentialsRejected
+        )
+        let errorPNG = try #require(
+            renderViewPNG(card(errorModel, scheme: .dark), size: CGSize(width: 500, height: 460)),
+            "认证卡（错误）渲染失败"
+        )
+        #expect(errorPNG != formDark, "错误态应与表单态不同")
+
+        // 连接中 Loading
+        let connectingModel = authCardModel()
+        connectingModel.phase = .connecting
+        let connectingPNG = try #require(
+            renderViewPNG(card(connectingModel, scheme: .dark), size: CGSize(width: 500, height: 460)),
+            "认证卡（连接中）渲染失败"
+        )
+        #expect(connectingPNG != formDark, "Loading 态应与表单态不同")
+
+        if let dir = Self.archiveDir() {
+            try formDark.write(to: dir.appendingPathComponent("rdp-auth-form-dark.png"))
+            try formLight.write(to: dir.appendingPathComponent("rdp-auth-form-light.png"))
+            try errorPNG.write(to: dir.appendingPathComponent("rdp-auth-error.png"))
+            try connectingPNG.write(to: dir.appendingPathComponent("rdp-auth-connecting.png"))
+        }
+    }
+
     // MARK: - v0.13.0 双栏快照
 
     /// 真实 SFTP 连接下的双栏窗口离屏渲染：验证左右栏、传输队列与工具栏布局可正常绘制，

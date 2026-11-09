@@ -413,6 +413,8 @@ struct ServerHubView: View {
     @State private var searchText = ""
     @State private var connectingID: UUID?
     @State private var selectedIDs: Set<UUID> = []
+    /// v0.28.7：单击选中的行（视觉高亮；连接改为双击/操作列按钮触发）
+    @State private var selectedRowID: UUID?
     @StateObject private var reachability = ServerReachability()
     /// 手动刷新序列（触发重探）
     @State private var probeTick = 0
@@ -525,32 +527,69 @@ struct ServerHubView: View {
     // MARK: 表格
 
     private var table: some View {
-        // v0.28.3：横向可滚——表格固定列宽（~1130）不再向父级传播最小宽度需求，
+        // v0.28.3：横向可滚——表格固定列宽（~1110）不再向父级传播最小宽度需求，
         // 窄窗/左右栏展开时中央区不会被撑爆挤掉兄弟栏（布局协作：左右栏保持
         // 用户设定宽，表格内容在中央区内横向滚动）
         // v0.28.4：真实窗口（macOS 26 WindowGroup 宿主）下双轴 ScrollView 会把
-        // 小于视口的内容垂直居中——服务只有几行时表格整体掉到窗口中部，
-        // 表头与统计行之间出现大片空白（用户截图红框）。用外层 GeometryReader
-        // 量出视口高，内容 minHeight ≥ 视口高并顶部对齐：内容不小于视口 →
-        // 居中在数学上不可能；横向保持自然宽（~1110）→ 横向滚动不受影响；
-        // 行数超出视口时 minHeight 不构成约束 → 纵向滚动照常
+        // 小于视口的内容垂直居中——用外层 GeometryReader 量视口高，内容
+        // minHeight ≥ 视口高并顶部对齐根治（内容不小于视口 → 居中数学上不可能）。
+        // v0.28.7：双轴拆为「垂直滚动（外）+ 横向滚动（内，前 12 列）+ 固定操作列（右）」
+        // ——操作列不随横向滚动移动（Excel 冻结列式），任意窗口宽度下连接按钮始终
+        // 可见；左右两块同在垂直滚动内容里 → 垂直天然同步；行高/表头高两侧一致对齐。
+        // 宽窗接缝修复：内容放得下时若自然宽 < 视口宽，两块间会出现空白带、表头
+        // 底部分隔线在接缝处断开——minWidth 恰好填满视口（表头/行尾都有 Spacer
+        // 吸收富余），分隔线与行背景贯通至操作列；放不下时 minWidth 不构成约束。
         GeometryReader { geo in
-            ScrollView([.vertical, .horizontal]) {
-                VStack(spacing: 0) {
-                    tableHeader
-                    LazyVStack(spacing: 0) {
-                        ForEach(displayList) { config in
-                            row(config)
+            ScrollView(.vertical) {
+                HStack(spacing: 0) {
+                    ScrollView(.horizontal) {
+                        VStack(spacing: 0) {
+                            headerScrollCells
+                            LazyVStack(spacing: 0) {
+                                ForEach(displayList) { config in
+                                    rowScrollCells(config)
+                                }
+                            }
                         }
+                        .padding(.bottom, 10)
+                        .frame(minHeight: geo.size.height, alignment: .top)
+                        .frame(minWidth: geo.size.width - 60, alignment: .leading)
                     }
+                    actionColumn
                 }
-                .padding(.bottom, 10)
-                .frame(minHeight: geo.size.height, alignment: .top)
             }
         }
     }
 
-    private var tableHeader: some View {
+    /// 操作列表头（吸右固定区顶部格，与 headerScrollCells 同底色/同高/同底部分隔线）
+    private var headerActionCell: some View {
+        Text("操作")
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(TermFlowPalette.textTertiary)
+            .frame(width: 60, height: 26, alignment: .center)
+            .background(TermFlowPalette.panelSubBackground)
+            .overlay(alignment: .bottom) { Rectangle().fill(TermFlowPalette.divider).frame(height: 1) }
+    }
+
+    /// 吸右操作列（固定 60pt：表头格 + 各行操作格 + 末尾补白）
+    private var actionColumn: some View {
+        VStack(spacing: 0) {
+            headerActionCell
+            LazyVStack(spacing: 0) {
+                ForEach(displayList) { config in
+                    rowActionCell(config)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .frame(width: 60)
+        .background(TermFlowPalette.terminalBackground)
+    }
+
+    // MARK: 表头
+
+    /// 横向滚动区表头（前 12 列；操作列表头在吸右固定区）
+    private var headerScrollCells: some View {
         HStack(spacing: 0) {
             headerCheck
             headerCell("名称", width: 150)
@@ -564,7 +603,6 @@ struct ServerHubView: View {
             headerCell("内存", width: 84)
             headerCell("标签", width: 44)
             headerCell("备注", width: 130)
-            headerCell("操作", width: 60, align: .center)
             Spacer(minLength: 12)
         }
         .padding(.horizontal, 12)
@@ -612,19 +650,18 @@ struct ServerHubView: View {
             .frame(width: width, alignment: align == .center ? .center : .leading)
     }
 
-    // MARK: 行
+    // MARK: 行（v0.28.7 拆为滚动行 + 吸右操作格；背景规则两侧一致保持视觉连续）
 
-    @ViewBuilder
-    private func row(_ config: SessionConfig) -> some View {
-        let picked = selectedIDs.contains(config.id)
-        let connecting = connectingID == config.id
-        ServerRow(
+    /// 横向滚动区行（前 12 列）：单击选中 / 双击连接 / 右键菜单
+    private func rowScrollCells(_ config: SessionConfig) -> some View {
+        ServerRowScrollCells(
             config: config,
-            picked: picked,
-            connecting: connecting,
+            picked: selectedIDs.contains(config.id),
+            selected: selectedRowID == config.id,
             isLive: isLive(config),
             reachability: reachability.results[config.id],
             onTogglePick: { togglePick(config) },
+            onSelectRow: { selectedRowID = config.id },
             onConnect: { connect(config) },
             onEdit: { onEditSession(config) },
             onDuplicate: {
@@ -632,6 +669,18 @@ struct ServerHubView: View {
             },
             onDelete: { sessionStore.delete(id: config.id) },
             onToggleFavorite: { sessionStore.toggleFavorite(config.id) }
+        )
+    }
+
+    /// 吸右操作格（固定列，不随横向滚动移动）：连接按钮 / 连接中转圈
+    private func rowActionCell(_ config: SessionConfig) -> some View {
+        ServerRowActionCell(
+            config: config,
+            picked: selectedIDs.contains(config.id),
+            selected: selectedRowID == config.id,
+            connecting: connectingID == config.id,
+            onConnect: { connect(config) },
+            onSelectRow: { selectedRowID = config.id }
         )
     }
 
@@ -686,13 +735,28 @@ struct ServerHubView: View {
 
 // MARK: - 表格行（v0.28.2：参照参考图——橙色服务器图标/蓝色分组/状态点/规格缓存）
 
-private struct ServerRow: View {
+// MARK: - 表格行（v0.28.2：参照参考图——橙色服务器图标/蓝色分组/状态点/规格缓存；
+// v0.28.5：OS 品牌徽标；v0.28.7 拆为滚动行 + 吸右操作格，行背景规则两侧一致保持视觉连续）
+
+/// 行背景规则（复选选中 > 单击选中 > 悬停 > 透明；滚动行与吸右操作格共用）
+private enum ServerRowStyles {
+    static func background(picked: Bool, selected: Bool, hovering: Bool) -> Color {
+        if picked { return TermFlowPalette.accent.opacity(0.10) }
+        if selected { return TermFlowPalette.rowSelected }
+        if hovering { return TermFlowPalette.rowHover }
+        return Color.clear
+    }
+}
+
+/// 横向滚动区行（前 12 列）：单击选中 / 双击连接 / 右键菜单
+private struct ServerRowScrollCells: View {
     let config: SessionConfig
     let picked: Bool
-    let connecting: Bool
+    let selected: Bool
     let isLive: Bool
     let reachability: Bool?
     var onTogglePick: () -> Void
+    var onSelectRow: () -> Void
     var onConnect: () -> Void
     var onEdit: () -> Void
     var onDuplicate: () -> Void
@@ -755,14 +819,16 @@ private struct ServerRow: View {
                     .lineLimit(1)
                     .truncationMode(.tail), width: 130
             )
-            actionCell
             Spacer(minLength: 12)
         }
         .padding(.horizontal, 12)
         .frame(height: 40)
-        .background(rowBackground)
+        .background(ServerRowStyles.background(picked: picked, selected: selected, hovering: hovering))
         .contentShape(Rectangle())
-        .onTapGesture { onConnect() }
+        // v0.28.7：双击手势在前、单击在后（SwiftUI 官方模式：双击不误触单击）——
+        // 单击 = 选中高亮；双击 = 连接
+        .onTapGesture(count: 2) { onConnect() }
+        .onTapGesture { onSelectRow() }
         .onHover { hovering = $0 }
         .contextMenu {
             Button("连接") { onConnect() }
@@ -772,12 +838,7 @@ private struct ServerRow: View {
             Divider()
             Button("删除", role: .destructive) { onDelete() }
         }
-    }
-
-    private var rowBackground: Color {
-        if picked { return TermFlowPalette.accent.opacity(0.10) }
-        if hovering { return TermFlowPalette.rowHover }
-        return Color.clear
+        .help("单击选中，双击连接；右侧操作列可直接连接；右键编辑/收藏/复制/删除")
     }
 
     private var checkBox: some View {
@@ -796,6 +857,7 @@ private struct ServerRow: View {
         }
         .buttonStyle(.plain)
         .frame(width: 34)
+        .help("勾选加入批量连接")
     }
 
     /// 名称列：OS 品牌徽标 + 名称（收藏星标）
@@ -843,31 +905,48 @@ private struct ServerRow: View {
         }
     }
 
-    /// 操作列：连接中转圈，否则蓝色「连接」文字按钮
-    @ViewBuilder
-    private var actionCell: some View {
-        if connecting {
-            HStack(spacing: 4) {
-                ProgressView().controlSize(.small)
-                Text("连接中")
-                    .font(.system(size: 9))
-                    .foregroundStyle(TermFlowPalette.accent)
-            }
-            .frame(width: 60)
-        } else {
-            Button("连接", action: onConnect)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(TermFlowPalette.accent)
-                .buttonStyle(.plain)
-                .frame(width: 60)
-        }
-    }
-
     private func cell<Content: View>(_ content: Content, width: CGFloat) -> some View {
         content
             .font(.system(size: 10))
             .frame(width: width, alignment: .leading)
             .lineLimit(1)
+    }
+}
+
+/// 吸右操作格（固定列，不随横向滚动移动）：连接按钮 / 连接中转圈。
+/// 单击选中、双击连接与滚动行一致；行背景同规则保持视觉连续
+private struct ServerRowActionCell: View {
+    let config: SessionConfig
+    let picked: Bool
+    let selected: Bool
+    let connecting: Bool
+    var onConnect: () -> Void
+    var onSelectRow: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Group {
+            if connecting {
+                HStack(spacing: 4) {
+                    ProgressView().controlSize(.small)
+                    Text("连接中")
+                        .font(.system(size: 9))
+                        .foregroundStyle(TermFlowPalette.accent)
+                }
+            } else {
+                Button("连接", action: onConnect)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(TermFlowPalette.accent)
+                    .buttonStyle(.plain)
+            }
+        }
+        .frame(width: 60, height: 40)
+        .background(ServerRowStyles.background(picked: picked, selected: selected, hovering: hovering))
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) { onConnect() }
+        .onTapGesture { onSelectRow() }
+        .onHover { hovering = $0 }
+        .help(connecting ? "连接中…" : "连接「\(config.displayName)」（双击行同样可连）")
     }
 }
 

@@ -682,6 +682,56 @@ struct SnapshotRenderTests {
         }
     }
 
+    /// v0.28.7 操作列吸右回归：表格结构由双轴 ScrollView 拆为「垂直滚动 + 横向滚动
+    /// （前 12 列）+ 固定操作列（右 60pt）」。窄窗（上一测试）下超宽列横向滚出画面
+    /// 但操作列恒可见；本测试渲染宽窗（1500，中央区 ≥ 表格自然宽 1170）——
+    /// 全部列无需滚动即完整呈现，操作列收在表格最右端。两形态存档供人工核对
+    /// 吸右列与滚动行的高度/背景连续性。
+    @Test("宽窗操作列吸右回归（全列可见时操作列收末尾）")
+    func renderWideWindowActionColumn() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("termflow-wide-snap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let db = try #require(try? AppDatabase.openDatabase(at: dir.appendingPathComponent("snap.sqlite").path),
+                              "测试库打开失败")
+        let store = SessionStore(database: db)
+        let appState = AppState(store: store)
+        let osNames: [String?] = ["Ubuntu 22.04.4 LTS", "Microsoft Windows Server 2019", "CentOS Linux 7.9.2009", "Debian GNU/Linux 12"]
+        let protos: [SessionProtocol] = [.ssh, .rdp, .ssh, .ssh]
+        for (i, host) in ["192.0.2.201", "192.0.2.202", "192.0.2.203", "192.0.2.204"].enumerated() {
+            var config = SessionConfig()
+            config.name = "宽窗服务器 \(i + 1)"
+            config.host = host
+            config.username = "root"
+            config.group = i % 2 == 0 ? "能源行业" : "政务行业"
+            config.cpuCores = 4 * (i + 1)
+            config.memTotalBytes = UInt64(8_000_000_000) * UInt64(i + 1)
+            config.hostSpecAt = Date()
+            config.osName = osNames[i]
+            config.proto = protos[i]
+            config.note = "备注\(i + 1)"
+            store.upsert(config)
+        }
+
+        let png = try #require(
+            renderViewPNG(
+                MainWorkspaceView(
+                    appState: appState,
+                    sessionStore: store,
+                    snippetStore: SnippetStore(database: db),
+                    onNewSession: {},
+                    onEditSession: { _ in }
+                ),
+                size: CGSize(width: 1500, height: 760)
+            ),
+            "宽窗整窗渲染失败"
+        )
+        #expect(png.count > 50_000, "宽窗渲染应有实际内容（当前 \(png.count)）")
+        if let dir = Self.archiveDir() {
+            try? png.write(to: dir.appendingPathComponent("hub-wide-action-column.png"))
+        }
+    }
+
     // MARK: - v0.28.5 操作系统品牌徽标（表格名称列图标）
 
     @Test("OS 品牌检测：osName 映射 + RDP 协议推断")

@@ -20,6 +20,8 @@ struct ConnectionsPane: View {
     @State private var searchText = ""
     /// 折叠的分组名（组头点击切换；不持久化，与 v0.7 布局口径一致）
     @State private var collapsedGroups: Set<String> = []
+    /// v0.28.7：单击选中的会话（视觉高亮；连接改为双击触发）
+    @State private var selectedConfigID: UUID?
 
     /// 分组展示键：空 group → 「未分组」
     static let ungroupedLabel = "未分组"
@@ -67,8 +69,11 @@ struct ConnectionsPane: View {
                             groupHeader(group.name, count: group.sessions.count)
                             if !collapsedGroups.contains(group.name) {
                                 ForEach(group.sessions) { config in
-                                    SessionConfigRow(config: config) {
-                                        select(config)
+                                    SessionConfigRow(config: config,
+                                                     isSelected: selectedConfigID == config.id) {
+                                        selectedConfigID = config.id
+                                    } onConnect: {
+                                        connectRow(config)
                                     } onEdit: {
                                         onEditSession(config)
                                     } onDuplicate: {
@@ -126,7 +131,8 @@ struct ConnectionsPane: View {
         .help(name == Self.ungroupedLabel ? "未指定分组的会话（点击折叠/展开）" : "分组「\(name)」（点击折叠/展开）")
     }
 
-    private func select(_ config: SessionConfig) {
+    /// v0.28.7：双击发起连接（单击不再直连——先选中高亮，防误触）
+    private func connectRow(_ config: SessionConfig) {
         onConnect(config)
         hint = "「\(config.displayName)」发起连接——凭据/主机密钥确认后自动建立终端标签"
         Task {
@@ -202,11 +208,14 @@ struct ConnectionsPane: View {
 
 struct SessionConfigRow: View {
     let config: SessionConfig
-    let onSelect: () -> Void
-    let onEdit: () -> Void
-    let onDuplicate: () -> Void
-    let onDelete: () -> Void
-    let onToggleFavorite: () -> Void
+    /// v0.28.7：单击选中高亮态
+    var isSelected: Bool
+    var onSelect: () -> Void
+    var onConnect: () -> Void
+    var onEdit: () -> Void
+    var onDuplicate: () -> Void
+    var onDelete: () -> Void
+    var onToggleFavorite: () -> Void
     @State private var hovering = false
 
     var body: some View {
@@ -247,8 +256,14 @@ struct SessionConfigRow: View {
         }
         .padding(.horizontal, 8)
         .frame(height: 40)
-        .background(RoundedRectangle(cornerRadius: 6).fill(hovering ? TermFlowPalette.rowHover : Color.clear))
+        .background(RoundedRectangle(cornerRadius: 6).fill(
+            isSelected ? TermFlowPalette.rowSelected
+            : (hovering ? TermFlowPalette.rowHover : Color.clear)
+        ))
         .contentShape(Rectangle())
+        // v0.28.7：双击手势在前、单击在后（SwiftUI 官方模式：双击不误触单击）——
+        // 单击 = 选中高亮；双击 = 连接
+        .onTapGesture(count: 2) { onConnect() }
         .onTapGesture { onSelect() }
         .onHover { hovering = $0 }
         .contextMenu {
@@ -260,7 +275,7 @@ struct SessionConfigRow: View {
         }
         .help("""
         \(config.displayName) · \(config.authSummary)
-        \(config.note.isEmpty ? "" : "备注：\(config.note)\n")点击选中；右键编辑/收藏/复制/删除
+        \(config.note.isEmpty ? "" : "备注：\(config.note)\n")单击选中，双击连接；右键编辑/收藏/复制/删除
         """)
     }
 }

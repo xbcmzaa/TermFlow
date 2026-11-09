@@ -16,9 +16,57 @@ final class XTermAppDelegate: NSObject, NSApplicationDelegate {
 #endif
     /// SFTP 浏览器窗口标题（与 WindowGroup 名保持同步，红绿灯融合识别用）
     static let sftpBrowserWindowTitle = "SFTP 浏览器"
-    /// v0.28.11：设置窗口标题（SwiftUI Settings 场景按系统区域给出；中文环境实测为「设置」，
-    /// 英文环境为 Settings——isFusedWindow 双标题匹配）
+    /// 设置窗口标题（SwiftUI Settings 场景中文环境实测为「设置」，英文环境为 Settings）。
+    /// v0.28.14：不再参与融合式识别——设置窗口回归系统标准标题栏
     static let settingsWindowTitle = "设置"
+
+#if DEBUG
+    /// 截取自有窗口全帧（含标题栏与红绿灯）写 PNG；失败打印原因不中断（调试通道）。
+    ///
+    /// 背景与取径：v0.28.11 用 cacheDisplay 验证设置窗——抓不到 NSThemeFrame 层
+    /// （红绿灯/标题栏），形成验证缺口。真实全窗截图只能走 CGWindowListCreateImage：
+    /// 该函数在 macOS 15 SDK 起标 obsoleted（编译期封锁，Apple 力推 ScreenCaptureKit），
+    /// 但 ScreenCaptureKit 的 SCShareableContent 不含调用进程自身窗口（无法自摄），
+    /// 且符号本身因二进制兼容在运行时仍可用——本 DEBUG 专用通道经 dlsym 取符号调用，
+    /// 截自有窗口无需录屏权限；Apple 若移除符号则优雅失败、不崩溃。
+    private static func captureWindowFramePNG(_ window: NSWindow, toPath path: String) {
+        let windowNumber = window.windowNumber
+        guard windowNumber >= 0 else {
+            print("SETTINGS_SNAPSHOT_FAIL invalid-window")
+            return
+        }
+        // 常量值与 CGWindow.h 一致（Swift 侧已 obsoleted 无法引用）：
+        // kCGWindowListOptionIncludingWindow = 1<<3
+        // kCGWindowImageBoundsIgnoreFraming = 1<<0（CGRectNull 时不含阴影）
+        // kCGWindowImageBestResolution = 1<<3（Retina 取 2x 像素）
+        let listOption: UInt32 = 1 << 3
+        let imageOption: UInt32 = (1 << 0) | (1 << 3)
+        typealias CreateImageFn = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+        guard let coreGraphics = dlopen(
+            "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY
+        ), let symbol = dlsym(coreGraphics, "CGWindowListCreateImage") else {
+            print("SETTINGS_SNAPSHOT_FAIL dlsym")
+            return
+        }
+        let createImage = unsafeBitCast(symbol, to: CreateImageFn.self)
+        guard let image = createImage(.null, listOption, UInt32(windowNumber), imageOption)?
+            .takeRetainedValue() else {   // Create Rule：函数名含 Create，调用方持有
+            print("SETTINGS_SNAPSHOT_FAIL cg-capture")
+            return
+        }
+        let rep = NSBitmapImageRep(cgImage: image)
+        guard let png = rep.representation(using: .png, properties: [:]) else {
+            print("SETTINGS_SNAPSHOT_FAIL png-encode")
+            return
+        }
+        do {
+            try png.write(to: URL(fileURLWithPath: path))
+            print("SETTINGS_SNAPSHOT_OK \(path)")
+        } catch {
+            print("SETTINGS_SNAPSHOT_FAIL write \(error)")
+        }
+    }
+#endif
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         applyFusedTitleBar()
@@ -53,30 +101,83 @@ final class XTermAppDelegate: NSObject, NSApplicationDelegate {
             self?.pruneMenuArtifacts()
         }
 #if DEBUG
-        // 调试：TERMFLOW_SETTINGS_WINDOW=general|about 启动后以真实窗口渲染设置页（截图核对 Liquid Glass 用）
-        if let target = ProcessInfo.processInfo.environment["TERMFLOW_SETTINGS_WINDOW"] {
+        // 调试：TERMFLOW_SETTINGS_WINDOW=<key> 打开真实 Settings 场景窗口（截图核对用）。
+        //      经 AppKit showSettingsWindow: 触发——与 App 菜单「设置…」同一链路，保证
+        //      截到的就是 SwiftUI Settings 场景原生窗口（标题栏/侧栏通顶/红绿灯全部系统
+        //      真实形态；自建 NSHostingView 窗口无 toolbar 融合结构，首版实测形态失真）。
+        //      key ∈ general|appearance|terminal|enhancements|connections|shortcuts|about；
+        //      TERMFLOW_SETTINGS_SIZE=900x680 可选窗口尺寸；
+        //      TERMFLOW_SETTINGS_APPEARANCE=dark|light 可选外观（写入本进程 defaults 域）；
+        //      TERMFLOW_SETTINGS_SNAPSHOT=/path.png 上屏稳定后截全窗 PNG（含标题栏与红绿灯）并自动退出
+        if let targetKey = ProcessInfo.processInfo.environment["TERMFLOW_SETTINGS_WINDOW"] {
             Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(900))
-                let sections: [String: SettingsView.SettingsSection] = [
-                    "general": .general, "theme": .theme, "color": .color,
-                    "typography": .typography, "cursor": .cursor,
-                    "highlighting": .highlighting, "about": .about,
-                ]
-                if let target = sections[target] { SettingsView.pendingSection = target }
-                let window = NSWindow(
-                    contentRect: NSRect(x: 0, y: 0, width: 980, height: 760),
-                    styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
-                    backing: .buffered,
-                    defer: false
-                )
-                window.title = "设置"
-                window.titlebarAppearsTransparent = true
-                window.contentView = NSHostingView(rootView: SettingsView())
-                window.isReleasedWhenClosed = false
-                window.center()
+                if let appearance = ProcessInfo.processInfo.environment["TERMFLOW_SETTINGS_APPEARANCE"] {
+                    TerminalSettings.shared.appearance = appearance
+                }
+                if let target = SettingsView.SettingsSection.allCases.first(where: { $0.key == targetKey }) {
+                    SettingsView.pendingSection = target
+                }
+                // ① 触发真实 Settings 场景窗口：App 菜单「设置…」项（⌘,）performActionForItem——
+                //    与用户点击同一分发路径（macOS 26/27 中 SwiftUI 菜单项 action 统一包装为
+                //    menuAction:，sendAction(showSettingsWindow:) 旧技法已失效，菜单 dump 实证）
+                var opened = false
+                if let appMenu = NSApp.mainMenu?.items.first?.submenu,
+                   let index = appMenu.items.firstIndex(where: { $0.keyEquivalent == "," && !$0.isSeparatorItem }) {
+                    appMenu.performActionForItem(at: index)
+                    opened = true
+                }
+                if !opened {
+                    _ = NSApp.sendAction(NSSelectorFromString("showSettingsWindow:"), to: nil, from: nil)
+                    opened = true   // 旧系统（macOS 15/25）回退路径，成败由下方窗口存在性判定
+                }
+                try? await Task.sleep(for: .milliseconds(800))
+                // 场景窗口识别按标题（SwiftUI 场景窗 contentView 经 Optional 包装打印为
+                // Optional<NSView>，类型名不含 SettingsView——诊断 WINDOW_DUMP 实证）
+                guard let window = NSApp.windows.first(where: {
+                    $0.title == Self.settingsWindowTitle || $0.title == "Settings"
+                }) else {
+                    print("SETTINGS_SNAPSHOT_FAIL open-settings")
+                    if ProcessInfo.processInfo.environment["TERMFLOW_SETTINGS_SNAPSHOT"] != nil {
+                        NSApp.terminate(nil)
+                    }
+                    return
+                }
+                self?.debugSettingsWindow = window
+                // 形态确定性应用（与视图挂接/标题识别三路幂等互备——截图通道必须稳定）
+                Self.applySettingsWindowForm(window)
+                // ② 主工作台窗口退场（设置窗已建立；避免抢焦点/入镜）
+                for workspaceWindow in NSApp.windows
+                where String(describing: type(of: workspaceWindow.contentView)).contains("MainWorkspaceView") {
+                    workspaceWindow.orderOut(nil)
+                }
+                if let raw = ProcessInfo.processInfo.environment["TERMFLOW_SETTINGS_SIZE"] {
+                    let parts = raw.split(separator: "x").compactMap { Int($0) }
+                    if parts.count == 2 {
+                        window.setContentSize(NSSize(width: parts[0], height: parts[1]))
+                        window.center()
+                    }
+                }
+                NSApp.setActivationPolicy(.regular)   // 裸二进制无 bundle：不显式注册则 activate 被忽略，红绿灯呈未激活灰色
                 NSApp.activate(ignoringOtherApps: true)
                 window.makeKeyAndOrderFront(nil)
-                self?.debugSettingsWindow = window
+                if let pngPath = ProcessInfo.processInfo.environment["TERMFLOW_SETTINGS_SNAPSHOT"] {
+                    try? await Task.sleep(for: .milliseconds(1000))
+                    // 激活是异步生效且裸进程可能被用户操作反复抢走焦点——轮询至稳定
+                    for _ in 0..<12 {
+                        if window.isKeyWindow && NSApp.isActive {
+                            try? await Task.sleep(for: .milliseconds(250))
+                            if window.isKeyWindow && NSApp.isActive { break }
+                        }
+                        NSApp.activate(ignoringOtherApps: true)
+                        window.makeKeyAndOrderFront(nil)
+                        try? await Task.sleep(for: .milliseconds(300))
+                    }
+                    print("WINDOW_STATE key=\(window.isKeyWindow) main=\(window.isMainWindow) appActive=\(NSApp.isActive)")
+                    print("WINDOW_MASK \(String(describing: window.styleMask.rawValue)) closable=\(window.styleMask.contains(.closable)) mini=\(window.styleMask.contains(.miniaturizable)) zoom=\(window.styleMask.contains(.resizable)) full=\(window.styleMask.contains(.fullSizeContentView))")
+                    Self.captureWindowFramePNG(window, toPath: pngPath)
+                    NSApp.terminate(nil)
+                }
             }
         }
 #endif
@@ -101,7 +202,15 @@ final class XTermAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// 移除菜单栏中的系统残留项：本项目未使用 NavigationSplitView，
+    /// v0.28.14：设置「通用 › 窗口行为」——关闭最后一个窗口时退出。
+    /// 默认 false：保持既有行为（全部窗口关闭后应用驻留，可从 Dock 重新打开）
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        TerminalSettings.shared.quitOnLastWindowClosed
+    }
+
+    /// 移除菜单栏中的系统残留项：主工作台/SFTP 未使用系统侧栏；v0.28.14 设置页改用
+    /// NavigationSplitView 后，SwiftUI 注入的英文 Toggle Sidebar 系统项仍按残留清理
+    /// （设置侧栏可通过拖动分隔条调整宽度或收起）；
     /// SwiftUI 仍会注入 toggleSidebar:（且落在「帮助」菜单，显示为英文）；
     /// 多场景（主窗口/设置/SFTP）还会让听写、表情与符号重复出现。此处去重。
     private func pruneMenuArtifacts() {
@@ -148,9 +257,10 @@ final class XTermAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// 融合式窗口识别：主工作台、SFTP 浏览器或设置窗口（标题或宿主视图类型；SwiftUI
-    /// 首次变 key 之后才赋标题，双条件防错过首个时机）。v0.28.11：设置窗口纳入
-    /// 融合式——用户要求对齐 macOS 26/27 设计（侧栏通顶、红绿灯悬浮其上，
-    /// 系统设置 App 形态；SwiftUI Settings 场景默认带旧式标题栏条）
+    /// 首次变 key 之后才赋标题，双条件防错过首个时机）。
+    /// v0.28.14：设置窗口改为 macOS 27 系统设置形态——侧栏材质通顶（内容铺满标题栏）
+    /// 但标题保持可见悬浮（free-floating text，WWDC26 Session 289：侧栏延伸至窗口边缘、
+    /// 标题为标题栏 free-floating text、hard-edge 滚动边缘效果）；主工作台/SFTP 维持隐藏标题
     private func isFusedWindow(_ window: NSWindow) -> Bool {
         if window.title == Self.mainWindowTitle
             || window.title == Self.sftpBrowserWindowTitle
@@ -161,11 +271,37 @@ final class XTermAppDelegate: NSObject, NSApplicationDelegate {
         let contentTypeName = String(describing: type(of: window.contentView))
         return contentTypeName.contains("MainWorkspaceView")
             || contentTypeName.contains("SFTPDualPaneWindow")
-            || contentTypeName.contains("SettingsView")
     }
 
-    /// 主工作台 / SFTP 浏览器 / 设置窗口融合处理（其余场景窗口保持系统原生样式）
+    /// v0.28.14 设置窗口形态（macOS 27 系统设置式）：
+    ///  - titlebarAppearsTransparent：去掉标题栏横带，侧栏材质通顶、红绿灯悬浮其上；
+    ///  - titleVisibility .visible：标题「设置」悬浮显示（free-floating text）；
+    ///  - styleMask 补 .miniaturizable/.resizable：SwiftUI Settings 场景窗口默认禁用
+    ///    最小化/缩放（实测 rawValue 32771，对应按钮灰色不可用——用户要求检查项）；
+    ///  - 由 SettingsView 挂窗回调（SettingsWindowTreatment）与本类标题识别双路应用，
+    ///    不依赖 didBecomeKey 与标题赋值时序（单靠标题识别存在首开不生效的窗口期）。
+    static func applySettingsWindowForm(_ window: NSWindow) {
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .visible
+        if !window.styleMask.contains(.fullSizeContentView) {
+            window.styleMask.insert(.fullSizeContentView)
+        }
+        if !window.styleMask.contains(.miniaturizable) {
+            window.styleMask.insert(.miniaturizable)
+        }
+        if !window.styleMask.contains(.resizable) {
+            window.styleMask.insert(.resizable)
+        }
+    }
+
+    /// 主工作台 / SFTP 浏览器融合处理；设置窗口为 macOS 27 系统设置形态
+    ///（侧栏通顶 + 标题悬浮 + 原生红绿灯三键可用）
     private func fusedTitleBar(_ window: NSWindow) {
+        let isSettings = window.title == Self.settingsWindowTitle || window.title == "Settings"
+        if isSettings {
+            Self.applySettingsWindowForm(window)
+            return
+        }
         guard isFusedWindow(window) else { return }
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
@@ -180,6 +316,9 @@ struct XTermApp: App {
     @NSApplicationDelegateAdaptor(XTermAppDelegate.self) var appDelegate
     @StateObject private var appState = AppState()
     @StateObject private var snippetStore = SnippetStore()
+    /// v0.28.14：强调色设置（通用 › 强调色）——非「跟随系统」时给三个场景内容挂
+    /// .tint，原生控件（按钮/开关/选中态）与 TermFlow 自绘元素统一取色
+    @ObservedObject private var settings = TerminalSettings.shared
 
     init() {
         // P2（RDP 认证改造）：askpass helper 模式拦截——本进程被 FreeRDP popen 拉起
@@ -202,6 +341,7 @@ struct XTermApp: App {
             )
                 .environmentObject(appState)   // 真实会话层（Phase 3 终端接入用）
                 .frame(minWidth: 1080, minHeight: 640)
+                .tint(settings.accentTintColor)
                 // 单一 sheet 入口（编辑器/凭据/主机密钥；多 sheet 修饰符在 macOS 会互卡）
                 // v0.10.1：内容经 AppSheetFactory 构造。此前直接内联构造，sheet 继承不到
                 // 上面那行 environmentObject（挂载点在其内侧之外），三个 sheet 视图读取
@@ -271,16 +411,20 @@ struct XTermApp: App {
             }
         }
 
+        // v0.28.14：macOS 27 原生形态——系统标准标题栏（原生红绿灯 + 标题「设置」）
+        // + NavigationSplitView 原生侧栏；不再融合标题栏（详见 SettingsView 头注释）
         Settings {
             SettingsView()
+                .tint(settings.accentTintColor)
         }
-        .defaultSize(width: 980, height: 760)
+        .defaultSize(width: 900, height: 680)
 
         // v0.13.0：SFTP 浏览器窗口（本地 ↔ 远程；双向拖拽 / 智能上传 / 断点续传 / 预览 / Chmod）
         // v0.19.2：改名「SFTP 浏览器」；红绿灯融合（同主窗口）；外观跟随设置的字体/颜色外观项
         WindowGroup(XTermAppDelegate.sftpBrowserWindowTitle, id: "sftp-dual", for: UUID.self) { $configID in
             SFTPDualPaneWindow(configID: configID)
                 .environmentObject(appState)
+                .tint(settings.accentTintColor)
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1120, height: 680)

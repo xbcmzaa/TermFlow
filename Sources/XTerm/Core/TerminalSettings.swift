@@ -89,6 +89,37 @@ final class TerminalSettings: ObservableObject {
         didSet { defaults.set(appearance, forKey: "app.appearance") }
     }
 
+    // MARK: - 通用与连接（v0.28.14 macOS 27 原生设置页新增；旧键全部不动，零迁移成本）
+
+    /// 强调色："system" 跟随系统，其余为 TermFlow 预设（取色见 TermFlowPalette.accent）
+    @Published var accent: String {
+        didSet { defaults.set(accent, forKey: "app.accent") }
+    }
+    /// 界面语言："system" 跟随系统（当前界面为简体中文，选项先行保留）
+    @Published var language: String {
+        didSet { defaults.set(language, forKey: "app.language") }
+    }
+    /// 关闭最后一个窗口时退出应用（默认 false：保持驻留 Dock 的既有行为）
+    @Published var quitOnLastWindowClosed: Bool {
+        didSet { defaults.set(quitOnLastWindowClosed, forKey: "app.quitOnLastWindow") }
+    }
+    /// 终端回滚缓冲行数（SwiftTerm 默认 500；对新打开的终端生效）
+    @Published var scrollbackLines: Int {
+        didSet { defaults.set(scrollbackLines, forKey: "terminal.scrollback") }
+    }
+    /// 新建 SSH/SFTP 会话初始建连超时（秒；会话编辑器内仍可单独调整）
+    @Published var sshConnectTimeoutSeconds: Int {
+        didSet { defaults.set(sshConnectTimeoutSeconds, forKey: "app.connections.sshTimeout") }
+    }
+    /// 新建 RDP 会话默认分辨率（值域同 ProtocolSettings.resolution）
+    @Published var rdpDefaultResolution: String {
+        didSet { defaults.set(rdpDefaultResolution, forKey: "app.connections.rdpResolution") }
+    }
+    /// 新建 VNC 会话默认画质（值域同 ProtocolSettings.quality）
+    @Published var vncDefaultQuality: String {
+        didSet { defaults.set(vncDefaultQuality, forKey: "app.connections.vncQuality") }
+    }
+
     // MARK: 智能命令补全（v0.27 任务书 §8.4）
 
     /// 启用命令提示总开关
@@ -125,6 +156,12 @@ final class TerminalSettings: ObservableObject {
         case "light": return .light
         default: return nil
         }
+    }
+
+    /// SwiftUI 场景 tint：「跟随系统」时不覆盖（nil 保持系统强调色），
+    /// 预设时返回 TermFlowPalette.accent 让原生控件统一取色
+    var accentTintColor: Color? {
+        accent == "system" ? nil : TermFlowPalette.accent
     }
 
     var theme: TerminalTheme {
@@ -188,6 +225,17 @@ final class TerminalSettings: ObservableObject {
         highlightTimestamp = flag("terminal.semantic.timestamp")
         highlightHash = flag("terminal.semantic.hash")
         appearance = defaults.string(forKey: "app.appearance") ?? "system"
+
+        // v0.28.14 通用与连接（新增键默认值与旧键回读）
+        accent = defaults.string(forKey: "app.accent") ?? "system"
+        language = defaults.string(forKey: "app.language") ?? "system"
+        quitOnLastWindowClosed = defaults.object(forKey: "app.quitOnLastWindow") as? Bool ?? false
+        let scrollback = defaults.integer(forKey: "terminal.scrollback")
+        scrollbackLines = scrollback > 0 ? scrollback : 500
+        let sshTimeout = defaults.integer(forKey: "app.connections.sshTimeout")
+        sshConnectTimeoutSeconds = sshTimeout > 0 ? sshTimeout : 30
+        rdpDefaultResolution = defaults.string(forKey: "app.connections.rdpResolution") ?? "auto"
+        vncDefaultQuality = defaults.string(forKey: "app.connections.vncQuality") ?? "balanced"
 
         // 智能命令补全（任务书 §8.4；设置页 UI 在 P6）
         suggestionEnabled = defaults.object(forKey: "terminal.suggest.enabled") as? Bool ?? true

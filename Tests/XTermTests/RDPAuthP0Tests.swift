@@ -127,22 +127,27 @@ struct RDPAuthP0Tests {
     }
 }
 
-// MARK: - v0.28.11 设置窗口融合标题栏（真实 AppDelegate 识别链路）
+// MARK: - v0.28.14 设置窗口 macOS 27 系统设置形态（真实 AppDelegate 链路）
 
 @MainActor
-struct SettingsFusedWindowTests {
+struct SettingsWindowNativeTitleBarTests {
 
-    /// AppDelegate.isFusedWindow 经 didFinishLaunching → applyFusedTitleBar 全链路：
-    /// 标题「设置」（SwiftUI Settings 场景中文环境标题）+ SettingsView 宿主的窗口
-    /// 应被融合（透明标题栏 + 隐藏标题 + fullSizeContentView）；无关窗口不受影响。
-    @Test("设置窗口纳入融合式标题栏（标题识别 + 无关窗口不误伤）")
-    func settingsWindowGetsFusedTitleBar() {
+    /// 设置窗口形态三路应用（视图挂接 SettingsWindowTreatment / 标题识别 / applySettingsWindowForm）
+    /// 之标题识别路径经 didFinishLaunching → applyFusedTitleBar 全链路：
+    /// 设置窗（标题「设置」/"Settings"）＝透明标题栏（侧栏材质通顶）+ 标题可见悬浮
+    /// （free-floating）+ 补齐被场景默认禁用的最小化/缩放（实测 rawValue 32771 缺
+    /// .miniaturizable/.resizable，按钮灰色不可用——用户要求检查项）；
+    /// 主工作台窗口仍为旧融合形态；无关窗口不受影响。
+    @Test("设置窗口 macOS 27 形态（侧栏通顶+标题悬浮+三键可用）；主工作台仍融合")
+    func settingsWindowGetsMacOS27Form() {
         let delegate = XTermAppDelegate()
 
         // ① 模拟 Settings 场景窗口：标题「设置」+ NSHostingView<SettingsView>
+        //    （styleMask 按场景窗口实测 rawValue 32771：.titled/.closable/.fullSizeContentView，
+        //    无 .miniaturizable/.resizable）
         let settingsWindow = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 980, height: 760),
-            styleMask: [.titled, .closable, .resizable],
+            contentRect: NSRect(x: 0, y: 0, width: 900, height: 680),
+            styleMask: [.titled, .closable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
@@ -150,7 +155,17 @@ struct SettingsFusedWindowTests {
         settingsWindow.contentView = NSHostingView(rootView: SettingsView())
         settingsWindow.isReleasedWhenClosed = false
 
-        // ② 无关窗口（不得误伤）
+        // ② 主工作台窗口（v0.28.11 起融合，应保持）
+        let mainWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 900, height: 680),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        mainWindow.title = XTermAppDelegate.mainWindowTitle
+        mainWindow.isReleasedWhenClosed = false
+
+        // ③ 无关窗口（不得误伤）
         let otherWindow = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
             styleMask: [.titled, .closable],
@@ -164,21 +179,161 @@ struct SettingsFusedWindowTests {
             Notification(name: NSApplication.didFinishLaunchingNotification, object: nil)
         )
 
-        #expect(settingsWindow.titleVisibility == .hidden, "设置窗口标题应隐藏")
-        #expect(settingsWindow.titlebarAppearsTransparent, "设置窗口标题栏应透明")
-        #expect(settingsWindow.styleMask.contains(.fullSizeContentView),
-                "设置窗口应内容铺满标题栏区（红绿灯悬浮）")
-        #expect(otherWindow.styleMask.contains(.fullSizeContentView) == false,
-                "无关窗口不应被融合")
+        // 设置窗口：macOS 27 系统设置形态
+        #expect(settingsWindow.titlebarAppearsTransparent, "标题栏应透明（侧栏材质通顶、无标题栏横带）")
+        #expect(settingsWindow.titleVisibility == .visible, "标题「设置」应可见悬浮（free-floating text）")
+        #expect(settingsWindow.styleMask.contains(.fullSizeContentView), "内容应铺满标题栏区（侧栏通顶）")
+        #expect(settingsWindow.styleMask.contains(.miniaturizable),
+                "最小化能力应补齐（SwiftUI Settings 场景默认禁用——实测 32771）")
+        #expect(settingsWindow.styleMask.contains(.resizable),
+                "缩放能力应补齐（SwiftUI Settings 场景默认禁用——实测 32771）")
+
+        // 原生红绿灯三键齐全且启用（不自绘、不隐藏、不禁用）
+        guard let close = settingsWindow.standardWindowButton(.closeButton),
+              let miniaturize = settingsWindow.standardWindowButton(.miniaturizeButton),
+              let zoom = settingsWindow.standardWindowButton(.zoomButton) else {
+            Issue.record("红绿灯三键（关闭/最小化/缩放）应齐全——系统标准标题栏")
+            return
+        }
+        #expect(close.isEnabled, "关闭按钮应启用")
+        #expect(miniaturize.isEnabled, "最小化按钮应启用")
+        #expect(zoom.isEnabled, "缩放按钮应启用")
+
+        // 主工作台仍为旧融合形态（隐藏标题，行为不回退）
+        #expect(mainWindow.styleMask.contains(.fullSizeContentView), "主工作台应保持融合式标题栏")
+        #expect(mainWindow.titleVisibility == .hidden, "主工作台标题应保持隐藏")
+        #expect(mainWindow.styleMask.contains(.miniaturizable), "主工作台最小化能力不应受影响")
+
+        // 无关窗口保持原生（不被误伤）
+        #expect(otherWindow.titlebarAppearsTransparent == false, "无关窗口标题栏不应被改透明")
         #expect(otherWindow.titleVisibility != .hidden, "无关窗口标题保持原生")
 
-        // ③ 英文环境回退标题
+        // ④ 英文环境回退标题 Settings 同样应用 macOS 27 形态
         settingsWindow.title = "Settings"
         delegate.applicationDidFinishLaunching(
             Notification(name: NSApplication.didFinishLaunchingNotification, object: nil)
         )
-        #expect(settingsWindow.styleMask.contains(.fullSizeContentView),
-                "英文标题 Settings 也应识别（系统区域回退）")
+        #expect(settingsWindow.titleVisibility == .visible, "英文标题 Settings 也应标题可见")
+        #expect(settingsWindow.styleMask.contains(.miniaturizable), "英文标题也应补齐三键能力")
+    }
+
+    /// applySettingsWindowForm 直测（幂等：重复应用不产生副作用）
+    @Test("applySettingsWindowForm 幂等（重复应用不副作用）")
+    func applySettingsWindowFormIsIdempotent() {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 900, height: 680),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        XTermAppDelegate.applySettingsWindowForm(window)
+        XTermAppDelegate.applySettingsWindowForm(window)   // 三路互备意味着可能多次应用
+        #expect(window.titleVisibility == .visible)
+        #expect(window.titlebarAppearsTransparent)
+        #expect(window.styleMask.contains(.miniaturizable))
+        #expect(window.styleMask.contains(.resizable))
+        #expect(window.styleMask.contains(.fullSizeContentView))
+    }
+}
+
+// MARK: - v0.28.14 通用/连接设置项行为（新增七项：默认值/持久化/接线）
+
+@MainActor
+struct GeneralSettingsBehaviorTests {
+
+    /// 新增设置项默认值、didSet 持久化与回读（自定义 defaults 域，不触真实用户数据）
+    @Test("新增设置项：默认值与 didSet 持久化（自定义 defaults 域）")
+    func newSettingsKeysPersist() throws {
+        let suiteName = "termflow-general-settings-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = TerminalSettings(defaults: defaults)
+        // 默认值（旧库无新键时的迁移语义）
+        #expect(settings.accent == "system")
+        #expect(settings.language == "system")
+        #expect(settings.quitOnLastWindowClosed == false)
+        #expect(settings.scrollbackLines == 500)
+        #expect(settings.sshConnectTimeoutSeconds == 30)
+        #expect(settings.rdpDefaultResolution == "auto")
+        #expect(settings.vncDefaultQuality == "balanced")
+
+        // didSet 写回
+        settings.accent = "purple"
+        settings.language = "zh-Hans"
+        settings.quitOnLastWindowClosed = true
+        settings.scrollbackLines = 2000
+        settings.sshConnectTimeoutSeconds = 15
+        settings.rdpDefaultResolution = "1920x1080"
+        settings.vncDefaultQuality = "high"
+        #expect(defaults.string(forKey: "app.accent") == "purple")
+        #expect(defaults.string(forKey: "app.language") == "zh-Hans")
+        #expect(defaults.bool(forKey: "app.quitOnLastWindow") == true)
+        #expect(defaults.integer(forKey: "terminal.scrollback") == 2000)
+        #expect(defaults.integer(forKey: "app.connections.sshTimeout") == 15)
+        #expect(defaults.string(forKey: "app.connections.rdpResolution") == "1920x1080")
+        #expect(defaults.string(forKey: "app.connections.vncQuality") == "high")
+
+        // 重新加载回读持久化值（旧键全部不动，新键正常读取）
+        let reloaded = TerminalSettings(defaults: defaults)
+        #expect(reloaded.accent == "purple")
+        #expect(reloaded.language == "zh-Hans")
+        #expect(reloaded.quitOnLastWindowClosed == true)
+        #expect(reloaded.scrollbackLines == 2000)
+        #expect(reloaded.sshConnectTimeoutSeconds == 15)
+        #expect(reloaded.rdpDefaultResolution == "1920x1080")
+        #expect(reloaded.vncDefaultQuality == "high")
+
+        // tint 语义：跟随系统 → 不覆盖（nil）；预设 → 产生 tint
+        #expect(settings.accentTintColor != nil, "预设强调色应产生场景 tint")
+        settings.accent = "system"
+        #expect(settings.accentTintColor == nil, "跟随系统时不应覆盖系统强调色")
+    }
+
+    /// createSession 接线：设置「连接」页默认值预填新会话
+    ///（测试进程 defaults 域与正式应用相互独立，无 bundle id 的测试宿主）
+    @Test("createSession 连接默认值接线（超时/RDP 分辨率/VNC 画质预填）")
+    func createSessionAppliesConnectionDefaults() throws {
+        let shared = TerminalSettings.shared
+        let originalTimeout = shared.sshConnectTimeoutSeconds
+        let originalResolution = shared.rdpDefaultResolution
+        let originalQuality = shared.vncDefaultQuality
+        let originalAccent = shared.accent
+        defer {
+            shared.sshConnectTimeoutSeconds = originalTimeout
+            shared.rdpDefaultResolution = originalResolution
+            shared.vncDefaultQuality = originalQuality
+            shared.accent = originalAccent
+        }
+
+        shared.sshConnectTimeoutSeconds = 15
+        shared.rdpDefaultResolution = "1920x1080"
+        shared.vncDefaultQuality = "high"
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("termflow-createsession-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dbPath = dir.appendingPathComponent("snap.sqlite").path
+        let db = try #require(try? AppDatabase.openDatabase(at: dbPath), "测试库打开失败")
+        let appState = AppState(store: SessionStore(database: db))
+
+        appState.createSession()
+        guard case .editor(let model)? = appState.activeSheet else {
+            Issue.record("createSession 应打开会话编辑器 sheet")
+            return
+        }
+        #expect(model.config.connectTimeoutSeconds == 15, "新会话应预填 SSH 建连超时")
+        #expect(model.config.protoSettings.resolution == "1920x1080", "新会话应预填 RDP 分辨率")
+        #expect(model.config.protoSettings.quality == "high", "新会话应预填 VNC 画质")
+
+        // 强调色 tint 联动（shared 与 TermFlowPalette 同读标准 defaults 域）
+        shared.accent = "purple"
+        #expect(UserDefaults.standard.string(forKey: "app.accent") == "purple",
+                "didSet 应写回标准 defaults（TermFlowPalette 直读该键）")
+        #expect(shared.accentTintColor != nil, "预设强调色应产生场景 tint")
+        shared.accent = "system"
+        #expect(shared.accentTintColor == nil, "跟随系统时不应覆盖系统强调色")
     }
 }
 

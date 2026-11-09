@@ -840,93 +840,80 @@ struct SnapshotRenderTests {
         }
     }
 
-    // MARK: - v0.15.0 终端外观设置
+    // MARK: - v0.15.0 终端外观设置（v0.28.14 七分类形态回归）
 
-    @Test("设置页离屏渲染（左导航 + 通用/关于）")
+    @Test("设置页离屏渲染（NavigationSplitView + 通用/关于/终端增强）")
     func renderTerminalSettings() throws {
         SettingsView.pendingSection = nil
         let generalPNG = try #require(
-            renderViewPNG(SettingsView(), size: CGSize(width: 980, height: 760)),
+            renderViewPNG(SettingsView(), size: CGSize(width: 900, height: 680)),
             "设置页（通用）离屏渲染失败"
         )
         #expect(generalPNG.count > 20_000, "设置页渲染应有实际内容（当前 \(generalPNG.count) 字节）")
 
         SettingsView.pendingSection = .about
         let aboutPNG = try #require(
-            renderViewPNG(SettingsView(), size: CGSize(width: 980, height: 760)),
+            renderViewPNG(SettingsView(), size: CGSize(width: 900, height: 680)),
             "设置页（关于）离屏渲染失败"
         )
         #expect(aboutPNG.count > 20_000, "关于页渲染应有实际内容（当前 \(aboutPNG.count) 字节）")
         #expect(generalPNG != aboutPNG, "切换分类后内容应不同")
 
-        // v0.27 智能补全设置节（P6：命令补全开关组 + Shell 集成指引）
-        SettingsView.pendingSection = .completion
-        let completionPNG = try #require(
-            renderViewPNG(SettingsView(), size: CGSize(width: 980, height: 760)),
-            "设置页（智能补全）离屏渲染失败"
+        // v0.27 智能补全设置节（P6；v0.28.14 并入「终端增强」分类）
+        SettingsView.pendingSection = .enhancements
+        let enhancementsPNG = try #require(
+            renderViewPNG(SettingsView(), size: CGSize(width: 900, height: 680)),
+            "设置页（终端增强）离屏渲染失败"
         )
-        #expect(completionPNG.count > 20_000, "智能补全节渲染应有实际内容（当前 \(completionPNG.count) 字节）")
+        #expect(enhancementsPNG.count > 20_000, "终端增强节渲染应有实际内容（当前 \(enhancementsPNG.count) 字节）")
 
         if let dir = Self.archiveDir() {
             try generalPNG.write(to: dir.appendingPathComponent("settings-general.png"))
             try aboutPNG.write(to: dir.appendingPathComponent("settings-about.png"))
-            try completionPNG.write(to: dir.appendingPathComponent("settings-completion.png"))
+            try enhancementsPNG.write(to: dir.appendingPathComponent("settings-enhancements.png"))
         }
     }
 
-    // MARK: - v0.28.11 设置窗口融合标题栏 + 关于页真实图标
+    // MARK: - v0.28.14 设置窗口 macOS 27 原生形态（七分类内容渲染）
 
-    /// 融合式设置窗口渲染：真实 NSWindow（fullSizeContentView + 透明标题栏 + 隐藏标题，
-    /// 与 AppDelegate.fusedTitleBar 产物一致）承载 SettingsView——验证 ①侧栏玻璃材质
-    /// 通顶（内容铺满标题栏区）②侧栏行内容下移避开红绿灯区（safeAreaInset 34pt 保留带）
-    /// ③关于页 appBadge 显示真实应用图标（NSApp.applicationIconImage，非 SF Symbol
-    /// terminal——用户反馈关于页 logo 未换）。存档供人工核对。
-    @Test("设置窗口融合标题栏渲染（侧栏通顶 + 红绿灯让位 + 关于页真实图标）")
-    func renderFusedSettingsWindow() throws {
-        _ = NSApplication.shared
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 980, height: 760),
-            styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
-            backing: .buffered,
-            defer: false
-        )
-        window.title = XTermAppDelegate.settingsWindowTitle
-        window.titlebarAppearsTransparent = true
-        window.titleVisibility = .hidden
-        window.isReleasedWhenClosed = false
-
-        SettingsView.pendingSection = .about
-        let hosting = NSHostingView(rootView: SettingsView()
-            .frame(width: 980, height: 760)
-            .preferredColorScheme(.dark))
-        window.contentView = hosting
-        window.setFrame(NSRect(x: 0, y: 0, width: 980, height: 760), display: true)
-        window.display()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
-        window.displayIfNeeded()
-
-        let rep = try #require(
-            NSBitmapImageRep(
-                bitmapDataPlanes: nil,
-                pixelsWide: 980, pixelsHigh: 760,
-                bitsPerSample: 8, samplesPerPixel: 4,
-                hasAlpha: true, isPlanar: false,
-                colorSpaceName: .deviceRGB,
-                bytesPerRow: 0, bitsPerPixel: 0
-            ),
-            "位图创建失败"
-        )
-        rep.size = CGSize(width: 980, height: 760)
-        hosting.cacheDisplay(in: hosting.bounds, to: rep)
-        Self.windowKeepAlive.append(window)
-        let png = try #require(
-            rep.representation(using: .png, properties: [:]),
-            "融合式设置窗口渲染失败"
-        )
-        #expect(png.count > 20_000, "融合式设置窗渲染应有实际内容（当前 \(png.count)）")
-        if let dir = Self.archiveDir() {
-            try png.write(to: dir.appendingPathComponent("settings-fused-about.png"))
+    /// 新设置页七分类逐个离屏渲染存档（内容层）；窗口级真实截图（含标题栏与红绿灯）
+    /// 走调试通道 TERMFLOW_SETTINGS_SNAPSHOT 实跑正式二进制——cacheDisplay 抓不到
+    /// NSThemeFrame 层即红绿灯（v0.28.11 的验证缺口），内容回归仍在测试内完成。
+    /// 断言：各分类非空、内容互异、深浅色确有差异。
+    @Test("设置页七分类离屏渲染（内容互异 + 深浅色差异）")
+    func renderSettingsWindowNative() throws {
+        var seen: [Data] = []
+        for section in SettingsView.SettingsSection.allCases {
+            SettingsView.pendingSection = section
+            let png = try #require(
+                renderViewPNG(
+                    SettingsView().preferredColorScheme(.dark),
+                    size: CGSize(width: 900, height: 680)
+                ),
+                "设置页（\(section.rawValue)）离屏渲染失败"
+            )
+            #expect(png.count > 20_000, "\(section.rawValue)渲染应有实际内容（当前 \(png.count) 字节）")
+            for other in seen {
+                #expect(png != other, "\(section.rawValue)应与其他分类内容可区分")
+            }
+            seen.append(png)
+            if let dir = Self.archiveDir() {
+                try png.write(to: dir.appendingPathComponent("settings-new-\(section.key).png"))
+            }
         }
+
+        // 浅色 vs 深色（同一分类）确有差异
+        SettingsView.pendingSection = .general
+        let lightPNG = try #require(
+            renderViewPNG(SettingsView().preferredColorScheme(.light), size: CGSize(width: 900, height: 680)),
+            "设置页（通用·浅色）离屏渲染失败"
+        )
+        let darkGeneral = try #require(seen.first, "通用分类渲染缺失")
+        #expect(lightPNG != darkGeneral, "深浅色应产出不同渲染")
+        if let dir = Self.archiveDir() {
+            try lightPNG.write(to: dir.appendingPathComponent("settings-new-general-light.png"))
+        }
+        SettingsView.pendingSection = nil
     }
 
     // MARK: - v0.28.12 RDP 原生认证卡（P1）

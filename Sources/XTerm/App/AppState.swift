@@ -1137,7 +1137,15 @@ final class AppState: ObservableObject {
     // MARK: - 会话库操作（侧栏调用）
 
     func createSession() {
-        activeSheet = .editor(SessionEditorModel(config: SessionConfig(), isNew: true))
+        // v0.28.14：连接默认值——设置「连接」页（SSH 建连超时 / RDP 分辨率 / VNC 画质）
+        // 预填新会话初始值；编辑器内仍可单独调整（applyProtocolChange 只换协议与端口，
+        // 不重置 protoSettings，预置值可安全存活），已有会话不受影响
+        var config = SessionConfig()
+        let settings = TerminalSettings.shared
+        config.connectTimeoutSeconds = settings.sshConnectTimeoutSeconds
+        config.protoSettings.resolution = settings.rdpDefaultResolution
+        config.protoSettings.quality = settings.vncDefaultQuality
+        activeSheet = .editor(SessionEditorModel(config: config, isNew: true))
     }
 
     func editSession(_ config: SessionConfig) {

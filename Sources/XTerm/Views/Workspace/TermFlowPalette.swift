@@ -32,7 +32,20 @@ enum TermFlowPalette {
     static let textTertiary = dyn(0x6B7280, 0x8A93A3)
 
     // 状态与强调（11.3：状态色不可只靠颜色，需配图标/文字——视图层遵守）
-    static let accent = dyn(0x2563EB, 0x3B82F6)
+    /// 强调色（v0.28.14）：跟随设置「通用 › 强调色」（UserDefaults "app.accent"，默认跟随系统）。
+    /// 计算属性直读 UserDefaults——设置变更后下一次视图求值即取新色，无需重启；
+    /// let→var 对既有调用点源码兼容。"blue" 为 TermFlow 品牌蓝（v0.28.13 前的硬编码值）
+    static var accent: Color {
+        switch UserDefaults.standard.string(forKey: "app.accent") ?? "system" {
+        case "blue": return dyn(0x2563EB, 0x3B82F6)
+        case "purple": return dyn(0x7C3AED, 0xA78BFA)
+        case "pink": return dyn(0xDB2777, 0xF472B6)
+        case "orange": return dyn(0xEA580C, 0xFB923C)
+        case "green": return dyn(0x16A34A, 0x4ADE80)
+        case "graphite": return dyn(0x374151, 0x9CA3AF)
+        default: return Color(nsColor: .controlAccentColor)
+        }
+    }
     static let statusOK = dyn(0x1DA75B, 0x34C77B)
     static let statusWarn = dyn(0xD98A06, 0xF5A623)
     static let statusError = dyn(0xD93A3F, 0xE5484D)

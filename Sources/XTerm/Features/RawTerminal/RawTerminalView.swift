@@ -78,6 +78,7 @@ struct RawTerminalSurface<Session: RawTerminalSession>: NSViewRepresentable {
     func makeNSView(context: Context) -> TerminalView {
         var options = TerminalOptions.default
         options.cursorStyle = CursorStyle(tagName: settings.swiftTermCursorStyle()) ?? .blinkBlock
+        options.scrollback = settings.scrollbackLines   // v0.28.14：设置「终端 › 滚动」回滚行数
         let view = TermFlowTerminalView(frame: .zero, font: settings.font, options: options)
         context.coordinator.view = view
         view.terminalDelegate = context.coordinator

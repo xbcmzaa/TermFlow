@@ -1,15 +1,20 @@
 import SwiftUI
 import AppKit
 
-// MARK: - 设置页（v0.23.0 重构：左路径导航 + 右具体内容）
-// 设计依据（用户要求）：
-//  - "左边是路径、右侧放具体的内容"——左侧分类导航（路径）+ 右侧按分类展示内容，
-//    内容区顶部带"设置 › 分类"面包屑；
-//  - 新增「关于」：版本/构建信息 + 开源软件致谢——引用开源逐项列出名称、许可证与主页
-//    （MIT / Apache-2.0 / ISC），完整许可证文本见仓库 THIRD_PARTY_NOTICES.md，避免侵权；
-//  - 外观跟随设置的"外观模式"（与主窗口 / SFTP 浏览器同源）；
-//  - Liquid Glass：侧栏用系统 .sidebar（macOS 26 原生玻璃材质），
-//    关于页应用徽章用 .glassEffect（26+；15/25 回退实色圆角块）。
+// MARK: - 设置页（v0.28.14 重构：macOS 27 原生形态）
+// 设计依据（用户要求 + WWDC26 Session 289「Modernize your AppKit app」+ Adopting Liquid Glass）：
+//  - 窗口：系统标准标题栏——原生红绿灯三键 + 标题「设置」（标题栏 free-floating text，
+//    自动获得 hard-edge 滚动边缘效果）；不自绘、不隐藏任何窗口装饰（融合式 hack 已退役）；
+//  - 侧栏：NavigationSplitView + List(.sidebar) 原生侧栏——延伸至窗口边缘、内容从其后
+//    流过（系统滚动边缘效果）、选中态系统强调色 + 半粗体（macOS 27 系统自动）、
+//    宽度 200–320 可拖动（ideal 230）；
+//  - 内容：Form(.formStyle(.grouped)) 分组卡片，列宽上限 660 居中（系统设置形态），
+//    超长页自然滚动，窗口缩放自适应；
+//  - 七分类：通用 / 主题与外观 / 终端 / 终端增强 / 连接 / 快捷键 / 关于——
+//    原有设置项全部保留（UserDefaults 键不变，旧数据零迁移直接读取）；
+//  - 排版：系统语义字体（Form 默认正文 + caption 脚注），清除 v0.23 版 8–12pt 手写
+//    小字号，控件高度/间距由系统统一定义；
+//  - Liquid Glass：侧栏材质/标题栏/滚动边缘效果由系统组件自动获得，不过度自定义玻璃。
 
 struct SettingsView: View {
     @ObservedObject private var settings = TerminalSettings.shared
@@ -21,58 +26,50 @@ struct SettingsView: View {
 
     enum SettingsSection: String, CaseIterable, Identifiable {
         case general = "通用"
-        case theme = "主题"
-        case color = "颜色"
-        case typography = "排版"
-        case cursor = "光标"
-        case highlighting = "语义高亮"
-        case completion = "智能补全"
+        case appearance = "主题与外观"
+        case terminal = "终端"
+        case enhancements = "终端增强"
+        case connections = "连接"
+        case shortcuts = "快捷键"
         case about = "关于"
 
         var id: String { rawValue }
 
+        /// 侧栏图标（SF Symbols；尺寸/颜色随系统选中态自动变化）
         var icon: String {
             switch self {
             case .general: return "gearshape"
-            case .theme: return "paintpalette"
-            case .color: return "eyedropper"
-            case .typography: return "text.alignleft"
-            case .cursor: return "cursorarrow"
-            case .highlighting: return "highlighter"
-            case .completion: return "sparkles"
+            case .appearance: return "paintpalette"
+            case .terminal: return "terminal"
+            case .enhancements: return "wand.and.stars"
+            case .connections: return "server.rack"
+            case .shortcuts: return "command"
             case .about: return "info.circle"
             }
         }
 
-        /// 左导航副标题（路径说明）
-        var subtitle: String {
+        /// ASCII 标识（调试环境变量通道与测试存档命名；rawValue 为中文展示名）
+        var key: String {
             switch self {
-            case .general: return "外观模式"
-            case .theme: return "配色方案"
-            case .color: return "自定义色板"
-            case .typography: return "字体与行距"
-            case .cursor: return "形状与闪烁"
-            case .highlighting: return "文本识别"
-            case .completion: return "命令补全与 Shell 集成"
-            case .about: return "版本与开源致谢"
+            case .general: return "general"
+            case .appearance: return "appearance"
+            case .terminal: return "terminal"
+            case .enhancements: return "enhancements"
+            case .connections: return "connections"
+            case .shortcuts: return "shortcuts"
+            case .about: return "about"
             }
         }
-
-        /// 内容区面包屑（路径式标题）
-        var detailTitle: String { "设置 › \(rawValue)" }
     }
 
     var body: some View {
-        HStack(spacing: 0) {
+        NavigationSplitView {
             sidebar
-            Divider()
-            content
+        } detail: {
+            detail
         }
-        .frame(minWidth: 880, minHeight: 720)
-        // v0.28.11：设置窗口改融合式标题栏（用户要求对齐 macOS 26/27 设计）——
-        // 内容铺满标题栏区，红绿灯浮于侧栏顶部（系统设置 App 形态）；
-        // AppDelegate.isFusedWindow 按标题识别本窗口并插入 fullSizeContentView
-        .ignoresSafeArea()
+        .navigationTitle("设置")
+        .frame(minWidth: 700, minHeight: 520)
         .preferredColorScheme(settings.colorScheme)
         .onAppear {
             loadFonts()
@@ -84,251 +81,241 @@ struct SettingsView: View {
         .onReceive(NotificationCenter.default.publisher(for: .termFlowShowAbout)) { _ in
             section = .about
         }
+        // 视图挂窗即应用 macOS 27 设置窗口形态（不依赖 didBecomeKey/标题赋值时序）
+        .background(SettingsWindowTreatment())
     }
 
-    // MARK: 左：路径导航
+    /// 设置窗口形态挂接：视图挂到宿主窗口时直接回调应用（侧栏通顶 + 标题悬浮 +
+    /// 补齐被 SwiftUI Settings 场景默认禁用的最小化/缩放），见
+    /// XTermAppDelegate.applySettingsWindowForm。
+    /// SwiftUI 场景首开时标题晚于 becomeKey 赋值，仅靠 AppDelegate 标题识别存在
+    /// 首开不生效的窗口期——本挂接确定生效，两条路径幂等互备。
+    private struct SettingsWindowTreatment: NSViewRepresentable {
+        func makeNSView(context: Context) -> NSView { TreatmentView() }
+        func updateNSView(_ view: NSView, context: Context) {}
+
+        final class TreatmentView: NSView {
+            override func viewDidMoveToWindow() {
+                super.viewDidMoveToWindow()
+                guard let window else { return }
+                XTermAppDelegate.applySettingsWindowForm(window)
+            }
+        }
+    }
+
+    // MARK: 左：原生侧栏（系统选中态：强调色 + 半粗体由 macOS 27 自动；不自绘样式）
 
     private var sidebar: some View {
-        List(SettingsSection.allCases, selection: $section) { item in
-            HStack(spacing: 8) {
-                Image(systemName: item.icon)
-                    .font(.system(size: 12))
-                    .foregroundStyle(section == item ? TermFlowPalette.accent : TermFlowPalette.textSecondary)
-                    .frame(width: 16)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(item.rawValue)
-                        .font(.system(size: 12, weight: section == item ? .semibold : .regular))
-                    Text(item.subtitle)
-                        .font(.system(size: 9))
-                        .foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 0)
+        List(selection: $section) {
+            ForEach(SettingsSection.allCases) { item in
+                Label(item.rawValue, systemImage: item.icon)
+                    .tag(item)
             }
-            .tag(item)
-            .padding(.vertical, 2)
-            .contentShape(Rectangle())
         }
         .listStyle(.sidebar)
-        .frame(width: 216)
-        // v0.28.11：红绿灯让位（同主窗口工具条模式）——融合标题栏后侧栏玻璃材质通顶，
-        // 系统按钮悬浮于列表上方；行内容下移避开（safeAreaInset 不缩侧栏材质范围）
-        .safeAreaInset(edge: .top, spacing: 0) {
-            Color.clear.frame(height: 34)
-        }
+        .navigationSplitViewColumnWidth(min: 200, ideal: 230, max: 320)
     }
 
-    // MARK: 右：具体内容（面包屑 + 表单）
+    // MARK: 右：分组表单（列宽上限 660 居中，长页自然滚动）
 
-    private var content: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text(section.detailTitle)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                Spacer()
+    private var detail: some View {
+        Group {
+            switch section {
+            case .general: generalPane
+            case .appearance: appearancePane
+            case .terminal: terminalPane
+            case .enhancements: enhancementsPane
+            case .connections: connectionsPane
+            case .shortcuts: shortcutsPane
+            case .about: aboutPane
             }
-            .padding(.horizontal, 20)
-            .padding(.top, 14)
-            .padding(.bottom, 4)
-
-            Form {
-                switch section {
-                case .general:
-                    generalSection
-                case .theme:
-                    themeSection
-                    previewSection
-                case .color:
-                    colorSection
-                    previewSection
-                case .typography:
-                    typographySection
-                    previewSection
-                case .cursor:
-                    cursorSection
-                case .highlighting:
-                    highlightingSection
-                case .completion:
-                    completionSection
-                case .about:
-                    aboutSection
-                    openSourceSection
-                }
-            }
-            .formStyle(.grouped)
         }
+        .frame(maxWidth: 660)
         .frame(maxWidth: .infinity)
     }
 
     // MARK: 通用
 
-    private var generalSection: some View {
-        Section {
-            Picker("外观模式", selection: $settings.appearance) {
-                Text("跟随系统").tag("system")
-                Text("深色").tag("dark")
-                Text("浅色").tag("light")
+    private var generalPane: some View {
+        Form {
+            Section {
+                Picker("外观模式", selection: $settings.appearance) {
+                    Text("跟随系统").tag("system")
+                    Text("深色").tag("dark")
+                    Text("浅色").tag("light")
+                }
+                Picker("强调色", selection: $settings.accent) {
+                    Text("跟随系统").tag("system")
+                    Text("蓝").tag("blue")
+                    Text("紫").tag("purple")
+                    Text("粉").tag("pink")
+                    Text("橙").tag("orange")
+                    Text("绿").tag("green")
+                    Text("石墨").tag("graphite")
+                }
+                Picker("语言", selection: $settings.language) {
+                    Text("跟随系统").tag("system")
+                    Text("简体中文").tag("zh-Hans")
+                }
+            } header: {
+                Text("外观")
+            } footer: {
+                Text("外观模式作用于主窗口、SFTP 浏览器与设置页；终端配色由「主题与外观」独立控制。强调色同时作用于原生控件与 TermFlow 自绘元素。")
             }
-        } header: {
-            Text("通用")
-        } footer: {
-            Text("作用于主窗口、SFTP 浏览器与设置页；终端配色由「主题」独立控制。")
-                .font(.caption)
+            Section {
+                Toggle("关闭最后一个窗口时退出", isOn: $settings.quitOnLastWindowClosed)
+            } header: {
+                Text("窗口")
+            } footer: {
+                Text("默认关闭后应用驻留 Dock，可随时重新打开；勾选后关闭全部窗口即退出应用。")
+            }
         }
+        .formStyle(.grouped)
     }
 
-    // MARK: 主题
+    // MARK: 主题与外观（配色方案 + 自定义色板 + 实时预览）
 
-    private var themeSection: some View {
-        Section {
-            Picker("配色方案", selection: $settings.themeID) {
-                ForEach(TerminalTheme.builtins) { theme in
-                    Text(theme.name).tag(theme.id)
-                }
-            }
-            .onChange(of: settings.themeID) { _, _ in
-                // 切换官方主题时清除自定义色板，避免旧覆盖遮住新主题
-                settings.customPalette = nil
-            }
-
-            HStack(spacing: 4) {
-                ForEach(Array(settings.theme.ansi.enumerated()), id: \.offset) { _, rgb in
-                    RoundedRectangle(cornerRadius: 2)
-                        .fill(rgb.color)
-                        .frame(height: 14)
-                }
-            }
-            .padding(.vertical, 2)
-
-            if let contrast = Optional(settings.theme.foregroundContrast), contrast < 4.5 {
-                Label(String(format: "前景/背景对比度 %.1f:1，低于 4.5:1", contrast),
-                      systemImage: "exclamationmark.triangle")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-            }
-        } header: {
-            Text("主题")
-        } footer: {
-            Text("256 色由 16 色按 xterm 规则推导；TrueColor 由 SGR 38;2/48;2 直接渲染。")
-                .font(.caption)
-        }
-    }
-
-    // MARK: 颜色（自定义色板）
-
-    private var colorSection: some View {
-        Section {
-            colorRow("背景", binding: paletteBinding(\.background))
-            colorRow("前景", binding: paletteBinding(\.foreground))
-            colorRow("光标", binding: paletteBinding(\.cursor))
-            colorRow("选区", binding: paletteBinding(\.selection))
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("ANSI 16 色")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                LazyVGrid(columns: Array(repeating: GridItem(.fixed(24), spacing: 8), count: 8), spacing: 8) {
-                    ForEach(0..<16, id: \.self) { index in
-                        ColorPicker("", selection: ansiBinding(index), supportsOpacity: false)
-                            .labelsHidden()
-                            .frame(width: 24, height: 24)
-                            .help("ANSI \(index)")
+    private var appearancePane: some View {
+        Form {
+            Section {
+                Picker("配色方案", selection: $settings.themeID) {
+                    ForEach(TerminalTheme.builtins) { theme in
+                        Text(theme.name).tag(theme.id)
                     }
                 }
-            }
-            .padding(.vertical, 2)
-
-            Button("恢复当前主题默认颜色") {
-                settings.customPalette = nil
-            }
-            .disabled(settings.customPalette == nil)
-        } header: {
-            Text("颜色")
-        } footer: {
-            Text("自定义仅作用于全局主题；服务器或会话指定主题时使用该主题的官方色板。")
-                .font(.caption)
-        }
-    }
-
-    private func colorRow(_ label: String, binding: Binding<Color>) -> some View {
-        LabeledContent(label) {
-            HStack {
-                ColorPicker("", selection: binding, supportsOpacity: false)
-                    .labelsHidden()
-                Text(hexString(binding.wrappedValue))
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                Spacer()
-            }
-        }
-    }
-
-    // MARK: 排版
-
-    private var typographySection: some View {
-        Section("排版") {
-            Picker("字体", selection: $settings.fontName) {
-                ForEach(fontOptions, id: \.self) { family in
-                    Text(family).tag(family)
+                .onChange(of: settings.themeID) { _, _ in
+                    // 切换官方主题时清除自定义色板，避免旧覆盖遮住新主题
+                    settings.customPalette = nil
                 }
-            }
-            Picker("字号", selection: $settings.fontSize) {
-                ForEach([10.0, 11, 12, 13, 14, 15, 16, 18, 20, 24], id: \.self) { size in
-                    Text("\(Int(size)) pt").tag(size)
+                HStack(spacing: 4) {
+                    ForEach(Array(settings.theme.ansi.enumerated()), id: \.offset) { _, rgb in
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(rgb.color)
+                            .frame(height: 14)
+                    }
                 }
+                if let contrast = Optional(settings.theme.foregroundContrast), contrast < 4.5 {
+                    Label(String(format: "前景/背景对比度 %.1f:1，低于 4.5:1", contrast),
+                          systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                }
+            } header: {
+                Text("主题")
+            } footer: {
+                Text("256 色由 16 色按 xterm 规则推导；TrueColor 由 SGR 38;2/48;2 直接渲染；切换主题会清除自定义色板。")
             }
-            LabeledContent("行距") {
-                HStack(spacing: 8) {
-                    Slider(value: $settings.lineHeight, in: 0.9...1.8, step: 0.05)
-                        .frame(width: 160)
-                    Text(String(format: "%.2f×", settings.lineHeight))
-                        .font(.system(size: 10, design: .monospaced))
+
+            Section {
+                colorRow("背景", binding: paletteBinding(\.background))
+                colorRow("前景", binding: paletteBinding(\.foreground))
+                colorRow("光标", binding: paletteBinding(\.cursor))
+                colorRow("选区", binding: paletteBinding(\.selection))
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("ANSI 16 色")
                         .foregroundStyle(.secondary)
-                        .frame(width: 48, alignment: .trailing)
+                    LazyVGrid(columns: Array(repeating: GridItem(.fixed(24), spacing: 8), count: 8), spacing: 8) {
+                        ForEach(0..<16, id: \.self) { index in
+                            ColorPicker("", selection: ansiBinding(index), supportsOpacity: false)
+                                .labelsHidden()
+                                .frame(width: 24, height: 24)
+                                .help("ANSI \(index)")
+                        }
+                    }
                 }
+                Button("恢复当前主题默认颜色") {
+                    settings.customPalette = nil
+                }
+                .disabled(settings.customPalette == nil)
+            } header: {
+                Text("自定义色板")
+            } footer: {
+                Text("自定义仅作用于全局主题；服务器或会话指定主题时使用该主题的官方色板。")
+            }
+
+            Section {
+                TerminalAppearancePreview(settings: settings)
+            } header: {
+                Text("实时预览")
             }
         }
+        .formStyle(.grouped)
     }
 
-    // MARK: 光标
+    // MARK: 终端（排版 + 光标 + 滚动）
 
-    private var cursorSection: some View {
-        Section("光标") {
-            Picker("形状", selection: $settings.cursorStyle) {
-                Text("块状").tag("block")
-                Text("竖线").tag("bar")
-                Text("下划线").tag("underline")
+    private var terminalPane: some View {
+        Form {
+            Section {
+                Picker("字体", selection: $settings.fontName) {
+                    ForEach(fontOptions, id: \.self) { family in
+                        Text(family).tag(family)
+                    }
+                }
+                Picker("字号", selection: $settings.fontSize) {
+                    ForEach([10.0, 11, 12, 13, 14, 15, 16, 18, 20, 24], id: \.self) { size in
+                        Text("\(Int(size)) pt").tag(size)
+                    }
+                }
+                LabeledContent("行距") {
+                    HStack(spacing: 8) {
+                        Slider(value: $settings.lineHeight, in: 0.9...1.8, step: 0.05)
+                            .frame(width: 160)
+                        Text(String(format: "%.2f×", settings.lineHeight))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .frame(width: 48, alignment: .leading)
+                    }
+                }
+            } header: {
+                Text("排版")
             }
-            Toggle("闪烁", isOn: $settings.cursorBlink)
-            Text("光标形状对新打开的终端生效；颜色与闪烁即时生效。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-    }
 
-    // MARK: 语义高亮
+            Section {
+                Picker("形状", selection: $settings.cursorStyle) {
+                    Text("块状").tag("block")
+                    Text("竖线").tag("bar")
+                    Text("下划线").tag("underline")
+                }
+                Toggle("闪烁", isOn: $settings.cursorBlink)
+            } header: {
+                Text("光标")
+            } footer: {
+                Text("光标形状对新打开的终端生效；颜色与闪烁即时生效。")
+            }
 
-    private var highlightingSection: some View {
-        Section("语义高亮") {
-            Toggle("启用智能语义高亮", isOn: $settings.semanticHighlightEnabled)
-            Text("只对未被 ANSI 明确着色的普通文本做识别；不修改终端缓冲区与 SSH 数据。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            ForEach(HighlightCategory.allCases) { category in
-                Toggle(category.label, isOn: binding(for: category))
-                    .disabled(!settings.semanticHighlightEnabled)
+            Section {
+                Stepper(value: $settings.scrollbackLines, in: 100...10000, step: 100) {
+                    LabeledContent("回滚行数", value: "\(settings.scrollbackLines) 行")
+                }
+            } header: {
+                Text("滚动")
+            } footer: {
+                Text("可向上翻阅的历史输出行数（100–10000）；对新打开的终端生效，已打开的终端保持原值。")
             }
         }
+        .formStyle(.grouped)
     }
 
-    // MARK: 智能补全（P6：设置页智能补全节 + Shell 集成指引）
+    // MARK: 终端增强（语义高亮 + 命令补全 + Shell 集成）
 
     /// Shell 集成安装片段的目标 shell（bash / zsh）
     @State private var integrationShell: String = "bash"
 
-    private var completionSection: some View {
-        Group {
-            Section("命令补全") {
+    private var enhancementsPane: some View {
+        Form {
+            Section {
+                Toggle("启用智能语义高亮", isOn: $settings.semanticHighlightEnabled)
+                ForEach(HighlightCategory.allCases) { category in
+                    Toggle(category.label, isOn: binding(for: category))
+                        .disabled(!settings.semanticHighlightEnabled)
+                }
+            } header: {
+                Text("语义高亮")
+            } footer: {
+                Text("只对未被 ANSI 明确着色的普通文本做识别；不修改终端缓冲区与 SSH 数据。")
+            }
+
+            Section {
                 Toggle("启用智能命令补全", isOn: $settings.suggestionEnabled)
                 if settings.suggestionEnabled {
                     Stepper(value: $settings.maxSuggestions, in: 3...15) {
@@ -342,93 +329,197 @@ struct SettingsView: View {
                     Toggle("候选显示中文说明", isOn: $settings.suggestionChineseDescriptions)
                     Toggle("候选显示分类图标", isOn: $settings.suggestionShowIcons)
                 }
+            } header: {
+                Text("命令补全")
+            } footer: {
                 Text("命令与子命令/参数来自本地知识库（71 条，零网络）；远程路径与命令存在性验证只用只读命令（ls / ps / command -v），按会话缓存，不会逐键发起请求。Enter 只填入不执行。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
 
-            Section("Shell 集成（OSC 133）") {
-                Text("不安装片段也可用（光标行启发式降级）；安装后获得精确模式：命令行重建不再依赖启发式，多行编辑/续行场景更准。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
+            Section {
                 Picker("目标 Shell", selection: $integrationShell) {
                     Text("Bash（~/.bashrc）").tag("bash")
                     Text("Zsh（~/.zshrc）").tag("zsh")
                 }
                 .pickerStyle(.segmented)
                 .frame(width: 300)
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("安装步骤")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    Text(ShellIntegrationScript.installHint(forShell: integrationShell))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                HStack {
-                    Button("复制集成片段") {
-                        let script = ShellIntegrationScript.script(forShell: integrationShell)
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(script, forType: .string)
-                    }
-                    Spacer()
-                }
-                Text("片段仅在 TermFlow 会话内生效（TERM_PROGRAM 守卫），不影响其他终端；卸载时删除 rc 文件中「TermFlow shell integration」标记区段即可。")
+                Text(ShellIntegrationScript.installHint(forShell: integrationShell))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-
-    // MARK: 实时预览
-
-    private var previewSection: some View {
-        Section("实时预览") {
-            TerminalAppearancePreview(settings: settings)
-        }
-    }
-
-    // MARK: 关于（版本 + 开源致谢）
-
-    private var aboutSection: some View {
-        Section("关于") {
-            HStack(alignment: .center, spacing: 12) {
-                appBadge
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("TermFlow")
-                        .font(.system(size: 15, weight: .semibold))
-                    Text("版本 \(appVersion)（build \(appBuild)）")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                    Text("原生 macOS SSH 工作台：多标签终端 / SFTP 浏览器 / 服务器监控 / 端口转发 / 跳板链")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                Button("复制集成片段") {
+                    let script = ShellIntegrationScript.script(forShell: integrationShell)
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(script, forType: .string)
                 }
-                Spacer()
+            } header: {
+                Text("Shell 集成（OSC 133）")
+            } footer: {
+                Text("不安装片段也可用（光标行启发式降级）；安装后获得精确模式：命令行重建不再依赖启发式，多行编辑/续行场景更准。片段仅在 TermFlow 会话内生效（TERM_PROGRAM 守卫），不影响其他终端；卸载时删除 rc 文件中「TermFlow shell integration」标记区段即可。")
             }
-            .padding(.vertical, 2)
+        }
+        .formStyle(.grouped)
+    }
 
-            LabeledContent("版权") {
-                Text("© 2026 TermFlow")
-                    .foregroundStyle(.secondary)
+    // MARK: 连接（新建会话默认值；会话编辑器内仍可单独调整）
+
+    private var connectionsPane: some View {
+        Form {
+            Section {
+                Stepper(value: $settings.sshConnectTimeoutSeconds, in: 3...300, step: 1) {
+                    LabeledContent("建连超时", value: "\(settings.sshConnectTimeoutSeconds) 秒")
+                }
+            } header: {
+                Text("SSH 与 SFTP")
+            } footer: {
+                Text("新建 SSH / SFTP 会话的初始建连超时（两者共用同一值）；已有会话保持各自设置不变。")
             }
-            LabeledContent("致谢说明") {
-                Text("感谢所有开源作者，详见下方列表")
-                    .foregroundStyle(.secondary)
+
+            Section {
+                Picker("默认分辨率", selection: $settings.rdpDefaultResolution) {
+                    Text("自动").tag("auto")
+                    Text("1280 × 720").tag("1280x720")
+                    Text("1920 × 1080").tag("1920x1080")
+                    Text("2560 × 1440").tag("2560x1440")
+                    Text("3840 × 2160").tag("3840x2160")
+                }
+            } header: {
+                Text("RDP")
+            } footer: {
+                Text("新建 RDP 会话的初始分辨率，可在会话编辑器中单独调整。")
             }
+
+            Section {
+                Picker("默认画质", selection: $settings.vncDefaultQuality) {
+                    Text("高").tag("high")
+                    Text("均衡").tag("balanced")
+                    Text("低").tag("low")
+                }
+            } header: {
+                Text("VNC")
+            } footer: {
+                Text("新建 VNC 会话的初始画质，可在会话编辑器中单独调整。")
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    // MARK: 快捷键（内置固定映射，只读对照表）
+
+    private var shortcutsPane: some View {
+        Form {
+            Section {
+                shortcutRow("命令面板", "⌘K")
+                shortcutRow("打开设置", "⌘,")
+                shortcutRow("关闭窗口", "⌘W")
+                shortcutRow("最小化", "⌘M")
+                shortcutRow("隐藏 TermFlow", "⌘H")
+                shortcutRow("隐藏其他应用", "⌥⌘H")
+                shortcutRow("退出 TermFlow", "⌘Q")
+            } header: {
+                Text("全局")
+            }
+            Section {
+                shortcutRow("复制 / 粘贴 / 全选", "⌘C / ⌘V / ⌘A")
+                shortcutRow("切换补全候选", "↑ ↓")
+                shortcutRow("填入候选（不执行）", "Return")
+                shortcutRow("关闭候选弹窗", "Esc")
+            } header: {
+                Text("终端与补全")
+            } footer: {
+                Text("当前为内置固定映射，暂不支持自定义。")
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func shortcutRow(_ label: String, _ keys: String) -> some View {
+        LabeledContent(label) {
+            Text(keys)
+                .font(.system(.body, design: .monospaced))
+                .foregroundStyle(.secondary)
         }
     }
 
-    /// 应用徽章：v0.28.11 改用真实应用图标（与 Dock/安装包同源，即 v0.28.6 品牌图标
+    // MARK: 关于（版本 + 更新 + 开源致谢）
+
+    private var aboutPane: some View {
+        Form {
+            Section {
+                HStack(alignment: .center, spacing: 12) {
+                    appBadge
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("TermFlow")
+                            .font(.title3.weight(.semibold))
+                        Text("版本 \(appVersion)（build \(appBuild)）")
+                            .font(.system(.callout, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                        Text("原生 macOS SSH 工作台：多标签终端 / SFTP 浏览器 / 服务器监控 / 端口转发 / 跳板链")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer()
+                }
+                LabeledContent("版权") {
+                    Text("© 2026 TermFlow")
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("关于")
+            }
+
+            Section {
+                LabeledContent("检查更新") {
+                    Text("手动更新")
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("更新")
+            } footer: {
+                Text("TermFlow 通过替换安装包更新：新版 .app 直接覆盖「应用程序」中的 TermFlow 即可；设置与连接数据保存在用户目录，不受影响。")
+            }
+
+            Section {
+                ForEach(Self.acknowledgements) { item in
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(item.name)
+                            Text(item.license)
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 3)
+                                        .fill(TermFlowPalette.panelSubBackground)
+                                )
+                                .foregroundStyle(TermFlowPalette.textSecondary)
+                            Spacer()
+                            Link(destination: item.url) {
+                                Image(systemName: "arrow.up.right.square")
+                            }
+                            .help(item.url.absoluteString)
+                        }
+                        Text(item.role)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                HStack {
+                    Spacer()
+                    noticesButton
+                }
+                .padding(.top, 2)
+            } header: {
+                Text("开源软件与致谢")
+            } footer: {
+                Text("以上项目版权归各自作者所有，按原许可证条款使用（MIT / Apache License 2.0 / ISC / BSD / LGPL-2.1 / GPL-2.0 / Zlib）。许可证全文见 THIRD_PARTY_NOTICES.md（随应用分发）。")
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    /// 应用徽章：v0.28.11 起使用真实应用图标（与 Dock/安装包同源，即 v0.28.6 品牌图标
     /// 「深炭底 >_ 提示符」）——此前用 SF Symbol terminal 通用图标，用户反馈关于页 logo 未换。
     /// NSApp.applicationIconImage 始终返回当前构建实际使用的图标（开发运行/打包安装两态一致）
     private var appBadge: some View {
@@ -436,49 +527,6 @@ struct SettingsView: View {
             .resizable()
             .scaledToFit()
             .frame(width: 56, height: 56)
-    }
-
-    private var openSourceSection: some View {
-        Section {
-            ForEach(Self.acknowledgements) { item in
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(item.name)
-                            .font(.system(size: 11, weight: .semibold))
-                        Text(item.license)
-                            .font(.system(size: 8, weight: .semibold))
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(
-                                RoundedRectangle(cornerRadius: 3)
-                                    .fill(TermFlowPalette.panelSubBackground)
-                            )
-                            .foregroundStyle(TermFlowPalette.textSecondary)
-                        Spacer()
-                        Link(destination: item.url) {
-                            Image(systemName: "arrow.up.right.square")
-                                .font(.system(size: 10))
-                        }
-                        .help(item.url.absoluteString)
-                    }
-                    Text(item.role)
-                        .font(.system(size: 9))
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.vertical, 2)
-            }
-
-            HStack {
-                Spacer()
-                noticesButton
-            }
-            .padding(.top, 2)
-        } header: {
-            Text("开源软件与致谢")
-        } footer: {
-            Text("以上项目版权归各自作者所有，按原许可证条款使用（MIT / Apache License 2.0 / ISC / BSD）。许可证全文见 THIRD_PARTY_NOTICES.md（随应用分发）。")
-                .font(.caption)
-        }
     }
 
     /// 打开随应用分发的第三方许可证全文（26+ 液态玻璃，15/25 回退系统样式）
@@ -578,6 +626,19 @@ struct SettingsView: View {
         settings.customPalette ?? TerminalPaletteOverride(theme: TerminalTheme.builtin(id: settings.themeID))
     }
 
+    private func colorRow(_ label: String, binding: Binding<Color>) -> some View {
+        LabeledContent(label) {
+            HStack {
+                ColorPicker("", selection: binding, supportsOpacity: false)
+                    .labelsHidden()
+                Text(hexString(binding.wrappedValue))
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+        }
+    }
+
     private func paletteBinding(_ keyPath: WritableKeyPath<TerminalPaletteOverride, TerminalTheme.RGB>) -> Binding<Color> {
         Binding(
             get: { palette[keyPath: keyPath].color },
@@ -641,8 +702,8 @@ private struct TerminalAppearancePreview: View {
         VStack(alignment: .leading, spacing: 8) {
             terminalCard
             Text("256 色 / TrueColor 由终端渲染器直接处理；自定义色板只覆盖 16 色基础色。")
-                .font(.system(size: 10))
-                .foregroundStyle(TermFlowPalette.textTertiary)
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 

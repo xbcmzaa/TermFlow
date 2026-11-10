@@ -130,7 +130,7 @@ enum RDPViewHierarchyDiagnostics {
     // MARK: - 自截图（dlsym CGWindowListCreateImage：macOS 15 SDK 符号 obsoleted，
     // 二进制兼容仍在；同 XTermAppDelegate 截图通道，自有窗口无需录屏权限）
 
-    private static func captureWindowPNG(_ window: NSWindow, to url: URL) {
+    static func captureWindowPNG(_ window: NSWindow, to url: URL) {
         guard window.windowNumber >= 0,
               let handle = dlsym(dlopen(nil, RTLD_LAZY), "CGWindowListCreateImage") else { return }
         typealias CreateImageFn = @convention(c) (CGRect, CGWindowListOption, CGWindowID,

@@ -330,6 +330,9 @@ struct XTermApp: App {
         // 绝不进入 AppKit/SwiftUI 启动路径。必须在任何应用状态构造前执行；
         // 非 helper 形态安静返回，正常启动不受影响。
         RDPAskpassHelper.interceptIfRequested()
+        // 图层冲突专项第二轮：TERMFLOW_RDP_DIAG2=1 时 App 内弹 B/C/D 诊断窗口
+        // 自动截图落盘（测试进程窗口不被 window server 合成，截图必须在正式 app 跑）
+        RDPDiagRound2Runner.scheduleIfNeeded()
     }
 
     var body: some Scene {

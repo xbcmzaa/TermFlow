@@ -16,6 +16,8 @@ final class XTermAppDelegate: NSObject, NSApplicationDelegate {
 #endif
     /// SFTP 浏览器窗口标题（与 WindowGroup 名保持同步，红绿灯融合识别用）
     static let sftpBrowserWindowTitle = "SFTP 浏览器"
+    /// RDP 独立窗口标题（Phase 4；与 WindowGroup 名同步）
+    static let rdpStandaloneWindowTitle = "远程桌面"
     /// 设置窗口标题（SwiftUI Settings 场景中文环境实测为「设置」，英文环境为 Settings）。
     /// v0.28.14：不再参与融合式识别——设置窗口回归系统标准标题栏
     static let settingsWindowTitle = "设置"
@@ -264,6 +266,7 @@ final class XTermAppDelegate: NSObject, NSApplicationDelegate {
     private func isFusedWindow(_ window: NSWindow) -> Bool {
         if window.title == Self.mainWindowTitle
             || window.title == Self.sftpBrowserWindowTitle
+            || window.title == Self.rdpStandaloneWindowTitle
             || window.title == Self.settingsWindowTitle
             || window.title == "Settings" {   // 英文系统环境回退标题
             return true
@@ -271,6 +274,7 @@ final class XTermAppDelegate: NSObject, NSApplicationDelegate {
         let contentTypeName = String(describing: type(of: window.contentView))
         return contentTypeName.contains("MainWorkspaceView")
             || contentTypeName.contains("SFTPDualPaneWindow")
+            || contentTypeName.contains("RDPStandaloneWindow")
     }
 
     /// v0.28.14 设置窗口形态（macOS 27 系统设置式）：
@@ -433,6 +437,16 @@ struct XTermApp: App {
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1120, height: 680)
+
+        // Phase 4：RDP 拖出独立窗口（移动语义——从 Tab 移除、引擎不中断，
+        // 本窗口接管渲染；关闭窗口即断开）。窗口标题常量与 sftp 同步维护。
+        WindowGroup(XTermAppDelegate.rdpStandaloneWindowTitle, id: "rdp-window", for: UUID.self) { $sessionID in
+            RDPStandaloneWindow(sessionID: sessionID)
+                .environmentObject(appState)
+                .tint(settings.accentTintColor)
+        }
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 1280, height: 820)
     }
 }
 

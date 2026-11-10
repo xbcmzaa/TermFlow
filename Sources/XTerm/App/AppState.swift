@@ -50,6 +50,12 @@ final class AppState: ObservableObject {
 
     @Published var openTabs: [OpenTab] = [] { didSet { saveWorkspaceSnapshot() } }
     @Published var activeTabID: UUID? { didSet { saveWorkspaceSnapshot() } }
+
+    /// RDP 拖出独立窗口会话登记（Phase 4）：从 openTabs 移除的运行时 RDP 会话
+    /// 引擎不销毁，由 RDPStandaloneWindow 接管（移动语义——单渲染路径，避免
+    /// 双视图抢占 engine.onFrameReady）。窗口关闭时 close+移除；不持久化
+    ///（与 RDP Tab 快照语义一致：远程会话不自动重连）。
+    @Published var rdpDetachedSessions: [UUID: RDPNativeSession] = [:]
     /// 当前活跃 Sheet（单一枚举，避免多 sheet 修饰符冲突）
     @Published var activeSheet: ActiveSheet? { didSet { handleSheetDismiss(oldValue) } }
     /// 进行中的连接过程（v0.28.1：连接弹窗数据源；nil = 无弹窗）
@@ -858,6 +864,26 @@ final class AppState: ObservableObject {
     func closeTab(id: UUID) {
         guard let tab = openTabs.first(where: { $0.id == id }) else { return }
         close(tab)
+    }
+
+    // MARK: - RDP 拖出独立窗口（Phase 4：移动语义）
+
+    /// RDP Tab → 独立窗口：从 openTabs 移除但不断开引擎（视图层随后调
+    /// openWindow(id: "rdp-window", value: session.id) 打开窗口）。
+    /// 引擎与帧通道由独立窗口的 RDPWorkspaceView 接管——单渲染路径不变。
+    func detachRDPSession(_ session: RDPNativeSession) {
+        session.isDetached = true  // RDPWorkspaceView.onDisappear 兑底不 close
+        if activeTabID == session.id {
+            activeTabID = openTabs.last(where: { $0.id != session.id })?.id
+        }
+        openTabs.removeAll { $0.id == session.id }
+        rdpDetachedSessions[session.id] = session
+    }
+
+    /// 独立窗口关闭：断开引擎 + 移除登记（RDPStandaloneWindow.onDisappear 调）
+    func closeDetachedRDPSession(_ session: RDPNativeSession) {
+        session.close()
+        rdpDetachedSessions.removeValue(forKey: session.id)
     }
 
     // MARK: - 工作区（Phase 1 骨架：恢复标签结构，不自动重连）

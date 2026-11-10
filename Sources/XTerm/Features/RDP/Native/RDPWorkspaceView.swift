@@ -6,6 +6,8 @@ import SwiftUI
 /// 内容分支承载；生命周期由 appState.openTabs 驱动（关闭 Tab → engine.close）。
 struct RDPWorkspaceView: View {
     @ObservedObject var session: RDPNativeSession
+    @EnvironmentObject private var appState: AppState
+    @Environment(\.openWindow) private var openWindow
     @State private var showDisconnectConfirm = false
 
     var body: some View {
@@ -32,10 +34,11 @@ struct RDPWorkspaceView: View {
             statusBar
         }
         .onDisappear {
-            // Tab 关闭/切换走 appState.closeSession；此处仅处理视图树移除时的兜底
-            if session.phase == .connected || session.phase == .connecting {
-                session.close()
-            }
+            // Tab 关闭/切换走 appState.closeSession；此处仅处理视图树移除时的兑底。
+            // 拖出独立窗口（isDetached）：移动语义——引擎由独立窗口接管，不关
+            guard !session.isDetached,
+                  session.phase == .connected || session.phase == .connecting else { return }
+            session.close()
         }
     }
 
@@ -97,6 +100,17 @@ struct RDPWorkspaceView: View {
             }
             Spacer()
             if session.phase == .connected {
+                // Phase 4：拖出独立窗口（移动语义——Tab 移除、引擎由窗口接管）
+                Button {
+                    appState.detachRDPSession(session)
+                    openWindow(id: "rdp-window", value: session.id)
+                } label: {
+                    Label("独立窗口", systemImage: "arrow.up.left.and.arrow.down.right")
+                        .font(.system(size: 11))
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(TermFlowPalette.textSecondary)
+                .help("将远程桌面移到独立窗口（原标签页移除，连接不中断）")
                 Button {
                     showDisconnectConfirm = true
                 } label: {
@@ -149,4 +163,47 @@ struct RDPMetalRepresentable: NSViewRepresentable {
     }
 
     func updateNSView(_ view: RDPMetalView, context: Context) {}
+}
+
+/// RDP 独立窗口（Phase 4）：拖出的远程桌面——RDPWorkspaceView 复用（状态卡/
+/// 状态条/键盘/剪贴板同一路径）；窗口关闭时断开引擎并移除登记。
+/// 注：断开/失败后的「重新连接」经 AppState.connect 完整编排后以新标签页承载
+///（探针/证书流程不变；独立窗口不承接新会话——首版取舍）。
+struct RDPStandaloneWindow: View {
+    @EnvironmentObject private var appState: AppState
+    let sessionID: UUID?
+    @State private var session: RDPNativeSession?
+
+    var body: some View {
+        Group {
+            if let session {
+                RDPWorkspaceView(session: session)
+            } else {
+                VStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.system(size: 28, weight: .light))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                    Text("远程桌面会话已结束（窗口不支持跨启动恢复）")
+                        .font(.system(size: 12))
+                        .foregroundStyle(TermFlowPalette.textSecondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(TermFlowPalette.windowBackground)
+            }
+        }
+        .frame(minWidth: 800, minHeight: 520)
+        .task(id: sessionID) { load() }
+        .onDisappear {
+            // 窗口关闭（含 app 退出）：断开 + 移除登记；RDPWorkspaceView 的
+            // onDisappear 因 isDetached 跳过 close，由此处统一收尾
+            if let session, session.phase == .connected || session.phase == .connecting {
+                appState.closeDetachedRDPSession(session)
+            }
+        }
+    }
+
+    private func load() {
+        guard let sessionID, let s = appState.rdpDetachedSessions[sessionID] else { return }
+        session = s
+    }
 }

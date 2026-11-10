@@ -20,6 +20,10 @@ final class RDPNativeSession: ObservableObject, Identifiable {
     /// 重连回调（AppState.connect 编排：探针/证书流程完整重走）
     var onReconnect: (() -> Void)?
 
+    /// 拖出独立窗口标志（Phase 4）：detachRDPSession 置位——RDPWorkspaceView
+    /// 从 Tab 移除（onDisappear）时不关引擎，由独立窗口接管
+    var isDetached = false
+
     private var cancellable: Any?
 
     init(config: SessionConfig, username: String, domain: String?, password: String,

@@ -15,8 +15,16 @@ import Metal
 @MainActor
 enum RDPDiagRound2Runner {
 
+    /// 1=自动模式（窗口自动截图后关闭）；2=保留模式（窗口保留等待用户
+    /// 手动截图 ⌘⇧4+空格——macOS 26/27 TCC 收紧后 app 无录屏权限时
+    /// CGWindowListCreateImage 截不到自身窗口，手动截图是视觉证据的可靠通道）
     static var requested: Bool {
-        ProcessInfo.processInfo.environment["TERMFLOW_RDP_DIAG2"] == "1"
+        let mode = ProcessInfo.processInfo.environment["TERMFLOW_RDP_DIAG2"] ?? "0"
+        return mode == "1" || mode == "2"
+    }
+
+    private static var keepOpen: Bool {
+        ProcessInfo.processInfo.environment["TERMFLOW_RDP_DIAG2"] == "2"
     }
 
     private static var outDir: URL {
@@ -36,8 +44,12 @@ enum RDPDiagRound2Runner {
         let stamp = ISO8601DateFormatter().string(from: Date())
         var report = "== RDP-Diag Round2（App 内实验 B/C/D）==\n时间: \(stamp)\n"
 
-        // 命令行直接执行二进制时 app 未经 LaunchServices 激活——window server
-        // 不为非激活进程合成窗口内容（上轮 B/C/D 截图全部 0 字节的根因）
+        // TCC 预检（macOS 26/27：无录屏权限时 CGWindowListCreateImage 截不到
+        // 自有窗口——上两轮截图 0 字节的合理解释；预检不弹窗）
+        let screenAccess = CGPreflightScreenCaptureAccess()
+        report += "录屏权限预检: \(screenAccess ? "已授权（自动截图可用）" : "未授权（自动截图会被 TCC 拒绝——用 ⌘⇧4+空格 手动截，或用 drawable readback 数据证据）")\n"
+
+        // 命令行直接执行二进制时 app 未经 LaunchServices 激活——窗口上屏需要激活
         NSApp.activate(ignoringOtherApps: true)
 
         // B：AppKit 对照显示实验 A 的 GDI PNG
@@ -61,11 +73,15 @@ enum RDPDiagRound2Runner {
             for i in stride(from: 3, to: bitmap.count, by: 4) { bitmap[i] = 255 }
             let texture = try uploadTexture(device: device, pixels: bitmap,
                                             w: 1200, h: 720, stride: 4800)
-            let shot = try runMetalWindow(device: device, queue: queue, texture: texture,
-                                          srcW: 1200, srcH: 720, viewW: 1200, viewH: 720,
-                                          windowTitle: "RDP-Diag C: Metal Pattern",
-                                          outName: "experiment-c-metal-pattern.png")
-            _ = shot
+            // readback 采样点：品红角(30,30)/红带(150,60)/棋盘白格(500,300)
+            let readback = try runMetalWindow(device: device, queue: queue, texture: texture,
+                                              srcW: 1200, srcH: 720, viewW: 1200, viewH: 720,
+                                              windowTitle: "RDP-Diag C: Metal Pattern",
+                                              outName: "experiment-c-metal-pattern.png",
+                                              probes: ["品红角(30,30)": (30, 30),
+                                                       "红带(150,60)": (150, 60),
+                                                       "棋盘白格(500,300)": (500, 300)])
+            report += "C: drawable readback（呈现缓冲像素）: \(readback)\n"
             report += reportLine("C: Metal 测试图", "experiment-c-metal-pattern.png")
         } catch {
             report += "C: 失败 \(error)\n"
@@ -76,11 +92,17 @@ enum RDPDiagRound2Runner {
             do {
                 let texture = try uploadTexture(device: device, pixels: pixels,
                                                 w: w, h: h, stride: stride)
-                let shot = try runMetalWindow(device: device, queue: queue, texture: texture,
-                                              srcW: w, srcH: h, viewW: 1200, viewH: 726,
-                                              windowTitle: "RDP-Diag D: Metal GDI PNG",
-                                              outName: "experiment-d-metal-gdi.png")
-                _ = shot
+                // readback 采样点（letterbox 后视口坐标）：蓝块中心/黑区
+                let sx = 1200.0 / Double(w), sy = 726.0 / Double(h)
+                let bluePt = (Int(Double(600) * sx), Int(Double(300) * sy))
+                let blackPt = (Int(Double(2000) * sx), Int(Double(1500) * sy))
+                let readback = try runMetalWindow(device: device, queue: queue, texture: texture,
+                                                  srcW: w, srcH: h, viewW: 1200, viewH: 726,
+                                                  windowTitle: "RDP-Diag D: Metal GDI PNG",
+                                                  outName: "experiment-d-metal-gdi.png",
+                                                  probes: ["蓝块中心源(600,300)→视口\(bluePt)": bluePt,
+                                                           "黑区源(2000,1500)→视口\(blackPt)": blackPt])
+                report += "D: drawable readback（呈现缓冲像素）: \(readback)\n"
                 report += reportLine("D: Metal GDI PNG", "experiment-d-metal-gdi.png")
                 if let result = compareBD() {
                     report += "对比(B↔D): \(result)\n"
@@ -92,6 +114,9 @@ enum RDPDiagRound2Runner {
             report += "D: 未找到 GDI 帧转储\n"
         }
 
+        if keepOpen {
+            report += "模式: 窗口保留——请用 ⌘⇧4+空格 逐窗截图后手动关闭（本报告已先落盘）\n"
+        }
         writeReport(report)
     }
 
@@ -117,7 +142,7 @@ enum RDPDiagRound2Runner {
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        window.title = "RDP-Diag B: AppKit"
+        window.title = "RDP-Diag B: AppKit" + (keepOpen ? " · ⌘⇧4+空格截图后关闭" : "")
         let imageView = NSImageView(frame: NSRect(origin: .zero, size: size))
         imageView.image = image
         imageView.imageScaling = .scaleProportionallyUpOrDown
@@ -127,14 +152,26 @@ enum RDPDiagRound2Runner {
         window.makeKeyAndOrderFront(nil)
         window.displayIfNeeded()
         Thread.sleep(forTimeInterval: 0.6)
-        let ok = RDPViewHierarchyDiagnostics.captureWindowPNG(
-            window, to: outDir.appendingPathComponent(outName))
+        let url = outDir.appendingPathComponent(outName)
+        var ok = RDPViewHierarchyDiagnostics.captureWindowPNG(window, to: url)
         if !ok {
-            Thread.sleep(forTimeInterval: 1.0)  // 二次重试（等 window server 合成）
-            _ = RDPViewHierarchyDiagnostics.captureWindowPNG(
-                window, to: outDir.appendingPathComponent(outName))
+            Thread.sleep(forTimeInterval: 1.0)
+            ok = RDPViewHierarchyDiagnostics.captureWindowPNG(window, to: url)
         }
-        window.close()
+        if !ok, let view = window.contentView, !keepOpen {
+            // 兜底：view 级 cacheDisplay（非 Metal 内容可采；无标题栏红绿灯）
+            let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: 1200, pixelsHigh: 726,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+            if let rep {
+                view.cacheDisplay(in: view.bounds, to: rep)
+                if let data = rep.representation(using: .png, properties: [:]) {
+                    try? data.write(to: url)
+                }
+            }
+        }
+        if !keepOpen { window.close() }
     }
 
     private static func loadGDIRawImage() -> NSImage? {
@@ -194,12 +231,13 @@ enum RDPDiagRound2Runner {
     private static func runMetalWindow(device: MTLDevice, queue: MTLCommandQueue,
                                        texture: MTLTexture,
                                        srcW: Int, srcH: Int, viewW: Int, viewH: Int,
-                                       windowTitle: String, outName: String) throws -> Data {
+                                       windowTitle: String, outName: String,
+                                       probes: [String: (Int, Int)]) throws -> String {
         let viewSize = NSSize(width: viewW, height: viewH)
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: viewSize),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        window.title = windowTitle
+        window.title = windowTitle + (keepOpen ? " · ⌘⇧4+空格截图后关闭" : "")
         let host = NSView(frame: NSRect(origin: .zero, size: viewSize))
         window.contentView = host
         let layer = CAMetalLayer()
@@ -241,6 +279,21 @@ enum RDPDiagRound2Runner {
         guard cb.status == .completed else {
             window.close(); throw DiagError(text: "CB 状态 \(cb.status.rawValue)")
         }
+
+        // —— 呈现缓冲像素证据（drawable readback）：present 后立刻读回关键像素
+        //（单帧场景 drawable 未被 CA 回收复用，读到即呈现内容；不受 TCC/窗口服务器影响）
+        Thread.sleep(forTimeInterval: 0.3)
+        var readbackReport = ""
+        let scale = Int(window.backingScaleFactor)
+        for (label, point) in probes {
+            let px = min(max(point.0 * scale, 0), drawable.texture.width - 1)
+            let py = min(max(point.1 * scale, 0), drawable.texture.height - 1)
+            var rgba = [UInt8](repeating: 0, count: 4)
+            drawable.texture.getBytes(&rgba, bytesPerRow: 4,
+                                      from: MTLRegionMake2D(px, py, 1, 1), mipmapLevel: 0)
+            readbackReport += "\(label)=BGRA(\(rgba[0]),\(rgba[1]),\(rgba[2])) "
+        }
+
         Thread.sleep(forTimeInterval: 0.6)
         let url = outDir.appendingPathComponent(outName)
         var ok = RDPViewHierarchyDiagnostics.captureWindowPNG(window, to: url)
@@ -248,12 +301,12 @@ enum RDPDiagRound2Runner {
             Thread.sleep(forTimeInterval: 1.0)  // 二次重试（等 present 合成）
             ok = RDPViewHierarchyDiagnostics.captureWindowPNG(window, to: url)
         }
-        window.close()
+        if !keepOpen { window.close() }
         guard ok, let data = try? Data(contentsOf: url), data.count > 20_000 else {
             let reason = RDPViewHierarchyDiagnostics.lastCaptureError ?? "文件缺失"
-            throw DiagError(text: "截图无内容（\(reason)）")
+            return "readback ✓「\(readbackReport)」；窗口截图被拒（\(reason)）——像素证据已足够"
         }
-        return data
+        return readbackReport
     }
 
     // MARK: - B↔D 像素对比

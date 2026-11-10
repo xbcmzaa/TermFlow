@@ -161,9 +161,23 @@ final class RDPMetalView: NSView {
         using namespace metal;
         struct VertexOut { float4 pos [[position]]; float2 uv; };
         fragment float4 rdpFragmentShader(VertexOut in [[stage_in]],
-                                           texture2d<float> tex [[texture(0)]]) {
+                                           texture2d<float> tex [[texture(0)]],
+                                           constant float4& geo [[buffer(0)]]) {
             constexpr sampler s(address::clamp_to_edge, filter::linear);
-            return tex.sample(s, in.uv);
+            // v0.28.26：letterbox 移入 shader（用户批复的架构调整）。
+            // geo = (texW, texH, viewW, viewH) 像素；in.uv：屏幕顶=0、底=1（顶点表）。
+            // Metal 层始终覆盖整个视图，drawable 逐像素都有明确绘制者——
+            // 消除「缩小 layer bounds」方案在视图内留下的未绘制区域
+            //（消除哨兵色/透视缺口）；内容区外画纯黑。
+            const float scale = min(geo.z / geo.x, geo.w / geo.y);
+            const float contentW = geo.x * scale;
+            const float contentH = geo.y * scale;
+            const float2 offset = float2(geo.z - contentW, geo.w - contentH) * 0.5;
+            const float2 c = in.uv * geo.zw - offset;   // 内容区像素坐标（y 向下）
+            if (c.x < 0.0 || c.y < 0.0 || c.x > contentW || c.y > contentH)
+                return float4(0.0, 0.0, 0.0, 1.0);
+            const float2 texUV = c / float2(contentW, contentH);
+            return tex.sample(s, texUV);
         }
         """
         do {
@@ -337,12 +351,32 @@ final class RDPMetalView: NSView {
         descriptor.usage = [.shaderRead]
         texture = device.makeTexture(descriptor: descriptor)
         lastDesktopSize = CGSize(width: width, height: height)
-        // 金属层 drawable 尺寸 = 桌面像素（1:1 采样；缩放见 layerContentsForScreen）
-        metalLayer.drawableSize = lastDesktopSize
+        // v0.28.26：drawable 尺寸不再绑定桌面像素——由 draw() 按视图 backing 尺寸
+        // 管理（letterbox 全部在 shader 内完成，Metal 层覆盖整个视图）
         needsDisplay = true
     }
 
     private func draw() {
+        // v0.28.26：Metal 层始终覆盖整个视图（消除旧方案缩小 layer bounds 留下的
+        // 未绘制区域）；drawable 尺寸 = 视图 backing 像素；letterbox 在 shader 内
+        let backingScale = window?.backingScaleFactor ?? 2
+        metalLayer.contentsScale = backingScale
+        let boundsSize = bounds.size
+        if boundsSize.width > 0, boundsSize.height > 0,
+           metalLayer.bounds.size != boundsSize || metalLayer.position != CGPoint(x: boundsSize.width/2, y: boundsSize.height/2) {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            metalLayer.bounds = CGRect(origin: .zero, size: boundsSize)
+            metalLayer.position = CGPoint(x: boundsSize.width / 2, y: boundsSize.height / 2)
+            CATransaction.commit()
+        }
+        let targetDrawableSize = CGSize(width: boundsSize.width * backingScale,
+                                         height: boundsSize.height * backingScale)
+        if boundsSize.width > 0, boundsSize.height > 0,
+           metalLayer.drawableSize != targetDrawableSize {
+            metalLayer.drawableSize = targetDrawableSize
+        }
+
         guard let queue = commandQueue, let pipeline,
               let drawable = metalLayer.nextDrawable(), let texture else {
             if RDPMetalView.frameDumpEnabled {
@@ -364,26 +398,12 @@ final class RDPMetalView: NSView {
               let encoder = buffer.makeRenderCommandEncoder(descriptor: desc) else { return }
         encoder.setRenderPipelineState(pipeline)
         encoder.setFragmentTexture(texture, index: 0)
+        // shader letterbox 几何：桌面像素 + drawable 实际像素
+        var geo = SIMD4<Float>(Float(texture.width), Float(texture.height),
+                               Float(drawable.texture.width), Float(drawable.texture.height))
+        encoder.setFragmentBytes(&geo, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         encoder.endEncoding()
-
-        // 居中 letterbox：v0.28.21 修复——CAMetalLayer 不支持 contentsGravity
-        // 等比语义（drawable 直接拉伸填满 layer.bounds，原 resizeAspect 设置无效
-        // → 远程画面被非等比拉伸变形）。改为 layer 自身等比缩放：bounds = 内容等比
-        // 尺寸、position 居中，层外区域露出 view 背景（黑）。
-        let boundsSize = bounds.size
-        if boundsSize.width > 0, boundsSize.height > 0, lastDesktopSize.width > 0,
-           lastDesktopSize.height > 0 {
-            let scale = min(boundsSize.width / lastDesktopSize.width,
-                            boundsSize.height / lastDesktopSize.height)
-            let scaledW = lastDesktopSize.width * scale
-            let scaledH = lastDesktopSize.height * scale
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            metalLayer.bounds = CGRect(origin: .zero, size: CGSize(width: scaledW, height: scaledH))
-            metalLayer.position = CGPoint(x: boundsSize.width / 2, y: boundsSize.height / 2)
-            CATransaction.commit()
-        }
 
         guard let buffer = queue.makeCommandBuffer() else {
             if RDPMetalView.frameDumpEnabled { logPipelineEvent("draw failed (commandBuffer nil)") }

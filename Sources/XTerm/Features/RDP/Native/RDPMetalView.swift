@@ -184,28 +184,52 @@ final class RDPMetalView: NSView {
     private func consumeFrame() {
         guard commandQueue != nil else { return }
         var updatedPixels = 0
+        let consumeStart = Date()
+        var fullUploadThisFrame = false
+        var frameDesktopW = 0, frameDesktopH = 0, frameStride = 0, frameRectCount = 0
         engine.lockFrame { base, w, h, stride, rects in
             guard w > 0, h > 0 else { return }
             let size = CGSize(width: CGFloat(w), height: CGFloat(h))
+            frameDesktopW = Int(w); frameDesktopH = Int(h)
+            frameStride = Int(stride); frameRectCount = rects.count
 
             // 桌面尺寸变更 → 重建纹理并全量拷贝
             if texture == nil || lastDesktopSize != size {
                 rebuildTexture(width: Int(w), height: Int(h))
                 dumpFrameMetaNote = "texture-rebuilt"
+                textureFreshlyRebuilt = true
             }
             guard let texture else { return }
 
-            // 脏区增量 replace（BGRA 直拷，无转码——GDI 输出即 bgra8Unorm 布局）
-            for r in rects {
-                let x = max(0, Int(r.x)), y = max(0, Int(r.y))
-                let rw = min(Int(r.w), Int(w) - x), rh = min(Int(r.h), Int(h) - y)
-                guard rw > 0, rh > 0 else { continue }
-                let rowBytes = stride
-                let region = MTLRegionMake3D(x, y, 0, rw, rh, 1)
-                let offset = (y * Int(rowBytes)) + (x * 4)
-                texture.replace(region: region, mipmapLevel: 0,
-                                withBytes: base + offset, bytesPerRow: Int(rowBytes))
-                updatedPixels += rw * rh
+            if textureFreshlyRebuilt {
+                // 修复 1（审计报告 E）：纹理重建后的当帧强制全量上传 staging。
+                // makeTexture 分配的内存未定义——若首帧只 replace 部分脏区，
+                // 未覆盖区域显示哨兵色（品红，v0.28.22 真机 frame-1 实证仅覆盖
+                // 66.5%）。staging 为全量缓冲（realloc 零页 + 已收到的真实画面），
+                // 一次整帧 replace 保证纹理无未定义内存；后续帧恢复脏区增量。
+                // 生命周期：staging 由引擎持有，本闭包在 frameMutex 锁内执行，
+                // desktopResize 的 realloc 同锁互斥——上传期间缓冲稳定。
+                // 像素一致性：bgra8Unorm == BGRA32 字节序，bytesPerRow = stride。
+                texture.replace(region: MTLRegionMake2D(0, 0, Int(w), Int(h)), mipmapLevel: 0,
+                                withBytes: base, bytesPerRow: Int(stride))
+                updatedPixels = Int(w) * Int(h)
+                textureFreshlyRebuilt = false
+                fullUploadThisFrame = true
+                debugFullFrameUploads += 1
+            } else {
+                // 脏区增量 replace（BGRA 直拷，无转码——GDI 输出即 bgra8Unorm 布局）
+                for r in rects {
+                    let x = max(0, Int(r.x)), y = max(0, Int(r.y))
+                    let rw = min(Int(r.w), Int(w) - x), rh = min(Int(r.h), Int(h) - y)
+                    guard rw > 0, rh > 0 else { continue }
+                    let rowBytes = stride
+                    let region = MTLRegionMake3D(x, y, 0, rw, rh, 1)
+                    let offset = (y * Int(rowBytes)) + (x * 4)
+                    texture.replace(region: region, mipmapLevel: 0,
+                                    withBytes: base + offset, bytesPerRow: Int(rowBytes))
+                    updatedPixels += rw * rh
+                }
+                if updatedPixels > 0 { debugPartialUploads += 1 }
             }
 
             // v0.28.22 诊断：TERMFLOW_RDP_FRAMEDUMP=1 时转储前 10 帧
@@ -217,11 +241,24 @@ final class RDPMetalView: NSView {
             }
         }
 
+        if RDPMetalView.frameDumpEnabled {
+            let ms = Date().timeIntervalSince(consumeStart) * 1000
+            logPipelineEvent("consume desktop=\(frameDesktopW)x\(frameDesktopH) "
+                             + "stride=\(frameStride) rects=\(frameRectCount) "
+                             + "updated=\(updatedPixels) fullUpload=\(fullUploadThisFrame) "
+                             + "ms=\(String(format: "%.2f", ms))")
+        }
+
         if updatedPixels > 0 {
             draw()
             recordStats(pixels: updatedPixels)
         }
     }
+
+    // 修复 1 状态：重建后首帧全量上传标志（见 consumeFrame）；测试观测计数
+    private var textureFreshlyRebuilt = false
+    private(set) var debugFullFrameUploads = 0
+    private(set) var debugPartialUploads = 0
 
     // MARK: - 帧转储诊断（TERMFLOW_RDP_FRAMEDUMP=1；目录 ~/Desktop/termflow-rdp-dump）
 
@@ -230,6 +267,30 @@ final class RDPMetalView: NSView {
     }
     private var dumpFrameMetaNote = ""
     private var dumpFrameSeq = 0
+
+    /// 阶段诊断流水（修复 1 验证面，FRAMEDUMP 模式）：每次 consume/draw 一行追加，
+    /// 记录时间戳、尺寸、成功状态与耗时——黑屏问题独立验证的数据源
+    /// （FreeRDP 更新到达=GDI/staging 链、纹理更新、Drawable Present 各阶段）。
+    private static let pipelineStamp: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    private func logPipelineEvent(_ line: String) {
+        let dir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Desktop/termflow-rdp-dump", isDirectory: true)
+        let ts = RDPMetalView.pipelineStamp.string(from: Date())
+        let row = "\(ts) \(line)\n"
+        let url = dir.appendingPathComponent("pipeline-stats.txt")
+        if let handle = try? FileHandle(forWritingTo: url) {
+            _ = try? handle.seekToEnd()
+            _ = try? handle.write(contentsOf: Data(row.utf8))
+            try? handle.close()
+        } else {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? Data(row.utf8).write(to: url)
+        }
+    }
 
     private func dumpFrame(base: UnsafePointer<UInt8>, width: Int, height: Int,
                            stride: Int, rects: [TFRDPRect], updatedPixels: Int) {
@@ -245,8 +306,9 @@ final class RDPMetalView: NSView {
                 data.append(base + row * stride, count: width * 4)
             }
             try data.write(to: dir.appendingPathComponent("\(stem).bgra"))
-            // 元数据：尺寸/stride/脏区/渲染状态（读回时直接对照）
+            // 元数据：时间戳/尺寸/stride/脏区/渲染状态（读回时直接对照）
             var meta = """
+            at: \(RDPMetalView.pipelineStamp.string(from: Date()))
             seq: \(dumpFrameSeq)
             note: \(dumpFrameMetaNote)
             desktop: \(width)x\(height)  stride: \(stride)  expectedBytes: \(width * height * 4)
@@ -282,7 +344,13 @@ final class RDPMetalView: NSView {
 
     private func draw() {
         guard let queue = commandQueue, let pipeline,
-              let drawable = metalLayer.nextDrawable(), let texture else { return }
+              let drawable = metalLayer.nextDrawable(), let texture else {
+            if RDPMetalView.frameDumpEnabled {
+                logPipelineEvent("draw skipped (nextDrawable nil: \(texture == nil ? "texture nil" : "drawable nil"))")
+            }
+            return
+        }
+        let drawStart = Date()
 
         let desc = MTLRenderPassDescriptor()
         if let color = desc.colorAttachments[0] {
@@ -317,9 +385,20 @@ final class RDPMetalView: NSView {
             CATransaction.commit()
         }
 
-        guard let buffer = queue.makeCommandBuffer() else { return }
+        guard let buffer = queue.makeCommandBuffer() else {
+            if RDPMetalView.frameDumpEnabled { logPipelineEvent("draw failed (commandBuffer nil)") }
+            return
+        }
+        // completedHandler 在 Metal 默认队列（非主线程）回调——尺寸等状态在闭包外
+        // 捕获，避免跨线程读视图可变属性
+        let texW = Int(lastDesktopSize.width), texH = Int(lastDesktopSize.height)
+        let dwW = drawable.texture.width, dwH = drawable.texture.height
         buffer.addCompletedHandler { [weak self] _ in
             // drawable 已随 completion 归还；此处仅用于统计物化点
+            guard let self, RDPMetalView.frameDumpEnabled else { return }
+            let ms = Date().timeIntervalSince(drawStart) * 1000
+            self.logPipelineEvent("draw present=ok texture=\(texW)x\(texH) "
+                                  + "drawable=\(dwW)x\(dwH) commitMs=\(String(format: "%.2f", ms))")
         }
         buffer.present(drawable)
         buffer.commit()

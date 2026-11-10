@@ -20,11 +20,24 @@ enum RDPNativeBridge {
     }
 
     /// 主工作区可用尺寸（中央区估计值：窗口 backing × 0.66 宽高占比——
-    /// 连接期请求初始桌面尺寸，连上后由动态分辨率精化到实际视图尺寸）
+    /// 连接期请求初始桌面尺寸，连上后由动态分辨率精化到实际视图尺寸）。
+    /// 对照实验开关（审计 E-4）：TERMFLOW_RDP_INITIAL_SIZE=1280x720 覆盖——
+    /// 与旧 SDL 路径初始尺寸对照，验证初始尺寸协商/会话新建行为差异；默认关。
     private static var estimatedInitialSize: CGSize {
+        if let raw = ProcessInfo.processInfo.environment["TERMFLOW_RDP_INITIAL_SIZE"],
+           let parsed = parseInitialSize(raw) {
+            return parsed
+        }
         let frame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
         let scale = NSScreen.main?.backingScaleFactor ?? 2
         return CGSize(width: frame.width * 0.6 * scale, height: frame.height * 0.7 * scale)
+    }
+
+    private static func parseInitialSize(_ raw: String) -> CGSize? {
+        let parts = raw.split(separator: "x").compactMap { Int($0) }
+        guard parts.count == 2,
+              (200...8192).contains(parts[0]), (150...8192).contains(parts[1]) else { return nil }
+        return CGSize(width: parts[0], height: parts[1])
     }
 
     /// 打开（或聚焦）RDP 原生 Tab；返回 nil = 成功，否则为错误描述

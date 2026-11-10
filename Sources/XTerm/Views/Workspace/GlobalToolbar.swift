@@ -52,7 +52,9 @@ struct GlobalToolbar: View {
 
     @ViewBuilder
     private var searchButton: some View {
-        if #available(macOS 26.0, *) {
+        // 图层冲突专项诊断（TERMFLOW_RDP_HIDEGLASS=2）：玻璃样式降级为普通样式，
+        // 隔离「玻璃渲染采样效应」与「按钮/容器遮挡」两种假设（默认 0 走原分支）
+        if #available(macOS 26.0, *), RDPViewHierarchyDiagnostics.hideGlassMode == 0 {
             Button(action: onOpenPalette) {
                 searchLabel
             }
@@ -102,7 +104,8 @@ struct GlobalToolbar: View {
 
     @ViewBuilder
     private func viewToggle(system: String, active: Bool, enabled: Bool = true, help: String, action: @escaping () -> Void) -> some View {
-        if #available(macOS 26.0, *) {
+        // 图层冲突专项诊断（TERMFLOW_RDP_HIDEGLASS=2）：同 searchButton 降级分支
+        if #available(macOS 26.0, *), RDPViewHierarchyDiagnostics.hideGlassMode == 0 {
             Button(action: action) {
                 toggleLabel(system: system, active: active)
             }

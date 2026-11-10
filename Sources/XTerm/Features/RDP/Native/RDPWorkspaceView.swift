@@ -40,6 +40,14 @@ struct RDPWorkspaceView: View {
                   session.phase == .connected || session.phase == .connecting else { return }
             session.close()
         }
+        // 图层冲突专项诊断（TERMFLOW_RDP_LAYERDUMP=1）：连接稳定后自动 dump
+        // 整窗 NSView/CALayer 层级 + 自截图全窗 PNG 到 ~/Desktop/termflow-rdp-dump/
+        //（同 tag 幂等；延时 3s 等首帧与玻璃效果渲染稳定）
+        .onChange(of: session.phase) { _, phase in
+            if phase == .connected {
+                RDPViewHierarchyDiagnostics.dumpWindowHierarchyOnce(tag: "connected")
+            }
+        }
     }
 
     // MARK: 状态卡

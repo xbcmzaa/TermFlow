@@ -165,4 +165,33 @@ final class RDPNativePhase3Tests {
         #expect(Bool(true), "未连接引擎上通告/清空通告均安全")
         engine.close()
     }
+
+    // MARK: - 图层冲突诊断通道（任务书第一阶段：层级 dump 可用性验证）
+
+    @Test("视图层级 dump：RDPMetalView/CAMetalLayer 关键属性入档（离屏窗口直调）")
+    func viewHierarchyDumpCapturesMetalLayer() throws {
+        let engine = makeEngine()
+        let view = RDPMetalView(engine: engine)
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 480, height: 320),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        window.displayIfNeeded()
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("termflow-dump-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        RDPViewHierarchyDiagnostics.dump(window: window, to: dir, baseName: "diag")
+
+        let text = try String(contentsOf: dir.appendingPathComponent("diag.txt"), encoding: .utf8)
+        #expect(text.contains("RDPMetalView"), "层级必须含 RDPMetalView")
+        #expect(text.contains("CAMetalLayer"), "层级必须含 CAMetalLayer 记录")
+        #expect(text.contains("framebufferOnly=false"),
+                "v0.28.27 修复语义：framebufferOnly=false（液态玻璃可采样）")
+        #expect(text.contains("drawableSize="), "CAMetalLayer drawableSize 必须入档")
+        window.close()
+        engine.close()
+    }
 }

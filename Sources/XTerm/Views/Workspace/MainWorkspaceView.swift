@@ -27,15 +27,20 @@ struct MainWorkspaceView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            GlobalToolbar(
-                onOpenPalette: { showCommandPalette = true },
-                leftPanelVisible: context.layout.leftPanelVisible,
-                rightPanelVisible: context.layout.rightPanelVisible,
-                // v0.28.4：无连接时禁止展开右栏监控（收起仍可用）；连接后启用
-                rightPanelEnabled: hasConnectedTerminal || context.layout.rightPanelVisible,
-                onToggleLeft: { context.toggleLeftPanel() },
-                onToggleRight: { context.toggleRightPanel() }
-            )
+            // 图层冲突专项诊断（TERMFLOW_RDP_HIDEGLASS=1）：隐藏 GlobalToolbar 整行
+            //（三个 .glass 按钮 + 容器 HStack + 不透明 toolbarBackground 全部移除）——
+            // 隔离实验用（不碰 RDPMetalView/FreeRDP/GDI/纹理）
+            if RDPViewHierarchyDiagnostics.hideGlassMode != 1 {
+                GlobalToolbar(
+                    onOpenPalette: { showCommandPalette = true },
+                    leftPanelVisible: context.layout.leftPanelVisible,
+                    rightPanelVisible: context.layout.rightPanelVisible,
+                    // v0.28.4：无连接时禁止展开右栏监控（收起仍可用）；连接后启用
+                    rightPanelEnabled: hasConnectedTerminal || context.layout.rightPanelVisible,
+                    onToggleLeft: { context.toggleLeftPanel() },
+                    onToggleRight: { context.toggleRightPanel() }
+                )
+            }
 
             HStack(spacing: 0) {
                 GlobalNavigationRail(selection: $railSelection, context: context,

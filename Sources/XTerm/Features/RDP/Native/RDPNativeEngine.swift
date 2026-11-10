@@ -65,6 +65,16 @@ final class RDPNativeEngine: ObservableObject {
         params.initialWidth = UInt32(max(200, min(8192, Int(initialSize.width))))
         params.initialHeight = UInt32(max(150, min(8192, Int(initialSize.height))))
 
+        // v0.28.22 诊断：帧转储开关同时启用 FreeRDP 内部协议日志（WLog → 文件）
+        // ——“服务器画面全黑”需看到位图编解码协商/通道连接等协议层事实
+        //（须在 tfrdp_engine_create 前设置；默认关零开销）
+        if ProcessInfo.processInfo.environment["TERMFLOW_RDP_FRAMEDUMP"] == "1" {
+            let dir = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Desktop/termflow-rdp-dump", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            setenv("TERMFLOW_RDP_WLOG_PATH", dir.appendingPathComponent("freerdp-wlog.log").path, 1)
+        }
+
         box = Box()
         let user = UnsafeMutableRawPointer(Unmanaged.passRetained(box).toOpaque())
         engine = nil

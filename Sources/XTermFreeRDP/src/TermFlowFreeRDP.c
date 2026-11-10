@@ -31,6 +31,7 @@
 #include <winpr/crt.h>
 #include <winpr/synch.h>
 #include <winpr/sysinfo.h>
+#include <winpr/wlog.h>
 
 #include <freerdp/freerdp.h>
 #include <freerdp/settings.h>
@@ -601,11 +602,34 @@ static void tf_client_entry(RDP_CLIENT_ENTRY_POINTS* pEntryPoints) {
    实证偶发 signal 5）。App 单用户场景串行创建；库级保护最稳 */
 static pthread_mutex_t g_freerdpInitMutex = PTHREAD_MUTEX_INITIALIZER;
 
+/* FreeRDP 内部协议日志转发（v0.28.22 诊断：TERMFLOW_RDP_WLOG_PATH 环境变量指定
+   文件路径时，把 WLog 根日志（INFO 级）写入文件——定位“服务器画面全黑”需看到
+   位图编解码协商（RFX/NSC/interleaved）、桌面 resize、通道连接等协议层事实。
+   默认未设环境变量时零开销。pthread_once 保证并发创建时只初始化一次。 */
+static pthread_once_t g_wlogOnce = PTHREAD_ONCE_INIT;
+static void tf_setup_wlog_once(void) {
+	const char* path = getenv("TERMFLOW_RDP_WLOG_PATH");
+	if (!path || !*path)
+		return;
+	wLog* root = WLog_GetRoot();
+	if (!root)
+		return;
+	WLog_SetLogLevel(root, WLOG_DEBUG);
+	WLog_SetLogAppenderType(root, WLOG_APPENDER_FILE);
+	wLogAppender* appender = WLog_GetLogAppender(root);
+	if (!appender)
+		return;
+	WLog_ConfigureAppender(appender, "outputfilename", (void*)path);
+	WLog_OpenAppender(root);
+}
+
 TFRDPEngine* tfrdp_engine_create(const TFRDPConnectionParams* params, void* user,
                                  TFRDPStateChangedFn onState, TFRDPFrameReadyFn onFrame,
                                  TFRDPDesktopResizeFn onResize, TFRDPLogFn onLog) {
 	if (!params || !params->host || !params->username || !params->password)
 		return NULL;
+
+	pthread_once(&g_wlogOnce, tf_setup_wlog_once);
 
 	TFRDPEngine* e = calloc(1, sizeof(TFRDPEngine));
 	if (!e)

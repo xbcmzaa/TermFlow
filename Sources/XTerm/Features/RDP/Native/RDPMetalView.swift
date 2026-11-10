@@ -208,10 +208,10 @@ final class RDPMetalView: NSView {
                 updatedPixels += rw * rh
             }
 
-            // v0.28.21 诊断：TERMFLOW_RDP_FRAMEDUMP=1 时转储前 3 帧
-            // （首帧/纹理重建帧 + 后续帧；定位"黑+品红块"用真机真实帧数据，
-            //   3 帧 × ~10MB 封顶，默认关闭零开销）
-            if RDPMetalView.frameDumpEnabled, dumpFrameSeq < 3 {
+            // v0.28.22 诊断：TERMFLOW_RDP_FRAMEDUMP=1 时转储前 10 帧
+            // （首帧/纹理重建帧 + 后续帧；覆盖用户动鼠标/敲键后的帧——
+            //   “输入唤醒 DWM 合成”假说验证；10 帧 × ~22MB 封顶，默认零开销）
+            if RDPMetalView.frameDumpEnabled, dumpFrameSeq < 10 {
                 dumpFrame(base: base, width: Int(w), height: Int(h), stride: Int(stride),
                           rects: rects, updatedPixels: updatedPixels)
             }

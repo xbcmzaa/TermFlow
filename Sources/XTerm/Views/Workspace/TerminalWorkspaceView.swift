@@ -133,17 +133,23 @@ struct TerminalWorkspaceView: View {
             // 左栏片段面板与命令面板 ⌘K，快捷 chips 不再常驻终端区下方）
         }
         // 连接/恢复/关闭引起 appState.activeTabID 变化 → 一级标签跟随（新连接自动聚焦）
+        // v0.28.19：补 rdpSessions——Phase 2 接线时遗漏导致 RDP Tab 创建后中央区不切换
+        // （用户反馈「点击连接没反应」：标签不显示 + activeServerID 不同步，双重缺失）
         .onChange(of: appState.activeTabID) { _, newID in
             guard let id = newID else { return }
-            if realSessions.contains(where: { $0.id == id }) || fileSessions.contains(where: { $0.id == id }) {
+            if realSessions.contains(where: { $0.id == id })
+                || fileSessions.contains(where: { $0.id == id })
+                || rdpSessions.contains(where: { $0.id == id }) {
                 context.activeServerID = id
                 context.activeTerminalID = id
             }
         }
         .onAppear {
-            // 启动恢复的工作区：已恢复的真实标签优先展示
+            // 启动恢复的工作区：已恢复的真实标签优先展示（RDP 不持久化，仅一致性保险）
             if context.activeServerID == nil, let id = appState.activeTabID,
-               realSessions.contains(where: { $0.id == id }) || fileSessions.contains(where: { $0.id == id }) {
+               realSessions.contains(where: { $0.id == id })
+                || fileSessions.contains(where: { $0.id == id })
+                || rdpSessions.contains(where: { $0.id == id }) {
                 context.activeServerID = id
                 context.activeTerminalID = id
             }
@@ -178,6 +184,22 @@ struct TerminalWorkspaceView: View {
             }
             ForEach(fileSessions) { session in
                 FileSessionTab(
+                    session: session,
+                    isActive: session.id == context.activeServerID,
+                    onSelect: {
+                        context.activeServerID = session.id
+                        context.activeTerminalID = session.id
+                    },
+                    onClose: {
+                        appState.closeTab(id: session.id)
+                        if context.activeServerID == session.id { context.activeServerID = nil }
+                    }
+                )
+            }
+            // v0.28.19：RDP 原生 Tab 入标签行（Phase 2 接线遗漏——RDPSessionTab 视图
+            // 已就位但未在 serverTabs 渲染，导致连接成功后标签也不出现）
+            ForEach(rdpSessions) { session in
+                RDPSessionTab(
                     session: session,
                     isActive: session.id == context.activeServerID,
                     onSelect: {

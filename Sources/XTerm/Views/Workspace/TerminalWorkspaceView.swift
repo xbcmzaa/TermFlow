@@ -95,11 +95,23 @@ struct TerminalWorkspaceView: View {
         fileSessions.first { $0.id == context.activeServerID }
     }
 
+    /// RDP 原生会话（一级标签，Phase 2）
+    private var rdpSessions: [RDPNativeSession] {
+        appState.openTabs.compactMap {
+            if case .rdp(let s) = $0 { return s }
+            return nil
+        }
+    }
+
+    private var activeRDPSession: RDPNativeSession? {
+        rdpSessions.first { $0.id == context.activeServerID }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             // v0.28.5：无任何打开标签时隐藏一级标签行——整行只剩右侧「+ 新建会话」
             // 文字按钮，与下方服务器页头部的蓝色「新建会话」主按钮重复（用户反馈多余）
-            if !realSessions.isEmpty || !fileSessions.isEmpty {
+            if !realSessions.isEmpty || !fileSessions.isEmpty || !rdpSessions.isEmpty {
                 serverTabs
             }
             if let real = activeRealSession {
@@ -111,6 +123,9 @@ struct TerminalWorkspaceView: View {
                     onConnectRestored: { appState.startRestoredFileBrowser(files) },
                     onFollowTerminalCWD: { terminalCWD(for: files.config.id) }
                 )
+            } else if let rdp = activeRDPSession {
+                // Phase 2：RDP 原生 Tab（远程画面 + 状态条；键鼠直发）
+                RDPWorkspaceView(session: rdp)
             } else {
                 emptyPane
             }
@@ -1160,6 +1175,85 @@ private struct FileSessionTab: View {
         case .connecting: return "连接中"
         case .failed: return "失败"
         case .idle, .closed: return "离线"
+        }
+    }
+}
+
+// MARK: - Phase 2 RDP 原生会话标签（一级标签行；FileSessionTab 同风格）
+
+private struct RDPSessionTab: View {
+    @ObservedObject var session: RDPNativeSession
+    let isActive: Bool
+    let onSelect: () -> Void
+    let onClose: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Button(action: onSelect) {
+                HStack(spacing: 6) {
+                    Image(systemName: "rectangle.on.rectangle")
+                        .font(.system(size: 10))
+                        .foregroundStyle(iconTint)
+                    Text(session.config.name.isEmpty ? "远程桌面" : "远程桌面 · \(session.config.name)")
+                        .font(.system(size: 11, weight: isActive ? .semibold : .regular))
+                        .lineLimit(1)
+                    Text(session.config.host)
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                        .lineLimit(1)
+                }
+                .foregroundStyle(TermFlowPalette.textPrimary)
+                .padding(.leading, 10)
+                .frame(height: 26)
+            }
+            .buttonStyle(.plain)
+
+            Button(action: onClose) {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .opacity(isActive || hovering ? 1 : 0)
+            .disabled(!(isActive || hovering))
+            .padding(.trailing, 6)
+            .help("关闭远程桌面会话")
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(isActive ? TermFlowPalette.panelBackground : (hovering ? TermFlowPalette.rowHover : Color.clear))
+        )
+        .overlay(alignment: .top) {
+            if isActive {
+                RoundedRectangle(cornerRadius: 1).fill(TermFlowPalette.accent).frame(height: 2)
+                    .padding(.horizontal, 6)
+            }
+        }
+        .onHover { hovering = $0 }
+        .help("RDP 远程桌面 · \(session.config.displayName) · \(statusText)")
+        .contextMenu {
+            Button("关闭会话", role: .destructive, action: onClose)
+        }
+    }
+
+    private var iconTint: Color {
+        switch session.phase {
+        case .connected: return TermFlowPalette.accent
+        case .connecting: return TermFlowPalette.statusWarn
+        case .failed: return TermFlowPalette.statusError
+        case .disconnected: return TermFlowPalette.textTertiary
+        }
+    }
+
+    private var statusText: String {
+        switch session.phase {
+        case .connected: return "在线"
+        case .connecting: return "连接中"
+        case .failed: return "失败"
+        case .disconnected: return "已断开"
         }
     }
 }

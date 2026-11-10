@@ -1,0 +1,779 @@
+/// TermFlowFreeRDP —— FreeRDP 3.33.0 进程内客户端引擎（C 实现）
+///
+/// 架构（Phase 1 报告 §3 的落地）：
+///   主线程(Swift/AppKit)                     RDP 线程(freerdp 事件循环)
+///   ──────────────────                      ─────────────────────────
+///   create/start/destroy  ── pthread ──▶    freerdp_connect
+///   send_mouse/send_key   ── 输入环形队列 ─▶ 循环: WaitForMultipleObjects(10ms)
+///   request_resize        ── 待发尺寸 ──▶     + freerdp_check_event_handles
+///   lock_frame/unlock     ◀─ 暂存帧+脏区 ──   + flush 输入/发分辨率
+///   回调(经跳主线程)      ◀── state/frame/resize ── GDI EndPaint 收割
+///
+/// 关键约束（用户批准的执行要求）：
+/// - 密码仅经 settings（内存）传递，销毁时 SecureZeroMemory；
+/// - 证书仅「指纹钉死+AutoDeny」或「AutoDeny」——IgnoreCertificate 无设置入口；
+/// - GDI 图像处理全部复用 FreeRDP（gdi_init/primary_buffer），本文件只做
+///   脏区收割与暂存拷贝，不实现任何解码；
+/// - 所有 freerdp 调用集中在 RDP 线程（创建/订阅除外），线程边界清晰。
+///
+/// 参考实现：FreeRDP 3.33.0 SDL 客户端（client/SDL/SDL3/sdl_context.cpp——
+/// PostConnect/BeginPaint/EndPaint/DesktopResize 的标准挂接与 EndPaint 的
+/// hwnd->cinvalid 失效区迭代；client/SDL/SDL3/sdl_disp.cpp——500ms 去抖）。
+#include "TermFlowFreeRDP.h"
+
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#include <stdarg.h>
+#include <pthread.h>
+#include <errno.h>
+
+#include <winpr/crt.h>
+#include <winpr/synch.h>
+#include <winpr/sysinfo.h>
+
+#include <freerdp/freerdp.h>
+#include <freerdp/settings.h>
+#include <freerdp/error.h>
+#include <freerdp/event.h>
+#include <freerdp/gdi/gdi.h>
+#include <freerdp/client.h>
+#include <freerdp/client/disp.h>
+#include <freerdp/channels/disp.h>
+#include <freerdp/input.h>
+#include <freerdp/scancode.h>
+
+/* ---------- 前置 ---------- */
+
+typedef struct {
+	rdpClientContext common; /* 首成员 = rdpContext（freerdp_client_context_new 返回值可直转） */
+	TFRDPEngine* engine;
+} TFRDPClientContext;
+
+typedef enum {
+	TFRDP_INPUT_MOUSE = 1,
+	TFRDP_INPUT_KEY = 2,
+} TFRDPInputKind;
+
+typedef struct {
+	uint8_t kind;
+	uint8_t scancode;
+	bool extended;
+	bool down;
+	uint16_t flags; /* mouse: PTR_FLAGS_* 组合 */
+	uint16_t x, y;
+} TFRDPInputEvent;
+
+struct TFRDPEngine {
+	/* 配置副本（生命周期与引擎一致） */
+	char* host;
+	char* username;
+	char* domain;
+	char* password;
+	char* fingerprint;
+	uint32_t port;
+	uint32_t initialWidth;
+	uint32_t initialHeight;
+
+	/* 回调 */
+	void* user;
+	TFRDPStateChangedFn onState;
+	TFRDPFrameReadyFn onFrame;
+	TFRDPDesktopResizeFn onResize;
+	TFRDPLogFn onLog;
+
+	/* freerdp 上下文（create 后有效；== &((TFRDPClientContext*)->common.context)） */
+	rdpContext* ctx;
+
+	/* RDP 线程 */
+	pthread_t thread;
+	bool threadStarted;
+	bool threadFinished;
+	bool abortRequested;
+
+	/* 帧：RDP 线程写（EndPaint），主线程读（lock_frame）；同锁保护尺寸 */
+	pthread_mutex_t frameMutex;
+	uint8_t* staging; /* 桌面尺寸 BGRA32（stride = width*4，紧密行距） */
+	int32_t stageW, stageH;
+	TFRDPRect pendingRects[16];
+	int32_t pendingCount;
+
+	/* 输入：主线程入队，RDP 线程 flush */
+	pthread_mutex_t inputMutex;
+	TFRDPInputEvent inputQueue[256];
+	uint32_t inputHead; /* 写入位（主线程） */
+	uint32_t inputTail; /* 读取位（RDP 线程） */
+	bool inputOverflowLogged;
+
+	/* 动态分辨率：主线程请求（去抖由 RDP 线程计时），经 disp 通道发送 */
+	DispClientContext* disp; /* 通道连接后由 RDP 线程赋值 */
+	int32_t pendingResizeW, pendingResizeH;
+	uint64_t pendingResizeSinceMs;
+	int32_t lastSentW, lastSentH;
+
+	bool connectedOnce; /* PostConnect 已发生（GDI 有效） */
+	uint32_t lastError;
+};
+
+/* ---------- 小工具 ---------- */
+
+static TFRDPEngine* engine_from_context(rdpContext* context) {
+	if (!context)
+		return NULL;
+	return ((TFRDPClientContext*)context)->engine;
+}
+
+static void tf_state(TFRDPEngine* e, int32_t state) {
+	if (e && e->onState)
+		e->onState(e->user, state, e->lastError);
+}
+
+static void tf_log(TFRDPEngine* e, const char* fmt, ...) {
+	if (!e || !e->onLog)
+		return;
+	char buf[512];
+	va_list args;
+	va_start(args, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, args);
+	va_end(args);
+	e->onLog(e->user, buf);
+}
+
+static char* tf_strdup(const char* s) {
+	if (!s)
+		return NULL;
+	const size_t n = strlen(s) + 1;
+	char* p = malloc(n);
+	if (p)
+		memcpy(p, s, n);
+	return p;
+}
+
+/* ---------- 脏区合并（纯函数，单测直查） ---------- */
+
+static bool tf_rects_intersect(TFRDPRect a, TFRDPRect b) {
+	return !(a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y);
+}
+
+static TFRDPRect tf_rect_union(TFRDPRect a, TFRDPRect b) {
+	const int32_t x1 = a.x < b.x ? a.x : b.x;
+	const int32_t y1 = a.y < b.y ? a.y : b.y;
+	const int32_t ax2 = a.x + a.w, ay2 = a.y + a.h;
+	const int32_t bx2 = b.x + b.w, by2 = b.y + b.h;
+	TFRDPRect r = { x1, y1, (ax2 > bx2 ? ax2 : bx2) - x1, (ay2 > by2 ? ay2 : by2) - y1 };
+	return r;
+}
+
+bool tfrdp_rect_merge_add(TFRDPRect* rects, int32_t* count, int32_t capacity, TFRDPRect add) {
+	if (!rects || !count || capacity < 1 || add.w <= 0 || add.h <= 0)
+		return false;
+
+	/* 相交即并（单遍；跨帧继续收敛） */
+	for (int32_t i = 0; i < *count; i++) {
+		if (tf_rects_intersect(rects[i], add)) {
+			rects[i] = tf_rect_union(rects[i], add);
+			return false;
+		}
+	}
+	if (*count < capacity) {
+		rects[(*count)++] = add;
+		return false;
+	}
+	/* 容量满：全体收敛为外包络（渲染端一次 replaceRegion 也不产生撕裂） */
+	TFRDPRect env = rects[0];
+	for (int32_t i = 1; i < *count; i++)
+		env = tf_rect_union(env, rects[i]);
+	env = tf_rect_union(env, add);
+	rects[0] = env;
+	*count = 1;
+	return true;
+}
+
+/* ---------- 帧收割（RDP 线程） ---------- */
+
+static bool tf_stage_ensure(TFRDPEngine* e, int32_t w, int32_t h) {
+	if (e->staging && e->stageW == w && e->stageH == h)
+		return true;
+	uint8_t* p = realloc(e->staging, (size_t)w * (size_t)h * 4);
+	if (!p)
+		return false;
+	e->staging = p;
+	e->stageW = w;
+	e->stageH = h;
+	e->pendingCount = 0; /* 尺寸变化：脏区语义重置（全帧即将随 EndPaint 重发） */
+	return true;
+}
+
+static void tf_copy_rect_to_stage(TFRDPEngine* e, const rdpGdi* gdi, TFRDPRect r) {
+	/* 裁剪到缓冲范围（防御越界） */
+	if (r.x < 0) { r.w += r.x; r.x = 0; }
+	if (r.y < 0) { r.h += r.y; r.y = 0; }
+	if (r.x + r.w > e->stageW) r.w = e->stageW - r.x;
+	if (r.y + r.h > e->stageH) r.h = e->stageH - r.y;
+	if (r.w <= 0 || r.h <= 0)
+		return;
+
+	const int32_t srcStride = gdi->stride;
+	const int32_t dstStride = e->stageW * 4;
+	const uint8_t* src = gdi->primary_buffer;
+	for (int32_t row = 0; row < r.h; row++) {
+		const int32_t sy = r.y + row;
+		memcpy(e->staging + (size_t)sy * dstStride + (size_t)r.x * 4,
+		       src + (size_t)sy * srcStride + (size_t)r.x * 4, (size_t)r.w * 4);
+	}
+}
+
+static BOOL tf_begin_paint(rdpContext* context) {
+	(void)context;
+	return TRUE;
+}
+
+static BOOL tf_end_paint(rdpContext* context) {
+	TFRDPEngine* e = engine_from_context(context);
+	if (!e)
+		return TRUE;
+
+	const rdpGdi* gdi = context->gdi;
+	if (!gdi || !gdi->primary || !gdi->primary->hdc || !gdi->primary->hdc->hwnd)
+		return TRUE;
+	HGDI_WND hwnd = gdi->primary->hdc->hwnd;
+	if (gdi->suppressOutput || !hwnd->invalid || hwnd->invalid->null || hwnd->ninvalid < 1)
+		return TRUE;
+
+	const int32_t ninvalid = hwnd->ninvalid;
+	const GDI_RGN* cinvalid = hwnd->cinvalid;
+
+	pthread_mutex_lock(&e->frameMutex);
+
+	/* 桌面尺寸变化（desktopResize 后首帧）：重配暂存并全帧重发 */
+	if (!e->staging || e->stageW != gdi->width || e->stageH != gdi->height) {
+		if (!tf_stage_ensure(e, gdi->width, gdi->height)) {
+			pthread_mutex_unlock(&e->frameMutex);
+			return TRUE;
+		}
+		TFRDPRect full = { 0, 0, gdi->width, gdi->height };
+		tf_copy_rect_to_stage(e, gdi, full);
+		tfrdp_rect_merge_add(e->pendingRects, &e->pendingCount,
+		                    (int32_t)(sizeof(e->pendingRects) / sizeof(e->pendingRects[0])), full);
+	}
+	else {
+		for (int32_t i = 0; i < ninvalid; i++) {
+			TFRDPRect r = { cinvalid[i].x, cinvalid[i].y, cinvalid[i].w, cinvalid[i].h };
+			tf_copy_rect_to_stage(e, gdi, r);
+			tfrdp_rect_merge_add(e->pendingRects, &e->pendingCount,
+			                    (int32_t)(sizeof(e->pendingRects) / sizeof(e->pendingRects[0])), r);
+		}
+	}
+	const bool hasPending = e->pendingCount > 0;
+	pthread_mutex_unlock(&e->frameMutex);
+
+	if (hasPending && e->onFrame)
+		e->onFrame(e->user);
+	return TRUE;
+}
+
+static BOOL tf_desktop_resize(rdpContext* context) {
+	TFRDPEngine* e = engine_from_context(context);
+	if (!e)
+		return TRUE;
+	const rdpGdi* gdi = context->gdi;
+	if (!gdi)
+		return TRUE;
+
+	pthread_mutex_lock(&e->frameMutex);
+	if (!tf_stage_ensure(e, gdi->width, gdi->height)) {
+		pthread_mutex_unlock(&e->frameMutex);
+		tf_log(e, "desktop resize: staging realloc failed (%dx%d)", gdi->width, gdi->height);
+		return TRUE;
+	}
+	pthread_mutex_unlock(&e->frameMutex);
+	tf_log(e, "desktop resize: %dx%d", gdi->width, gdi->height);
+	if (e->onResize)
+		e->onResize(e->user, gdi->width, gdi->height);
+	return TRUE;
+}
+
+/* ---------- 连接生命周期回调（RDP 线程内由 freerdp 调用） ---------- */
+
+static BOOL tf_pre_connect(freerdp* instance) {
+	TFRDPEngine* e = engine_from_context(instance->context);
+	if (e)
+		tf_log(e, "pre-connect: %s:%u", e->host, e->port);
+	return TRUE;
+}
+
+static BOOL tf_post_connect(freerdp* instance) {
+	TFRDPEngine* e = engine_from_context(instance->context);
+	rdpContext* context = instance->context;
+	if (!e || !context)
+		return FALSE;
+
+	if (!gdi_init(instance, PIXEL_FORMAT_BGRA32)) {
+		tf_log(e, "gdi_init failed");
+		return FALSE;
+	}
+	rdpUpdate* update = context->update;
+	update->BeginPaint = tf_begin_paint;
+	update->EndPaint = tf_end_paint;
+	update->DesktopResize = tf_desktop_resize;
+
+	const rdpGdi* gdi = context->gdi;
+	pthread_mutex_lock(&e->frameMutex);
+	const bool ok = tf_stage_ensure(e, gdi->width, gdi->height);
+	pthread_mutex_unlock(&e->frameMutex);
+	if (!ok) {
+		tf_log(e, "post-connect: staging alloc failed (%dx%d)", gdi->width, gdi->height);
+		return FALSE;
+	}
+
+	e->connectedOnce = true;
+	tf_state(e, TFRDP_STATE_CONNECTED);
+	tf_log(e, "connected: %dx%d", gdi->width, gdi->height);
+	if (e->onResize)
+		e->onResize(e->user, gdi->width, gdi->height);
+	return TRUE;
+}
+
+/* ---------- 通道事件（RDP 线程）：DisplayControl 挂接 ---------- */
+
+static void tf_channel_connected(void* context, const ChannelConnectedEventArgs* e) {
+	TFRDPEngine* engine = engine_from_context((rdpContext*)context);
+	if (!engine)
+		return;
+	if (strcmp(e->name, DISP_DVC_CHANNEL_NAME) == 0) {
+		engine->disp = (DispClientContext*)e->pInterface;
+		engine->lastSentW = 0;
+		engine->lastSentH = 0;
+		tf_log(engine, "channel connected: DisplayControl（动态分辨率可用）");
+	}
+	else {
+		freerdp_client_OnChannelConnectedEventHandler(context, e);
+	}
+}
+
+static void tf_channel_disconnected(void* context, const ChannelDisconnectedEventArgs* e) {
+	TFRDPEngine* engine = engine_from_context((rdpContext*)context);
+	if (!engine)
+		return;
+	if (strcmp(e->name, DISP_DVC_CHANNEL_NAME) == 0) {
+		engine->disp = NULL;
+		tf_log(engine, "channel disconnected: DisplayControl");
+	}
+	else {
+		freerdp_client_OnChannelDisconnectedEventHandler(context, e);
+	}
+}
+
+/* ---------- 输入队列 ---------- */
+
+static void tf_enqueue_input(TFRDPEngine* e, const TFRDPInputEvent* ev) {
+	pthread_mutex_lock(&e->inputMutex);
+	const uint32_t next = (e->inputHead + 1) % (sizeof(e->inputQueue) / sizeof(e->inputQueue[0]));
+	if (next == e->inputTail) {
+		/* 满队列：丢弃新事件（输入可丢弃；避免阻塞主线程） */
+		if (!e->inputOverflowLogged) {
+			e->inputOverflowLogged = true;
+			tf_log(e, "input queue overflow, dropping events");
+		}
+		pthread_mutex_unlock(&e->inputMutex);
+		return;
+	}
+	e->inputQueue[e->inputHead] = *ev;
+	e->inputHead = next;
+	pthread_mutex_unlock(&e->inputMutex);
+}
+
+void tfrdp_engine_send_mouse(TFRDPEngine* engine, uint32_t flags, uint32_t x, uint32_t y) {
+	if (!engine)
+		return;
+	TFRDPInputEvent ev = { 0 };
+	ev.kind = TFRDP_INPUT_MOUSE;
+	ev.flags = (uint16_t)(flags & 0xFFFFu);
+	ev.x = (uint16_t)(x & 0xFFFFu);
+	ev.y = (uint16_t)(y & 0xFFFFu);
+	tf_enqueue_input(engine, &ev);
+}
+
+void tfrdp_engine_send_key(TFRDPEngine* engine, bool down, uint8_t scancode, bool extended) {
+	if (!engine)
+		return;
+	TFRDPInputEvent ev = { 0 };
+	ev.kind = TFRDP_INPUT_KEY;
+	ev.down = down;
+	ev.extended = extended;
+	ev.scancode = scancode;
+	tf_enqueue_input(engine, &ev);
+}
+
+static void tf_flush_input(TFRDPEngine* e) {
+	/* 只在 RDP 线程调用（与事件循环同线程，避免与 transport 竞争） */
+	for (;;) {
+		TFRDPInputEvent ev;
+		pthread_mutex_lock(&e->inputMutex);
+		if (e->inputTail == e->inputHead) {
+			pthread_mutex_unlock(&e->inputMutex);
+			return;
+		}
+		ev = e->inputQueue[e->inputTail];
+		e->inputTail = (e->inputTail + 1) % (sizeof(e->inputQueue) / sizeof(e->inputQueue[0]));
+		pthread_mutex_unlock(&e->inputMutex);
+
+		switch (ev.kind) {
+			case TFRDP_INPUT_MOUSE: {
+				/* 位置裁剪到当前桌面范围 */
+				int32_t mx = ev.x, my = ev.y;
+				const rdpGdi* gdi = e->ctx ? e->ctx->gdi : NULL;
+				if (gdi) {
+					if (mx >= gdi->width) mx = gdi->width > 0 ? gdi->width - 1 : 0;
+					if (my >= gdi->height) my = gdi->height > 0 ? gdi->height - 1 : 0;
+				}
+				if (e->ctx && e->ctx->input)
+					freerdp_input_send_mouse_event(e->ctx->input, ev.flags, (UINT16)mx, (UINT16)my);
+				break;
+			}
+			case TFRDP_INPUT_KEY: {
+				if (!e->ctx || !e->ctx->input)
+					break;
+				UINT16 flags = ev.down ? 0 : KBD_FLAGS_RELEASE;
+				if (ev.extended)
+					flags |= KBD_FLAGS_EXTENDED;
+				freerdp_input_send_keyboard_event(e->ctx->input, flags, ev.scancode);
+				break;
+			}
+			default:
+				break;
+		}
+	}
+}
+
+/* ---------- 动态分辨率（RDP 线程侧：500ms 去抖 + 尺寸去重） ---------- */
+
+static void tf_process_resize(TFRDPEngine* e) {
+	if (!e->disp || e->pendingResizeW <= 0 || e->pendingResizeH <= 0)
+		return;
+	const uint64_t now = GetTickCount64();
+	if (e->pendingResizeSinceMs == 0)
+		e->pendingResizeSinceMs = now;
+	/* SDL 客户端 RESIZE_MIN_DELAY=500ms：拖动结束后才发，避免连续 resize 风暴 */
+	if (now - e->pendingResizeSinceMs < 500)
+		return;
+	if (e->pendingResizeW == e->lastSentW && e->pendingResizeH == e->lastSentH) {
+		e->pendingResizeW = 0;
+		e->pendingResizeH = 0;
+		e->pendingResizeSinceMs = 0;
+		return;
+	}
+
+	DISPLAY_CONTROL_MONITOR_LAYOUT layout = { 0 };
+	layout.Flags = DISPLAY_CONTROL_MONITOR_PRIMARY;
+	layout.Width = (UINT32)e->pendingResizeW;
+	layout.Height = (UINT32)e->pendingResizeH;
+	layout.DesktopScaleFactor = 100;
+	layout.DeviceScaleFactor = 100;
+	layout.PhysicalWidth = 0;
+	layout.PhysicalHeight = 0;
+	layout.Orientation = ORIENTATION_LANDSCAPE;
+
+	const UINT rc = e->disp->SendMonitorLayout(e->disp, 1, &layout);
+	if (rc == CHANNEL_RC_OK) {
+		tf_log(e, "resize request sent: %dx%d", e->pendingResizeW, e->pendingResizeH);
+		e->lastSentW = e->pendingResizeW;
+		e->lastSentH = e->pendingResizeH;
+	}
+	else {
+		tf_log(e, "SendMonitorLayout rc=%u（服务器可能不支持动态分辨率）", rc);
+	}
+	e->pendingResizeW = 0;
+	e->pendingResizeH = 0;
+	e->pendingResizeSinceMs = 0;
+}
+
+void tfrdp_engine_request_resize(TFRDPEngine* engine, int32_t width, int32_t height) {
+	if (!engine || width <= 0 || height <= 0)
+		return;
+	/* 输入队列锁复用为待发尺寸锁（两者均为低频主线程写入，RDP 线程 10ms 轮询） */
+	pthread_mutex_lock(&engine->inputMutex);
+	if (engine->pendingResizeW == 0)
+		engine->pendingResizeSinceMs = GetTickCount64();
+	engine->pendingResizeW = width;
+	engine->pendingResizeH = height;
+	pthread_mutex_unlock(&engine->inputMutex);
+}
+
+/* ---------- RDP 线程主循环 ---------- */
+
+static void* tf_rdp_thread(void* arg) {
+	TFRDPEngine* e = arg;
+	freerdp* instance = e->ctx->instance;
+
+	e->lastError = 0;
+	tf_state(e, TFRDP_STATE_CONNECTING);
+
+	const BOOL ok = freerdp_connect(instance);
+	if (!ok) {
+		e->lastError = freerdp_get_last_error(e->ctx);
+		tf_log(e, "connect failed: %s [0x%08x]",
+		       freerdp_get_last_error_name((UINT32)e->lastError), e->lastError);
+		tf_state(e, TFRDP_STATE_FAILED);
+		e->threadFinished = true;
+		return NULL;
+	}
+
+	/* 事件循环（SDL 客户端 rdpThreadRun/thread_run 同构）：
+	   10ms 超时兜底输入 flush 与分辨率去抖计时 */
+	while (!freerdp_shall_disconnect_context(e->ctx) && !e->abortRequested) {
+		HANDLE handles[64];
+		const DWORD n = freerdp_get_event_handles(e->ctx, handles, 64);
+		if (n == 0) {
+			tf_log(e, "freerdp_get_event_handles returned 0, exiting loop");
+			break;
+		}
+		const DWORD wait = WaitForMultipleObjects(n, handles, FALSE, 10);
+		if (wait == WAIT_FAILED) {
+			tf_log(e, "WaitForMultipleObjects failed [%u]", GetLastError());
+			break;
+		}
+		if (!freerdp_check_event_handles(e->ctx)) {
+			e->lastError = freerdp_get_last_error(e->ctx);
+			tf_log(e, "event loop failed: %s [0x%08x]",
+			       freerdp_get_last_error_name((UINT32)e->lastError), e->lastError);
+			break;
+		}
+		tf_flush_input(e);
+		tf_process_resize(e);
+	}
+
+	freerdp_disconnect(instance);
+	tf_state(e, TFRDP_STATE_DISCONNECTED);
+	e->threadFinished = true;
+	return NULL;
+}
+
+/* ---------- 客户端入口（复刻 SDL 客户端 RdpClientEntry 模式） ---------- */
+
+static BOOL tf_client_global_init(void) {
+	return TRUE;
+}
+
+static void tf_client_global_uninit(void) {
+}
+
+static BOOL tf_client_new(freerdp* instance, rdpContext* context) {
+	/* engine 反向指针在 tfrdp_engine_create 中补齐（此处尚无 engine 引用） */
+	(void)instance;
+	(void)context;
+	return TRUE;
+}
+
+static void tf_client_free(freerdp* instance, rdpContext* context) {
+	(void)instance;
+	(void)context;
+}
+
+static int tf_client_start(rdpContext* context) {
+	/* 线程由 tfrdp_engine_start 自管（不走 freerdp_client_start 通道） */
+	(void)context;
+	return 0;
+}
+
+static int tf_client_stop(rdpContext* context) {
+	(void)context;
+	return 0;
+}
+
+static void tf_client_entry(RDP_CLIENT_ENTRY_POINTS* pEntryPoints) {
+	ZeroMemory(pEntryPoints, sizeof(RDP_CLIENT_ENTRY_POINTS));
+	pEntryPoints->Version = RDP_CLIENT_INTERFACE_VERSION;
+	pEntryPoints->Size = sizeof(RDP_CLIENT_ENTRY_POINTS_V1);
+	pEntryPoints->GlobalInit = tf_client_global_init;
+	pEntryPoints->GlobalUninit = tf_client_global_uninit;
+	pEntryPoints->ContextSize = sizeof(TFRDPClientContext);
+	pEntryPoints->ClientNew = tf_client_new;
+	pEntryPoints->ClientFree = tf_client_free;
+	pEntryPoints->ClientStart = tf_client_start;
+	pEntryPoints->ClientStop = tf_client_stop;
+}
+
+/* ---------- 公共 API ---------- */
+
+/* freerdp 全局初始化串行锁：client_context_new 首次调用会跑 WLog/全局
+   初始化（非线程安全）——多引擎并发创建时竞态（swift-testing 并发隔离
+   实证偶发 signal 5）。App 单用户场景串行创建；库级保护最稳 */
+static pthread_mutex_t g_freerdpInitMutex = PTHREAD_MUTEX_INITIALIZER;
+
+TFRDPEngine* tfrdp_engine_create(const TFRDPConnectionParams* params, void* user,
+                                 TFRDPStateChangedFn onState, TFRDPFrameReadyFn onFrame,
+                                 TFRDPDesktopResizeFn onResize, TFRDPLogFn onLog) {
+	if (!params || !params->host || !params->username || !params->password)
+		return NULL;
+
+	TFRDPEngine* e = calloc(1, sizeof(TFRDPEngine));
+	if (!e)
+		return NULL;
+	pthread_mutex_init(&e->frameMutex, NULL);
+	pthread_mutex_init(&e->inputMutex, NULL);
+
+	e->host = tf_strdup(params->host);
+	e->username = tf_strdup(params->username);
+	e->domain = tf_strdup(params->domain);
+	e->password = tf_strdup(params->password);
+	e->fingerprint = tf_strdup(params->fingerprint);
+	e->port = params->port ? params->port : 3389;
+	e->initialWidth = params->initialWidth;
+	e->initialHeight = params->initialHeight;
+	e->user = user;
+	e->onState = onState;
+	e->onFrame = onFrame;
+	e->onResize = onResize;
+	e->onLog = onLog;
+
+	RDP_CLIENT_ENTRY_POINTS entry;
+	tf_client_entry(&entry);
+	/* 返回值即 rdpContext*（rdpClientContext 首成员 rdpContext 的地址，
+	   其整体为 TFRDPClientContext——SDL 客户端同款转换）。
+	   全局锁：context_new 首次的 WLog/全局初始化非并发安全 */
+	rdpContext* ctx;
+	pthread_mutex_lock(&g_freerdpInitMutex);
+	ctx = freerdp_client_context_new(&entry);
+	pthread_mutex_unlock(&g_freerdpInitMutex);
+	if (!ctx) {
+		free(e->host);
+		free(e->username);
+		free(e->domain);
+		free(e->password);
+		free(e->fingerprint);
+		free(e);
+		return NULL;
+	}
+	e->ctx = ctx;
+	((TFRDPClientContext*)ctx)->engine = e;
+	return e;
+}
+
+bool tfrdp_engine_start(TFRDPEngine* engine) {
+	if (!engine || !engine->ctx || engine->threadStarted)
+		return false;
+
+	rdpSettings* settings = engine->ctx->settings;
+	BOOL ok = freerdp_settings_set_string(settings, FreeRDP_ServerHostname, engine->host);
+	ok &= freerdp_settings_set_uint32(settings, FreeRDP_ServerPort, engine->port);
+	ok &= freerdp_settings_set_string(settings, FreeRDP_Username, engine->username);
+	ok &= freerdp_settings_set_uint32(settings, FreeRDP_ColorDepth, 32);
+	if (engine->domain)
+		ok &= freerdp_settings_set_string(settings, FreeRDP_Domain, engine->domain);
+	/* 凭据仅入 settings（内存）；绝不进 argv */
+	ok &= freerdp_settings_set_string(settings, FreeRDP_Password, engine->password);
+	/* 证书策略（cmdline.c parse_cert_options 同语义）：
+	   钉死 → AcceptedFingerprints 追加 "sha256:<hex>"；AutoDeny 恒开；
+	   IgnoreCertificate 无任何设置入口（红线） */
+	ok &= freerdp_settings_set_bool(settings, FreeRDP_AutoDenyCertificate, TRUE);
+	if (engine->fingerprint)
+		ok &= freerdp_settings_append_string(settings, FreeRDP_CertificateAcceptedFingerprints,
+		                                     ",", engine->fingerprint);
+	/* 动态分辨率（/dynamic-resolution 同语义：SupportDisplayControl +
+	   DynamicResolutionUpdate；初始桌面尺寸按视图 backing 请求） */
+	ok &= freerdp_settings_set_bool(settings, FreeRDP_SupportDisplayControl, TRUE);
+	ok &= freerdp_settings_set_bool(settings, FreeRDP_DynamicResolutionUpdate, TRUE);
+	if (engine->initialWidth > 0 && engine->initialHeight > 0) {
+		uint32_t w = engine->initialWidth, h = engine->initialHeight;
+		if (w < 200) w = 200;
+		if (h < 150) h = 150;
+		if (w > 8192) w = 8192;
+		if (h > 8192) h = 8192;
+		ok &= freerdp_settings_set_uint32(settings, FreeRDP_DesktopWidth, w);
+		ok &= freerdp_settings_set_uint32(settings, FreeRDP_DesktopHeight, h);
+	}
+	if (!ok)
+		return false;
+
+	/* 生命周期回调（SDL postConnect 同位）+ 通道事件订阅（start() 内先于 connect） */
+	freerdp* instance = engine->ctx->instance;
+	instance->PreConnect = tf_pre_connect;
+	instance->PostConnect = tf_post_connect;
+	PubSub_SubscribeChannelConnected(engine->ctx->pubSub, tf_channel_connected);
+	PubSub_SubscribeChannelDisconnected(engine->ctx->pubSub, tf_channel_disconnected);
+
+	/* 512KB 栈（FreeRDP/TLS/crypto 深栈 + swift-testing 默认线程栈可能不足；
+	   main 常见 8MB、pthread 默认 512KB 起步——显式加大防栈探针 trap） */
+	pthread_attr_t attr;
+	pthread_attr_init(&attr);
+	pthread_attr_setstacksize(&attr, 4 * 1024 * 1024);
+	const int rc = pthread_create(&engine->thread, &attr, tf_rdp_thread, engine);
+	pthread_attr_destroy(&attr);
+	if (rc != 0)
+		return false;
+	engine->threadStarted = true;
+	return true;
+}
+
+void tfrdp_engine_request_disconnect(TFRDPEngine* engine) {
+	if (!engine || !engine->ctx || !engine->threadStarted || engine->threadFinished)
+		return;
+	engine->abortRequested = true;
+	/* abort 置位由 RDP 线程在循环里观测并完成 disconnect/收尾（主线程安全） */
+	freerdp_abort_connect_context(engine->ctx);
+}
+
+void tfrdp_engine_destroy(TFRDPEngine* engine) {
+	if (!engine)
+		return;
+	tfrdp_engine_request_disconnect(engine);
+	if (engine->threadStarted && !engine->threadFinished)
+		pthread_join(engine->thread, NULL);
+	if (engine->ctx) {
+		freerdp_client_context_free(engine->ctx);
+		engine->ctx = NULL;
+	}
+	pthread_mutex_lock(&engine->frameMutex);
+	free(engine->staging);
+	engine->staging = NULL;
+	pthread_mutex_unlock(&engine->frameMutex);
+	pthread_mutex_destroy(&engine->frameMutex);
+	pthread_mutex_destroy(&engine->inputMutex);
+	/* 凭据副本清零后释放（settings 内副本已随 context_free 释放） */
+	if (engine->password) {
+		SecureZeroMemory(engine->password, strlen(engine->password));
+		free(engine->password);
+	}
+	free(engine->host);
+	free(engine->username);
+	free(engine->domain);
+	free(engine->fingerprint);
+	free(engine);
+}
+
+const uint8_t* tfrdp_engine_lock_frame(TFRDPEngine* engine, int32_t* width, int32_t* height,
+                                       int32_t* stride, TFRDPRect* outRects, int32_t capacity,
+                                       int32_t* outRectCount) {
+	if (!engine)
+		return NULL;
+	pthread_mutex_lock(&engine->frameMutex);
+	if (!engine->staging) {
+		pthread_mutex_unlock(&engine->frameMutex);
+		return NULL;
+	}
+	if (width)
+		*width = engine->stageW;
+	if (height)
+		*height = engine->stageH;
+	if (stride)
+		*stride = engine->stageW * 4;
+	int32_t n = 0;
+	if (outRects && capacity > 0) {
+		n = engine->pendingCount < capacity ? engine->pendingCount : capacity;
+		for (int32_t i = 0; i < n; i++)
+			outRects[i] = engine->pendingRects[i];
+	}
+	/* drain：脏区已转交调用方（纹理 replace 后画面即最新；未及拷贝的后续帧
+	   会重新累积 pending——不丢帧，只丢中间版本） */
+	engine->pendingCount = 0;
+	if (outRectCount)
+		*outRectCount = n;
+	return engine->staging;
+}
+
+void tfrdp_engine_unlock_frame(TFRDPEngine* engine) {
+	if (!engine)
+		return;
+	pthread_mutex_unlock(&engine->frameMutex);
+}

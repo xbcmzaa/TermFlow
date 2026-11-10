@@ -1,0 +1,114 @@
+/// TermFlowFreeRDP —— FreeRDP 3.33.0 进程内客户端精简 C 接口
+///
+/// 设计（Phase 2 原生渲染原型）：
+/// - 引擎跑在专用 RDP 线程（freerdp 事件循环 + GDI 帧收割）；
+/// - Swift/AppKit 在主线程，所有跨线程数据经引擎内锁保护的
+///   暂存帧（staging）+ 输入环形队列 + 待发分辨率请求传递；
+/// - 凭据仅经 settings（内存）传递，绝无 argv；证书策略仅
+///   「指纹钉死 + AutoDeny」或「AutoDeny」，IgnoreCertificate 无任何入口；
+/// - 通道（DisplayControl/disp）经 ChannelConnected 事件自动挂接。
+///
+/// 线程契约：create/start/request_disconnect/destroy/lock_frame/
+/// unlock_frame/send_* 由主线程调用；state/frame/resize/log 回调从
+/// RDP 线程触发（Swift 侧需自行跳主线程）。
+#ifndef TERMFLOW_FREE_RDP_H
+#define TERMFLOW_FREE_RDP_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct TFRDPEngine TFRDPEngine;
+
+enum TFRDPState {
+    TFRDP_STATE_CONNECTING = 0,
+    TFRDP_STATE_CONNECTED = 1,
+    TFRDP_STATE_DISCONNECTED = 2,
+    TFRDP_STATE_FAILED = 3,
+};
+
+/// 失效矩形（桌面像素坐标）
+typedef struct TFRDPRect {
+    int32_t x;
+    int32_t y;
+    int32_t w;
+    int32_t h;
+} TFRDPRect;
+
+/// 连接参数（字符串按值拷贝进引擎；password 生命周期内受保护、销毁时清零）
+typedef struct TFRDPConnectionParams {
+    const char* host;
+    uint32_t port;
+    const char* username;
+    const char* domain;     /* 可 NULL */
+    const char* password;   /* SecretStore 内存直传 settings，不进 argv */
+    const char* fingerprint; /* 可 NULL；非空为 "sha256:<hex>"（信任库钉死决策结果） */
+    uint32_t initialWidth;  /* 初始桌面像素尺寸（连接期请求） */
+    uint32_t initialHeight;
+} TFRDPConnectionParams;
+
+/// 状态回调（RDP 线程）：lastError 为 FreeRDP 错误码（state=FAILED 时有意义）
+typedef void (*TFRDPStateChangedFn)(void* user, int32_t state, uint32_t lastError);
+/// 帧就绪（RDP 线程，EndPaint 后）：主线程经 lock_frame 取脏区快照
+typedef void (*TFRDPFrameReadyFn)(void* user);
+/// 桌面分辨率变更（RDP 线程）：desktopResize / 初始 PostConnect
+typedef void (*TFRDPDesktopResizeFn)(void* user, int32_t width, int32_t height);
+/// 诊断日志（RDP 线程；不含凭据）
+typedef void (*TFRDPLogFn)(void* user, const char* utf8Message);
+
+TFRDPEngine* tfrdp_engine_create(const TFRDPConnectionParams* params, void* user,
+                                 TFRDPStateChangedFn onState, TFRDPFrameReadyFn onFrame,
+                                 TFRDPDesktopResizeFn onResize, TFRDPLogFn onLog);
+
+/// 启动连接线程（幂等保护；重复调用返回 false）
+bool tfrdp_engine_start(TFRDPEngine* engine);
+
+/// 请求优雅断开（主线程安全：置 abort，由 RDP 线程完成 disconnect 与收尾）
+void tfrdp_engine_request_disconnect(TFRDPEngine* engine);
+
+/// 销毁（幂等）：未断开先断开 → join 线程 → 释放 freerdp 上下文/暂存/字符串。
+/// 回调不再触发；password 副本 SecureZeroMemory 后释放。
+void tfrdp_engine_destroy(TFRDPEngine* engine);
+
+/// ---- 帧通道（主线程） ----
+/// 锁定暂存帧快照：返回暂存缓冲指针（BGRA32，stride 字节/行），
+/// outRects 返回自上次 drain 以来合并的脏区（容量不足时引擎已收敛为外包络）。
+/// 返回 NULL = 暂存未就绪（未连接/无帧）。配对调用 unlock_frame。
+const uint8_t* tfrdp_engine_lock_frame(TFRDPEngine* engine, int32_t* width, int32_t* height,
+                                       int32_t* stride, TFRDPRect* outRects, int32_t capacity,
+                                       int32_t* outRectCount);
+void tfrdp_engine_unlock_frame(TFRDPEngine* engine);
+
+/// ---- 输入（主线程 → RDP 线程队列；溢出丢弃并记日志） ----
+/// flags 取值 = 下方 TFRDP_PTR_FLAGS_* 组合（与 FreeRDP PTR_FLAGS_* 数值一致）
+void tfrdp_engine_send_mouse(TFRDPEngine* engine, uint32_t flags, uint32_t x, uint32_t y);
+/// down: 按下/释放；extended: KBD_FLAGS_EXTENDED（方向键/Delete/小键盘回车等）
+void tfrdp_engine_send_key(TFRDPEngine* engine, bool down, uint8_t scancode, bool extended);
+
+/// ---- 动态分辨率（主线程 → RDP 线程；引擎侧 500ms 去抖 + 尺寸去重） ----
+void tfrdp_engine_request_resize(TFRDPEngine* engine, int32_t width, int32_t height);
+
+/// ---- 纯函数（单测可直接验证） ----
+/// 脏区合并：向 rects[*count] 加入 add——相交即并（union）；容量满则全体收敛为
+/// 外包络。返回后 *count ∈ [1, capacity]。返回值 = 是否发生外包络收敛。
+bool tfrdp_rect_merge_add(TFRDPRect* rects, int32_t* count, int32_t capacity, TFRDPRect add);
+
+/* 与 FreeRDP input.h 数值一致的鼠标标志（Swift 侧组合使用） */
+#define TFRDP_PTR_FLAGS_MOVE 0x0800u
+#define TFRDP_PTR_FLAGS_DOWN 0x8000u
+#define TFRDP_PTR_FLAGS_BUTTON1 0x1000u /* 左键 */
+#define TFRDP_PTR_FLAGS_BUTTON2 0x2000u /* 右键 */
+#define TFRDP_PTR_FLAGS_BUTTON3 0x4000u /* 中键 */
+#define TFRDP_PTR_FLAGS_WHEEL 0x0200u
+#define TFRDP_PTR_FLAGS_WHEEL_NEGATIVE 0x0100u
+#define TFRDP_PTR_WHEEL_DEFAULT 0x00FFu
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* TERMFLOW_FREE_RDP_H */

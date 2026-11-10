@@ -1,15 +1,17 @@
 import SwiftUI
 import Combine
 
-/// 打开的标签：终端 or 文件管理
+/// 打开的标签：终端 or 文件管理 or RDP 远程桌面（Phase 2 原生）
 enum OpenTab: Identifiable {
     case terminal(TerminalSession)
     case files(SFTPSession)
+    case rdp(RDPNativeSession)
 
     var id: UUID {
         switch self {
         case .terminal(let s): return s.id
         case .files(let s): return s.id
+        case .rdp(let s): return s.id
         }
     }
 
@@ -18,6 +20,7 @@ enum OpenTab: Identifiable {
         switch self {
         case .terminal(let s): return s.title
         case .files(let s): return "文件 · \(s.config.displayName)"
+        case .rdp(let s): return "远程桌面 · \(s.config.displayName)"
         }
     }
 
@@ -25,7 +28,14 @@ enum OpenTab: Identifiable {
         switch self {
         case .terminal(let s): return s.config.id
         case .files(let s): return s.config.id
+        case .rdp(let s): return s.config.id
         }
+    }
+
+    /// RDP Tab 的图标（一级标签行；终端/文件用默认图）
+    var systemImage: String? {
+        if case .rdp = self { return "rectangle.on.rectangle" }
+        return nil
     }
 }
 
@@ -259,10 +269,29 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// 拉起真实会话并挂失败回执路由（P2：探针验证后调用；askpass 通道随进程创建）
+    /// 拉起真实会话并挂失败回执路由（P2：探针验证后调用；askpass 通道随进程创建）。
+    /// Phase 2（v0.28.18）：默认走**原生 Tab 渲染**（TERMFLOW_RDP_NATIVE=0 回退旧
+    /// sdl-freerdp 子进程路径）——探针/证书/凭据编排零改动，仅真连落点分流。
     private func rdpLaunchRealSession(_ config: SessionConfig,
                                       password: String,
                                       pinnedFingerprintSHA256: String?) {
+        if RDPNativeBridge.isNativeEnabled {
+            let domain = config.protoSettings.domain.isEmpty ? nil : config.protoSettings.domain
+            if let error = RDPNativeBridge.openNativeTab(
+                appState: self, config: config, username: config.username,
+                domain: domain, password: password, fingerprint: pinnedFingerprintSHA256) {
+                // 引擎启动即失败（创建/线程）：上屏错误（原生 Tab 卡内展示失败态）
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "RDP 原生连接启动失败"
+                alert.informativeText = error
+                alert.addButton(withTitle: "好")
+                alert.runModal()
+            } else {
+                rdpAuthWindows[config.id]?.closeAsSuccess()
+            }
+            return
+        }
         let launcher = RDPLauncher(config: config)
         launcher.onOutcome = { [weak self] outcome in
             guard let self, outcome != .exitedCleanly, outcome != .cancelled else { return }
@@ -818,6 +847,7 @@ final class AppState: ObservableObject {
             let stillUsed = openTabs.contains { $0.id != tab.id && $0.configID == s.config.id }
             if !stillUsed { closeSidebarFiles(configID: s.config.id) }
         case .files(let s): s.disconnect()
+        case .rdp(let s): s.close()   // 引擎优雅断开（RDP 线程收尾后自动销毁）
         }
         if activeTabID == tab.id {
             activeTabID = openTabs.last(where: { $0.id != tab.id })?.id
@@ -1183,6 +1213,7 @@ extension OpenTab {
         switch self {
         case .terminal(let s): return s.isEnded
         case .files(let s): return s.isEnded
+        case .rdp(let s): return s.isTerminalState   // 断开/失败为终态（快照不再恢复）
         }
     }
 
@@ -1192,6 +1223,7 @@ extension OpenTab {
         switch self {
         case .terminal(let s): return s.phase == .connected
         case .files(let s): return s.phase == .connected
+        case .rdp(let s): return s.phase == .connected
         }
     }
 }

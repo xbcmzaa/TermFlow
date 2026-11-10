@@ -67,9 +67,9 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleVersion</key>
-	<string>64</string>
+	<string>65</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.28.17</string>
+	<string>0.28.18</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>15.0</string>
 	<key>NSHighResolutionCapable</key>
@@ -121,6 +121,16 @@ if [ -x "$ROOT/Vendor/FreeRDP/sdl-freerdp" ]; then
     mkdir -p "$APP/Contents/Resources/freerdp"
     cp -R "$ROOT/Vendor/FreeRDP/." "$APP/Contents/Resources/freerdp/"
     chmod +x "$APP/Contents/Resources/freerdp/sdl-freerdp"
+    # v0.28.18（Phase 2 原生 RDP）：主二进制链接了 freerdp3/libfreerdp-client3/libwinpr3
+    #（进程内原生引擎）——dylib 安装名为 @loader_path 形态（相对加载者目录），
+    # 主二进制在 Contents/MacOS/ 会找错位置；重写为 @executable_path/../Resources/freerdp/lib/…
+    # （sdl-freerdp 探针路径不受影响——其自身引用 @loader_path/lib 正确）
+    MAIN_BIN="$APP/Contents/MacOS/TermFlow"
+    FREERDP_LIB="@executable_path/../Resources/freerdp/lib"
+    for name in libfreerdp3.3 libfreerdp-client3.3 libwinpr3.3; do
+        install_name_tool -change "@loader_path/${name}.dylib" \
+            "${FREERDP_LIB}/${name}.dylib" "$MAIN_BIN" 2>/dev/null || true
+    done
     for lib in "$APP/Contents/Resources/freerdp/lib/"*.dylib; do
         codesign --force -s - "$lib" >/dev/null 2>&1 || true
     done

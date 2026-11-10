@@ -55,8 +55,7 @@ enum WorkspaceService {
 
     static func save(tabs: [OpenTab], activeConfigID: UUID?) {
         guard let db = try? database() else { return }
-        let snapshot = WorkspaceSnapshot(
-            tabs: tabs.map { tab in
+        let allTabs: [WorkspaceSnapshot.Tab] = tabs.map { tab in
                 switch tab {
                 case .terminal(let session):
                     return WorkspaceSnapshot.Tab(
@@ -66,8 +65,14 @@ enum WorkspaceService {
                     )
                 case .files:
                     return WorkspaceSnapshot.Tab(configID: tab.configID, kind: "files")
+                case .rdp:
+                    // RDP Tab 不持久化（远程会话不自动重连——恢复语义与终端一致）
+                    return WorkspaceSnapshot.Tab(configID: tab.configID, kind: "rdp")
                 }
-            },
+        }
+        // rdp 哨兵条目剔除（remote 会话不落快照）
+        let snapshot = WorkspaceSnapshot(
+            tabs: allTabs.filter { $0.kind != "rdp" },
             activeConfigID: activeConfigID
         )
         guard let data = try? JSONEncoder().encode(snapshot) else { return }

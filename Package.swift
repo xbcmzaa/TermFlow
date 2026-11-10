@@ -1,5 +1,12 @@
 // swift-tools-version:6.2
 import PackageDescription
+import Foundation
+
+// Phase 2：FreeRDP 3.33.0 进程内客户端——链接随包分发的核心 dylib（与 sdl-freerdp
+// 同源同版本；unsafeFlags 仅限根包使用）。dylib 安装名为 @loader_path 形态，
+// 打包脚本负责主二进制 install_name_tool -change 重写；sdl-freerdp 探针不受影响。
+let packageRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+let freerdpVendorLib = packageRoot.appendingPathComponent("Vendor/FreeRDP/lib")
 
 let package = Package(
     name: "XTerm",
@@ -25,6 +32,23 @@ let package = Package(
         .target(
             name: "XTermCBcrypt",
             path: "Sources/XTermCBcrypt"
+        ),
+        // Phase 2：FreeRDP 3.33.0 进程内客户端 C shim——vendored 头（Apache-2.0，与
+        // Vendor/FreeRDP dylib 同版本；含 bottle 生成的 config/buildflags/settings_keys）
+        // + 精简公开接口 TermFlowFreeRDP.h
+        .target(
+            name: "XTermFreeRDP",
+            path: "Sources/XTermFreeRDP",
+            cSettings: [
+                .headerSearchPath("vendor"),
+            ],
+            linkerSettings: [
+                .unsafeFlags([
+                    "\(freerdpVendorLib.path)/libfreerdp3.3.dylib",
+                    "\(freerdpVendorLib.path)/libfreerdp-client3.3.dylib",
+                    "\(freerdpVendorLib.path)/libwinpr3.3.dylib",
+                ]),
+            ]
         ),
         // vendored SwiftTerm（含语义高亮渲染钩子；见 Vendor/SwiftTerm/README）
         .executableTarget(
@@ -55,6 +79,7 @@ let package = Package(
                 "SwiftTerm",
                 .product(name: "Citadel", package: "Citadel"),
                 .target(name: "XTermCBcrypt"),
+                .target(name: "XTermFreeRDP"),
             ],
             path: "Sources/XTerm",
             resources: [

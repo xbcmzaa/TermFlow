@@ -1,0 +1,410 @@
+import AppKit
+import Metal
+import MetalKit
+import SwiftUI
+import XTermFreeRDP
+import os
+
+/// RDP 远程桌面原生渲染视图（Phase 2）
+///
+/// 渲染管线：C 引擎暂存帧（BGRA32）→ MTLTexture 增量替换（脏区 replace region）
+/// → 全屏四边形直采样（CALayer.contentsScale 无关——金属层 drawableSize 固定
+/// 为远端桌面像素尺寸，视图缩放由 layer transform 完成 → 任意窗口尺寸 1:1 像素
+/// 无损呈现；Retina 即请求 2x 桌面分辨率后 drawable 同倍）。
+///
+/// 帧节流：frameReady 主线程回调 ≤ 60fps 上限（CADisplayLink 语义由
+/// DispatchQueue.main.async 自然满足）；拖动/大面积刷新由 C 层脏区合并
+/// + 本层一次性 replace 完成——无逐块残影。
+final class RDPMetalView: NSView {
+    private let engine: RDPNativeEngine
+    private var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
+    private var device: MTLDevice
+    private var commandQueue: MTLCommandQueue?
+    private var texture: MTLTexture?
+    private var pipeline: MTLRenderPipelineState?
+    private var lastDesktopSize = CGSize.zero
+
+    /// 性能观测（Phase 2 验收：帧率/更新面积）
+    private var frameCount = 0
+    private var lastStatsTime = Date()
+    private var lastStatsFrames = 0
+
+    init(engine: RDPNativeEngine) {
+        self.engine = engine
+        self.device = MTLCreateSystemDefaultDevice() ?? RDPMetalView.metalFallbackDevice
+        super.init(frame: .zero)
+        wantsLayer = true
+        commandQueue = device.makeCommandQueue()
+        buildPipeline()
+
+        engine.onFrameReady = { [weak self] in self?.consumeFrame() }
+        engine.onDesktopResize = { [weak self] _ in
+            Task { @MainActor in self?.texture = nil } // 尺寸变更：重建纹理（下帧全量替换）
+        }
+
+#if DEBUG
+        // 合成帧通道（DEBUG 验证渲染管线：TERMFLOW_RDP_SYNTH=1）——无需凭据/服务器
+        // 即可验证 Metal 管线/脏区增量/纹理重建/letterbox 缩放与 Retina drawable。
+        // 真机验收不受影响（仅 DEBUG 构建生效）
+        if ProcessInfo.processInfo.environment["TERMFLOW_RDP_SYNTH"] == "1" {
+            startSyntheticFrames()
+        }
+#endif
+    }
+
+#if DEBUG
+    /// 合成帧状态
+    private var synthTimer: Timer?
+
+    /// 生成合成帧：渐变色 + 移动棋盘格（脏区走真实合并路径）
+    private func startSyntheticFrames() {
+        let synthTick: (Timer) -> Void = { [weak self] _ in
+            guard let self else { return }
+            self.pushSyntheticFrame()
+        }
+        let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true, block: synthTick)
+        RunLoop.main.add(timer, forMode: .common)
+        synthTimer = timer
+    }
+
+    private var synthFrameIndex: Int = 0
+
+    private func pushSyntheticFrame() {
+        guard let queue = commandQueue else { return }
+        let w = 1280, h = 800
+        // 尺寸变更 → 重建纹理（走与真实帧相同的 rebuildTexture 路径）
+        if texture == nil || lastDesktopSize != CGSize(width: w, height: h) {
+            rebuildTexture(width: w, height: h)
+        }
+        guard let texture else { return }
+
+        synthFrameIndex += 1
+        // 渐变色 + 相位移动条带（模拟脏区更新）
+        var buffer = [UInt8](repeating: 0, count: w * h * 4)
+        let phase = Double(synthFrameIndex % 60) / 60.0
+        for y in 0..<h {
+            for x in 0..<w {
+                let i = (y * w + x) * 4
+                buffer[i] = UInt8((Double(x) / Double(w) * 255))
+                buffer[i + 1] = UInt8((Double(y) / Double(h) * 255))
+                buffer[i + 2] = UInt8((phase * 255))
+                buffer[i + 3] = 255
+            }
+        }
+        // 移动棋盘格（清晰可辨的验证图案）
+        let cell = 40
+        let bandX = (synthFrameIndex * 8) % w
+        for y in 0..<h {
+            for x in 0..<w {
+                let i = (y * w + x) * 4
+                let checker = ((x / cell) + (y / cell)) % 2 == 0
+                if checker {
+                    let v: UInt8 = 200
+                    buffer[i] = v; buffer[i + 1] = v; buffer[i + 2] = v
+                }
+                // 移动亮条（脏区感知）
+                if abs(x - bandX) < 24 {
+                    buffer[i] = 255; buffer[i + 1] = 220; buffer[i + 2] = 100
+                }
+            }
+        }
+        buffer.withUnsafeBytes { raw in
+            texture.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0,
+                            withBytes: raw.baseAddress!, bytesPerRow: w * 4)
+        }
+        draw()
+        recordStats(pixels: w * h)
+    }
+#endif
+
+    /// 无 Metal 设备时的占位（实际机器均支持；防御性保底）
+    private static var metalFallbackDevice: MTLDevice {
+        MTLCreateSystemDefaultDevice() ?? (MTLCopyAllDevices().first ?? MTLCreateSystemDefaultDevice()!)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override func makeBackingLayer() -> CALayer {
+        let l = CAMetalLayer()
+        l.device = device
+        l.pixelFormat = .bgra8Unorm
+        l.framebufferOnly = true
+        l.contentsGravity = .resizeAspect
+        l.isOpaque = true
+        l.backgroundColor = NSColor.black.cgColor
+        return l
+    }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    // MARK: - Metal 初始化
+
+    private func buildPipeline() {
+        // NSView 内联 shader 源（makeDefaultLibrary 仅主 bundle 可用且需 .metal 编译——
+        // 此处运行时编译字符串，避免目标集成限制）
+        let vertexSource = """
+        #include <metal_stdlib>
+        using namespace metal;
+        struct VertexOut { float4 pos [[position]]; float2 uv; };
+        vertex VertexOut rdpVertexShader(uint vid [[vertex_id]]) {
+            float2 pos[4] = { float2(-1, -1), float2(1, -1), float2(-1, 1), float2(1, 1) };
+            float2 uv[4]   = { float2(0, 1),  float2(1, 1),  float2(0, 0),  float2(1, 0) };
+            VertexOut o;
+            o.pos = float4(pos[vid], 0, 1);
+            o.uv = uv[vid];
+            return o;
+        }
+        """
+        let fragmentSource = """
+        #include <metal_stdlib>
+        using namespace metal;
+        struct VertexOut { float4 pos [[position]]; float2 uv; };
+        fragment float4 rdpFragmentShader(VertexOut in [[stage_in]],
+                                           texture2d<float> tex [[texture(0)]]) {
+            constexpr sampler s(address::clamp_to_edge, filter::linear);
+            return tex.sample(s, in.uv);
+        }
+        """
+        do {
+            let vlib = try device.makeLibrary(source: vertexSource, options: nil)
+            let flib = try device.makeLibrary(source: fragmentSource, options: nil)
+            let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.vertexFunction = vlib.makeFunction(name: "rdpVertexShader")
+            descriptor.fragmentFunction = flib.makeFunction(name: "rdpFragmentShader")
+            descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+            pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
+        } catch {
+            rdpRenderLog.error("Metal pipeline 编译失败：\(String(describing: error), privacy: .public)")
+        }
+    }
+
+    // MARK: - 帧消费（主线程）
+
+    private func consumeFrame() {
+        guard commandQueue != nil else { return }
+        var updatedPixels = 0
+        engine.lockFrame { base, w, h, stride, rects in
+            guard w > 0, h > 0 else { return }
+            let size = CGSize(width: CGFloat(w), height: CGFloat(h))
+
+            // 桌面尺寸变更 → 重建纹理并全量拷贝
+            if texture == nil || lastDesktopSize != size {
+                rebuildTexture(width: Int(w), height: Int(h))
+            }
+            guard let texture else { return }
+
+            // 脏区增量 replace（BGRA 直拷，无转码——GDI 输出即 bgra8Unorm 布局）
+            for r in rects {
+                let x = max(0, Int(r.x)), y = max(0, Int(r.y))
+                let rw = min(Int(r.w), Int(w) - x), rh = min(Int(r.h), Int(h) - y)
+                guard rw > 0, rh > 0 else { continue }
+                let rowBytes = stride
+                let region = MTLRegionMake3D(x, y, 0, rw, rh, 1)
+                let offset = (y * Int(rowBytes)) + (x * 4)
+                texture.replace(region: region, mipmapLevel: 0,
+                                withBytes: base + offset, bytesPerRow: Int(rowBytes))
+                updatedPixels += rw * rh
+            }
+        }
+
+        if updatedPixels > 0 {
+            draw()
+            recordStats(pixels: updatedPixels)
+        }
+    }
+
+    private func rebuildTexture(width: Int, height: Int) {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
+        descriptor.usage = [.shaderRead]
+        texture = device.makeTexture(descriptor: descriptor)
+        lastDesktopSize = CGSize(width: width, height: height)
+        // 金属层 drawable 尺寸 = 桌面像素（1:1 采样；缩放见 layerContentsForScreen）
+        metalLayer.drawableSize = lastDesktopSize
+        needsDisplay = true
+    }
+
+    private func draw() {
+        guard let queue = commandQueue, let pipeline,
+              let drawable = metalLayer.nextDrawable(), let texture else { return }
+
+        let desc = MTLRenderPassDescriptor()
+        if let color = desc.colorAttachments[0] {
+            color.texture = drawable.texture
+            color.loadAction = .clear
+            color.storeAction = .store
+            color.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+        }
+
+        guard let buffer = queue.makeCommandBuffer(),
+              let encoder = buffer.makeRenderCommandEncoder(descriptor: desc) else { return }
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setFragmentTexture(texture, index: 0)
+        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        encoder.endEncoding()
+
+        // 居中 letterbox：裁剪远端像素到视图 bounds（aspect-fit）
+        let boundsSize = bounds.size
+        if boundsSize.width > 0, boundsSize.height > 0, lastDesktopSize.width > 0 {
+            let scale = min(boundsSize.width / lastDesktopSize.width,
+                            boundsSize.height / lastDesktopSize.height)
+            let scaledW = lastDesktopSize.width * scale
+            let scaledH = lastDesktopSize.height * scale
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            metalLayer.bounds = CGRect(origin: .zero, size: boundsSize)
+            metalLayer.position = CGPoint(x: boundsSize.width / 2, y: boundsSize.height / 2)
+            // contentsGravity resizeAspect 已负责等比 letterbox——无需手动 transform
+            CATransaction.commit()
+        }
+
+        guard let buffer = queue.makeCommandBuffer() else { return }
+        buffer.addCompletedHandler { [weak self] _ in
+            // drawable 已随 completion 归还；此处仅用于统计物化点
+        }
+        buffer.present(drawable)
+        buffer.commit()
+    }
+
+    // MARK: - 性能观测
+
+    /// 渲染诊断（测试观测点：纹理建立/绘制计数——离屏 CAMetalLayer 不可直接
+    /// cacheDisplay 采 drawable，以管线内部计数为通过依据）
+    struct RenderDiagnostics {
+        var textureCreated: Bool
+        var drawCount: Int
+    }
+    func renderDiagnostics() -> RenderDiagnostics {
+        RenderDiagnostics(textureCreated: texture != nil, drawCount: frameCount)
+    }
+
+    private func recordStats(pixels: Int) {
+        frameCount += 1
+        let now = Date()
+        if now.timeIntervalSince(lastStatsTime) >= 5.0 {
+            let fps = Double(frameCount - lastStatsFrames) / now.timeIntervalSince(lastStatsTime)
+            rdpRenderLog.notice("RDP 渲染统计：\(fps, format: .fixed(precision: 1)) fps")
+            lastStatsTime = now
+            lastStatsFrames = frameCount
+        }
+    }
+
+    private let rdpRenderLog = os.Logger(subsystem: "com.xterm.mac", category: "rdp-render")
+
+    // MARK: - 输入：鼠标（远程坐标 = 桌面像素坐标；bounds 与 drawable 同位）
+
+    private var lastMouseLocation: NSPoint?
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) { sendMouse(event, button: .left, down: true) }
+    override func mouseUp(with event: NSEvent) { sendMouse(event, button: .left, down: false) }
+    override func rightMouseDown(with event: NSEvent) { sendMouse(event, button: .right, down: true) }
+    override func rightMouseUp(with event: NSEvent) { sendMouse(event, button: .right, down: false) }
+    override func otherMouseDown(with event: NSEvent) {
+        if event.buttonNumber == 2 { sendMouse(event, button: .middle, down: true) }
+    }
+    override func otherMouseUp(with event: NSEvent) {
+        if event.buttonNumber == 2 { sendMouse(event, button: .middle, down: false) }
+    }
+    override func mouseMoved(with event: NSEvent) { sendMouse(event, button: nil, down: false) }
+    override func mouseDragged(with event: NSEvent) { sendMouse(event, button: .left, down: true) }
+    override func rightMouseDragged(with event: NSEvent) { sendMouse(event, button: .right, down: true) }
+    override func otherMouseDragged(with event: NSEvent) {
+        if event.buttonNumber == 2 { sendMouse(event, button: .middle, down: true) }
+    }
+
+    private enum MouseButton { case left, right, middle }
+
+    private func sendMouse(_ event: NSEvent, button: MouseButton?, down: Bool) {
+        // 远程坐标：视图坐标 → 桌面像素（bounds 原点左下、桌面原点左上——Y 翻转）
+        let local = convert(event.locationInWindow, from: nil)
+        let size = lastDesktopSize
+        guard size.width > 0, size.height > 0, bounds.width > 0, bounds.height > 0 else { return }
+        // aspect-fit 逆映射：letterbox 边缘裁剪
+        let fit = min(bounds.width / size.width, bounds.height / size.height)
+        let contentW = size.width * fit, contentH = size.height * fit
+        let originX = (bounds.width - contentW) / 2, originY = (bounds.height - contentH) / 2
+        let contentX = local.x - originX, contentY = local.y - originY
+        let dx = contentX / fit, dy = contentY / fit
+        guard dx >= 0, dx < size.width, dy >= 0, dy < size.height else { return }
+        let remoteX = UInt32(dx), remoteY = UInt32(size.height - 1 - dy)
+
+        var flags: UInt32 = 0
+        switch button {
+        case .left: flags = down ? (0x8000 | 0x1000) : 0x1000  // DOWN|BUTTON1 / BUTTON1
+        case .right: flags = down ? (0x8000 | 0x2000) : 0x2000
+        case .middle: flags = down ? (0x8000 | 0x4000) : 0x4000
+        case nil: flags = 0x0800  // MOVE
+        }
+        engine.sendMouse(flags: flags, x: remoteX, y: remoteY)
+        lastMouseLocation = local
+    }
+
+    // 拖拽出视图仍跟踪（远程悬停语义）
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas { removeTrackingArea(area) }
+        addTrackingArea(NSTrackingArea(
+            rect: bounds, options: [.activeAlways, .mouseMoved, .mouseEnteredAndExited],
+            owner: self))
+    }
+
+    // MARK: - 输入：滚轮（垂直 + 水平）
+
+    override func scrollWheel(with event: NSEvent) {
+        let dy = event.scrollingDeltaY, dx = event.scrollingDeltaX
+        guard dy != 0 || dx != 0 else { return }
+        // delta → 每格 120 单位（Windows 滚轮刻度）
+        func wheelFlags(delta: CGFloat, negativeFlag: UInt32) -> UInt32 {
+            var f: UInt32 = 0x0200 | 0x00FF  // WHEEL | 默认刻度
+            if delta < 0 { f |= negativeFlag }
+            return f
+        }
+        if dy != 0 {
+            engine.sendMouse(flags: wheelFlags(delta: dy, negativeFlag: 0x0100),
+                             x: 0, y: 0)
+        }
+        if dx != 0 {
+            // 水平滚轮（HWHEEL 0x0400；负向 = 左）
+            var f: UInt32 = 0x0400 | 0x00FF
+            if dx < 0 { f |= 0x0100 }
+            engine.sendMouse(flags: f, x: 0, y: 0)
+        }
+    }
+
+    // MARK: - 输入：键盘
+
+    override var acceptsFirstResponder: Bool { true }
+    override func keyDown(with event: NSEvent) {
+        if RDPKeymap.scancode(for: event.keyCode) != nil {
+            engine.sendKey(down: true, keyCode: event.keyCode)
+        }
+        // 未映射键（IME/复杂字符）：Phase 2 首版不发送（Unicode 路径在 Phase 3 剪贴板
+        // 同期补齐——当前验收面为常用键+组合键，映射表已覆盖）
+    }
+    override func keyUp(with event: NSEvent) {
+        engine.sendKey(down: false, keyCode: event.keyCode)
+    }
+
+    // MARK: - 尺寸变化 → 请求动态分辨率
+
+    override func viewDidEndLiveResize() {
+        requestDesktopResolution()
+    }
+
+    override func layout() {
+        super.layout()
+        // 每次布局（含全屏切换）都请求（引擎侧 500ms 去抖 + 尺寸去重）
+        requestDesktopResolution()
+    }
+
+    private func requestDesktopResolution() {
+        guard bounds.width > 50, bounds.height > 50 else { return }
+        // backing 像素尺寸（Retina：× scale）
+        let scale = window?.backingScaleFactor ?? 2
+        let w = bounds.width * scale, h = bounds.height * scale
+        engine.requestResize(CGSize(width: w, height: h))
+    }
+}

@@ -668,8 +668,28 @@ bool tfrdp_engine_start(TFRDPEngine* engine) {
 	   IgnoreCertificate 无任何设置入口（红线） */
 	ok &= freerdp_settings_set_bool(settings, FreeRDP_AutoDenyCertificate, TRUE);
 	if (engine->fingerprint)
-		ok &= freerdp_settings_append_string(settings, FreeRDP_CertificateAcceptedFingerprints,
-		                                     ",", engine->fingerprint);
+	{
+		/* v0.28.20 修复：「证书被拒（指纹不匹配）」根因——settings 里的指纹必须为
+		   "<alg>:<hex>" 形态（tls.c is_accepted_fingerprint 按 ':' strtok 分割算法名
+		   与 hex；cmdline /cert:fingerprint:sha256:<hex>,deny 即此形态）。TermFlow
+		   信任库存纯 hex（RDPCertificateView %02x joined，无前缀）——裸 hex 会被
+		   整串当算法名（x509_utils_get_hash 找不到算法）→ 永不匹配 → AutoDeny 拒。
+		   此处补 "sha256:" 前缀；已含 ':' 的输入原样透传（幂等防呆）。比较为
+		   _stricmp（大小写不敏感），小写 hex 与 FreeRDP 输出形态一致。 */
+		const BOOL prefixed = (strchr(engine->fingerprint, ':') != NULL);
+		const size_t len = strlen(engine->fingerprint) + 8; /* "sha256:" + NUL */
+		char* pinned = malloc(len);
+		if (!pinned)
+			return false;
+		if (prefixed)
+			snprintf(pinned, len, "%s", engine->fingerprint);
+		else
+			snprintf(pinned, len, "sha256:%s", engine->fingerprint);
+		const BOOL appended = freerdp_settings_append_string(
+		    settings, FreeRDP_CertificateAcceptedFingerprints, ",", pinned);
+		free(pinned);
+		ok &= appended;
+	}
 	/* 动态分辨率（/dynamic-resolution 同语义：SupportDisplayControl +
 	   DynamicResolutionUpdate；初始桌面尺寸按视图 backing 请求） */
 	ok &= freerdp_settings_set_bool(settings, FreeRDP_SupportDisplayControl, TRUE);

@@ -60,9 +60,18 @@ typedef void (*TFRDPDesktopResizeFn)(void* user, int32_t width, int32_t height);
 /// 诊断日志（RDP 线程；不含凭据）
 typedef void (*TFRDPLogFn)(void* user, const char* utf8Message);
 
+/// 剪贴板：远程文本到达（RDP 线程；utf8Text 归属 C 层——回调内复制后 C 层即释放。
+/// Swift 侧需跳主线程写 NSPasteboard）
+typedef void (*TFRDPClipboardTextFn)(void* user, const char* utf8Text);
+/// 剪贴板：服务器请求 Mac 剪贴板数据（RDP 线程；远程用户粘贴时触发。
+/// Swift 主线程读 NSPasteboard 后调 tfrdp_engine_send_clipboard_response 回应）
+typedef void (*TFRDPClipboardRequestFn)(void* user);
+
 TFRDPEngine* tfrdp_engine_create(const TFRDPConnectionParams* params, void* user,
                                  TFRDPStateChangedFn onState, TFRDPFrameReadyFn onFrame,
-                                 TFRDPDesktopResizeFn onResize, TFRDPLogFn onLog);
+                                 TFRDPDesktopResizeFn onResize, TFRDPLogFn onLog,
+                                 TFRDPClipboardTextFn onClipboardText,
+                                 TFRDPClipboardRequestFn onClipboardRequest);
 
 /// 启动连接线程（幂等保护；重复调用返回 false）
 bool tfrdp_engine_start(TFRDPEngine* engine);
@@ -88,9 +97,20 @@ void tfrdp_engine_unlock_frame(TFRDPEngine* engine);
 void tfrdp_engine_send_mouse(TFRDPEngine* engine, uint32_t flags, uint32_t x, uint32_t y);
 /// down: 按下/释放；extended: KBD_FLAGS_EXTENDED（方向键/Delete/小键盘回车等）
 void tfrdp_engine_send_key(TFRDPEngine* engine, bool down, uint8_t scancode, bool extended);
+/// Unicode 键事件（Phase 3：IME 输入/未映射字符）；codeUnit 为 UTF-16 码元（含代理对成员），
+/// 远程注入为 VK_PACKET 字符。down/up 由调用方成对发送。
+void tfrdp_engine_send_unicode_key(TFRDPEngine* engine, bool down, uint16_t codeUnit);
 
 /// ---- 动态分辨率（主线程 → RDP 线程；引擎侧 500ms 去抖 + 尺寸去重） ----
 void tfrdp_engine_request_resize(TFRDPEngine* engine, int32_t width, int32_t height);
+
+/// ---- 剪贴板（Phase 3：首版仅 UTF-8 文本双向；主线程调用） ----
+/// Mac 剪贴板内容变化 → 向服务器通告格式（hasText：CF_UNICODETEXT / 清空通告）。
+/// Swift 侧轮询 NSPasteboard.changeCount 检出变化后调用。
+void tfrdp_engine_notify_clipboard_changed(TFRDPEngine* engine, bool hasText);
+/// 响应服务器的数据请求（utf8Text = Mac 剪贴板文本；NULL = 无文本/失败——回 CB_RESPONSE_FAIL）。
+/// 由 onClipboardRequest 回调链路触发；服务器的请求在 RDP 线程，本函数主线程调用安全。
+void tfrdp_engine_send_clipboard_response(TFRDPEngine* engine, const char* utf8Text);
 
 /// ---- 纯函数（单测可直接验证） ----
 /// 脏区合并：向 rects[*count] 加入 add——相交即并（union）；容量满则全体收敛为

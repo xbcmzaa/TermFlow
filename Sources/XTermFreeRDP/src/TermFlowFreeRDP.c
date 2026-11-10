@@ -41,8 +41,12 @@
 #include <freerdp/client.h>
 #include <freerdp/client/disp.h>
 #include <freerdp/channels/disp.h>
+#include <freerdp/client/cliprdr.h>
+#include <freerdp/channels/cliprdr.h>
 #include <freerdp/input.h>
 #include <freerdp/scancode.h>
+#include <winpr/user.h>   /* CF_UNICODETEXT */
+#include <winpr/string.h> /* UTF-8 ↔ UTF-16 转换 */
 
 /* ---------- 前置 ---------- */
 
@@ -54,6 +58,7 @@ typedef struct {
 typedef enum {
 	TFRDP_INPUT_MOUSE = 1,
 	TFRDP_INPUT_KEY = 2,
+	TFRDP_INPUT_UNICODE = 3, /* Phase 3：IME/未映射字符（UTF-16 码元） */
 } TFRDPInputKind;
 
 typedef struct {
@@ -61,7 +66,8 @@ typedef struct {
 	uint8_t scancode;
 	bool extended;
 	bool down;
-	uint16_t flags; /* mouse: PTR_FLAGS_* 组合 */
+	uint16_t unicode; /* TFRDP_INPUT_UNICODE：UTF-16 码元 */
+	uint16_t flags;   /* mouse: PTR_FLAGS_* 组合 */
 	uint16_t x, y;
 } TFRDPInputEvent;
 
@@ -111,6 +117,22 @@ struct TFRDPEngine {
 	int32_t pendingResizeW, pendingResizeH;
 	uint64_t pendingResizeSinceMs;
 	int32_t lastSentW, lastSentH;
+
+	/* 剪贴板（Phase 3：首版仅 UTF-8 文本双向）：cliprdr 通道上下文。
+	   生命周期：RDP 线程通道 connected/disconnected 事件在 clipMutex 内写；
+	   主线程发送路径持同一把锁读——断开时置 NULL 防悬挂指针。
+	   协议流向：
+	   远程→Mac：ServerFormatList（记格式）→ ClientFormatDataRequest 主动拉取 →
+	             ServerFormatDataResponse（UTF-16LE→UTF-8）→ 回调 Swift 写 NSPasteboard；
+	   Mac→远程：Swift 轮询 changeCount → notify_clipboard_changed（FormatList 通告）→
+	             远程粘贴时 ServerFormatDataRequest → 回调 Swift 读 NSPasteboard →
+	             send_clipboard_response（UTF-8→UTF-16LE）。
+	   首版仅 CF_UNICODETEXT，无文件/位图格式（用户批准的六决策点）。 */
+	pthread_mutex_t clipMutex;
+	CliprdrClientContext* clip;
+	bool serverHasUnicodeText; /* 服务器当前剪贴板是否含 CF_UNICODETEXT（仅诊断/日志用） */
+	TFRDPClipboardTextFn onClipboardText;
+	TFRDPClipboardRequestFn onClipboardRequest;
 
 	bool connectedOnce; /* PostConnect 已发生（GDI 有效） */
 	uint32_t lastError;
@@ -294,6 +316,124 @@ static BOOL tf_desktop_resize(rdpContext* context) {
 	return TRUE;
 }
 
+/* ---------- 剪贴板（Phase 3：cliprdr 客户端——首版仅 CF_UNICODETEXT） ----------
+   回调均在 RDP 线程（freerdp_check_event_handles → cliprdr_order_recv）；
+   实现模式对齐 FreeRDP SDL3 客户端（sdl_clip.cpp）：custom 存 engine 指针，
+   MonitorReady 后发能力集 + 首次格式通告，远程格式列表变化即主动拉取文本。 */
+
+static UINT tf_cliprdr_send_format_list_locked(TFRDPEngine* e, bool hasText);
+
+/* MonitorReady：服务器剪贴板子系统就绪 → 发客户端能力（版本 2 + 长格式名）
+   + 首次格式通告（固定 CF_UNICODETEXT——Mac 剪贴板当前状态由 Swift 轮询链路
+   精化：变化时会重发精确格式列表；首版无文本时服务器请求会得到空响应，无害） */
+static UINT tf_cliprdr_monitor_ready(CliprdrClientContext* context,
+                                     const CLIPRDR_MONITOR_READY* monitorReady) {
+	(void)monitorReady;
+	TFRDPEngine* e = (TFRDPEngine*)context->custom;
+
+	CLIPRDR_GENERAL_CAPABILITY_SET generalCapabilitySet = {
+		CB_CAPSTYPE_GENERAL, 12, CB_CAPS_VERSION_2, CB_USE_LONG_FORMAT_NAMES
+	};
+	const CLIPRDR_CAPABILITIES capabilities = {
+		{ CB_TYPE_NONE, 0, 0 }, 1, (CLIPRDR_CAPABILITY_SET*)&generalCapabilitySet
+	};
+	UINT rc = context->ClientCapabilities(context, &capabilities);
+	if (rc != CHANNEL_RC_OK)
+		return rc;
+	rc = tf_cliprdr_send_format_list_locked(e, true);
+	tf_log(e, "cliprdr: monitor ready，已发能力集与首次格式通告 rc=%u", rc);
+	return rc;
+}
+
+/* ServerFormatList（远程用户复制了内容）：应答 OK + 扫描 CF_UNICODETEXT →
+   主动拉取（eager，SDL 同构）——数据在 ServerFormatDataResponse 回调到达 */
+static UINT tf_cliprdr_server_format_list(CliprdrClientContext* context,
+                                          const CLIPRDR_FORMAT_LIST* formatList) {
+	TFRDPEngine* e = (TFRDPEngine*)context->custom;
+
+	bool hasText = false;
+	for (UINT32 i = 0; i < formatList->numFormats; i++) {
+		if (formatList->formats[i].formatId == CF_UNICODETEXT) {
+			hasText = true;
+			break;
+		}
+	}
+
+	const CLIPRDR_FORMAT_LIST_RESPONSE response = {
+		{ CB_FORMAT_LIST_RESPONSE, CB_RESPONSE_OK, 0 }
+	};
+	UINT rc = context->ClientFormatListResponse(context, &response);
+
+	pthread_mutex_lock(&e->clipMutex);
+	e->serverHasUnicodeText = hasText;
+	if (hasText && e->clip) {
+		const CLIPRDR_FORMAT_DATA_REQUEST request = { { CB_TYPE_NONE, 0, 0 }, CF_UNICODETEXT };
+		rc = e->clip->ClientFormatDataRequest(e->clip, &request);
+	}
+	pthread_mutex_unlock(&e->clipMutex);
+	tf_log(e, "cliprdr: 远程剪贴板更新（含文本=%d），已请求文本数据 rc=%u", hasText, rc);
+	return rc;
+}
+
+/* ServerFormatDataRequest（远程用户粘贴 → 请求 Mac 剪贴板数据）：
+   跳主线程回调 Swift 读 NSPasteboard，再由 send_clipboard_response 回应。
+   非 CF_UNICODETEXT 请求直接回空（首版能力边界，用户批准的六决策点） */
+static UINT tf_cliprdr_server_format_data_request(
+    CliprdrClientContext* context, const CLIPRDR_FORMAT_DATA_REQUEST* request) {
+	TFRDPEngine* e = (TFRDPEngine*)context->custom;
+	if (request->requestedFormatId != CF_UNICODETEXT) {
+		pthread_mutex_lock(&e->clipMutex);
+		CLIPRDR_FORMAT_DATA_RESPONSE empty = { { CB_TYPE_NONE, CB_RESPONSE_FAIL, 0 }, NULL };
+		if (e->clip)
+			e->clip->ClientFormatDataResponse(e->clip, &empty);
+		pthread_mutex_unlock(&e->clipMutex);
+		return CHANNEL_RC_OK;
+	}
+	if (e->onClipboardRequest)
+		e->onClipboardRequest(e->user);
+	return CHANNEL_RC_OK;
+}
+
+/* ServerFormatDataResponse（远程文本到达）：UTF-16LE → UTF-8 → 回调 Swift。
+   尾部 NUL 终止符剔除后转换；数据归 C 层所有，回调返回即释放 */
+static UINT tf_cliprdr_server_format_data_response(
+    CliprdrClientContext* context, const CLIPRDR_FORMAT_DATA_RESPONSE* response) {
+	TFRDPEngine* e = (TFRDPEngine*)context->custom;
+	const UINT32 size = response->common.dataLen;
+	const BYTE* data = response->requestedFormatData;
+	if (!data || size < sizeof(WCHAR))
+		return CHANNEL_RC_OK;
+	if ((response->common.msgFlags & CB_RESPONSE_FAIL) != 0)
+		return CHANNEL_RC_OK; /* 服务器给不出文本（如仅位图）——静默忽略 */
+
+	size_t wlen = size / sizeof(WCHAR);
+	while (wlen > 0 && ((const WCHAR*)data)[wlen - 1] == 0)
+		wlen--; /* 去尾部 NUL（CF_UNICODETEXT 惯例终止符） */
+	if (wlen == 0)
+		return CHANNEL_RC_OK;
+
+	char* utf8 = ConvertWCharNToUtf8Alloc((const WCHAR*)data, wlen, NULL);
+	if (!utf8)
+		return CHANNEL_RC_OK;
+	if (e->onClipboardText)
+		e->onClipboardText(e->user, utf8);
+	free(utf8);
+	tf_log(e, "cliprdr: 远程文本到达（%u 字节 UTF-16）", size);
+	return CHANNEL_RC_OK;
+}
+
+/* 格式通告（内部：调用方持 clipMutex） */
+static UINT tf_cliprdr_send_format_list_locked(TFRDPEngine* e, bool hasText) {
+	CliprdrClientContext* clip = e->clip;
+	if (!clip)
+		return CHANNEL_RC_NOT_INITIALIZED;
+	CLIPRDR_FORMAT formats[1] = { { CF_UNICODETEXT, NULL } };
+	const CLIPRDR_FORMAT_LIST formatList = {
+		{ CB_TYPE_NONE, 0, 0 }, hasText ? 1u : 0u, hasText ? formats : NULL
+	};
+	return clip->ClientFormatList(clip, &formatList);
+}
+
 /* ---------- 连接生命周期回调（RDP 线程内由 freerdp 调用） ---------- */
 
 static BOOL tf_pre_connect(freerdp* instance) {
@@ -360,6 +500,19 @@ static void tf_channel_connected(void* context, const ChannelConnectedEventArgs*
 		engine->lastSentH = 0;
 		tf_log(engine, "channel connected: DisplayControl（动态分辨率可用）");
 	}
+	else if (strcmp(e->name, CLIPRDR_SVC_CHANNEL_NAME) == 0) {
+		CliprdrClientContext* clip = (CliprdrClientContext*)e->pInterface;
+		clip->custom = engine;
+		clip->MonitorReady = tf_cliprdr_monitor_ready;
+		clip->ServerFormatList = tf_cliprdr_server_format_list;
+		clip->ServerFormatDataRequest = tf_cliprdr_server_format_data_request;
+		clip->ServerFormatDataResponse = tf_cliprdr_server_format_data_response;
+		pthread_mutex_lock(&engine->clipMutex);
+		engine->clip = clip;
+		engine->serverHasUnicodeText = false;
+		pthread_mutex_unlock(&engine->clipMutex);
+		tf_log(engine, "channel connected: Cliprdr（剪贴板同步可用）");
+	}
 	else {
 		freerdp_client_OnChannelConnectedEventHandler(context, e);
 	}
@@ -372,6 +525,13 @@ static void tf_channel_disconnected(void* context, const ChannelDisconnectedEven
 	if (strcmp(e->name, DISP_DVC_CHANNEL_NAME) == 0) {
 		engine->disp = NULL;
 		tf_log(engine, "channel disconnected: DisplayControl");
+	}
+	else if (strcmp(e->name, CLIPRDR_SVC_CHANNEL_NAME) == 0) {
+		pthread_mutex_lock(&engine->clipMutex);
+		engine->clip = NULL;
+		engine->serverHasUnicodeText = false;
+		pthread_mutex_unlock(&engine->clipMutex);
+		tf_log(engine, "channel disconnected: Cliprdr");
 	}
 	else {
 		freerdp_client_OnChannelDisconnectedEventHandler(context, e);
@@ -419,6 +579,16 @@ void tfrdp_engine_send_key(TFRDPEngine* engine, bool down, uint8_t scancode, boo
 	tf_enqueue_input(engine, &ev);
 }
 
+void tfrdp_engine_send_unicode_key(TFRDPEngine* engine, bool down, uint16_t codeUnit) {
+	if (!engine)
+		return;
+	TFRDPInputEvent ev = { 0 };
+	ev.kind = TFRDP_INPUT_UNICODE;
+	ev.down = down;
+	ev.unicode = codeUnit;
+	tf_enqueue_input(engine, &ev);
+}
+
 static void tf_flush_input(TFRDPEngine* e) {
 	/* 只在 RDP 线程调用（与事件循环同线程，避免与 transport 竞争） */
 	for (;;) {
@@ -445,15 +615,24 @@ static void tf_flush_input(TFRDPEngine* e) {
 					freerdp_input_send_mouse_event(e->ctx->input, ev.flags, (UINT16)mx, (UINT16)my);
 				break;
 			}
-			case TFRDP_INPUT_KEY: {
-				if (!e->ctx || !e->ctx->input)
-					break;
-				UINT16 flags = ev.down ? 0 : KBD_FLAGS_RELEASE;
-				if (ev.extended)
-					flags |= KBD_FLAGS_EXTENDED;
-				freerdp_input_send_keyboard_event(e->ctx->input, flags, ev.scancode);
+		case TFRDP_INPUT_KEY: {
+			if (!e->ctx || !e->ctx->input)
 				break;
-			}
+			UINT16 flags = ev.down ? 0 : KBD_FLAGS_RELEASE;
+			if (ev.extended)
+				flags |= KBD_FLAGS_EXTENDED;
+			freerdp_input_send_keyboard_event(e->ctx->input, flags, ev.scancode);
+			break;
+		}
+		case TFRDP_INPUT_UNICODE: {
+			if (!e->ctx || !e->ctx->input)
+				break;
+			/* Unicode 键事件（VK_PACKET 注入）：down=0/down，up=KBD_FLAGS_RELEASE——
+			   与 scancode 键事件相同的标志语义（input.c 同款分支） */
+			const UINT16 flags = ev.down ? 0 : KBD_FLAGS_RELEASE;
+			freerdp_input_send_unicode_keyboard_event(e->ctx->input, flags, ev.unicode);
+			break;
+		}
 			default:
 				break;
 		}
@@ -514,6 +693,66 @@ void tfrdp_engine_request_resize(TFRDPEngine* engine, int32_t width, int32_t hei
 	pthread_mutex_unlock(&engine->inputMutex);
 }
 
+/* ---------- 剪贴板公共 API（主线程；持 clipMutex 防通道断开竞态） ---------- */
+
+void tfrdp_engine_notify_clipboard_changed(TFRDPEngine* engine, bool hasText) {
+	if (!engine)
+		return;
+	UINT rc = CHANNEL_RC_OK;
+	bool sent = false;
+	pthread_mutex_lock(&engine->clipMutex);
+	if (engine->clip) {
+		/* 锁内调用：ClientFormatList 内部同步拷贝入 wStream 后立即发送，
+		   通道断开路径同锁互斥——不会使用已释放的 context */
+		rc = tf_cliprdr_send_format_list_locked(engine, hasText);
+		sent = true;
+	}
+	pthread_mutex_unlock(&engine->clipMutex);
+	if (sent && rc != CHANNEL_RC_OK)
+		tf_log(engine, "cliprdr: ClientFormatList rc=%u", rc);
+}
+
+void tfrdp_engine_send_clipboard_response(TFRDPEngine* engine, const char* utf8Text) {
+	if (!engine)
+		return;
+	pthread_mutex_lock(&engine->clipMutex);
+	CliprdrClientContext* clip = engine->clip;
+	if (!clip) {
+		pthread_mutex_unlock(&engine->clipMutex);
+		return;
+	}
+	if (!utf8Text || !*utf8Text) {
+		/* 无文本/失败：回 CB_RESPONSE_FAIL（MS-RDPECLIP：服务器据此保持原内容） */
+		CLIPRDR_FORMAT_DATA_RESPONSE empty = { { CB_TYPE_NONE, CB_RESPONSE_FAIL, 0 }, NULL };
+		clip->ClientFormatDataResponse(clip, &empty);
+		pthread_mutex_unlock(&engine->clipMutex);
+		return;
+	}
+	/* UTF-8 → UTF-16LE（含 NUL 终止符——CF_UNICODETEXT 惯例）；
+	   ConvertUtf8ToWCharAlloc 返回的缓冲含终止符，dataLen = (wcslen+1)*2 */
+	size_t wlen = 0;
+	WCHAR* w = ConvertUtf8ToWCharAlloc(utf8Text, &wlen);
+	if (!w) {
+		CLIPRDR_FORMAT_DATA_RESPONSE empty = { { CB_TYPE_NONE, CB_RESPONSE_FAIL, 0 }, NULL };
+		clip->ClientFormatDataResponse(clip, &empty);
+		pthread_mutex_unlock(&engine->clipMutex);
+		tf_log(engine, "cliprdr: UTF-8→UTF-16 转换失败");
+		return;
+	}
+	/* 数据同步拷入 wStream（cliprdr_packet_send），返回后即可释放 */
+	CLIPRDR_FORMAT_DATA_RESPONSE response = {
+		{ CB_TYPE_NONE, CB_RESPONSE_OK, (UINT32)(wlen + 1) * (UINT32)sizeof(WCHAR) },
+		(const BYTE*)w
+	};
+	const UINT rc = clip->ClientFormatDataResponse(clip, &response);
+	free(w);
+	pthread_mutex_unlock(&engine->clipMutex);
+	if (rc != CHANNEL_RC_OK)
+		tf_log(engine, "cliprdr: ClientFormatDataResponse rc=%u", rc);
+	else
+		tf_log(engine, "cliprdr: 已响应服务器文本请求（%zu 字符）", wlen);
+}
+
 /* ---------- RDP 线程主循环 ---------- */
 
 static void* tf_rdp_thread(void* arg) {
@@ -534,7 +773,11 @@ static void* tf_rdp_thread(void* arg) {
 	}
 
 	/* 事件循环（SDL 客户端 rdpThreadRun/thread_run 同构）：
-	   10ms 超时兜底输入 flush 与分辨率去抖计时 */
+	   10ms 超时兑底输入 flush 与分辨率去抖计时 */
+	/* Phase 3：连接成功后同步键盘指示器（NumLock on）——Windows 会话默认开；
+	   macOS 小键盘无硬件锁定概念，固定 on 保证远程小键盘行为与本地一致 */
+	if (e->ctx->input)
+		freerdp_input_send_synchronize_event(e->ctx->input, KBD_SYNC_NUM_LOCK);
 	while (!freerdp_shall_disconnect_context(e->ctx) && !e->abortRequested) {
 		HANDLE handles[64];
 		const DWORD n = freerdp_get_event_handles(e->ctx, handles, 64);
@@ -658,7 +901,9 @@ static void tf_setup_wlog_once(void) {
 
 TFRDPEngine* tfrdp_engine_create(const TFRDPConnectionParams* params, void* user,
                                  TFRDPStateChangedFn onState, TFRDPFrameReadyFn onFrame,
-                                 TFRDPDesktopResizeFn onResize, TFRDPLogFn onLog) {
+                                 TFRDPDesktopResizeFn onResize, TFRDPLogFn onLog,
+                                 TFRDPClipboardTextFn onClipboardText,
+                                 TFRDPClipboardRequestFn onClipboardRequest) {
 	if (!params || !params->host || !params->username || !params->password)
 		return NULL;
 
@@ -669,6 +914,7 @@ TFRDPEngine* tfrdp_engine_create(const TFRDPConnectionParams* params, void* user
 		return NULL;
 	pthread_mutex_init(&e->frameMutex, NULL);
 	pthread_mutex_init(&e->inputMutex, NULL);
+	pthread_mutex_init(&e->clipMutex, NULL);
 
 	e->host = tf_strdup(params->host);
 	e->username = tf_strdup(params->username);
@@ -683,6 +929,8 @@ TFRDPEngine* tfrdp_engine_create(const TFRDPConnectionParams* params, void* user
 	e->onFrame = onFrame;
 	e->onResize = onResize;
 	e->onLog = onLog;
+	e->onClipboardText = onClipboardText;
+	e->onClipboardRequest = onClipboardRequest;
 
 	RDP_CLIENT_ENTRY_POINTS entry;
 	tf_client_entry(&entry);
@@ -807,6 +1055,7 @@ void tfrdp_engine_destroy(TFRDPEngine* engine) {
 	pthread_mutex_unlock(&engine->frameMutex);
 	pthread_mutex_destroy(&engine->frameMutex);
 	pthread_mutex_destroy(&engine->inputMutex);
+	pthread_mutex_destroy(&engine->clipMutex);
 	/* 凭据副本清零后释放（settings 内副本已随 context_free 释放） */
 	if (engine->password) {
 		SecureZeroMemory(engine->password, strlen(engine->password));

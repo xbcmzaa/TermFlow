@@ -15,7 +15,7 @@ import os
 /// 帧节流：frameReady 主线程回调 ≤ 60fps 上限（CADisplayLink 语义由
 /// DispatchQueue.main.async 自然满足）；拖动/大面积刷新由 C 层脏区合并
 /// + 本层一次性 replace 完成——无逐块残影。
-final class RDPMetalView: NSView {
+final class RDPMetalView: NSView, @preconcurrency NSTextInputClient {
     private let engine: RDPNativeEngine
     private var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
     private var device: MTLDevice
@@ -551,18 +551,119 @@ final class RDPMetalView: NSView {
         }
     }
 
-    // MARK: - 输入：键盘
+    // MARK: - 输入：键盘（Phase 3：scancode 直通 + NSTextInputClient/IME Unicode 路径）
+    //
+    // 路由（RDPKeymap 表外字符不再丢弃——Phase 3 补齐）：
+    // 1. 带修饰组合（⌘/⌃/⌥/Fn）：直接 scancode——远程组合语义（⌘=Win/⌥=Alt）；
+    //    IME 不处理这些组合，直发保证 Ctrl+C、Win+R 等远程快捷键可用（Phase 2
+    //    已验收行为不变）；表外字符退 characters→Unicode。
+    // 2. 无修饰：interpretKeyEvents 交输入法管理器——普通键经 insertText 收字符
+    //    （ASCII 单字符与 characters 一致 → scancode 直通，保持服务器侧修饰组合）；
+    //    IME 预编辑 setMarkedText 不发送，确认 insertText("汉字") → 逐 UTF-16 码元
+    //    发 Unicode 键事件（VK_PACKET 注入，freerdp_input_send_unicode_keyboard_event）；
+    //    功能/编辑键（Enter/Backspace/方向）走 doCommandBySelector → scancode。
 
     override var acceptsFirstResponder: Bool { true }
+
+    private var markedText: String?
+    private var pendingEvent: NSEvent?
+    /// keyDown 走了 Unicode 路径的 keyCode（keyUp 抑制集合——防止对未按下的
+    /// scancode 发孤立 release）
+    private var unicodeDownedKeys: Set<UInt16> = []
+
     override func keyDown(with event: NSEvent) {
-        if RDPKeymap.scancode(for: event.keyCode) != nil {
-            engine.sendKey(down: true, keyCode: event.keyCode)
+        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if mods.contains(.command) || mods.contains(.control)
+            || mods.contains(.option) || mods.contains(.function) {
+            if RDPKeymap.scancode(for: event.keyCode) != nil {
+                engine.sendKey(down: true, keyCode: event.keyCode)
+            } else if let chars = event.characters, !chars.isEmpty {
+                sendUnicodeText(chars)
+            }
+            return
         }
-        // 未映射键（IME/复杂字符）：Phase 2 首版不发送（Unicode 路径在 Phase 3 剪贴板
-        // 同期补齐——当前验收面为常用键+组合键，映射表已覆盖）
+        pendingEvent = event
+        interpretKeyEvents([event])
     }
+
     override func keyUp(with event: NSEvent) {
-        engine.sendKey(down: false, keyCode: event.keyCode)
+        if unicodeDownedKeys.remove(event.keyCode) != nil {
+            return  // keyDown 已走 Unicode 路径（down/up 即时配对），不再发 scancode release
+        }
+        if RDPKeymap.scancode(for: event.keyCode) != nil {
+            engine.sendKey(down: false, keyCode: event.keyCode)
+        }
+    }
+
+    /// 逐 UTF-16 码元发 Unicode 键事件（含代理对成员——远程按 VK_PACKET 重组）
+    private func sendUnicodeText(_ text: String) {
+        for unit in text.utf16 {
+            engine.sendUnicodeKey(down: true, codeUnit: unit)
+            engine.sendUnicodeKey(down: false, codeUnit: unit)
+        }
+        if let code = pendingEvent?.keyCode {
+            unicodeDownedKeys.insert(code)
+        }
+    }
+
+    // MARK: NSTextInputClient（IME 支持）
+
+    func insertText(_ insertString: Any, replacementRange: NSRange) {
+        guard let event = pendingEvent else { return }
+        let text: String
+        if let s = insertString as? String { text = s }
+        else if let a = insertString as? NSAttributedString { text = a.string }
+        else { return }
+        guard !text.isEmpty else { return }
+
+        // ASCII 单字符与事件 characters 一致且键位可映射 → scancode 直通
+        //（服务器侧保持修饰组合语义——与 Phase 2 行为一致）
+        if text.utf8.count == 1, text.count == 1,
+           let chars = event.characters, chars == text,
+           RDPKeymap.scancode(for: event.keyCode) != nil {
+            engine.sendKey(down: true, keyCode: event.keyCode)
+            return
+        }
+        // IME 确认文本 / 死键产物 / 表外字符 → Unicode 路径
+        sendUnicodeText(text)
+    }
+
+    override func doCommand(by selector: Selector) {
+        // AppKit 命令键（Enter/Backspace/Tab/方向/Delete 等在无 IME 时走此路径）
+        guard let event = pendingEvent, RDPKeymap.scancode(for: event.keyCode) != nil else { return }
+        engine.sendKey(down: true, keyCode: event.keyCode)
+    }
+
+    func hasMarkedText() -> Bool { markedText != nil }
+
+    func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        // IME 预编辑（拼音候选等）：本地显示于输入法窗口，不发送远程——
+        // 用户确认后经 insertText 走 Unicode 路径
+        if let s = string as? String { markedText = s }
+        else if let a = string as? NSAttributedString { markedText = a.string }
+        else { markedText = nil }
+    }
+
+    func unmarkText() { markedText = nil }
+
+    func validAttributesForMarkedText() -> [NSAttributedString.Key] { [] }
+
+    func attributedSubstring(forProposedRange range: NSRange,
+                             actualRange: NSRangePointer?) -> NSAttributedString? { nil }
+
+    func characterIndex(for point: NSPoint) -> Int { 0 }
+
+    func markedRange() -> NSRange {
+        guard let markedText else { return NSRange(location: NSNotFound, length: 0) }
+        return NSRange(location: 0, length: markedText.utf16.count)
+    }
+
+    func selectedRange() -> NSRange { NSRange(location: NSNotFound, length: 0) }
+
+    func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
+        // IME 候选窗口锚定视图位置（屏幕坐标）
+        let rectInWindow = convert(bounds, to: nil)
+        return window?.convertToScreen(rectInWindow) ?? .zero
     }
 
     // MARK: - 尺寸变化 → 请求动态分辨率

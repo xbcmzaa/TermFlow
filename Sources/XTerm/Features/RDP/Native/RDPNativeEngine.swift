@@ -32,6 +32,11 @@ final class RDPNativeEngine: ObservableObject {
     var onFrameReady: (() -> Void)?
     var onDesktopResize: ((CGSize) -> Void)?
 
+    /// 剪贴板轮询（Phase 3）：connected 期间每 0.5s 检查 NSPasteboard.changeCount，
+    /// 变化（非远程写入推进的基准）→ 通告服务器格式（有文本 → CF_UNICODETEXT）。
+    private var pasteboardTimer: Timer?
+    private var pasteboardChangeBaseline = -1
+
     private nonisolated static let rdpLog = Logger(subsystem: "com.xterm.mac", category: "rdp")
 
     /// C 字符串副本：create 后引擎内部拷贝，本副本可立即释放（返回非可选安全指针）
@@ -84,7 +89,8 @@ final class RDPNativeEngine: ObservableObject {
         // dispatch_assert_queue_fail trap；顶层函数天然 nonisolated 可直接转 C 指针）
         guard let e = tfrdp_engine_create(&params, user,
                                           tfrdp_on_state, tfrdp_on_frame,
-                                          tfrdp_on_resize, tfrdp_on_log) else {
+                                          tfrdp_on_resize, tfrdp_on_log,
+                                          tfrdp_on_clip_text, tfrdp_on_clip_request) else {
             Unmanaged<Box>.fromOpaque(user).release()
             phase = .failed("FreeRDP 引擎创建失败")
             return
@@ -126,13 +132,16 @@ final class RDPNativeEngine: ObservableObject {
         switch state {
         case 1:
             phase = .connected
+            startPasteboardPolling()
         case 2:
             closed = true
             phase = .disconnected
+            stopPasteboardPolling()
             destroyEngine()
         case 3:
             closed = true
             phase = .failed(RDPNativeEngine.errorName(lastError))
+            stopPasteboardPolling()
             destroyEngine()
         default:
             break
@@ -143,6 +152,66 @@ final class RDPNativeEngine: ObservableObject {
         let size = CGSize(width: CGFloat(w), height: CGFloat(h))
         desktopSize = size
         onDesktopResize?(size)
+    }
+
+    // MARK: - 剪贴板（Phase 3：UTF-8 文本双向）
+
+    /// 远程文本到达（远程用户复制 → 写入 Mac 剪贴板）。基准推进防回环：
+    /// 本地写入也使 changeCount +1，不推进会把「远程→本地」误判为本地复制
+    /// 再向服务器回发一次通告（无害但多余）。
+    func handleRemoteClipboardText(_ text: String) {
+        guard !text.isEmpty else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        pasteboardChangeBaseline = pasteboard.changeCount
+        Self.rdpLog.notice("rdp: 远程剪贴板文本已同步到本地（\(text.count) 字符）")
+    }
+
+    /// 服务器请求本地剪贴板数据（远程用户粘贴）：读 NSPasteboard → 回应；
+    /// 无文本回 nil（C 层发 CB_RESPONSE_FAIL，服务器保持原内容）。
+    func handleClipboardRequest() {
+        guard let engine else { return }
+        guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else {
+            tfrdp_engine_send_clipboard_response(engine, nil)
+            return
+        }
+        text.withCString { ptr in
+            tfrdp_engine_send_clipboard_response(engine, ptr)
+        }
+    }
+
+    /// 轮询启动/停止（connected 期间持续；断开/失败即停）
+    private func startPasteboardPolling() {
+        guard pasteboardTimer == nil else { return }
+        pasteboardChangeBaseline = NSPasteboard.general.changeCount
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.pollPasteboard() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        pasteboardTimer = timer
+    }
+
+    private func stopPasteboardPolling() {
+        pasteboardTimer?.invalidate()
+        pasteboardTimer = nil
+    }
+
+    private func pollPasteboard() {
+        guard let engine else { return }
+        let pasteboard = NSPasteboard.general
+        let current = pasteboard.changeCount
+        guard current != pasteboardChangeBaseline else { return }
+        pasteboardChangeBaseline = current
+        let hasText = (pasteboard.string(forType: .string)?.isEmpty == false)
+        tfrdp_engine_notify_clipboard_changed(engine, hasText)
+        if hasText { Self.rdpLog.notice("rdp: 本地剪贴板变化已通告服务器（含文本）") }
+    }
+
+    /// 测试桥：直接通告服务器格式列表（cliprdr 未协商/引擎已销毁均为 C 层安全
+    /// no-op——覆盖 pollPasteboard 相同调用路径）
+    func debugNotifyClipboardChanged(hasText: Bool) {
+        tfrdp_engine_notify_clipboard_changed(engine, hasText)
     }
 
     /// FreeRDP 错误码 → 用户可读分类（RDPLauncher.classify 文案语义对齐）
@@ -188,6 +257,7 @@ final class RDPNativeEngine: ObservableObject {
         // Swift 6 隔离：deinit 为 nonisolated——经 MainActor.assumeIsolated 取属性
         //（deinit 必发于主线程：对象仅主线程持有/释放）
         MainActor.assumeIsolated {
+            stopPasteboardPolling()
             if let engine {
                 tfrdp_engine_destroy(engine)
             }
@@ -219,9 +289,22 @@ final class RDPNativeEngine: ObservableObject {
         tfrdp_engine_send_mouse(engine, flags, x, y)
     }
 
+    /// 键盘路由观测点（Phase 3 测试：scancode 直通 vs Unicode 路径分发断言；
+    /// 计数在路由决策处 ++（引擎未连接/已销毁也计——view 层路由决策不依赖引擎存活））
+    private(set) var debugScancodeKeyEvents = 0
+    private(set) var debugUnicodeKeyEvents = 0
+
     func sendKey(down: Bool, keyCode: UInt16) {
+        debugScancodeKeyEvents += 1
         guard let engine, let sc = RDPKeymap.scancode(for: keyCode) else { return }
         tfrdp_engine_send_key(engine, down, sc.code, sc.extended)
+    }
+
+    /// Unicode 键事件（Phase 3：IME 输入/未映射字符；UTF-16 码元）
+    func sendUnicodeKey(down: Bool, codeUnit: UInt16) {
+        debugUnicodeKeyEvents += 1
+        guard let engine else { return }
+        tfrdp_engine_send_unicode_key(engine, down, codeUnit)
     }
 
     // MARK: - 动态分辨率
@@ -278,5 +361,28 @@ private func tfrdp_on_log(_ user: UnsafeMutableRawPointer?, _ message: UnsafePoi
     let text = String(cString: message)
     tfrdpLogSerializer.async {
         tfrdpLog.notice("engine: \(text, privacy: .public)")
+    }
+}
+
+// MARK: - 剪贴板回调（Phase 3：RDP 线程 → 跳主线程）
+
+private func tfrdp_on_clip_text(_ user: UnsafeMutableRawPointer?, _ utf8Text: UnsafePointer<CChar>?) {
+    guard let user, let utf8Text,
+          let target = Unmanaged<RDPNativeEngine.Box>.fromOpaque(user)
+              .takeUnretainedValue().engine else { return }
+    let text = String(cString: utf8Text)
+    Task { @MainActor in
+        guard !target.closed else { return }
+        target.handleRemoteClipboardText(text)
+    }
+}
+
+private func tfrdp_on_clip_request(_ user: UnsafeMutableRawPointer?) {
+    guard let user,
+          let target = Unmanaged<RDPNativeEngine.Box>.fromOpaque(user)
+              .takeUnretainedValue().engine else { return }
+    Task { @MainActor in
+        guard !target.closed else { return }
+        target.handleClipboardRequest()
     }
 }

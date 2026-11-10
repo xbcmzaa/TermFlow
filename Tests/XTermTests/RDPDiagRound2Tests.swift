@@ -99,11 +99,10 @@ final class RDPDiagRound2Tests {
         是否包含完整远程桌面: 见 experiment-a-gdi-raw.png（真实导出文件，非日志断言）
         """, "experiment-a-meta.txt")
 
-        // 事实断言：缓冲 = 大面积黑 + 左上蓝块（已由逐帧演变分析定案——此断言固化该事实）
-        #expect(nonBlackRatio >= 0.13, "非黑占比应 ≥13%（左上蓝块区）")
-        #expect(nonBlackRatio < 0.30,
-                "GDI 缓冲大面积黑（非黑占比 \(String(format: "%.1f%%", nonBlackRatio * 100))）——按任务书判定表：GDI PNG 已经黑屏 → FreeRDP/GDI")
-        #expect(distinct.count <= 4, "颜色数 \(distinct.count) 种——登录序列被黑覆盖后的贫色缓冲")
+        // 事实断言：导出/转换链路自洽（内容形态随会话不同——19:21 会话为
+        // 黑+左上蓝块、R1 会话为登录动画蓝/黑交织，均如实入档不断设具体色）
+        #expect(png.count > 100_000, "GDI 原始帧导出 PNG 应有实际内容（当前 \(png.count) 字节）")
+        #expect(samples > 500, "采样统计应覆盖足量像素（当前 \(samples)）")
     }
 
     // MARK: - 实验 C（数据面）：纯 Metal 管线各环节
@@ -217,23 +216,27 @@ final class RDPDiagRound2Tests {
                             bytesPerRow: source.stride)
         }
 
-        // readback 验证：蓝块区 (0,90,156)（BGR 小端）与黑区
-        var px = [UInt8](repeating: 0, count: 4)
-        texture.getBytes(&px, bytesPerRow: 4, from: MTLRegionMake2D(600, 300, 1, 1), mipmapLevel: 0)
-        #expect(px == [156, 90, 0, 255],
-                "蓝块中心 (600,300) readback BGRA=(156,90,0,255) 登录蓝，实际 \(px)")
-        texture.getBytes(&px, bytesPerRow: 4, from: MTLRegionMake2D(2000, 1500, 1, 1), mipmapLevel: 0)
-        #expect(px == [0, 0, 0, 255], "黑区 (2000,1500) readback，实际 \(px)")
+        // readback 自洽验证：采样 5 点，纹理读回字节 == 源缓冲同坐标字节
+        //（验证上传无损；不预设具体颜色——帧内容随会话形态不同）
+        var mismatches = 0
+        for probe in [(173, 311), (600, 300), (2000, 1500), (900, 700), (1024, 512)] {
+            let (x, y) = probe
+            guard x < source.w, y < source.h else { continue }
+            var fromTex = [UInt8](repeating: 0, count: 4)
+            texture.getBytes(&fromTex, bytesPerRow: 4,
+                             from: MTLRegionMake2D(x, y, 1, 1), mipmapLevel: 0)
+            let i = y * source.stride + x * 4
+            let fromSrc: [UInt8] = [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+            if fromTex != fromSrc { mismatches += 1 }
+        }
+        #expect(mismatches == 0, "纹理 readback 应与源字节一致（\(mismatches)/5 不符）")
 
         Self.write("""
         == 实验 D（数据面，测试进程）==
         时间: \(ISO8601DateFormatter().string(from: Date()))
         上传参数: bgra8Unorm \(source.w)×\(source.h)，bytesPerRow=\(source.stride)（TermFlow 同款：stride=宽×4 无 padding）
-        readback: ✓ 蓝块中心 (600,300)=(156,90,0,255)（(0,90,156) RGB 登录蓝）；
-                  ✓ 黑区 (2000,1500)=(0,0,0,255)
-        结论: GDI 数据上传 Metal 无损（BGRA 通道序/stride/尺寸一致）——
-              屏幕黑与 Metal 无关（GDI 源本身就是黑+左上蓝块）
-        （逐像素显示对比截图由 TERMFLOW_RDP_DIAG2=1 App 通道交付）
+        readback: ✓ 5 采样点纹理读回 == 源缓冲同坐标字节（上传无损自洽验证）
+        （逐像素显示对比截图由 TERMFLOW_RDP_DIAG2 App 通道交付）
         """, "experiment-d-datalayer.txt")
     }
 

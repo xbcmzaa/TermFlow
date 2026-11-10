@@ -299,9 +299,28 @@ static BOOL tf_desktop_resize(rdpContext* context) {
 	TFRDPEngine* e = engine_from_context(context);
 	if (!e)
 		return TRUE;
-	const rdpGdi* gdi = context->gdi;
-	if (!gdi)
+	rdpGdi* gdi = context->gdi;
+	rdpSettings* settings = context->settings;
+	if (!gdi || !settings)
 		return TRUE;
+
+	/* v0.28.34 根因修复（第三轮实证）：服务器 reactivation/disp 分辨率变更后
+	   settings->DesktopWidth/Height 已是新值，但 gdi primary 若不按新尺寸
+	   重建，后续位图更新（新坐标系 rect）全部在 gdi 边界校验中被丢弃——
+	   画面冻结在 resize 前最后一帧（用户看到的「黑屏/登录动画闪烁」）。
+	   修复对齐 xfreerdp xf_sw_desktop_resize：先 gdi_resize 重建 primary。 */
+	{
+		const BOOL suppress = gdi->suppressOutput;
+		gdi->suppressOutput = TRUE;
+		const BOOL ok = gdi_resize(gdi,
+		                           freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth),
+		                           freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight));
+		gdi->suppressOutput = suppress;
+		if (!ok) {
+			tf_log(e, "desktop resize: gdi_resize failed");
+			return FALSE;
+		}
+	}
 
 	pthread_mutex_lock(&e->frameMutex);
 	if (!tf_stage_ensure(e, gdi->width, gdi->height)) {

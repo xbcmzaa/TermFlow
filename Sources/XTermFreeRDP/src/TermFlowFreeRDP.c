@@ -614,13 +614,33 @@ static void tf_setup_wlog_once(void) {
 	wLog* root = WLog_GetRoot();
 	if (!root)
 		return;
+	/* v0.28.23 修复：FileAppender 的 outputfilename 只接受「文件名」——完整绝对
+	   路径会被当作文件名与默认 FilePath（$TMPDIR/wlog）拼接成非法路径 → fopen
+	   失败且 Open 返回值被忽略 → 日志静默不落盘（v0.28.22 真机实证：只有帧
+	   转储、无 wlog）。此处先按最后一个 '/' 拆出目录与文件名分别配置。 */
+	char dir[1024] = { 0 };
+	char name[256] = { 0 };
+	const char* slash = strrchr(path, '/');
+	if (slash && slash != path) {
+		const size_t dlen = (size_t)(slash - path);
+		if (dlen >= sizeof(dir))
+			return;
+		memcpy(dir, path, dlen);
+		dir[dlen] = '\0';
+		snprintf(name, sizeof(name), "%s", slash + 1);
+	}
+	else
+		snprintf(name, sizeof(name), "%s", "freerdp-wlog.log");
 	WLog_SetLogLevel(root, WLOG_DEBUG);
 	WLog_SetLogAppenderType(root, WLOG_APPENDER_FILE);
 	wLogAppender* appender = WLog_GetLogAppender(root);
 	if (!appender)
 		return;
-	WLog_ConfigureAppender(appender, "outputfilename", (void*)path);
-	WLog_OpenAppender(root);
+	if (dir[0] != '\0')
+		WLog_ConfigureAppender(appender, "outputfilepath", dir);
+	WLog_ConfigureAppender(appender, "outputfilename", name);
+	if (!WLog_OpenAppender(root))
+		fprintf(stderr, "[termflow] WLog file appender open failed: %s\n", path);
 }
 
 TFRDPEngine* tfrdp_engine_create(const TFRDPConnectionParams* params, void* user,

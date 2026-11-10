@@ -62,6 +62,9 @@ enum RDPViewHierarchyDiagnostics {
         captureWindowPNG(window, to: dir.appendingPathComponent("\(baseName).png"))
     }
 
+    /// 截图失败原因（诊断报告用）
+    static var lastCaptureError: String?
+
     private static func describe(window: NSWindow) -> String {
         var out = ""
         out += "== NSWindow ==\n"
@@ -130,9 +133,16 @@ enum RDPViewHierarchyDiagnostics {
     // MARK: - 自截图（dlsym CGWindowListCreateImage：macOS 15 SDK 符号 obsoleted，
     // 二进制兼容仍在；同 XTermAppDelegate 截图通道，自有窗口无需录屏权限）
 
-    static func captureWindowPNG(_ window: NSWindow, to url: URL) {
-        guard window.windowNumber >= 0,
-              let handle = dlsym(dlopen(nil, RTLD_LAZY), "CGWindowListCreateImage") else { return }
+    static func captureWindowPNG(_ window: NSWindow, to url: URL) -> Bool {
+        lastCaptureError = nil
+        guard window.windowNumber >= 0 else {
+            lastCaptureError = "windowNumber 无效（\(window.windowNumber)）"
+            return false
+        }
+        guard let handle = dlsym(dlopen(nil, RTLD_LAZY), "CGWindowListCreateImage") else {
+            lastCaptureError = "dlsym 未找到 CGWindowListCreateImage"
+            return false
+        }
         typealias CreateImageFn = @convention(c) (CGRect, CGWindowListOption, CGWindowID,
                                                  CGWindowImageOption) -> CGImage?
         let create = unsafeBitCast(handle, to: CreateImageFn.self)
@@ -144,8 +154,20 @@ enum RDPViewHierarchyDiagnostics {
                             width: window.frame.width, height: window.frame.height)
         guard let image = create(bounds, CGWindowListOption(rawValue: 1 << 3),
                                  UInt32(window.windowNumber),
-                                 [.bestResolution]) else { return }
+                                 [.bestResolution]) else {
+            lastCaptureError = "window server 未合成窗口内容（app 未激活或窗口未上屏）"
+            return false
+        }
         let rep = NSBitmapImageRep(cgImage: image)
-        try? rep.representation(using: .png, properties: [:])?.write(to: url)
+        guard let data = rep.representation(using: .png, properties: [:]) else {
+            lastCaptureError = "PNG 编码失败"
+            return false
+        }
+        guard data.count > 20_000 else {
+            lastCaptureError = "编码 PNG 空/过小（\(data.count) 字节）"
+            return false
+        }
+        try? data.write(to: url)
+        return true
     }
 }

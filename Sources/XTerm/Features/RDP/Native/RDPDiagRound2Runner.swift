@@ -36,10 +36,14 @@ enum RDPDiagRound2Runner {
         let stamp = ISO8601DateFormatter().string(from: Date())
         var report = "== RDP-Diag Round2（App 内实验 B/C/D）==\n时间: \(stamp)\n"
 
+        // 命令行直接执行二进制时 app 未经 LaunchServices 激活——window server
+        // 不为非激活进程合成窗口内容（上轮 B/C/D 截图全部 0 字节的根因）
+        NSApp.activate(ignoringOtherApps: true)
+
         // B：AppKit 对照显示实验 A 的 GDI PNG
         if let image = loadGDIRawImage() {
             runAppKitWindow(image: image, outName: "experiment-b-appkit.png")
-            report += "B: AppKit 对照截图完成 → experiment-b-appkit.png\n"
+            report += reportLine("B: AppKit 对照", "experiment-b-appkit.png")
         } else {
             report += "B: 未找到 experiment-a-gdi-raw.png（先跑测试实验A或历史 PNG 缺失）\n"
         }
@@ -61,7 +65,8 @@ enum RDPDiagRound2Runner {
                                           srcW: 1200, srcH: 720, viewW: 1200, viewH: 720,
                                           windowTitle: "RDP-Diag C: Metal Pattern",
                                           outName: "experiment-c-metal-pattern.png")
-            report += "C: Metal 测试图截图 \(shot.count) 字节 → experiment-c-metal-pattern.png\n"
+            _ = shot
+            report += reportLine("C: Metal 测试图", "experiment-c-metal-pattern.png")
         } catch {
             report += "C: 失败 \(error)\n"
         }
@@ -75,7 +80,8 @@ enum RDPDiagRound2Runner {
                                               srcW: w, srcH: h, viewW: 1200, viewH: 726,
                                               windowTitle: "RDP-Diag D: Metal GDI PNG",
                                               outName: "experiment-d-metal-gdi.png")
-                report += "D: Metal GDI PNG 截图 \(shot.count) 字节 → experiment-d-metal-gdi.png\n"
+                _ = shot
+                report += reportLine("D: Metal GDI PNG", "experiment-d-metal-gdi.png")
                 if let result = compareBD() {
                     report += "对比(B↔D): \(result)\n"
                 }
@@ -93,6 +99,17 @@ enum RDPDiagRound2Runner {
         try? text.data(using: .utf8)?.write(to: outDir.appendingPathComponent("diag-round2-app.txt"))
     }
 
+    /// 截图结果一行报告（含字节/失败原因）
+    private static func reportLine(_ label: String, _ name: String) -> String {
+        let url = outDir.appendingPathComponent(name)
+        if let size = try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int,
+           size > 20_000 {
+            return "\(label) 截图 \(size) 字节 → \(name)\n"
+        }
+        let reason = RDPViewHierarchyDiagnostics.lastCaptureError ?? "文件缺失/过小"
+        return "\(label) 截图失败（\(reason)）→ \(name)\n"
+    }
+
     // MARK: - B：AppKit 窗口
 
     private static func runAppKitWindow(image: NSImage, outName: String) {
@@ -107,10 +124,16 @@ enum RDPDiagRound2Runner {
         imageView.autoresizingMask = [.width, .height]
         window.contentView = imageView
         window.center()
-        window.orderFrontRegardless()
+        window.makeKeyAndOrderFront(nil)
         window.displayIfNeeded()
         Thread.sleep(forTimeInterval: 0.6)
-        RDPViewHierarchyDiagnostics.captureWindowPNG(window, to: outDir.appendingPathComponent(outName))
+        let ok = RDPViewHierarchyDiagnostics.captureWindowPNG(
+            window, to: outDir.appendingPathComponent(outName))
+        if !ok {
+            Thread.sleep(forTimeInterval: 1.0)  // 二次重试（等 window server 合成）
+            _ = RDPViewHierarchyDiagnostics.captureWindowPNG(
+                window, to: outDir.appendingPathComponent(outName))
+        }
         window.close()
     }
 
@@ -188,7 +211,7 @@ enum RDPDiagRound2Runner {
         host.layer = layer
         host.wantsLayer = true
         window.center()
-        window.orderFrontRegardless()
+        window.makeKeyAndOrderFront(nil)
         window.displayIfNeeded()
 
         guard let pso = makeSamplingPSO(device: device) else {
@@ -220,10 +243,15 @@ enum RDPDiagRound2Runner {
         }
         Thread.sleep(forTimeInterval: 0.6)
         let url = outDir.appendingPathComponent(outName)
-        RDPViewHierarchyDiagnostics.captureWindowPNG(window, to: url)
+        var ok = RDPViewHierarchyDiagnostics.captureWindowPNG(window, to: url)
+        if !ok {
+            Thread.sleep(forTimeInterval: 1.0)  // 二次重试（等 present 合成）
+            ok = RDPViewHierarchyDiagnostics.captureWindowPNG(window, to: url)
+        }
         window.close()
-        guard let data = try? Data(contentsOf: url), data.count > 20_000 else {
-            throw DiagError(text: "截图无内容（\(outName)）")
+        guard ok, let data = try? Data(contentsOf: url), data.count > 20_000 else {
+            let reason = RDPViewHierarchyDiagnostics.lastCaptureError ?? "文件缺失"
+            throw DiagError(text: "截图无内容（\(reason)）")
         }
         return data
     }

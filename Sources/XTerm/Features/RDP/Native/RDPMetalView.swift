@@ -191,6 +191,7 @@ final class RDPMetalView: NSView {
             // 桌面尺寸变更 → 重建纹理并全量拷贝
             if texture == nil || lastDesktopSize != size {
                 rebuildTexture(width: Int(w), height: Int(h))
+                dumpFrameMetaNote = "texture-rebuilt"
             }
             guard let texture else { return }
 
@@ -206,11 +207,65 @@ final class RDPMetalView: NSView {
                                 withBytes: base + offset, bytesPerRow: Int(rowBytes))
                 updatedPixels += rw * rh
             }
+
+            // v0.28.21 诊断：TERMFLOW_RDP_FRAMEDUMP=1 时转储前 3 帧
+            // （首帧/纹理重建帧 + 后续帧；定位"黑+品红块"用真机真实帧数据，
+            //   3 帧 × ~10MB 封顶，默认关闭零开销）
+            if RDPMetalView.frameDumpEnabled, dumpFrameSeq < 3 {
+                dumpFrame(base: base, width: Int(w), height: Int(h), stride: Int(stride),
+                          rects: rects, updatedPixels: updatedPixels)
+            }
         }
 
         if updatedPixels > 0 {
             draw()
             recordStats(pixels: updatedPixels)
+        }
+    }
+
+    // MARK: - 帧转储诊断（TERMFLOW_RDP_FRAMEDUMP=1；目录 ~/Desktop/termflow-rdp-dump）
+
+    private static var frameDumpEnabled: Bool {
+        ProcessInfo.processInfo.environment["TERMFLOW_RDP_FRAMEDUMP"] == "1"
+    }
+    private var dumpFrameMetaNote = ""
+    private var dumpFrameSeq = 0
+
+    private func dumpFrame(base: UnsafePointer<UInt8>, width: Int, height: Int,
+                           stride: Int, rects: [TFRDPRect], updatedPixels: Int) {
+        let dir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Desktop/termflow-rdp-dump", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            dumpFrameSeq += 1
+            let stem = "frame-\(dumpFrameSeq)-\(width)x\(height)"
+            // raw BGRA32 全量（w*h*4 字节）
+            var data = Data(capacity: width * height * 4)
+            for row in 0..<height {
+                data.append(base + row * stride, count: width * 4)
+            }
+            try data.write(to: dir.appendingPathComponent("\(stem).bgra"))
+            // 元数据：尺寸/stride/脏区/渲染状态（读回时直接对照）
+            var meta = """
+            seq: \(dumpFrameSeq)
+            note: \(dumpFrameMetaNote)
+            desktop: \(width)x\(height)  stride: \(stride)  expectedBytes: \(width * height * 4)
+            rectsThisFrame: \(rects.count)  updatedPixels: \(updatedPixels)  coverRatio: \(Double(updatedPixels) / Double(width * height))
+            rectList:
+            """
+            for r in rects { meta += "  x=\(r.x) y=\(r.y) w=\(r.w) h=\(r.h)\n" }
+            meta += """
+            viewBounds: \(bounds.size)
+            layerDrawableSize: \(metalLayer.drawableSize)
+            layerBounds: \(metalLayer.bounds)
+            backingScale: \(window?.backingScaleFactor ?? 1)
+            """
+            try meta.write(to: dir.appendingPathComponent("\(stem).txt"), atomically: true,
+                           encoding: .utf8)
+            dumpFrameMetaNote = ""
+            rdpRenderLog.notice("帧转储已写入 Desktop/termflow-rdp-dump/\(stem, privacy: .public)")
+        } catch {
+            rdpRenderLog.error("帧转储失败：\(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -244,18 +299,21 @@ final class RDPMetalView: NSView {
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         encoder.endEncoding()
 
-        // 居中 letterbox：裁剪远端像素到视图 bounds（aspect-fit）
+        // 居中 letterbox：v0.28.21 修复——CAMetalLayer 不支持 contentsGravity
+        // 等比语义（drawable 直接拉伸填满 layer.bounds，原 resizeAspect 设置无效
+        // → 远程画面被非等比拉伸变形）。改为 layer 自身等比缩放：bounds = 内容等比
+        // 尺寸、position 居中，层外区域露出 view 背景（黑）。
         let boundsSize = bounds.size
-        if boundsSize.width > 0, boundsSize.height > 0, lastDesktopSize.width > 0 {
+        if boundsSize.width > 0, boundsSize.height > 0, lastDesktopSize.width > 0,
+           lastDesktopSize.height > 0 {
             let scale = min(boundsSize.width / lastDesktopSize.width,
                             boundsSize.height / lastDesktopSize.height)
             let scaledW = lastDesktopSize.width * scale
             let scaledH = lastDesktopSize.height * scale
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            metalLayer.bounds = CGRect(origin: .zero, size: boundsSize)
+            metalLayer.bounds = CGRect(origin: .zero, size: CGSize(width: scaledW, height: scaledH))
             metalLayer.position = CGPoint(x: boundsSize.width / 2, y: boundsSize.height / 2)
-            // contentsGravity resizeAspect 已负责等比 letterbox——无需手动 transform
             CATransaction.commit()
         }
 
@@ -277,6 +335,20 @@ final class RDPMetalView: NSView {
     }
     func renderDiagnostics() -> RenderDiagnostics {
         RenderDiagnostics(textureCreated: texture != nil, drawCount: frameCount)
+    }
+
+    /// 测试钩子（v0.28.21）：读回纹理指定行的原始字节（BGRA 顺序，width×4 字节）
+    /// ——渲染管线像素级验证：合成帧写入的 B/G/R 分量必须原样落进纹理
+    /// （若 stride/通道顺序/replace 区域有误将立刻暴露）
+    func debugTextureRowBytes(y: Int) -> [UInt8]? {
+        guard let texture, y >= 0, y < texture.height else { return nil }
+        let w = texture.width
+        var row = [UInt8](repeating: 0, count: w * 4)
+        row.withUnsafeMutableBytes { raw in
+            texture.getBytes(raw.baseAddress!, bytesPerRow: w * 4,
+                             from: MTLRegionMake2D(0, y, w, 1), mipmapLevel: 0)
+        }
+        return row
     }
 
     private func recordStats(pixels: Int) {

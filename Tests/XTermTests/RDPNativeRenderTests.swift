@@ -60,4 +60,56 @@ final class RDPNativeRenderTests {
         }
         engine.close()
     }
+
+    /// v0.28.21：像素级通道验证——合成帧按 BGRA 写入（B=x 梯度、G=y 梯度、R=相位），
+    /// 读回纹理字节必须原样呈现。堵上 Phase 2 渲染测试只数计数器、不验颜色的盲区：
+    /// 通道顺序错乱（红蓝互换）会让"蓝色远程内容渲染成品红"且原测试无感知。
+    @Test("RDP 渲染管线像素级通道验证：合成帧 B/G/R 布局（BGRA 直拷无重排）")
+    func syntheticFrameChannelLayout() throws {
+        setenv("TERMFLOW_RDP_SYNTH", "1", 1)
+        defer { unsetenv("TERMFLOW_RDP_SYNTH") }
+
+        var config = SessionConfig()
+        config.host = "127.0.0.1"
+        config.port = 1
+        config.proto = .rdp
+        let engine = RDPNativeEngine(config: config, username: "u", domain: nil,
+                                     password: "p", fingerprint: nil,
+                                     initialSize: CGSize(width: 640, height: 480))
+        let view = RDPMetalView(engine: engine)
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 720, height: 480),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        window.displayIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(1.0))  // 合成帧持续流入
+
+        guard let row = view.debugTextureRowBytes(y: 80) else {
+            Issue.record("纹理未建立——合成帧应已驱动 rebuildTexture")
+            engine.close()
+            return
+        }
+
+        // 采样非棋盘格点（(x/40 + y/40) 为奇数；y=80 → y/40=2），
+        // 剔除移动亮条像素（合成帧亮条恒为 B=255,G=220,R=100 可判别）
+        var checked = 0
+        for x in stride(from: 20, to: 1280, by: 100) {
+            guard (x / 40 + 2) % 2 == 1 else { continue }  // 棋盘格跳过
+            let i = x * 4
+            let b = row[i], g = row[i + 1], r = row[i + 2], a = row[i + 3]
+            if b == 255 && g == 220 && r == 100 { continue }  // 亮条覆盖
+            let expectB = Double(x) / 1280.0 * 255.0
+            let expectG = 80.0 / 800.0 * 255.0
+            #expect(abs(Int(b) - Int(expectB)) <= 2,
+                    "x=\(x) B 通道值 \(b) 应为 x 梯度 \(Int(expectB))（红蓝互换/通道错乱）")
+            #expect(abs(Int(g) - Int(expectG)) <= 2,
+                    "x=\(x) G 通道值 \(g) 应为 y 梯度 \(Int(expectG))（行错位/stride 错误）")
+            #expect(a == 255, "x=\(x) Alpha \(a) 应为 255")
+            checked += 1
+        }
+        #expect(checked >= 4, "有效采样点不足（\(checked)）——亮条覆盖过多或棋盘判定失效")
+        engine.close()
+    }
 }

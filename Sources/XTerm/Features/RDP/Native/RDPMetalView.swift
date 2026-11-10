@@ -129,7 +129,13 @@ final class RDPMetalView: NSView {
         let l = CAMetalLayer()
         l.device = device
         l.pixelFormat = .bgra8Unorm
-        l.framebufferOnly = true
+        // v0.28.27：framebufferOnly=false——macOS 26+ 液态玻璃（Liquid Glass）需要
+        // 采样窗口内容做折射；framebufferOnly=true 的 drawable 不可被 Core Animation
+        // 采样 → RDP Tab 下系统玻璃效果渲染失败显示品红占位块（真机实证：纯色块
+        // 只在 RDP Tab、覆盖工具栏+右侧玻璃效果区、随面板布局切换变化但不消失、
+        // 与渲染修复无关且全代码无此色源）。放开可采样性，代价为 CA 采样优化失效
+        // （对 RDP 画面呈现无影响）。
+        l.framebufferOnly = false
         l.contentsGravity = .resizeAspect
         l.isOpaque = true
         l.backgroundColor = NSColor.black.cgColor

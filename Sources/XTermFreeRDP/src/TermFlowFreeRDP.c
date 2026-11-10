@@ -300,7 +300,20 @@ static BOOL tf_pre_connect(freerdp* instance) {
 	TFRDPEngine* e = engine_from_context(instance->context);
 	if (e)
 		tf_log(e, "pre-connect: %s:%u", e->host, e->port);
-	return TRUE;
+
+	/* v0.28.24：对齐 SDL 客户端 preConnect（sdl_context.cpp:145）——客户端 OS
+	   标识与会话能力协商相关：SDL 客户端必设 OSMAJORTYPE_UNIX + 专属 MinorType。
+	   MinorType 沿用 SDL 同值（OSMINORTYPE_NATIVE_SDL——协议常量无「原生 Tab」
+	   专属值，与已被真机验证的独立窗口路径保持同一标识）；CertificateCallbackPreferPEM
+	   同步对齐（证书回调形态统一）。 */
+	rdpSettings* settings = instance->context->settings;
+	BOOL ok = TRUE;
+	ok &= freerdp_settings_set_uint32(settings, FreeRDP_OsMajorType, OSMAJORTYPE_UNIX);
+	ok &= freerdp_settings_set_uint32(settings, FreeRDP_OsMinorType, OSMINORTYPE_NATIVE_SDL);
+	ok &= freerdp_settings_set_bool(settings, FreeRDP_CertificateCallbackPreferPEM, TRUE);
+	if (!ok)
+		tf_log(e, "pre-connect: OS 标识设置失败");
+	return ok;
 }
 
 static BOOL tf_post_connect(freerdp* instance) {

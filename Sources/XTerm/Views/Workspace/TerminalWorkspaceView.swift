@@ -1264,7 +1264,7 @@ private struct RDPSessionTab: View {
     private var iconTint: Color {
         switch session.phase {
         case .connected: return TermFlowPalette.accent
-        case .connecting: return TermFlowPalette.statusWarn
+        case .preparing, .connecting: return TermFlowPalette.statusWarn
         case .failed: return TermFlowPalette.statusError
         case .disconnected: return TermFlowPalette.textTertiary
         }
@@ -1273,6 +1273,7 @@ private struct RDPSessionTab: View {
     private var statusText: String {
         switch session.phase {
         case .connected: return "在线"
+        case .preparing: return "准备"
         case .connecting: return "连接中"
         case .failed: return "失败"
         case .disconnected: return "已断开"

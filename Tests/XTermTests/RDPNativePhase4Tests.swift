@@ -59,6 +59,7 @@ final class RDPNativePhase4Tests {
 
         #expect(session.engine.closed, "窗口关闭 → 引擎优雅断开")
         #expect(appState.rdpDetachedSessions[session.id] == nil, "登记表清理")
+        #expect(!session.isDetached, "断开后清拖出标志——窗口 onDisappear 不得把死会话归还工作区")
         // 幂等：重复关闭安全
         appState.closeDetachedRDPSession(session)
         #expect(appState.rdpDetachedSessions.isEmpty)

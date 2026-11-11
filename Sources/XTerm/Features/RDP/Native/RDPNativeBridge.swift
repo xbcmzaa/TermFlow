@@ -19,9 +19,9 @@ enum RDPNativeBridge {
         return true
     }
 
-    /// 主工作区可用尺寸（中央区占比估计——连接期请求初始桌面尺寸，连上后由
-    /// v0.28.37 首帧补发按真实视图尺寸精化）。v0.28.38：换算统一走 RDPGeometryMath
-    /// （四域唯一事实源，消除散落的 scale/占比重复计算）。
+    /// 主工作区可用尺寸（中央区占比估计）——v0.28.39 起仅作**兜底**：
+    /// 正常路径由 RDP 宿主视图首次有效布局后上报实际尺寸再连接；该估算值只在
+    /// 视图迟迟不可见（窗口最小化/无窗口）1.5s 后用于启动，避免连接悬空。
     /// 对照实验开关（审计 E-4）：TERMFLOW_RDP_INITIAL_SIZE=1280x720 覆盖——
     /// 与旧 SDL 路径初始尺寸对照，验证初始尺寸协商/会话新建行为差异；默认关。
     private static var estimatedInitialSize: CGSize {
@@ -45,20 +45,44 @@ enum RDPNativeBridge {
     static func openNativeTab(appState: AppState, config: SessionConfig,
                               username: String, domain: String?, password: String,
                               fingerprint: String?) -> String? {
-        // 已有同配置 Tab：聚焦即可（引擎已在跑）
-        if let existing = appState.openTabs.first(where: { $0.configID == config.id }),
-           case .rdp(let s) = existing {
-            appState.activeTabID = s.id
-            return nil
+        // 同配置的独立窗口会话：未结束 → 归还工作区并聚焦（同一会话，不重连）；
+        // 已结束 → 清理登记（避免遗留孤儿连接）
+        if let detached = appState.rdpDetachedSessions.values.first(where: { $0.config.id == config.id }) {
+            if !detached.isTerminalState {
+                appState.attachRDPSessionToWorkspace(detached)
+                return nil
+            }
+            appState.closeDetachedRDPSession(detached)
+        }
+
+        // 已有同配置 Tab：
+        // · 连接中/已连接 → 聚焦即可；
+        // · 失败/已断开 → 原位替换为重新编排的新会话（v0.28.39：修复"失败后重试无反应"）
+        var replacementIndex: Int?
+        if let idx = appState.openTabs.firstIndex(where: { $0.configID == config.id }) {
+            if case .rdp(let existing) = appState.openTabs[idx] {
+                if !existing.isTerminalState {
+                    appState.activeTabID = existing.id
+                    return nil
+                }
+                existing.close()
+                appState.openTabs.remove(at: idx)
+                replacementIndex = idx
+            }
         }
 
         let session = RDPNativeSession(config: config, username: username, domain: domain,
                                        password: password, fingerprint: fingerprint,
-                                       initialSize: estimatedInitialSize)
+                                       initialSize: estimatedInitialSize,
+                                       deferredStart: true)
         session.onReconnect = { [weak appState] in
             appState?.connect(config)
         }
-        appState.openTabs.append(.rdp(session))
+        if let replacementIndex {
+            appState.openTabs.insert(.rdp(session), at: min(replacementIndex, appState.openTabs.count))
+        } else {
+            appState.openTabs.append(.rdp(session))
+        }
         appState.activeTabID = session.id
         return nil
     }

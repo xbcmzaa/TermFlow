@@ -62,12 +62,27 @@ final class AppState: ObservableObject {
     /// 与 activeSheet 独立——连接卡片用 overlay 浮层，避免与凭据/TOFU sheet 冲突
     @Published private(set) var activeConnect: ConnectFlowState?
 
+    /// 退出通知观察者（v0.28.39：App 退出统一断开 RDP 原生引擎——保证线程 join，
+    /// 独立窗口不把会话误归还工作区）。nonisolated(unsafe)：deinit 兜底移除。
+    private nonisolated(unsafe) var terminationObserver: NSObjectProtocol?
+
     init(store: SessionStore = SessionStore(),
          knownHosts: KnownHostsStore = KnownHostsStore(),
          secretVault: SecretVault = SecretStore.shared) {
         self.store = store
         self.knownHosts = knownHosts
         self.secretVault = secretVault
+        terminationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.shutdownForTermination() }
+        }
+    }
+
+    deinit {
+        if let terminationObserver {
+            NotificationCenter.default.removeObserver(terminationObserver)
+        }
     }
 
     /// 会话凭据账号（与旧 KeychainStore 同规则，迁移才能对上号）
@@ -866,13 +881,17 @@ final class AppState: ObservableObject {
         close(tab)
     }
 
-    // MARK: - RDP 拖出独立窗口（Phase 4：移动语义）
+    // MARK: - RDP 窗口宿主切换（Phase 4 移动语义；v0.28.39 双向）
 
     /// RDP Tab → 独立窗口：从 openTabs 移除但不断开引擎（视图层随后调
     /// openWindow(id: "rdp-window", value: session.id) 打开窗口）。
     /// 引擎与帧通道由独立窗口的 RDPWorkspaceView 接管——单渲染路径不变。
     func detachRDPSession(_ session: RDPNativeSession) {
+        guard !session.isDetached else { return }
         session.isDetached = true  // RDPWorkspaceView.onDisappear 兑底不 close
+        if let idx = openTabs.firstIndex(where: { $0.id == session.id }) {
+            session.detachedTabIndex = idx
+        }
         if activeTabID == session.id {
             activeTabID = openTabs.last(where: { $0.id != session.id })?.id
         }
@@ -880,10 +899,69 @@ final class AppState: ObservableObject {
         rdpDetachedSessions[session.id] = session
     }
 
-    /// 独立窗口关闭：断开引擎 + 移除登记（RDPStandaloneWindow.onDisappear 调）
+    /// 独立窗口 → 工作区：把同一会话按原标签位置插回 openTabs（不重连、
+    /// 不重建引擎——画面/DPI/分辨率/剪贴板状态全部保留）。
+    /// 若原位置越界（期间关闭过其他标签），插到末尾。
+    func attachRDPSessionToWorkspace(_ session: RDPNativeSession) {
+        guard session.isDetached else { return }
+        session.isDetached = false
+        rdpDetachedSessions.removeValue(forKey: session.id)
+        // 同一会话只能有一个视图宿主：若独立窗口还在，先收起（否则双视图争帧通道）
+        if let close = detachedWindowClosers.removeValue(forKey: session.id) {
+            close()
+        }
+        if !openTabs.contains(where: { $0.id == session.id }) {
+            let idx = min(max(0, session.detachedTabIndex ?? openTabs.count), openTabs.count)
+            openTabs.insert(.rdp(session), at: idx)
+        }
+        session.detachedTabIndex = nil
+        activeTabID = session.id
+        // 回到前台让用户看到归还后的标签；测试进程可能没有 NSApplication（NSApp=nil）
+        if let app = NSApp {
+            app.activate(ignoringOtherApps: true)
+        }
+    }
+
+    /// 独立窗口关闭句柄（v0.28.39）：会话返回工作区/终止时收起对应 SwiftUI 窗口。
+    private var detachedWindowClosers: [UUID: () -> Void] = [:]
+
+    func registerDetachedWindow(sessionID: UUID, close: @escaping () -> Void) {
+        detachedWindowClosers[sessionID] = close
+    }
+
+    func unregisterDetachedWindow(sessionID: UUID) {
+        detachedWindowClosers.removeValue(forKey: sessionID)
+    }
+
+    /// 独立窗口关闭（真正断开）：断开引擎 + 移除登记（RDPStandaloneWindow 调）。
+    /// 同时清 isDetached——否则窗口 onDisappear 会把这个已断开会话「归还工作区」，
+    /// 留下一个死标签（v0.28.39）。
     func closeDetachedRDPSession(_ session: RDPNativeSession) {
         session.close()
+        session.isDetached = false
         rdpDetachedSessions.removeValue(forKey: session.id)
+        session.detachedTabIndex = nil
+        detachedWindowClosers.removeValue(forKey: session.id)
+    }
+
+    // MARK: - 退出收尾（v0.28.39）
+
+    /// App 正在退出：独立窗口/工作区视图的 onDisappear 不得把会话「归还工作区」，
+    /// 由 shutdownForTermination 统一断开（保证 RDP 线程 join、不留后台线程）。
+    private(set) var isTerminating = false
+
+    /// 退出收尾：断开全部 RDP 引擎（独立窗口 + 工作区标签），清空登记。
+    /// 幂等；仅由 willTerminate 通知调用。
+    func shutdownForTermination() {
+        guard !isTerminating else { return }
+        isTerminating = true
+        for session in rdpDetachedSessions.values {
+            session.close()
+        }
+        rdpDetachedSessions.removeAll()
+        for tab in openTabs {
+            if case .rdp(let session) = tab { session.close() }
+        }
     }
 
     // MARK: - 工作区（Phase 1 骨架：恢复标签结构，不自动重连）

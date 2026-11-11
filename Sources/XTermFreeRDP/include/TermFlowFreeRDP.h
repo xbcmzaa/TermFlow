@@ -29,6 +29,10 @@ enum TFRDPState {
     TFRDP_STATE_CONNECTED = 1,
     TFRDP_STATE_DISCONNECTED = 2,
     TFRDP_STATE_FAILED = 3,
+    /// 安全协商完成、虚拟通道已连接（首个 ChannelConnected 事件：DisplayControl/
+    /// Cliprdr）——发生在 PostConnect 之前，供 Swift 侧展示真实连接阶段
+    ///（FreeRDP 不暴露 TLS/NLA 分步回调，见 v0.28.39 审计）。
+    TFRDP_STATE_CHANNELS_READY = 4,
 };
 
 /// 失效矩形（桌面像素坐标）

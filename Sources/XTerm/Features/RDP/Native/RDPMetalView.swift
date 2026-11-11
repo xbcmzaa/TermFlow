@@ -240,6 +240,12 @@ final class RDPMetalView: NSView, @preconcurrency NSTextInputClient {
                 textureFreshlyRebuilt = true
             }
             guard let texture else { return }
+            // v0.28.39 验收不变量：纹理尺寸必须与远程桌面帧尺寸一致（重建路径保证；
+            // 不一致说明尺寸事件/重建时序出错——记录并计数供测试与诊断）
+            if texture.width != Int(w) || texture.height != Int(h) {
+                debugTextureSizeMismatch += 1
+                rdpRenderLog.error("纹理与远程帧尺寸不一致：texture=\(texture.width)×\(texture.height) frame=\(w)×\(h)")
+            }
 
             if textureFreshlyRebuilt {
                 // 修复 1（审计报告 E）：纹理重建后的当帧强制全量上传 staging。
@@ -306,6 +312,8 @@ final class RDPMetalView: NSView, @preconcurrency NSTextInputClient {
     private(set) var debugPartialUploads = 0
     /// v0.28.37：首帧分辨率同步标志（每视图实例一次）
     private var initialResolutionSynced = false
+    /// v0.28.39：纹理尺寸与远程帧尺寸不一致次数（验收不变量观测点）
+    private(set) var debugTextureSizeMismatch = 0
 
     // MARK: - 帧转储诊断（TERMFLOW_RDP_FRAMEDUMP=1；目录 ~/Desktop/termflow-rdp-dump）
 
@@ -890,6 +898,23 @@ final class RDPMetalView: NSView, @preconcurrency NSTextInputClient {
         requestDesktopResolution()
     }
 
+    /// v0.28.39：SwiftUI 以 frame 方式驱动尺寸时 layout() 不保证被调用（实测
+    /// 首次连接后视图拿到最终 bounds 但无布局事件 → 必须拖动窗口才触发
+    /// viewDidEndLiveResize）。这里在 frame 变化时直接补发分辨率同步，
+    /// 引擎侧 500ms 去抖 + 尺寸去重保证不会引发 resize 风暴。
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        requestDesktopResolution()
+    }
+
+    /// v0.28.39：跨屏移动/缩放倍率变化（2x ↔ 1x）——dpi 与像素尺寸都要重算
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        requestDesktopResolution()
+        // 倍率变化后 drawable 尺寸随 layer.contentsScale 更新，立即重绘避免模糊帧
+        if texture != nil { draw() }
+    }
+
     /// Representable updateNSView 入口：设置（缩放档/画面模式）变更后立即重算
     func refreshRemoteResolution() { requestDesktopResolution() }
 
@@ -906,7 +931,11 @@ final class RDPMetalView: NSView, @preconcurrency NSTextInputClient {
         // 去重：与服务器当前桌面一致且缩放无未确认请求 → 跳过（避免同参重发引发
         // 无意义 reactivation 闪烁）；服务器拒绝尺寸时（desktopSize 不更新）布局
         // 事件自然重试（与 v0.28.37 行为一致）
-        if target.size == engine.desktopSize,
+        // 服务器尺寸尚未回调（desktopSize=0，PostConnect 与 onResize 之间的窄窗口）时，
+        // 以首次请求尺寸（initialRemoteSize）为准去重——避免首帧挂载时把同尺寸再发一次
+        let currentSize = engine.desktopSize == .zero
+            ? (engine.initialRemoteSize ?? .zero) : engine.desktopSize
+        if target.size == currentSize,
            target.desktopScaleFactor == engine.uiScaleEffective,
            engine.uiScaleRequestPending == nil { return }
         engine.requestResize(target.size, uiScalePercent: target.desktopScaleFactor)
@@ -925,6 +954,10 @@ final class RDPMetalView: NSView, @preconcurrency NSTextInputClient {
             screenChangeObserver = nil
         }
         guard let window else { return }
+        // v0.28.39：视图（重新）挂载到窗口——独立窗口 ↔ 工作区切换后从引擎暂存帧
+        // 立即重绘一次（不依赖服务器发新帧），同时校正分辨率
+        engine.requestRepaint()
+        requestDesktopResolution()
         screenChangeObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.didChangeScreenNotification, object: window, queue: .main
         ) { [weak self] _ in

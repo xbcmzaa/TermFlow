@@ -137,6 +137,7 @@ struct TFRDPEngine {
 	TFRDPClipboardRequestFn onClipboardRequest;
 
 	bool connectedOnce; /* PostConnect 已发生（GDI 有效） */
+	bool channelsReadyNotified; /* v0.28.39：首个通道连接事件已上报（连接阶段展示） */
 	uint32_t lastError;
 };
 
@@ -537,6 +538,13 @@ static void tf_channel_connected(void* context, const ChannelConnectedEventArgs*
 	}
 	else {
 		freerdp_client_OnChannelConnectedEventHandler(context, e);
+	}
+	/* v0.28.39：连接阶段真实事件——首个通道连接即安全协商（TCP/TLS/NLA/MCS）
+	   已完成（FreeRDP 无 TLS/NLA 分步回调，阶段划分见 Swift 侧 Stage 注释）。
+	   只上报一次，避免每个通道重复触发阶段推进。 */
+	if (!engine->channelsReadyNotified) {
+		engine->channelsReadyNotified = true;
+		tf_state(engine, TFRDP_STATE_CHANNELS_READY);
 	}
 }
 

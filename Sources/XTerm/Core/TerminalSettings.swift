@@ -119,6 +119,17 @@ final class TerminalSettings: ObservableObject {
     @Published var vncDefaultQuality: String {
         didSet { defaults.set(vncDefaultQuality, forKey: "app.connections.vncQuality") }
     }
+    // MARK: - RDP 显示（v0.28.38 分辨率与 UI 缩放适配）
+    /// Windows UI 缩放档（0 = 自动 backingScale×100；125/150/175/200）——
+    /// 经 Display Control Monitor Layout.DesktopScaleFactor 生效
+    @Published var rdpUIScalePercent: Int {
+        didSet { defaults.set(rdpUIScalePercent, forKey: "app.rdp.uiScale") }
+    }
+    /// RDP 画面缩放模式（fit=等比完整 / fill=填满裁切 / original=100% 原始像素）
+    /// ——纯本地呈现，不触碰远程分辨率
+    @Published var rdpZoomMode: String {
+        didSet { defaults.set(rdpZoomMode, forKey: "app.rdp.zoom") }
+    }
 
     // MARK: 智能命令补全（v0.27 任务书 §8.4）
 
@@ -236,6 +247,9 @@ final class TerminalSettings: ObservableObject {
         sshConnectTimeoutSeconds = sshTimeout > 0 ? sshTimeout : 30
         rdpDefaultResolution = defaults.string(forKey: "app.connections.rdpResolution") ?? "auto"
         vncDefaultQuality = defaults.string(forKey: "app.connections.vncQuality") ?? "balanced"
+        // RDP 显示（v0.28.38）
+        rdpUIScalePercent = defaults.object(forKey: "app.rdp.uiScale") as? Int ?? 0
+        rdpZoomMode = defaults.string(forKey: "app.rdp.zoom") ?? "fit"
 
         // 智能命令补全（任务书 §8.4；设置页 UI 在 P6）
         suggestionEnabled = defaults.object(forKey: "terminal.suggest.enabled") as? Bool ?? true

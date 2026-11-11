@@ -151,6 +151,11 @@ final class RDPNativeEngine: ObservableObject {
     func handleResize(_ w: Int32, _ h: Int32) {
         let size = CGSize(width: CGFloat(w), height: CGFloat(h))
         desktopSize = size
+        // v0.28.38：服务器应用布局（DESKTOP_RESIZE 回调）——确认待定的 UI 缩放已生效
+        if let pending = uiScaleRequestPending {
+            uiScaleEffective = pending
+            uiScaleRequestPending = nil
+        }
         onDesktopResize?(size)
     }
 
@@ -309,11 +314,21 @@ final class RDPNativeEngine: ObservableObject {
 
     // MARK: - 动态分辨率
 
-    func requestResize(_ size: CGSize) {
+    /// Windows UI 缩放状态（状态条展示「选择 vs 远端实际生效」）：
+    /// - initial=100：服务器默认会话 DPI（v0.28.38 审计实证任务栏 40px）；
+    /// - 发送缩放请求后置 pending；服务器响应布局（DesktopResize 回调）即确认生效。
+    /// 若服务器忽略 DesktopScaleFactor，pending 一直挂起——如实展示「待确认」，不假装成功。
+    @Published private(set) var uiScaleEffective: Int = 100
+    @Published private(set) var uiScaleRequestPending: Int?
+
+    func requestResize(_ size: CGSize, uiScalePercent: Int) {
         guard let engine else { return }
+        let clampedScale = min(max(uiScalePercent, 100), 500)
+        uiScaleRequestPending = clampedScale
         tfrdp_engine_request_resize(engine,
                                      Int32(max(200, min(8192, Int(size.width)))),
-                                     Int32(max(150, min(8192, Int(size.height)))))
+                                     Int32(max(150, min(8192, Int(size.height)))),
+                                     UInt32(clampedScale))
     }
 }
 

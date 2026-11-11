@@ -19,8 +19,9 @@ enum RDPNativeBridge {
         return true
     }
 
-    /// 主工作区可用尺寸（中央区估计值：窗口 backing × 0.66 宽高占比——
-    /// 连接期请求初始桌面尺寸，连上后由动态分辨率精化到实际视图尺寸）。
+    /// 主工作区可用尺寸（中央区占比估计——连接期请求初始桌面尺寸，连上后由
+    /// v0.28.37 首帧补发按真实视图尺寸精化）。v0.28.38：换算统一走 RDPGeometryMath
+    /// （四域唯一事实源，消除散落的 scale/占比重复计算）。
     /// 对照实验开关（审计 E-4）：TERMFLOW_RDP_INITIAL_SIZE=1280x720 覆盖——
     /// 与旧 SDL 路径初始尺寸对照，验证初始尺寸协商/会话新建行为差异；默认关。
     private static var estimatedInitialSize: CGSize {
@@ -30,7 +31,7 @@ enum RDPNativeBridge {
         }
         let frame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
         let scale = NSScreen.main?.backingScaleFactor ?? 2
-        return CGSize(width: frame.width * 0.6 * scale, height: frame.height * 0.7 * scale)
+        return RDPGeometryMath.initialRemoteEstimate(visibleFrame: frame, backingScale: scale)
     }
 
     private static func parseInitialSize(_ raw: String) -> CGSize? {

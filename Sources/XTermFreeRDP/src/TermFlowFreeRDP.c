@@ -115,8 +115,10 @@ struct TFRDPEngine {
 	/* 动态分辨率：主线程请求（去抖由 RDP 线程计时），经 disp 通道发送 */
 	DispClientContext* disp; /* 通道连接后由 RDP 线程赋值 */
 	int32_t pendingResizeW, pendingResizeH;
+	uint32_t pendingScalePercent; /* Windows UI 缩放（DesktopScaleFactor；v0.28.38 前硬编码 100） */
 	uint64_t pendingResizeSinceMs;
 	int32_t lastSentW, lastSentH;
+	uint32_t lastSentScale;
 
 	/* 剪贴板（Phase 3：首版仅 UTF-8 文本双向）：cliprdr 通道上下文。
 	   生命周期：RDP 线程通道 connected/disconnected 事件在 clipMutex 内写；
@@ -517,6 +519,7 @@ static void tf_channel_connected(void* context, const ChannelConnectedEventArgs*
 		engine->disp = (DispClientContext*)e->pInterface;
 		engine->lastSentW = 0;
 		engine->lastSentH = 0;
+		engine->lastSentScale = 0;
 		tf_log(engine, "channel connected: DisplayControl（动态分辨率可用）");
 	}
 	else if (strcmp(e->name, CLIPRDR_SVC_CHANNEL_NAME) == 0) {
@@ -666,10 +669,15 @@ static void tf_process_resize(TFRDPEngine* e) {
 	const uint64_t now = GetTickCount64();
 	if (e->pendingResizeSinceMs == 0)
 		e->pendingResizeSinceMs = now;
+	/* v0.28.38：连接上首个布局立即发送（不等 500ms）——首次会话即应用
+	   正确 DPI（用户批复三.1）；首个请求无风暴风险 */
+	const BOOL firstOfConnection = (e->lastSentW == 0 && e->lastSentH == 0);
 	/* SDL 客户端 RESIZE_MIN_DELAY=500ms：拖动结束后才发，避免连续 resize 风暴 */
-	if (now - e->pendingResizeSinceMs < 500)
+	if (!firstOfConnection && now - e->pendingResizeSinceMs < 500)
 		return;
-	if (e->pendingResizeW == e->lastSentW && e->pendingResizeH == e->lastSentH) {
+	/* 去重含 scale：仅缩放档变化（同尺寸）也必须下发（v0.28.38） */
+	if (e->pendingResizeW == e->lastSentW && e->pendingResizeH == e->lastSentH
+	    && e->pendingScalePercent == e->lastSentScale) {
 		e->pendingResizeW = 0;
 		e->pendingResizeH = 0;
 		e->pendingResizeSinceMs = 0;
@@ -680,7 +688,10 @@ static void tf_process_resize(TFRDPEngine* e) {
 	layout.Flags = DISPLAY_CONTROL_MONITOR_PRIMARY;
 	layout.Width = (UINT32)e->pendingResizeW;
 	layout.Height = (UINT32)e->pendingResizeH;
-	layout.DesktopScaleFactor = 100;
+	/* v0.28.38：DesktopScaleFactor = Windows UI 缩放（经 Swift 换算层传入，
+	   自动档 = backingScale×100）；DeviceScaleFactor 恒 100——设备物理 DPI，
+	   与 UI 缩放无关，不得混用（用户批复一.4） */
+	layout.DesktopScaleFactor = (e->pendingScalePercent >= 100) ? e->pendingScalePercent : 100;
 	layout.DeviceScaleFactor = 100;
 	layout.PhysicalWidth = 0;
 	layout.PhysicalHeight = 0;
@@ -688,9 +699,11 @@ static void tf_process_resize(TFRDPEngine* e) {
 
 	const UINT rc = e->disp->SendMonitorLayout(e->disp, 1, &layout);
 	if (rc == CHANNEL_RC_OK) {
-		tf_log(e, "resize request sent: %dx%d", e->pendingResizeW, e->pendingResizeH);
+		tf_log(e, "resize request sent: %dx%d scale=%u%%",
+		       e->pendingResizeW, e->pendingResizeH, layout.DesktopScaleFactor);
 		e->lastSentW = e->pendingResizeW;
 		e->lastSentH = e->pendingResizeH;
+		e->lastSentScale = layout.DesktopScaleFactor;
 	}
 	else {
 		tf_log(e, "SendMonitorLayout rc=%u（服务器可能不支持动态分辨率）", rc);
@@ -700,7 +713,8 @@ static void tf_process_resize(TFRDPEngine* e) {
 	e->pendingResizeSinceMs = 0;
 }
 
-void tfrdp_engine_request_resize(TFRDPEngine* engine, int32_t width, int32_t height) {
+void tfrdp_engine_request_resize(TFRDPEngine* engine, int32_t width, int32_t height,
+                                 uint32_t desktop_scale_percent) {
 	if (!engine || width <= 0 || height <= 0)
 		return;
 	/* 输入队列锁复用为待发尺寸锁（两者均为低频主线程写入，RDP 线程 10ms 轮询） */
@@ -709,6 +723,7 @@ void tfrdp_engine_request_resize(TFRDPEngine* engine, int32_t width, int32_t hei
 		engine->pendingResizeSinceMs = GetTickCount64();
 	engine->pendingResizeW = width;
 	engine->pendingResizeH = height;
+	engine->pendingScalePercent = desktop_scale_percent;
 	pthread_mutex_unlock(&engine->inputMutex);
 }
 
@@ -943,6 +958,7 @@ TFRDPEngine* tfrdp_engine_create(const TFRDPConnectionParams* params, void* user
 	e->port = params->port ? params->port : 3389;
 	e->initialWidth = params->initialWidth;
 	e->initialHeight = params->initialHeight;
+	e->pendingScalePercent = 100; /* 未显式请求时的默认 UI 缩放（服务器默认） */
 	e->user = user;
 	e->onState = onState;
 	e->onFrame = onFrame;

@@ -9,6 +9,8 @@ struct RDPWorkspaceView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.openWindow) private var openWindow
     @State private var showDisconnectConfirm = false
+    // v0.28.38：RDP 显示设置（缩放档/画面模式）——状态栏菜单读写并驱动重算
+    @ObservedObject private var settings = TerminalSettings.shared
 
     var body: some View {
         VStack(spacing: 0) {
@@ -105,6 +107,42 @@ struct RDPWorkspaceView: View {
                 Text("\(Int(session.engine.desktopSize.width))×\(Int(session.engine.desktopSize.height))")
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(TermFlowPalette.textSecondary)
+                // v0.28.38：Windows UI 缩放档（菜单标题=用户选择；后随文本=远端实际生效，
+                // 二者必须区分展示——用户批复二.4）
+                Menu {
+                    Button("自动（跟随显示器 Retina 倍率）") {
+                        settings.rdpUIScalePercent = RDPGeometryMath.UIScaleOption.auto.rawValue
+                    }
+                    Divider()
+                    ForEach([125, 150, 175, 200], id: \.self) { percent in
+                        Button("\(percent)%") { settings.rdpUIScalePercent = percent }
+                    }
+                } label: {
+                    Label(uiScaleMenuLabel, systemImage: "arrow.up.left.and.arrow.down.right")
+                        .font(.system(size: 11))
+                }
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .foregroundStyle(TermFlowPalette.textSecondary)
+                .help("Windows UI 缩放（经 Display Control 下发）。自动 = 当前显示器 Retina 倍率（2x 屏即 200%）")
+                Text(uiScaleEffectiveText)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(session.engine.uiScaleRequestPending != nil
+                                     ? Color.orange : TermFlowPalette.textTertiary)
+                    .help("远端实际生效状态：服务器应用布局（画面重建）后确认为已生效；持续待确认表明远端可能不支持动态 DPI——可在 Windows 显示设置中手动调整。不伪造生效状态。")
+                // v0.28.38：画面缩放模式（纯本地呈现，不触碰远程分辨率）
+                Menu {
+                    ForEach(RDPGeometryMath.ZoomMode.allCases) { mode in
+                        Button(mode.label) { settings.rdpZoomMode = mode.rawValue }
+                    }
+                } label: {
+                    Label("画面 \(zoomMenuShortLabel)", systemImage: "rectangle.expand.vertical")
+                        .font(.system(size: 11))
+                }
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .foregroundStyle(TermFlowPalette.textSecondary)
+                .help("本地画面缩放模式：Fit 保持比例完整显示 / Fill 填满裁切 / 100% 原始像素。不影响远程分辨率。")
             }
             Spacer()
             if session.phase == .connected {
@@ -160,17 +198,45 @@ struct RDPWorkspaceView: View {
         case .failed: return "连接失败"
         }
     }
+
+    // MARK: v0.28.38 缩放菜单文案（选择 vs 实际生效分开展示）
+
+    /// 菜单标题：用户选择的档位
+    private var uiScaleMenuLabel: String {
+        let option = RDPGeometryMath.UIScaleOption(rawValue: settings.rdpUIScalePercent) ?? .auto
+        return "缩放\(option.label)"
+    }
+
+    /// 后随文本：远端实际生效状态（待确认/已生效——如实展示，不假装成功）
+    private var uiScaleEffectiveText: String {
+        if let pending = session.engine.uiScaleRequestPending {
+            return "已请求\(pending)%·待远端确认"
+        }
+        return "远端\(session.engine.uiScaleEffective)%已生效"
+    }
+
+    private var zoomMenuShortLabel: String {
+        (RDPGeometryMath.ZoomMode(rawValue: settings.rdpZoomMode) ?? .fit).shortLabel
+    }
 }
 
 /// RDPMetalView 的 SwiftUI 包装（接受键盘焦点 → 远程键鼠直发）
 struct RDPMetalRepresentable: NSViewRepresentable {
     let engine: RDPNativeEngine
+    // v0.28.38：设置变更（缩放档/画面模式）→ SwiftUI 重渲染 → updateNSView 同步
+    @ObservedObject private var settings = TerminalSettings.shared
 
     func makeNSView(context: Context) -> RDPMetalView {
-        RDPMetalView(engine: engine)
+        let view = RDPMetalView(engine: engine)
+        view.applyZoomMode(RDPGeometryMath.ZoomMode(rawValue: settings.rdpZoomMode) ?? .fit)
+        return view
     }
 
-    func updateNSView(_ view: RDPMetalView, context: Context) {}
+    func updateNSView(_ view: RDPMetalView, context: Context) {
+        // 画面模式即时切换（无新帧也重绘）；缩放档变更重算远程目标（去重内置）
+        view.applyZoomMode(RDPGeometryMath.ZoomMode(rawValue: settings.rdpZoomMode) ?? .fit)
+        view.refreshRemoteResolution()
+    }
 }
 
 /// RDP 独立窗口（Phase 4）：拖出的远程桌面——RDPWorkspaceView 复用（状态卡/

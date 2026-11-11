@@ -168,14 +168,24 @@ final class RDPMetalView: NSView, @preconcurrency NSTextInputClient {
         struct VertexOut { float4 pos [[position]]; float2 uv; };
         fragment float4 rdpFragmentShader(VertexOut in [[stage_in]],
                                            texture2d<float> tex [[texture(0)]],
-                                           constant float4& geo [[buffer(0)]]) {
+                                           constant float4& geo [[buffer(0)]],
+                                           constant int& mode [[buffer(1)]]) {
             constexpr sampler s(address::clamp_to_edge, filter::linear);
             // v0.28.26：letterbox 移入 shader（用户批复的架构调整）。
+            // v0.28.38：画面缩放模式（本地呈现层，不触碰远程分辨率；用户批复二.3）：
+            //   mode 0 = Fit 保持比例完整显示（letterbox，默认）
+            //   mode 1 = Fill 填满并裁切（cover）
+            //   mode 2 = 100% 原始像素 1:1（超出 drawable 居中裁剪）
             // geo = (texW, texH, viewW, viewH) 像素；in.uv：屏幕顶=0、底=1（顶点表）。
             // Metal 层始终覆盖整个视图，drawable 逐像素都有明确绘制者——
-            // 消除「缩小 layer bounds」方案在视图内留下的未绘制区域
-            //（消除哨兵色/透视缺口）；内容区外画纯黑。
-            const float scale = min(geo.z / geo.x, geo.w / geo.y);
+            // 内容区外画纯黑（Fill/100% 裁切掉的可见区外同此）。
+            float scale;
+            if (mode == 1)
+                scale = max(geo.z / geo.x, geo.w / geo.y);
+            else if (mode == 2)
+                scale = 1.0;
+            else
+                scale = min(geo.z / geo.x, geo.w / geo.y);
             const float contentW = geo.x * scale;
             const float contentH = geo.y * scale;
             const float2 offset = float2(geo.z - contentW, geo.w - contentH) * 0.5;
@@ -456,6 +466,9 @@ final class RDPMetalView: NSView, @preconcurrency NSTextInputClient {
         var geo = SIMD4<Float>(Float(texture.width), Float(texture.height),
                                Float(drawable.texture.width), Float(drawable.texture.height))
         encoder.setFragmentBytes(&geo, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+        // v0.28.38：画面缩放模式（0=Fit / 1=Fill / 2=100%）——本地呈现几何
+        var modeFlag = Int32(zoomMode == .fill ? 1 : zoomMode == .original ? 2 : 0)
+        encoder.setFragmentBytes(&modeFlag, length: MemoryLayout<Int32>.size, index: 1)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         encoder.endEncoding()
 
@@ -521,6 +534,8 @@ final class RDPMetalView: NSView, @preconcurrency NSTextInputClient {
     private let readbackBox = ReadbackBox()
     private var readbackSeq = 0
     private var readbackLastDate: Date?
+    /// v0.28.38：画面模式切换后强制一次读回（模式几何验证/测试判别）
+    private var readbackLastZoomMode: RDPGeometryMath.ZoomMode?
 
     /// 测试观测点：最近一次 drawable readback 结果（nil=通道未触发）
     var lastDrawableReadback: DrawableReadbackResult? { readbackBox.get() }
@@ -531,7 +546,11 @@ final class RDPMetalView: NSView, @preconcurrency NSTextInputClient {
         let now = Date()
         let early = readbackSeq < 3
         let timed = readbackLastDate.map { now.timeIntervalSince($0) >= 30.0 } ?? true
-        guard early || timed, readbackSeq < 12 else { return }
+        // v0.28.38：画面缩放模式切换（Fit/Fill/100%）后强制读回一次——
+        // 模式几何的像素级验证与单测判别（切换为低频用户操作，不触发节流风暴）
+        let modeChanged = readbackLastZoomMode != zoomMode
+        guard early || timed || modeChanged, readbackSeq < 12 else { return }
+        readbackLastZoomMode = zoomMode
         readbackLastDate = now
         readbackSeq += 1
         let seq = readbackSeq
@@ -673,8 +692,15 @@ final class RDPMetalView: NSView, @preconcurrency NSTextInputClient {
         let local = convert(event.locationInWindow, from: nil)
         let size = lastDesktopSize
         guard size.width > 0, size.height > 0, bounds.width > 0, bounds.height > 0 else { return }
-        // aspect-fit 逆映射：letterbox 边缘裁剪
-        let fit = min(bounds.width / size.width, bounds.height / size.height)
+        // v0.28.38：呈现逆映射与 shader 同模式（Fit/Fill/100%——点击位置必须
+        // 与所见一致；100% 为 1:1 物理像素 → 逻辑点比例 = 1/backingScale）
+        let backingScale = window?.backingScaleFactor ?? 2
+        let fit: CGFloat
+        switch zoomMode {
+        case .fill: fit = max(bounds.width / size.width, bounds.height / size.height)
+        case .original: fit = 1 / backingScale
+        case .fit: fit = min(bounds.width / size.width, bounds.height / size.height)
+        }
         let contentW = size.width * fit, contentH = size.height * fit
         let originX = (bounds.width - contentW) / 2, originY = (bounds.height - contentH) / 2
         let contentX = local.x - originX, contentY = local.y - originY
@@ -840,6 +866,18 @@ final class RDPMetalView: NSView, @preconcurrency NSTextInputClient {
         return window?.convertToScreen(rectInWindow) ?? .zero
     }
 
+    // MARK: - 画面缩放模式（v0.28.38：本地呈现层，不触碰远程分辨率）
+
+    private(set) var zoomMode: RDPGeometryMath.ZoomMode = .fit
+
+    /// Representable 在 make/updateNSView 时同步（TerminalSettings.rdpZoomMode 持久化）。
+    /// 切换立即重绘（无新帧时也更新呈现几何）。
+    func applyZoomMode(_ mode: RDPGeometryMath.ZoomMode) {
+        guard mode != zoomMode else { return }
+        zoomMode = mode
+        if texture != nil { draw() }
+    }
+
     // MARK: - 尺寸变化 → 请求动态分辨率
 
     override func viewDidEndLiveResize() {
@@ -848,20 +886,59 @@ final class RDPMetalView: NSView, @preconcurrency NSTextInputClient {
 
     override func layout() {
         super.layout()
-        // 每次布局（含全屏切换）都请求（引擎侧 500ms 去抖 + 尺寸去重）
+        // 每次布局（含全屏切换）都请求（引擎侧 500ms 去抖 + 尺寸/缩放去重）
         requestDesktopResolution()
     }
 
+    /// Representable updateNSView 入口：设置（缩放档/画面模式）变更后立即重算
+    func refreshRemoteResolution() { requestDesktopResolution() }
+
     private func requestDesktopResolution() {
         guard bounds.width > 50, bounds.height > 50 else { return }
-        // backing 像素尺寸（Retina：× scale）
-        let scale = window?.backingScaleFactor ?? 2
-        let w = bounds.width * scale, h = bounds.height * scale
-        let target = CGSize(width: w, height: h)
-        // 与服务器当前桌面一致则跳过（同尺寸 SendMonitorLayout 会引发一次无意义的
-        // DEACTIVATE→reactivation 闪烁；desktopSize 为 0（未收到首个 resize 回调）
-        // 时不跳过，保证首帧补发必然下发）
-        if target == engine.desktopSize { return }
-        engine.requestResize(target)
+        // v0.28.38：四域换算经 RDPGeometryMath（唯一事实源）；自动档缩放取窗口
+        // 当前屏 backingScaleFactor（跨显示器移动时由 didChangeScreenNotification
+        // 触发重算——用户批复一.5）
+        let backingScale = window?.backingScaleFactor ?? 2
+        let option = RDPGeometryMath.UIScaleOption(rawValue: TerminalSettings.shared.rdpUIScalePercent) ?? .auto
+        let target = RDPGeometryMath.remoteTarget(logical: bounds.size,
+                                                  backingScale: backingScale,
+                                                  option: option)
+        // 去重：与服务器当前桌面一致且缩放无未确认请求 → 跳过（避免同参重发引发
+        // 无意义 reactivation 闪烁）；服务器拒绝尺寸时（desktopSize 不更新）布局
+        // 事件自然重试（与 v0.28.37 行为一致）
+        if target.size == engine.desktopSize,
+           target.desktopScaleFactor == engine.uiScaleEffective,
+           engine.uiScaleRequestPending == nil { return }
+        engine.requestResize(target.size, uiScalePercent: target.desktopScaleFactor)
+    }
+
+    // MARK: - 跨显示器适配（v0.28.38：自动档缩放 = 当前屏 backingScale×100）
+
+    /// 观察者令牌仅在主线程注册/移除（deinit 兜底）；NSView 生命周期在主线程——
+    /// 按 TunnelSession 同款 nonisolated(unsafe) 惯例供 deinit 访问
+    private nonisolated(unsafe) var screenChangeObserver: NSObjectProtocol?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let observer = screenChangeObserver {
+            NotificationCenter.default.removeObserver(observer)
+            screenChangeObserver = nil
+        }
+        guard let window else { return }
+        screenChangeObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didChangeScreenNotification, object: window, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                // 窗口移至其他显示器：backingScaleFactor 可能变化（如 2x → 1x）——
+                // 远程尺寸与自动档缩放一并重算
+                self?.requestDesktopResolution()
+            }
+        }
+    }
+
+    deinit {
+        if let observer = screenChangeObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 }

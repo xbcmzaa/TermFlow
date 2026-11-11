@@ -25,6 +25,8 @@ final class RDPNativeSession: ObservableObject, Identifiable {
     var isDetached = false
 
     private var cancellable: Any?
+    /// v0.28.38：引擎状态转发（desktopSize/uiScale → 状态栏刷新）
+    private var stateCancellable: Any?
 
     init(config: SessionConfig, username: String, domain: String?, password: String,
          fingerprint: String?, initialSize: CGSize) {
@@ -39,6 +41,11 @@ final class RDPNativeSession: ObservableObject, Identifiable {
         cancellable = engine.$phase.receive(on: DispatchQueue.main).sink { [weak self] p in
             self?.phase = p
         }
+        // v0.28.38：引擎尺寸/缩放状态（desktopSize/uiScale*）→ 会话 objectWillChange
+        // → 状态栏分辨率与缩放文案刷新（低频事件：布局变化/缩放确认）
+        stateCancellable = engine.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.objectWillChange.send() }
     }
 
     func close() {

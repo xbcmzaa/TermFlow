@@ -101,8 +101,11 @@ void tfrdp_engine_send_key(TFRDPEngine* engine, bool down, uint8_t scancode, boo
 /// 远程注入为 VK_PACKET 字符。down/up 由调用方成对发送。
 void tfrdp_engine_send_unicode_key(TFRDPEngine* engine, bool down, uint16_t codeUnit);
 
-/// ---- 动态分辨率（主线程 → RDP 线程；引擎侧 500ms 去抖 + 尺寸去重） ----
-void tfrdp_engine_request_resize(TFRDPEngine* engine, int32_t width, int32_t height);
+/// ---- 动态分辨率（主线程 → RDP 线程；引擎侧 500ms 去抖 + 尺寸/缩放去重；连接上首个布局立即发送） ----
+/// desktop_scale_percent：Windows UI 缩放（Monitor Layout.DesktopScaleFactor；
+/// 自动档 = 窗口当前屏 backingScale×100。DeviceScaleFactor 恒 100 不受此参数影响）。
+void tfrdp_engine_request_resize(TFRDPEngine* engine, int32_t width, int32_t height,
+                                 uint32_t desktop_scale_percent);
 
 /// ---- 剪贴板（Phase 3：首版仅 UTF-8 文本双向；主线程调用） ----
 /// Mac 剪贴板内容变化 → 向服务器通告格式（hasText：CF_UNICODETEXT / 清空通告）。

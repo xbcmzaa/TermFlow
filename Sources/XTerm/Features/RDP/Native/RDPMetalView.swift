@@ -354,8 +354,10 @@ final class RDPMetalView: NSView, @preconcurrency NSTextInputClient {
             }
             let ratio = samples > 0 ? Double(nonBlack) / Double(samples) : 0
             let top3 = topColors.sorted { $0.value > $1.value }.prefix(3).map { pair -> String in
-                let key = pair.key
-                return String(format: "#%06X(%d)", (key << 8) & 0xFF0000 | (key >> 8) & 0xFF00 | (key >> 16) & 0xFF, pair.value)
+                // v0.28.36：直接打印 key（= b|g<<8|r<<16 → %06X 即真实 #RRGGBB）。
+                // 旧格式化把通道重排成 [g][r][r] 且丢失 B 通道——暗蓝登录屏
+                //（BGRA 156,90,0 → 真色 #005A9C）被显示成 #5A0000，误导排查
+                return String(format: "#%06X(%d)", pair.key, pair.value)
             }
             logPipelineEvent("dump \(stem) nonBlack=\(String(format: "%.1f%%", ratio * 100)) "
                              + "colors=\(top3.joined(separator: " "))")
@@ -434,7 +436,10 @@ final class RDPMetalView: NSView, @preconcurrency NSTextInputClient {
         }
 
         guard let buffer = queue.makeCommandBuffer(),
-              let encoder = buffer.makeRenderCommandEncoder(descriptor: desc) else { return }
+              let encoder = buffer.makeRenderCommandEncoder(descriptor: desc) else {
+            if RDPMetalView.frameDumpEnabled { logPipelineEvent("draw failed (commandBuffer/encoder nil)") }
+            return
+        }
         encoder.setRenderPipelineState(pipeline)
         encoder.setFragmentTexture(texture, index: 0)
         // shader letterbox 几何：桌面像素 + drawable 实际像素
@@ -444,14 +449,21 @@ final class RDPMetalView: NSView, @preconcurrency NSTextInputClient {
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         encoder.endEncoding()
 
-        guard let buffer = queue.makeCommandBuffer() else {
-            if RDPMetalView.frameDumpEnabled { logPipelineEvent("draw failed (commandBuffer nil)") }
-            return
-        }
+        // v0.28.36 根因修复（黑屏定案）：渲染编码与 present/commit 必须在同一
+        // command buffer。此前此处存在第二次 `guard let buffer = queue.makeCommandBuffer()`
+        // （v0.28.25 db4c33dc 统计物化点重构引入的变量遮蔽）——含全部渲染指令的
+        // buffer 从未 commit，present/commit 落在空 buffer 上：drawable 以未渲染
+        // 状态直接上屏 → 自 v0.28.25 起 RDP 画面永久黑屏。证据链（v0.28.35 时间轴
+        // 帧定案）：GDI/staging/纹理内是完整真实桌面（视觉确认桌面+任务栏+时钟）、
+        // pipeline-stats 27 分钟持续 present=ok（空 buffer 轻松完成）、letterbox
+        // 几何按帧取实时尺寸全部正确、DIAG2 实验窗口（单 buffer 写法）呈现正常——
+        // 唯独渲染从未执行。与 DIAG2 实验写法对齐。
         // completedHandler 在 Metal 默认队列（非主线程）回调——尺寸等状态在闭包外
         // 捕获，避免跨线程读视图可变属性
         let texW = Int(lastDesktopSize.width), texH = Int(lastDesktopSize.height)
         let dwW = drawable.texture.width, dwH = drawable.texture.height
+        scheduleDrawableReadback(buffer: buffer, drawable: drawable,
+                                 framebufferOnly: metalLayer.framebufferOnly)
         buffer.addCompletedHandler { [weak self] _ in
             // drawable 已随 completion 归还；此处仅用于统计物化点
             guard let self, RDPMetalView.frameDumpEnabled else { return }
@@ -461,6 +473,125 @@ final class RDPMetalView: NSView, @preconcurrency NSTextInputClient {
         }
         buffer.present(drawable)
         buffer.commit()
+    }
+
+    // MARK: - drawable readback（TERMFLOW_RDP_READBACK=1；v0.28.36）
+
+    /// 黑屏根因修复的像素级验证通道：把「已完成渲染的 drawable」blit 到私有 staging
+    /// 纹理后读回内容统计，把 present=ok 从时序断言升级为像素断言（v0.28.25-35
+    /// 期间「present=ok」空统计+纹理级断言掩盖了渲染从未 commit 的缺陷整整十个
+    /// 版本）。blit 与渲染同一 command buffer（staging 为自有纹理——不与 CA 的
+    /// drawable 回收池竞态，30/60fps 场景安全）。
+    /// 节流：前 3 帧逐次 + 之后每 30s 一次，封顶 12 次；与 FRAMEDUMP 同开时
+    /// seq 1/4 额外落盘完整 BGRA（视觉判读，避免单开时污染转储目录）；
+    /// framebufferOnly=true 时纹理不可读——跳过并记录原因。
+    private static var drawableReadbackEnabled: Bool {
+        ProcessInfo.processInfo.environment["TERMFLOW_RDP_READBACK"] == "1"
+    }
+
+    struct DrawableReadbackResult {
+        let seq: Int
+        let width: Int
+        let height: Int
+        let nonBlackRatio: Double
+        let topColors: [String]
+    }
+
+    /// 结果交接盒：completedHandler 于 Metal 队列回调，测试/主线程经此轮询
+    private final class ReadbackBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: DrawableReadbackResult?
+        func set(_ value: DrawableReadbackResult) {
+            lock.lock(); stored = value; lock.unlock()
+        }
+        func get() -> DrawableReadbackResult? {
+            lock.lock(); defer { lock.unlock() }; return stored
+        }
+    }
+    private let readbackBox = ReadbackBox()
+    private var readbackSeq = 0
+    private var readbackLastDate: Date?
+
+    /// 测试观测点：最近一次 drawable readback 结果（nil=通道未触发）
+    var lastDrawableReadback: DrawableReadbackResult? { readbackBox.get() }
+
+    private func scheduleDrawableReadback(buffer: MTLCommandBuffer, drawable: CAMetalDrawable,
+                                           framebufferOnly: Bool) {
+        guard RDPMetalView.drawableReadbackEnabled else { return }
+        let now = Date()
+        let early = readbackSeq < 3
+        let timed = readbackLastDate.map { now.timeIntervalSince($0) >= 30.0 } ?? true
+        guard early || timed, readbackSeq < 12 else { return }
+        readbackLastDate = now
+        readbackSeq += 1
+        let seq = readbackSeq
+        guard !framebufferOnly else {
+            logPipelineEvent("readback seq=\(seq) skipped (framebufferOnly=true 禁止 getBytes)")
+            return
+        }
+        let w = drawable.texture.width, h = drawable.texture.height
+        // 安全读回：drawable 纹理在 present 后由 CAMetalLayer 回收复用——在
+        // completedHandler 内直接 getBytes(drawable) 与回收池存在竞态（合成帧
+        // 30fps / 真机 60fps 突发下可触发 Metal 违规）。改为在同一 command buffer
+        // 内 blit 到私有 staging 纹理（渲染 pass 先写、blit pass 后读，单 buffer
+        // 内顺序保证依赖），回调只读自有的 staging——与 CA 回收完全解耦。
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
+        guard let staging = device.makeTexture(descriptor: descriptor),
+              let blit = buffer.makeBlitCommandEncoder() else {
+            logPipelineEvent("readback seq=\(seq) skipped (staging/blit 创建失败)")
+            return
+        }
+        blit.copy(from: drawable.texture, sourceSlice: 0, sourceLevel: 0,
+                  sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                  sourceSize: MTLSize(width: w, height: h, depth: 1),
+                  to: staging, destinationSlice: 0, destinationLevel: 0,
+                  destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+        blit.endEncoding()
+        buffer.addCompletedHandler { [weak self] _ in
+            guard let self else { return }
+            var bytes = [UInt8](repeating: 0, count: w * h * 4)
+            bytes.withUnsafeMutableBytes { raw in
+                staging.getBytes(raw.baseAddress!, bytesPerRow: w * 4,
+                                 from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+            }
+            // 统计采样密度与 dumpFrame 一致（行 ×1/8、列 ×width/160）
+            var nonBlack = 0, samples = 0
+            var topColors: [UInt32: Int] = [:]
+            let stride = w * 4
+            let rowStep = max(1, stride * 8)
+            let colStep = max(4, w / 160) * 4
+            for rowOffset in Swift.stride(from: 0, to: h * stride, by: rowStep) {
+                for col in Swift.stride(from: 0, to: stride, by: colStep) {
+                    let i = rowOffset + col
+                    guard i + 3 < bytes.count else { continue }
+                    let b = Int(bytes[i]), g = Int(bytes[i + 1]), r = Int(bytes[i + 2])
+                    if b + g + r >= 24 { nonBlack += 1 }
+                    samples += 1
+                    let key = UInt32(bytes[i]) | UInt32(bytes[i + 1]) << 8 | UInt32(bytes[i + 2]) << 16
+                    topColors[key, default: 0] += 1
+                }
+            }
+            let ratio = samples > 0 ? Double(nonBlack) / Double(samples) : 0
+            let top3 = topColors.sorted { $0.value > $1.value }.prefix(3).map { pair -> String in
+                // key = b|g<<8|r<<16 → %06X 即真实 #RRGGBB（与 dumpFrame 修正后同规约）
+                String(format: "#%06X(%d)", pair.key, pair.value)
+            }
+            // 全量落盘仅在与 FRAMEDUMP 同开（真机诊断组合）
+            if (seq == 1 || seq == 4), RDPMetalView.frameDumpEnabled {
+                let dir = FileManager.default.homeDirectoryForCurrentUser
+                    .appendingPathComponent("Desktop/termflow-rdp-dump", isDirectory: true)
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let stem = "drawable-\(seq)-\(w)x\(h)"
+                try? Data(bytes).write(to: dir.appendingPathComponent("\(stem).bgra"))
+                self.logPipelineEvent("readback-dump seq=\(seq) \(stem).bgra 已落盘")
+            }
+            self.logPipelineEvent("readback seq=\(seq) drawable=\(w)x\(h) "
+                                  + "nonBlack=\(String(format: "%.1f%%", ratio * 100)) "
+                                  + "colors=\(top3.joined(separator: " "))")
+            self.readbackBox.set(DrawableReadbackResult(seq: seq, width: w, height: h,
+                                                        nonBlackRatio: ratio, topColors: Array(top3)))
+        }
     }
 
     // MARK: - 性能观测

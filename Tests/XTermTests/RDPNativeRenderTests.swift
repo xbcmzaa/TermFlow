@@ -112,4 +112,53 @@ final class RDPNativeRenderTests {
         #expect(checked >= 4, "有效采样点不足（\(checked)）——亮条覆盖过多或棋盘判定失效")
         engine.close()
     }
+
+    /// v0.28.36 回归锁：黑屏根因——draw() 中渲染编码与 present/commit 曾分属
+    /// 两个 command buffer（v0.28.25 db4c33dc 变量遮蔽引入），含渲染指令的缓冲
+    /// 从未 commit，drawable 以未渲染零页上屏。此前测试只验纹理内容与 drawCount
+    ///（渲染从未执行的盲区），本测试读回已完成渲染的 drawable，断言呈现缓冲内
+    /// 确有绘制内容——渲染指令必须真正提交并执行。若回归重现，nonBlackRatio≈0。
+    @Test("RDP 渲染回归锁：drawable 读回必须包含渲染内容（渲染指令必须 commit）")
+    func drawableReceivesRenderedContent() throws {
+        setenv("TERMFLOW_RDP_SYNTH", "1", 1)
+        defer { unsetenv("TERMFLOW_RDP_SYNTH") }
+        setenv("TERMFLOW_RDP_READBACK", "1", 1)
+        defer { unsetenv("TERMFLOW_RDP_READBACK") }
+
+        var config = SessionConfig()
+        config.host = "127.0.0.1"
+        config.port = 1
+        config.proto = .rdp
+        let engine = RDPNativeEngine(config: config, username: "u", domain: nil,
+                                     password: "p", fingerprint: nil,
+                                     initialSize: CGSize(width: 640, height: 480))
+        let view = RDPMetalView(engine: engine)
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 720, height: 480),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        view.frame = NSRect(x: 0, y: 0, width: 720, height: 480)
+        window.setFrame(NSRect(origin: .zero, size: CGSize(width: 720, height: 480)), display: true)
+        window.display()
+
+        // 合成帧 30fps；readback 前 3 帧逐次——4s 内应有像素结果回流
+        var result: RDPMetalView.DrawableReadbackResult?
+        let deadline = Date().addingTimeInterval(4.0)
+        while Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+            if let r = view.lastDrawableReadback { result = r; break }
+        }
+        engine.close()
+
+        guard let result else {
+            Issue.record("drawable readback 未产生——合成帧未驱动 draw() 或离屏 nextDrawable 不可用（readback 通道未触发）")
+            return
+        }
+        // 合成帧渐变+棋盘格近乎全非黑（1280×800 → 720×480 letterbox 后内容区占比
+        // 仍 >90%）；未渲染的零页 drawable 非黑占比 ≈ 0——两态差异显著
+        #expect(result.nonBlackRatio > 0.5,
+                "drawable 应含渲染内容（渐变+棋盘格非黑占比应 >50%），实测 \(String(format: "%.1f%%", result.nonBlackRatio * 100))——渲染指令未提交或未绘制")
+    }
 }

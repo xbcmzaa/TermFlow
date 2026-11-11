@@ -203,6 +203,16 @@ final class RDPMetalView: NSView, @preconcurrency NSTextInputClient {
 
     private func consumeFrame() {
         guard commandQueue != nil else { return }
+        // v0.28.37：首帧即同步动态分辨率。视图首个 layout() 可能发生在 bounds 仍为 0
+        // 的时刻（requestDesktopResolution 守卫拒绝，且此后不再有布局事件触发重发）
+        // → 桌面永远停在连接初始尺寸（v0.28.36 时间轴实证：27 分钟 desktop=3072x1857
+        // 未收敛、wlog 无 DEACTIVATE；对照拖出独立窗口——引擎已连接、layout 带真实
+        // bounds → 请求即达服务器并完成 reactivation）。首帧到达=连接全激活，
+        // 此处按真实视图尺寸补发一次；同尺寸由 requestDesktopResolution 守卫跳过。
+        if !initialResolutionSynced {
+            initialResolutionSynced = true
+            requestDesktopResolution()
+        }
         var updatedPixels = 0
         let consumeStart = Date()
         var fullUploadThisFrame = false
@@ -284,6 +294,8 @@ final class RDPMetalView: NSView, @preconcurrency NSTextInputClient {
     private var textureFreshlyRebuilt = false
     private(set) var debugFullFrameUploads = 0
     private(set) var debugPartialUploads = 0
+    /// v0.28.37：首帧分辨率同步标志（每视图实例一次）
+    private var initialResolutionSynced = false
 
     // MARK: - 帧转储诊断（TERMFLOW_RDP_FRAMEDUMP=1；目录 ~/Desktop/termflow-rdp-dump）
 
@@ -398,19 +410,17 @@ final class RDPMetalView: NSView, @preconcurrency NSTextInputClient {
     }
 
     private func draw() {
-        // v0.28.26：Metal 层始终覆盖整个视图（消除旧方案缩小 layer bounds 留下的
-        // 未绘制区域）；drawable 尺寸 = 视图 backing 像素；letterbox 在 shader 内
+        // v0.28.37：层几何交还 AppKit 管理（layer-backed 视图标准契约，MTKView 同款）。
+        // 此前 draw() 每帧手动改写 layer.position=(w/2,h/2)——该值仅当视图恰在父层
+        // 原点 (0,0) 时成立：主窗口 RDP 视图上方有工具栏，真实中心带偏移且涉及
+        // 翻转坐标换算，手动改写把层压偏。v0.28.36 渲染打通后表现为「画面未正确
+        // 落在窗口内」；并一并解释品红/黑块时代「块覆盖工具栏+右侧、随面板布局
+        // 移动」的 footprint（独立窗口视图在原点、无偏移 → 该处块消失）。
+        // AppKit 在布局时同步 layer 几何；本层仅继续管理 contentsScale 与
+        // drawableSize（视图 backing 像素；letterbox 全部在 shader 内）。
         let backingScale = window?.backingScaleFactor ?? 2
         metalLayer.contentsScale = backingScale
         let boundsSize = bounds.size
-        if boundsSize.width > 0, boundsSize.height > 0,
-           metalLayer.bounds.size != boundsSize || metalLayer.position != CGPoint(x: boundsSize.width/2, y: boundsSize.height/2) {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            metalLayer.bounds = CGRect(origin: .zero, size: boundsSize)
-            metalLayer.position = CGPoint(x: boundsSize.width / 2, y: boundsSize.height / 2)
-            CATransaction.commit()
-        }
         let targetDrawableSize = CGSize(width: boundsSize.width * backingScale,
                                          height: boundsSize.height * backingScale)
         if boundsSize.width > 0, boundsSize.height > 0,
@@ -847,6 +857,11 @@ final class RDPMetalView: NSView, @preconcurrency NSTextInputClient {
         // backing 像素尺寸（Retina：× scale）
         let scale = window?.backingScaleFactor ?? 2
         let w = bounds.width * scale, h = bounds.height * scale
-        engine.requestResize(CGSize(width: w, height: h))
+        let target = CGSize(width: w, height: h)
+        // 与服务器当前桌面一致则跳过（同尺寸 SendMonitorLayout 会引发一次无意义的
+        // DEACTIVATE→reactivation 闪烁；desktopSize 为 0（未收到首个 resize 回调）
+        // 时不跳过，保证首帧补发必然下发）
+        if target == engine.desktopSize { return }
+        engine.requestResize(target)
     }
 }

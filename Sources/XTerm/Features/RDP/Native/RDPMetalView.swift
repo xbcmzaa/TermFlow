@@ -252,12 +252,17 @@ final class RDPMetalView: NSView, @preconcurrency NSTextInputClient {
                 if updatedPixels > 0 { debugPartialUploads += 1 }
             }
 
-            // v0.28.22 诊断：TERMFLOW_RDP_FRAMEDUMP=1 时转储前 10 帧
-            // （首帧/纹理重建帧 + 后续帧；覆盖用户动鼠标/敲键后的帧——
-            //   “输入唤醒 DWM 合成”假说验证；10 帧 × ~22MB 封顶，默认零开销）
-            if RDPMetalView.frameDumpEnabled, dumpFrameSeq < 10 {
-                dumpFrame(base: base, width: Int(w), height: Int(h), stride: Int(stride),
-                          rects: rects, updatedPixels: updatedPixels)
+            // v0.28.35 诊断升级：前 10 帧（首秒）+ 之后每 10s 一帧（时间轴模式，
+            // 封顶 22）——登录静默期后的缓冲内容（黑/登录动画/桌面）入档
+            if RDPMetalView.frameDumpEnabled, dumpFrameSeq < 22 {
+                let now = Date()
+                let early = dumpFrameSeq < 10
+                let timed = dumpLastDate.map { now.timeIntervalSince($0) >= 10.0 } ?? true
+                if early || timed {
+                    dumpLastDate = now
+                    dumpFrame(base: base, width: Int(w), height: Int(h), strideBytes: Int(stride),
+                              rects: rects, updatedPixels: updatedPixels)
+                }
             }
         }
 
@@ -287,6 +292,10 @@ final class RDPMetalView: NSView, @preconcurrency NSTextInputClient {
     }
     private var dumpFrameMetaNote = ""
     private var dumpFrameSeq = 0
+    /// v0.28.35 时间轴模式：前 10 帧后改为每 10s 一帧（至 22 帧封顶）——
+    /// 登录期过后缓冲里到底有什么（桌面/登录动画/纯黑）的直接证据；
+    /// 帧内容统计（非黑占比）随帧写入 pipeline-stats 供快速判读
+    private var dumpLastDate: Date?
 
     /// 阶段诊断流水（修复 1 验证面，FRAMEDUMP 模式）：每次 consume/draw 一行追加，
     /// 记录时间戳、尺寸、成功状态与耗时——黑屏问题独立验证的数据源
@@ -313,7 +322,7 @@ final class RDPMetalView: NSView, @preconcurrency NSTextInputClient {
     }
 
     private func dumpFrame(base: UnsafePointer<UInt8>, width: Int, height: Int,
-                           stride: Int, rects: [TFRDPRect], updatedPixels: Int) {
+                           strideBytes: Int, rects: [TFRDPRect], updatedPixels: Int) {
         let dir = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Desktop/termflow-rdp-dump", isDirectory: true)
         do {
@@ -323,15 +332,39 @@ final class RDPMetalView: NSView, @preconcurrency NSTextInputClient {
             // raw BGRA32 全量（w*h*4 字节）
             var data = Data(capacity: width * height * 4)
             for row in 0..<height {
-                data.append(base + row * stride, count: width * 4)
+                data.append(base + row * strideBytes, count: width * 4)
             }
             try data.write(to: dir.appendingPathComponent("\(stem).bgra"))
+            // v0.28.35：帧内容统计（非黑占比/主色）——时间轴帧快速判读
+            //（黑 = R+G+B<24；采样足以判断整体形态）
+            var nonBlack = 0, samples = 0
+            var topColors: [UInt32: Int] = [:]
+            let rowStep = max(1, strideBytes * 8)
+            let colStep = max(4, width / 160) * 4
+            for rowOffset in Swift.stride(from: 0, to: height * strideBytes, by: rowStep) {
+                for col in Swift.stride(from: 0, to: width * 4, by: colStep) {
+                    guard rowOffset + col + 3 < data.count else { continue }
+                    let i = rowOffset + col
+                    let b = Int(data[i]), g = Int(data[i + 1]), r = Int(data[i + 2])
+                    if b + g + r >= 24 { nonBlack += 1 }
+                    samples += 1
+                    let key = UInt32(data[i]) | UInt32(data[i + 1]) << 8 | UInt32(data[i + 2]) << 16
+                    topColors[key, default: 0] += 1
+                }
+            }
+            let ratio = samples > 0 ? Double(nonBlack) / Double(samples) : 0
+            let top3 = topColors.sorted { $0.value > $1.value }.prefix(3).map { pair -> String in
+                let key = pair.key
+                return String(format: "#%06X(%d)", (key << 8) & 0xFF0000 | (key >> 8) & 0xFF00 | (key >> 16) & 0xFF, pair.value)
+            }
+            logPipelineEvent("dump \(stem) nonBlack=\(String(format: "%.1f%%", ratio * 100)) "
+                             + "colors=\(top3.joined(separator: " "))")
             // 元数据：时间戳/尺寸/stride/脏区/渲染状态（读回时直接对照）
             var meta = """
             at: \(RDPMetalView.pipelineStamp.string(from: Date()))
             seq: \(dumpFrameSeq)
             note: \(dumpFrameMetaNote)
-            desktop: \(width)x\(height)  stride: \(stride)  expectedBytes: \(width * height * 4)
+            desktop: \(width)x\(height)  stride: \(strideBytes)  expectedBytes: \(width * height * 4)
             rectsThisFrame: \(rects.count)  updatedPixels: \(updatedPixels)  coverRatio: \(Double(updatedPixels) / Double(width * height))
             rectList:
             """

@@ -48,34 +48,28 @@ struct GlobalToolbar: View {
         }
     }
 
-    // MARK: 搜索 / 命令面板（macOS 26+ 液态玻璃按钮）
+    // MARK: 搜索 / 命令面板（v0.28.35：移除液态玻璃——用户指示 + 实证归因）
 
-    @ViewBuilder
+    /// v0.28.35：移除 .buttonStyle(.glass)。归因证据链：
+    /// - 主窗（含玻璃工具栏）RDP Tab 顶部黑块；独立窗口（无工具栏/无玻璃）黑块消失；
+    /// - v0.28.27 framebufferOnly 修复后品红→黑（玻璃采样失败占位色随系统版本变为黑）；
+    /// 结论：黑块 = macOS 26+ 液态玻璃对 RDP Metal 内容采样失败的渲染残留。
+    /// 玻璃按钮与 Metal 视图共存性问题在系统层无解（采样源即 RDP 画面），按用户指示移除。
     private var searchButton: some View {
-        // 图层冲突专项诊断（TERMFLOW_RDP_HIDEGLASS=2）：玻璃样式降级为普通样式，
-        // 隔离「玻璃渲染采样效应」与「按钮/容器遮挡」两种假设（默认 0 走原分支）
-        if #available(macOS 26.0, *), RDPViewHierarchyDiagnostics.hideGlassMode == 0 {
-            Button(action: onOpenPalette) {
-                searchLabel
-            }
-            .buttonStyle(.glass)
-            .help("命令面板（⌘K）")
-        } else {
-            Button(action: onOpenPalette) {
-                searchLabel
-                    .background(
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(TermFlowPalette.panelSubBackground)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6)
-                            .strokeBorder(TermFlowPalette.divider.opacity(0.9))
-                    )
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("命令面板（⌘K）")
+        Button(action: onOpenPalette) {
+            searchLabel
+                .background(
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(TermFlowPalette.panelSubBackground)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(TermFlowPalette.divider.opacity(0.9))
+                )
+                .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .help("命令面板（⌘K）")
     }
 
     private var searchLabel: some View {
@@ -100,31 +94,20 @@ struct GlobalToolbar: View {
         .contentShape(Rectangle())
     }
 
-    // MARK: 视图切换按钮（26+ 液态玻璃，15/25 手绘）
+    // MARK: 视图切换按钮（v0.28.35：移除液态玻璃，同 searchButton 归因）
 
-    @ViewBuilder
     private func viewToggle(system: String, active: Bool, enabled: Bool = true, help: String, action: @escaping () -> Void) -> some View {
-        // 图层冲突专项诊断（TERMFLOW_RDP_HIDEGLASS=2）：同 searchButton 降级分支
-        if #available(macOS 26.0, *), RDPViewHierarchyDiagnostics.hideGlassMode == 0 {
-            Button(action: action) {
-                toggleLabel(system: system, active: active)
-            }
-            .buttonStyle(.glass)
-            .disabled(!enabled)
-            .help(help)
-        } else {
-            Button(action: action) {
-                toggleLabel(system: system, active: active)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(active ? TermFlowPalette.rowSelected : Color.clear)
-                    )
-                    .opacity(enabled ? 1 : 0.4)
-            }
-            .buttonStyle(.plain)
-            .disabled(!enabled)
-            .help(help)
+        Button(action: action) {
+            toggleLabel(system: system, active: active)
+                .background(
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(active ? TermFlowPalette.rowSelected : Color.clear)
+                )
+                .opacity(enabled ? 1 : 0.4)
         }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .help(help)
     }
 
     private func toggleLabel(system: String, active: Bool) -> some View {

@@ -74,7 +74,8 @@ enum RDPNativeBridge {
         let session = RDPNativeSession(config: config, username: username, domain: domain,
                                        password: password, fingerprint: fingerprint,
                                        initialSize: estimatedInitialSize,
-                                       deferredStart: true)
+                                       deferredStart: true,
+                                       fileClipboardEnabled: TerminalSettings.shared.rdpFileClipboardEnabled)
         session.onReconnect = { [weak appState] in
             appState?.connect(config)
         }

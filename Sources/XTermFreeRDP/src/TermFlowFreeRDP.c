@@ -27,6 +27,11 @@
 #include <stdarg.h>
 #include <pthread.h>
 #include <errno.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <dispatch/dispatch.h>
 
 #include <winpr/crt.h>
 #include <winpr/synch.h>
@@ -43,9 +48,12 @@
 #include <freerdp/channels/disp.h>
 #include <freerdp/client/cliprdr.h>
 #include <freerdp/channels/cliprdr.h>
+#include <freerdp/client/client_cliprdr_file.h>
+#include <freerdp/utils/cliprdr_utils.h>
 #include <freerdp/input.h>
 #include <freerdp/scancode.h>
 #include <winpr/user.h>   /* CF_UNICODETEXT */
+#include <winpr/shell.h>  /* FILEDESCRIPTORW / FD_* */
 #include <winpr/string.h> /* UTF-8 ↔ UTF-16 转换 */
 
 /* ---------- 前置 ---------- */
@@ -54,6 +62,15 @@ typedef struct {
 	rdpClientContext common; /* 首成员 = rdpContext（freerdp_client_context_new 返回值可直转） */
 	TFRDPEngine* engine;
 } TFRDPClientContext;
+
+/* 文件剪贴板（v0.28.40）：本地文件列表条目。
+   列表顺序即发送给服务器的 listIndex 语义——服务端按此顺序回引，
+   内容请求按同一索引读本地文件，二者必须同源同序（见 docs 审计 §七）。 */
+typedef struct {
+	char* path;       /* 本地绝对路径（读文件内容用） */
+	char* relative;   /* 发送给服务器的名字：顶层文件名或 dir\sub\file */
+	bool isDirectory;
+} TFRDPClipFileEntry;
 
 typedef enum {
 	TFRDP_INPUT_MOUSE = 1,
@@ -135,6 +152,32 @@ struct TFRDPEngine {
 	bool serverHasUnicodeText; /* 服务器当前剪贴板是否含 CF_UNICODETEXT（仅诊断/日志用） */
 	TFRDPClipboardTextFn onClipboardText;
 	TFRDPClipboardRequestFn onClipboardRequest;
+
+	/* 文件剪贴板（v0.28.40，用户批准方案 A：复用 FreeRDP 3.33.0 上游实现）。
+	   两个方向的数据所有权全在 C 层，Swift 只负责取/放 NSPasteboard：
+	   Mac→远程：主线程 refresh_local_files 调 get_local_uri_list（NSPasteboard 只能主线程）
+	             → 展开为 entries + descriptors（列表顺序 = listIndex 语义）
+	             → RDP 线程按请求序列化列表 / 读文件块应答；
+	   远程→Mac：RDP 线程保存 FileGroupDescriptorW → 跳主线程
+	             set_local_clipboard_data（库内部 offer 惰性 provider，粘贴时按块下载）。
+	   文件内容从不进入日志，也不整载内存（读文件按请求块大小）。
+	   状态字段统一由 clipMutex 保护（通道 API 调用亦须串行化，见上）。 */
+	bool fileClipEnabled;              /* 设置开关（create 时定，连接期不变） */
+	CliprdrFileContext* clipFile;      /* 远程→Mac 的 offer 载体；init 会接管 clip->custom */
+	bool clipFileReady;                /* init 成功（此后 clip->custom == clipFile） */
+	char* localUriList;                /* 最近一次本地 uri-list（仅诊断计数用） */
+	TFRDPClipFileEntry* localEntries;
+	uint32_t localEntryCount;
+	FILEDESCRIPTORW* localDescriptors;
+	uint32_t localDescriptorCount;
+	BYTE* serverFileList;              /* 远程 FileGroupDescriptorW 原始数据副本 */
+	size_t serverFileListSize;
+	uint32_t serverFileCount;
+	uint64_t serverFileGeneration;     /* 递增版本，主线程 offer 前校验是否仍最新 */
+	bool serverFilesOffered;           /* 已把当前远程文件挂到本地粘贴板 */
+	bool serverFilesPending;           /* 远程文件列表已到，待主线程 pump 挂载 */
+	UINT32 pendingDataFormat;          /* 已发出、等待响应的格式（区分文本/文件） */
+	TFRDPClipboardFilesFn onClipboardFiles; /* 远程文件进入剪贴板（主线程回调） */
 
 	bool connectedOnce; /* PostConnect 已发生（GDI 有效） */
 	bool channelsReadyNotified; /* v0.28.39：首个通道连接事件已上报（连接阶段展示） */
@@ -338,12 +381,321 @@ static BOOL tf_desktop_resize(rdpContext* context) {
 	return TRUE;
 }
 
+/* ---------- 文件剪贴板辅助（v0.28.40，用户批准方案 A） ----------
+   为什么自己构造列表：winpr 的 macOS 构建没有 CF_HDROP / text/uri-list ↔
+   FileGroupDescriptorW 合成器（已实测：No synthesizer），且 FreeRDP 内部
+   local_stream 的 listIndex 映射不可观测——若与发送列表顺序不一致会传错文件。
+   因此列表与内容供给同源同序（本文件的 entries），只复用 FreeRDP 的列表编码
+   （cliprdr_serialize_file_list_ex）与报文发送（ClientFormatDataResponse /
+   ClientFileContentsResponse），不自行实现任何协议报文。
+   安全边界：只读用户复制进来的路径；不跟随符号链接目录；深度/条目数上限；
+   文件内容不写日志。 */
+
+#define TF_CLIP_MAX_ENTRIES 8192U
+#define TF_CLIP_MAX_NAME 259
+#define TF_CLIP_MAX_DEPTH 32
+/// 剪贴板文件列表格式（CFSTR_FILEDESCRIPTORW 的标准注册值，与 Windows 一致）
+#define TF_CLIP_FORMAT_FILEDESCRIPTORW 0xC00Cu
+
+/// 格式是否为文件列表：优先按长格式名匹配，名字缺失时才比较标准 ID
+static bool tf_clip_format_is_filedescriptor(const CLIPRDR_FORMAT* format) {
+	if (!format)
+		return false;
+	if (format->formatName && format->formatName[0] != '\0')
+		return strcmp(format->formatName, "FileGroupDescriptorW") == 0;
+	return format->formatId == TF_CLIP_FORMAT_FILEDESCRIPTORW;
+}
+
+/// 解析 FileGroupDescriptorW 的顶层条目数（不含 '\\' 的名字即顶层）
+static uint32_t tf_clip_count_top_level(const BYTE* data, UINT32 size) {
+	FILEDESCRIPTORW* files = NULL;
+	UINT32 count = 0;
+	if (cliprdr_parse_file_list(data, size, &files, &count) != 0 || !files)
+		return 0;
+	uint32_t top = 0;
+	for (UINT32 i = 0; i < count; i++) {
+		char name[260] = WINPR_C_ARRAY_INIT;
+		(void)ConvertWCharNToUtf8(files[i].cFileName, ARRAYSIZE(files[i].cFileName), name,
+		                          ARRAYSIZE(name));
+		if (name[0] != '\0' && strchr(name, '\\') == NULL)
+			top++;
+	}
+	free(files);
+	return top;
+}
+
+/// cliprdr 上下文 → engine：经 rdpcontext 反查，不依赖 custom 语义
+///（cliprdr_file_context_init 会把 custom 改成 CliprdrFileContext）
+static TFRDPEngine* tf_clip_engine(CliprdrClientContext* clip) {
+	if (!clip)
+		return NULL;
+	return engine_from_context(clip->rdpcontext);
+}
+
+static void tf_clip_entry_free(TFRDPClipFileEntry* ent) {
+	if (!ent)
+		return;
+	free(ent->path);
+	free(ent->relative);
+	ent->path = NULL;
+	ent->relative = NULL;
+}
+
+/// 释放本地文件列表与描述符（调用方持 clipMutex）
+static void tf_clip_local_clear_locked(TFRDPEngine* e) {
+	for (uint32_t i = 0; i < e->localEntryCount; i++)
+		tf_clip_entry_free(&e->localEntries[i]);
+	free(e->localEntries);
+	e->localEntries = NULL;
+	e->localEntryCount = 0;
+	free(e->localDescriptors);
+	e->localDescriptors = NULL;
+	e->localDescriptorCount = 0;
+	free(e->localUriList);
+	e->localUriList = NULL;
+}
+
+/// 释放远程文件列表（调用方持 clipMutex）
+static void tf_clip_remote_clear_locked(TFRDPEngine* e) {
+	free(e->serverFileList);
+	e->serverFileList = NULL;
+	e->serverFileListSize = 0;
+	e->serverFileCount = 0;
+	e->serverFilesOffered = false;
+}
+
+static int tf_clip_name_cmp(const void* a, const void* b) {
+	return strcmp(*(const char* const*)a, *(const char* const*)b);
+}
+
+/// 追加一条目（调用方持 clipMutex；达上限即失败）
+static bool tf_clip_push_entry_locked(TFRDPEngine* e, const char* absPath, const char* rel,
+                                      bool isDirectory) {
+	if (e->localEntryCount >= TF_CLIP_MAX_ENTRIES)
+		return false;
+	TFRDPClipFileEntry* grown =
+	    realloc(e->localEntries, (e->localEntryCount + 1) * sizeof(*grown));
+	if (!grown)
+		return false;
+	e->localEntries = grown;
+	TFRDPClipFileEntry* ent = &grown[e->localEntryCount];
+	ent->path = tf_strdup(absPath);
+	ent->relative = tf_strdup(rel);
+	ent->isDirectory = isDirectory;
+	if (!ent->path || !ent->relative) {
+		tf_clip_entry_free(ent);
+		return false;
+	}
+	e->localEntryCount++;
+	return true;
+}
+
+/// 递归展开目录（目录自身条目由调用方先追加）：子项按名称排序，顺序完全确定
+static bool tf_clip_scan_dir_locked(TFRDPEngine* e, const char* absPath, const char* relPrefix,
+                                    int depth) {
+	if (depth >= TF_CLIP_MAX_DEPTH)
+		return true; /* 深度保护：符号链接环等，目录条目本身仍然有效 */
+	DIR* dir = opendir(absPath);
+	if (!dir)
+		return true; /* 无权限/已删除：保留目录条目，跳过子项 */
+
+	char** names = NULL;
+	size_t count = 0;
+	size_t cap = 0;
+	struct dirent* de = NULL;
+	while ((de = readdir(dir)) != NULL) {
+		if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+			continue;
+		if (count == cap) {
+			cap = cap ? cap * 2 : 32;
+			char** grown = realloc(names, cap * sizeof(*grown));
+			if (!grown)
+				break;
+			names = grown;
+		}
+		names[count] = tf_strdup(de->d_name);
+		if (!names[count])
+			break;
+		count++;
+	}
+	closedir(dir);
+	if (count > 1)
+		qsort(names, count, sizeof(*names), tf_clip_name_cmp);
+
+	bool ok = true;
+	for (size_t i = 0; i < count && ok; i++) {
+		char* childAbs = NULL;
+		char* childRel = NULL;
+		if (asprintf(&childAbs, "%s/%s", absPath, names[i]) < 0)
+			ok = false;
+		else if (asprintf(&childRel, "%s\\%s", relPrefix, names[i]) < 0)
+			ok = false;
+		else {
+			struct stat st;
+			if (lstat(childAbs, &st) != 0)
+				ok = true; /* 已消失：跳过 */
+			else if (S_ISLNK(st.st_mode))
+				ok = true; /* 符号链接：不发送（避免把链接目标的内容复制给远程） */
+			else {
+				const bool isDir = S_ISDIR(st.st_mode);
+				ok = tf_clip_push_entry_locked(e, childAbs, childRel, isDir);
+				if (ok && isDir)
+					ok = tf_clip_scan_dir_locked(e, childAbs, childRel, depth + 1);
+			}
+		}
+		free(childAbs);
+		free(childRel);
+	}
+	for (size_t i = 0; i < count; i++)
+		free(names[i]);
+	free(names);
+	return ok;
+}
+
+/// 追加一个顶层路径（文件或目录，目录递归展开）
+static bool tf_clip_add_top_locked(TFRDPEngine* e, const char* absPath, const char* rel) {
+	struct stat st;
+	if (lstat(absPath, &st) != 0)
+		return true; /* 已删除/不可访问：跳过该条，不影响其余 */
+	if (S_ISLNK(st.st_mode))
+		return true; /* 符号链接不发送：内容归属与用户复制意图不一致 */
+	const bool isDir = S_ISDIR(st.st_mode);
+	if (!tf_clip_push_entry_locked(e, absPath, rel, isDir))
+		return false;
+	if (isDir)
+		return tf_clip_scan_dir_locked(e, absPath, rel, 0);
+	return true;
+}
+
+/// UTF-16 码元长度（不用 wcslen：macOS 的 wchar_t 是 32 位，WCHAR 是 16 位，
+/// 类型不匹配会按 32 位读取，得到约一半长度——曾导致 cFileName 溢出）
+static size_t tf_wlen16(const WCHAR* s) {
+	size_t n = 0;
+	if (!s)
+		return 0;
+	while (s[n] != 0)
+		n++;
+	return n;
+}
+
+/// 由 entries 生成 FILEDESCRIPTORW（严格同序；任一名字不可表示则整体失败）
+static bool tf_clip_build_descriptors_locked(TFRDPEngine* e) {
+	free(e->localDescriptors);
+	e->localDescriptors = NULL;
+	e->localDescriptorCount = 0;
+	if (e->localEntryCount == 0)
+		return true;
+
+	FILEDESCRIPTORW* arr = calloc(e->localEntryCount, sizeof(*arr));
+	if (!arr)
+		return false;
+
+	for (uint32_t i = 0; i < e->localEntryCount; i++) {
+		const TFRDPClipFileEntry* ent = &e->localEntries[i];
+		WCHAR* wname = ConvertUtf8ToWCharAlloc(ent->relative, NULL);
+		if (!wname) {
+			free(arr);
+			return false;
+		}
+		const size_t wlen = tf_wlen16(wname);
+		if (wlen == 0 || wlen > TF_CLIP_MAX_NAME) {
+			free(wname);
+			free(arr);
+			tf_log(e, "cliprdr: 文件名超出 RDP 限制（%u 字符），文件列表整体回退", (unsigned)wlen);
+			return false;
+		}
+		FILEDESCRIPTORW* d = &arr[i];
+		memcpy(d->cFileName, wname, (wlen + 1) * sizeof(WCHAR));
+		free(wname);
+		d->dwFlags = FD_ATTRIBUTES;
+		if (ent->isDirectory) {
+			d->dwFileAttributes = FILE_ATTRIBUTE_DIRECTORY;
+		} else {
+			d->dwFileAttributes = FILE_ATTRIBUTE_ARCHIVE;
+			struct stat st;
+			if (stat(ent->path, &st) == 0) {
+				const uint64_t size = (uint64_t)st.st_size;
+				d->dwFlags |= FD_FILESIZE | FD_WRITESTIME;
+				d->nFileSizeHigh = (DWORD)(size >> 32);
+				d->nFileSizeLow = (DWORD)(size & 0xFFFFFFFFu);
+			}
+		}
+	}
+	e->localDescriptors = arr;
+	e->localDescriptorCount = e->localEntryCount;
+	return true;
+}
+
+/// 由 uri-list 构建本地文件列表（调用方持 clipMutex）：
+/// 清空旧状态 → 逐行解码路径 → 展开目录 → 生成描述符。返回顶层条目数。
+/// 任一条目无法表示时整体回退（清空并返回 0），保证列表与内容供给同序。
+static uint32_t tf_clip_build_from_uri_list_locked(TFRDPEngine* e, const char* uriList,
+                                                   size_t uriLen) {
+	tf_clip_local_clear_locked(e);
+	uint32_t topCount = 0;
+	if (uriList && uriLen > 0) {
+		char* copy = strndup(uriList, uriLen);
+		if (copy) {
+			char* saveptr = NULL;
+			for (char* line = strtok_r(copy, "\r\n", &saveptr); line;
+			     line = strtok_r(NULL, "\r\n", &saveptr)) {
+				const char* cname = line;
+				/* file:///abs/path → /abs/path（第 7 字符即第三个斜杠，与库解析一致） */
+				if (strncmp(line, "file:///", 8) == 0)
+					cname = line + 7;
+				else if (strncmp(line, "file:/", 6) == 0)
+					cname = line + 5;
+				if (cname[0] == '\0')
+					continue;
+				char* decoded = winpr_str_url_decode(cname, strlen(cname));
+				if (!decoded)
+					continue;
+				const char* base = strrchr(decoded, '/');
+				base = base ? base + 1 : decoded;
+				if (base[0] != '\0' && tf_clip_add_top_locked(e, decoded, base))
+					topCount++;
+				free(decoded);
+			}
+			free(copy);
+		}
+	}
+	const bool built = tf_clip_build_descriptors_locked(e);
+	if (!built) {
+		tf_clip_local_clear_locked(e);
+		return 0;
+	}
+	return e->localDescriptorCount > 0 ? topCount : 0;
+}
+
+/// 序列化本地文件列表（调用方持 clipMutex）：失败返回 false
+static bool tf_clip_serialize_locked(TFRDPEngine* e, BYTE** outData, UINT32* outLen) {
+	*outData = NULL;
+	*outLen = 0;
+	if (!e->localDescriptors || e->localDescriptorCount == 0)
+		return false;
+	uint32_t flags = 0;
+	if (e->clipFile)
+		flags = cliprdr_file_context_remote_get_flags(e->clipFile);
+	BYTE* data = NULL;
+	UINT32 len = 0;
+	const UINT rc = cliprdr_serialize_file_list_ex(flags, e->localDescriptors,
+	                                               e->localDescriptorCount, &data, &len);
+	if (rc != 0 || !data) {
+		tf_log(e, "cliprdr: 文件列表序列化失败 rc=%u", rc);
+		free(data);
+		return false;
+	}
+	*outData = data;
+	*outLen = len;
+	return true;
+}
+
 /* ---------- 剪贴板（Phase 3：cliprdr 客户端——首版仅 CF_UNICODETEXT） ----------
    回调均在 RDP 线程（freerdp_check_event_handles → cliprdr_order_recv）；
    实现模式对齐 FreeRDP SDL3 客户端（sdl_clip.cpp）：custom 存 engine 指针，
    MonitorReady 后发能力集 + 首次格式通告，远程格式列表变化即主动拉取文本。 */
 
-static UINT tf_cliprdr_send_format_list_locked(TFRDPEngine* e, bool hasText);
+static UINT tf_cliprdr_send_format_list_ex(TFRDPEngine* e, bool hasText, bool hasFiles);
 
 /* MonitorReady：服务器剪贴板子系统就绪 → 发客户端能力（版本 2 + 长格式名）
    + 首次格式通告（固定 CF_UNICODETEXT——Mac 剪贴板当前状态由 Swift 轮询链路
@@ -351,10 +703,22 @@ static UINT tf_cliprdr_send_format_list_locked(TFRDPEngine* e, bool hasText);
 static UINT tf_cliprdr_monitor_ready(CliprdrClientContext* context,
                                      const CLIPRDR_MONITOR_READY* monitorReady) {
 	(void)monitorReady;
-	TFRDPEngine* e = (TFRDPEngine*)context->custom;
+	TFRDPEngine* e = tf_clip_engine(context);
+	if (!e)
+		return CHANNEL_RC_NOT_INITIALIZED;
+
+	/* 能力集：文件剪贴板开启时并入库给出的文件能力位（v0.28.40）。
+	   注意 cliprdr_file_context_current_flags 依赖服务器能力（remote_set_flags），
+	   MonitorReady 阶段通常为 0——服务器能力到达后由 tf_cliprdr_server_capabilities 重发。 */
+	UINT32 generalFlags = CB_USE_LONG_FORMAT_NAMES;
+	pthread_mutex_lock(&e->clipMutex);
+	const bool fileClip = e->fileClipEnabled && e->clipFile;
+	if (fileClip)
+		generalFlags |= cliprdr_file_context_current_flags(e->clipFile);
+	pthread_mutex_unlock(&e->clipMutex);
 
 	CLIPRDR_GENERAL_CAPABILITY_SET generalCapabilitySet = {
-		CB_CAPSTYPE_GENERAL, 12, CB_CAPS_VERSION_2, CB_USE_LONG_FORMAT_NAMES
+		CB_CAPSTYPE_GENERAL, 12, CB_CAPS_VERSION_2, generalFlags
 	};
 	const CLIPRDR_CAPABILITIES capabilities = {
 		{ CB_TYPE_NONE, 0, 0 }, 1, (CLIPRDR_CAPABILITY_SET*)&generalCapabilitySet
@@ -362,23 +726,77 @@ static UINT tf_cliprdr_monitor_ready(CliprdrClientContext* context,
 	UINT rc = context->ClientCapabilities(context, &capabilities);
 	if (rc != CHANNEL_RC_OK)
 		return rc;
-	rc = tf_cliprdr_send_format_list_locked(e, true);
-	tf_log(e, "cliprdr: monitor ready，已发能力集与首次格式通告 rc=%u", rc);
+
+	pthread_mutex_lock(&e->clipMutex);
+	const bool hasFiles = e->fileClipEnabled && e->localDescriptorCount > 0;
+	rc = tf_cliprdr_send_format_list_ex(e, true, hasFiles);
+	pthread_mutex_unlock(&e->clipMutex);
+	tf_log(e, "cliprdr: monitor ready，能力集 flags=0x%x，首次格式通告（含文件=%d）rc=%u",
+	       generalFlags, hasFiles, rc);
 	return rc;
 }
 
-/* ServerFormatList（远程用户复制了内容）：应答 OK + 扫描 CF_UNICODETEXT →
-   主动拉取（eager，SDL 同构）——数据在 ServerFormatDataResponse 回调到达 */
+/* ServerCapabilities：记录服务器能力位（文件剪贴板协商依据），随后重发客户端能力集，
+   使服务器明确知道本端支持 CB_STREAM_FILECLIP_ENABLED（v0.28.40） */
+static UINT tf_cliprdr_server_capabilities(CliprdrClientContext* context,
+                                           const CLIPRDR_CAPABILITIES* capabilities) {
+	TFRDPEngine* e = tf_clip_engine(context);
+	if (!e)
+		return CHANNEL_RC_NOT_INITIALIZED;
+
+	UINT32 remoteFlags = 0;
+	const BYTE* capsPtr = (const BYTE*)capabilities->capabilitySets;
+	for (UINT32 i = 0; i < capabilities->cCapabilitiesSets && capsPtr; i++) {
+		const CLIPRDR_CAPABILITY_SET* caps = (const CLIPRDR_CAPABILITY_SET*)capsPtr;
+		if (caps->capabilitySetType == CB_CAPSTYPE_GENERAL) {
+			const CLIPRDR_GENERAL_CAPABILITY_SET* general =
+			    (const CLIPRDR_GENERAL_CAPABILITY_SET*)caps;
+			remoteFlags = general->generalFlags;
+		}
+		if (caps->capabilitySetLength == 0)
+			break;
+		capsPtr += caps->capabilitySetLength;
+	}
+
+	pthread_mutex_lock(&e->clipMutex);
+	if (e->fileClipEnabled && e->clipFile)
+		cliprdr_file_context_remote_set_flags(e->clipFile, remoteFlags);
+
+	UINT32 generalFlags = CB_USE_LONG_FORMAT_NAMES;
+	if (e->fileClipEnabled && e->clipFile) {
+		generalFlags |= cliprdr_file_context_current_flags(e->clipFile);
+		CLIPRDR_GENERAL_CAPABILITY_SET set = { CB_CAPSTYPE_GENERAL, 12, CB_CAPS_VERSION_2,
+		                                       generalFlags };
+		const CLIPRDR_CAPABILITIES caps = { { CB_TYPE_NONE, 0, 0 }, 1,
+			                                (CLIPRDR_CAPABILITY_SET*)&set };
+		const UINT rc = context->ClientCapabilities(context, &caps);
+		pthread_mutex_unlock(&e->clipMutex);
+		tf_log(e, "cliprdr: 服务器能力 flags=0x%x，已重发能力集 flags=0x%x rc=%u", remoteFlags,
+		       generalFlags, rc);
+		return rc;
+	}
+	pthread_mutex_unlock(&e->clipMutex);
+	tf_log(e, "cliprdr: 服务器能力 flags=0x%x（文件剪贴板未启用）", remoteFlags);
+	return CHANNEL_RC_OK;
+}
+
+/* ServerFormatList（远程用户复制了内容）：应答 OK → 按优先级拉取数据。
+   文件优先：远程复制文件时通常同时附带 CF_UNICODETEXT（路径文本），若两路都拉取，
+   本地粘贴板会被路径文本覆盖；只拉文件列表，路径文本由 offer 时的 text/plain 提供。 */
 static UINT tf_cliprdr_server_format_list(CliprdrClientContext* context,
                                           const CLIPRDR_FORMAT_LIST* formatList) {
-	TFRDPEngine* e = (TFRDPEngine*)context->custom;
+	TFRDPEngine* e = tf_clip_engine(context);
+	if (!e)
+		return CHANNEL_RC_NOT_INITIALIZED;
 
 	bool hasText = false;
+	bool hasFile = false;
 	for (UINT32 i = 0; i < formatList->numFormats; i++) {
-		if (formatList->formats[i].formatId == CF_UNICODETEXT) {
+		const CLIPRDR_FORMAT* f = &formatList->formats[i];
+		if (f->formatId == CF_UNICODETEXT)
 			hasText = true;
-			break;
-		}
+		else if (tf_clip_format_is_filedescriptor(f))
+			hasFile = true;
 	}
 
 	const CLIPRDR_FORMAT_LIST_RESPONSE response = {
@@ -388,21 +806,64 @@ static UINT tf_cliprdr_server_format_list(CliprdrClientContext* context,
 
 	pthread_mutex_lock(&e->clipMutex);
 	e->serverHasUnicodeText = hasText;
-	if (hasText && e->clip) {
+	if (e->fileClipEnabled && e->clipFile)
+		cliprdr_file_context_notify_new_server_format_list(e->clipFile);
+	if (hasFile && e->fileClipEnabled && e->clip) {
+		e->pendingDataFormat = TF_CLIP_FORMAT_FILEDESCRIPTORW;
+		const CLIPRDR_FORMAT_DATA_REQUEST request = { { CB_TYPE_NONE, 0, 0 },
+			                                          TF_CLIP_FORMAT_FILEDESCRIPTORW };
+		rc = e->clip->ClientFormatDataRequest(e->clip, &request);
+	} else if (hasText && e->clip) {
+		e->pendingDataFormat = CF_UNICODETEXT;
 		const CLIPRDR_FORMAT_DATA_REQUEST request = { { CB_TYPE_NONE, 0, 0 }, CF_UNICODETEXT };
 		rc = e->clip->ClientFormatDataRequest(e->clip, &request);
 	}
 	pthread_mutex_unlock(&e->clipMutex);
-	tf_log(e, "cliprdr: 远程剪贴板更新（含文本=%d），已请求文本数据 rc=%u", hasText, rc);
+	tf_log(e, "cliprdr: 远程剪贴板更新（文本=%d 文件=%d），已请求数据 rc=%u", hasText, hasFile,
+	       rc);
 	return rc;
 }
 
 /* ServerFormatDataRequest（远程用户粘贴 → 请求 Mac 剪贴板数据）：
-   跳主线程回调 Swift 读 NSPasteboard，再由 send_clipboard_response 回应。
-   非 CF_UNICODETEXT 请求直接回空（首版能力边界，用户批准的六决策点） */
+   文本 → 跳主线程回调 Swift 读 NSPasteboard，再由 send_clipboard_response 回应；
+   文件列表 → 序列化本端条目（与内容供给同源同序）直接响应（v0.28.40）；
+   其余格式回 CB_RESPONSE_FAIL。 */
 static UINT tf_cliprdr_server_format_data_request(
     CliprdrClientContext* context, const CLIPRDR_FORMAT_DATA_REQUEST* request) {
-	TFRDPEngine* e = (TFRDPEngine*)context->custom;
+	TFRDPEngine* e = tf_clip_engine(context);
+	if (!e)
+		return CHANNEL_RC_NOT_INITIALIZED;
+
+	const bool wantFiles =
+	    e->fileClipEnabled && request->requestedFormatId == TF_CLIP_FORMAT_FILEDESCRIPTORW;
+	if (wantFiles) {
+		uint32_t count = 0;
+		pthread_mutex_lock(&e->clipMutex);
+		CliprdrClientContext* clip = e->clip;
+		BYTE* data = NULL;
+		UINT32 len = 0;
+		const bool ok = clip && tf_clip_serialize_locked(e, &data, &len);
+		count = e->localDescriptorCount;
+		UINT rc = CHANNEL_RC_OK;
+		if (clip) {
+			if (ok) {
+				const CLIPRDR_FORMAT_DATA_RESPONSE resp = {
+					{ CB_TYPE_NONE, CB_RESPONSE_OK, len }, data
+				};
+				rc = clip->ClientFormatDataResponse(clip, &resp);
+			} else {
+				const CLIPRDR_FORMAT_DATA_RESPONSE failResp = {
+					{ CB_TYPE_NONE, CB_RESPONSE_FAIL, 0 }, NULL
+				};
+				rc = clip->ClientFormatDataResponse(clip, &failResp);
+			}
+		}
+		free(data);
+		pthread_mutex_unlock(&e->clipMutex);
+		tf_log(e, "cliprdr: 远程请求文件列表（%u 条），已响应 rc=%u", count, rc);
+		return rc;
+	}
+
 	if (request->requestedFormatId != CF_UNICODETEXT) {
 		pthread_mutex_lock(&e->clipMutex);
 		CLIPRDR_FORMAT_DATA_RESPONSE empty = { { CB_TYPE_NONE, CB_RESPONSE_FAIL, 0 }, NULL };
@@ -416,17 +877,46 @@ static UINT tf_cliprdr_server_format_data_request(
 	return CHANNEL_RC_OK;
 }
 
-/* ServerFormatDataResponse（远程文本到达）：UTF-16LE → UTF-8 → 回调 Swift。
-   尾部 NUL 终止符剔除后转换；数据归 C 层所有，回调返回即释放 */
+/* ServerFormatDataResponse：
+   - 文本（pendingDataFormat=CF_UNICODETEXT）：UTF-16LE → UTF-8 → 回调 Swift；
+   - 文件列表（pendingDataFormat=FileGroupDescriptorW）：保存原始 FileGroupDescriptorW，
+     置 pending 标志，由主线程 pump 调 cliprdr_file_context_set_local_clipboard_data
+     把文件挂到 NSPasteboard（AppKit 只能在主线程），文件内容此时不下载。
+   数据归 C 层所有，回调返回即释放。 */
 static UINT tf_cliprdr_server_format_data_response(
     CliprdrClientContext* context, const CLIPRDR_FORMAT_DATA_RESPONSE* response) {
-	TFRDPEngine* e = (TFRDPEngine*)context->custom;
+	TFRDPEngine* e = tf_clip_engine(context);
+	if (!e)
+		return CHANNEL_RC_NOT_INITIALIZED;
 	const UINT32 size = response->common.dataLen;
 	const BYTE* data = response->requestedFormatData;
-	if (!data || size < sizeof(WCHAR))
-		return CHANNEL_RC_OK;
 	if ((response->common.msgFlags & CB_RESPONSE_FAIL) != 0)
-		return CHANNEL_RC_OK; /* 服务器给不出文本（如仅位图）——静默忽略 */
+		return CHANNEL_RC_OK; /* 服务器给不出该格式（如仅位图）——静默忽略 */
+	if (!data || size == 0)
+		return CHANNEL_RC_OK;
+
+	pthread_mutex_lock(&e->clipMutex);
+	const UINT32 pendingFormat = e->pendingDataFormat;
+	if (pendingFormat == TF_CLIP_FORMAT_FILEDESCRIPTORW && e->fileClipEnabled && e->clipFile) {
+		BYTE* copy = malloc(size);
+		if (copy) {
+			memcpy(copy, data, size);
+			tf_clip_remote_clear_locked(e);
+			e->serverFileList = copy;
+			e->serverFileListSize = size;
+			e->serverFileCount = tf_clip_count_top_level(data, size);
+			e->serverFileGeneration++;
+			e->serverFilesPending = true;
+			tf_log(e, "cliprdr: 远程文件列表到达（%u 字节，顶层 %u 项），待主线程挂载",
+			       size, e->serverFileCount);
+		}
+		pthread_mutex_unlock(&e->clipMutex);
+		return CHANNEL_RC_OK;
+	}
+	pthread_mutex_unlock(&e->clipMutex);
+
+	if (size < sizeof(WCHAR))
+		return CHANNEL_RC_OK;
 
 	size_t wlen = size / sizeof(WCHAR);
 	while (wlen > 0 && ((const WCHAR*)data)[wlen - 1] == 0)
@@ -444,16 +934,142 @@ static UINT tf_cliprdr_server_format_data_response(
 	return CHANNEL_RC_OK;
 }
 
-/* 格式通告（内部：调用方持 clipMutex） */
-static UINT tf_cliprdr_send_format_list_locked(TFRDPEngine* e, bool hasText) {
+/* 文件列表数据回调：set_local_clipboard_data 在持 clipMutex 的主线程路径内同步调用，
+   直接返回保存的原始 FileGroupDescriptorW（内容仍按列表描述，粘贴时才逐块下载） */
+static const void* tf_clip_server_data_cb(void* userdata, const char* mimeType, size_t* size) {
+	TFRDPEngine* e = (TFRDPEngine*)userdata;
+	if (!e || !mimeType || !size)
+		return NULL;
+	if (strcmp(mimeType, "FileGroupDescriptorW") != 0)
+		return NULL;
+	if (!e->serverFileList)
+		return NULL;
+	*size = e->serverFileListSize;
+	return e->serverFileList;
+}
+
+/* 主线程：把已保存的远程文件列表挂到本机 NSPasteboard（惰性 provider）。
+   全程持 clipMutex：set_local_clipboard_data 会同步回调 tf_clip_server_data_cb 读字段。 */
+static void tf_clip_offer_server_files(TFRDPEngine* e) {
+	pthread_mutex_lock(&e->clipMutex);
+	if (!e->serverFilesPending || !e->clipFile || !e->clip || !e->serverFileList) {
+		pthread_mutex_unlock(&e->clipMutex);
+		return;
+	}
+	/* mime_types 必须含 text/uri-list：库以此识别「文件型粘贴板」；
+	   text/plain 让只取文本的应用拿到路径文本。 */
+	const char* mimes[2] = { "text/uri-list", "text/plain;charset=utf-8" };
+	const bool ok = cliprdr_file_context_set_local_clipboard_data(
+	    e->clipFile, tf_clip_server_data_cb, e, mimes, 2);
+	e->serverFilesPending = false;
+	e->serverFilesOffered = ok;
+	const uint32_t count = e->serverFileCount;
+	pthread_mutex_unlock(&e->clipMutex);
+	tf_log(e, "cliprdr: 远程文件已挂到本地粘贴板（顶层 %u 项）ok=%d", count, ok);
+	if (ok && e->onClipboardFiles)
+		e->onClipboardFiles(e->user, (int32_t)count);
+}
+
+/* 格式通告（内部：调用方持 clipMutex）
+   文件格式用长格式名通告，formatId 取标准注册值；文本格式用 CF_UNICODETEXT */
+static UINT tf_cliprdr_send_format_list_ex(TFRDPEngine* e, bool hasText, bool hasFiles) {
 	CliprdrClientContext* clip = e->clip;
 	if (!clip)
 		return CHANNEL_RC_NOT_INITIALIZED;
-	CLIPRDR_FORMAT formats[1] = { { CF_UNICODETEXT, NULL } };
+	CLIPRDR_FORMAT formats[2];
+	UINT32 count = 0;
+	if (hasText) {
+		formats[count].formatId = CF_UNICODETEXT;
+		formats[count].formatName = NULL;
+		count++;
+	}
+	if (hasFiles) {
+		formats[count].formatId = TF_CLIP_FORMAT_FILEDESCRIPTORW;
+		formats[count].formatName = "FileGroupDescriptorW";
+		count++;
+	}
 	const CLIPRDR_FORMAT_LIST formatList = {
-		{ CB_TYPE_NONE, 0, 0 }, hasText ? 1u : 0u, hasText ? formats : NULL
+		{ CB_TYPE_NONE, 0, 0 }, count, count ? formats : NULL
 	};
+	if (e->fileClipEnabled && e->clipFile && hasFiles)
+		cliprdr_file_context_notify_new_client_format_list(e->clipFile);
 	return clip->ClientFormatList(clip, &formatList);
+}
+
+/* 服务器请求文件内容（远程粘贴本机复制的文件）：
+   FILECONTENTS_SIZE = 返回 8 字节总大小；FILECONTENTS_RANGE = 按偏移读一块。
+   索引严格对应 tf_cliprdr_send_format_list_ex 发出去的列表顺序（同一 entries 来源），
+   每次只读请求大小的块，内存不随文件增长；读失败即回失败，不留半文件。 */
+static UINT tf_cliprdr_server_file_contents_request(
+    CliprdrClientContext* context, const CLIPRDR_FILE_CONTENTS_REQUEST* request) {
+	TFRDPEngine* e = tf_clip_engine(context);
+	if (!e)
+		return CHANNEL_RC_NOT_INITIALIZED;
+	if (!e->fileClipEnabled)
+		return CHANNEL_RC_OK;
+
+	UINT rc = CHANNEL_RC_OK;
+	BYTE* payload = NULL;
+	UINT32 payloadLen = 0;
+	uint64_t reportedSize = 0;
+
+	pthread_mutex_lock(&e->clipMutex);
+	if (!e->clip || request->listIndex >= e->localEntryCount ||
+	    e->localEntries[request->listIndex].isDirectory) {
+		pthread_mutex_unlock(&e->clipMutex);
+		return CHANNEL_RC_OK; /* 目录条目没有内容；越界索引直接忽略 */
+	}
+	const char* path = e->localEntries[request->listIndex].path;
+
+	if ((request->dwFlags & FILECONTENTS_SIZE) != 0) {
+		struct stat st;
+		if (stat(path, &st) == 0) {
+			reportedSize = (uint64_t)st.st_size;
+			payload = malloc(sizeof(uint64_t));
+			if (payload) {
+				memcpy(payload, &reportedSize, sizeof(uint64_t));
+				payloadLen = sizeof(uint64_t);
+			}
+		}
+	} else if ((request->dwFlags & FILECONTENTS_RANGE) != 0) {
+		const uint64_t offset = ((uint64_t)request->nPositionHigh << 32) |
+		                        (uint64_t)request->nPositionLow;
+		/* 单块上限 16MB：协议实现通常请求 64KB~1MB，超大请求视为异常，
+		   避免远端诱导按任意大小分配内存（不整载文件的保证也依赖此上限） */
+		const int fd = (request->cbRequested > 0 && request->cbRequested <= 16u * 1024u * 1024u)
+		                   ? open(path, O_RDONLY)
+		                   : -1;
+		if (fd >= 0) {
+			BYTE* buf = malloc(request->cbRequested ? request->cbRequested : 1);
+			if (buf) {
+				const ssize_t got = pread(fd, buf, request->cbRequested, (off_t)offset);
+				if (got > 0) {
+					payload = buf;
+					payloadLen = (UINT32)got;
+				} else {
+					free(buf);
+				}
+			}
+			close(fd);
+		}
+	}
+
+	const bool failed = (payload == NULL);
+	if (e->clip) {
+		CLIPRDR_FILE_CONTENTS_RESPONSE response = {
+			{ CB_TYPE_NONE,
+			  failed ? CB_RESPONSE_FAIL : CB_RESPONSE_OK,
+			  payloadLen },
+			request->streamId, payloadLen, payload
+		};
+		rc = e->clip->ClientFileContentsResponse(e->clip, &response);
+	}
+	free(payload);
+	const UINT32 index = request->listIndex;
+	pthread_mutex_unlock(&e->clipMutex);
+	if (failed)
+		tf_log(e, "cliprdr: 文件内容请求失败（index=%u flags=0x%x）", index, request->dwFlags);
+	return rc;
 }
 
 /* ---------- 连接生命周期回调（RDP 线程内由 freerdp 调用） ---------- */
@@ -525,16 +1141,47 @@ static void tf_channel_connected(void* context, const ChannelConnectedEventArgs*
 	}
 	else if (strcmp(e->name, CLIPRDR_SVC_CHANNEL_NAME) == 0) {
 		CliprdrClientContext* clip = (CliprdrClientContext*)e->pInterface;
-		clip->custom = engine;
+
+		/* 文件剪贴板（v0.28.40）：先建文件上下文并 init——init 会把 custom 改成
+		   CliprdrFileContext 并挂 Lock/Unlock/FileContents 回调；随后再覆盖
+		   ServerFileContentsRequest 为本端「列表与内容同源同序」实现。
+		   文本回调照旧挂接；所有回调取 engine 一律经 tf_clip_engine（rdpcontext 反查），
+		   不再依赖 custom 语义。 */
+		CliprdrFileContext* file = NULL;
+		if (engine->fileClipEnabled) {
+			file = cliprdr_file_context_new(engine);
+			if (file) {
+				if (!cliprdr_file_context_set_locally_available(file, TRUE) ||
+				    !cliprdr_file_context_init(file, clip)) {
+					tf_log(engine, "cliprdr: 文件上下文初始化失败，回退纯文本");
+					cliprdr_file_context_free(file);
+					file = NULL;
+				}
+			} else {
+				tf_log(engine, "cliprdr: 文件上下文创建失败，回退纯文本");
+			}
+		}
+		if (!file)
+			clip->custom = engine;
+
 		clip->MonitorReady = tf_cliprdr_monitor_ready;
+		clip->ServerCapabilities = tf_cliprdr_server_capabilities;
 		clip->ServerFormatList = tf_cliprdr_server_format_list;
 		clip->ServerFormatDataRequest = tf_cliprdr_server_format_data_request;
 		clip->ServerFormatDataResponse = tf_cliprdr_server_format_data_response;
+		if (file)
+			clip->ServerFileContentsRequest = tf_cliprdr_server_file_contents_request;
+
 		pthread_mutex_lock(&engine->clipMutex);
+		engine->clipFile = file;
+		engine->clipFileReady = (file != NULL);
 		engine->clip = clip;
 		engine->serverHasUnicodeText = false;
+		engine->pendingDataFormat = 0;
+		engine->serverFilesPending = false;
 		pthread_mutex_unlock(&engine->clipMutex);
-		tf_log(engine, "channel connected: Cliprdr（剪贴板同步可用）");
+		tf_log(engine, "channel connected: Cliprdr（文本 + %s）",
+		       file ? "文件剪贴板" : "仅文本");
 	}
 	else {
 		freerdp_client_OnChannelConnectedEventHandler(context, e);
@@ -558,9 +1205,23 @@ static void tf_channel_disconnected(void* context, const ChannelDisconnectedEven
 	}
 	else if (strcmp(e->name, CLIPRDR_SVC_CHANNEL_NAME) == 0) {
 		pthread_mutex_lock(&engine->clipMutex);
+		CliprdrClientContext* clip = engine->clip;
+		CliprdrFileContext* file = engine->clipFile;
 		engine->clip = NULL;
+		engine->clipFile = NULL;
+		engine->clipFileReady = false;
 		engine->serverHasUnicodeText = false;
+		engine->serverFilesPending = false;
+		engine->pendingDataFormat = 0;
+		engine->serverFilesOffered = false;
+		tf_clip_remote_clear_locked(engine);
+		tf_clip_local_clear_locked(engine);
 		pthread_mutex_unlock(&engine->clipMutex);
+		/* uninit 会从粘贴板撤下文件并删除下载目录；free 释放上下文 */
+		if (file) {
+			(void)cliprdr_file_context_uninit(file, clip);
+			cliprdr_file_context_free(file);
+		}
 		tf_log(engine, "channel disconnected: Cliprdr");
 	}
 	else {
@@ -737,21 +1398,127 @@ void tfrdp_engine_request_resize(TFRDPEngine* engine, int32_t width, int32_t hei
 
 /* ---------- 剪贴板公共 API（主线程；持 clipMutex 防通道断开竞态） ---------- */
 
+void tfrdp_engine_set_file_clipboard(TFRDPEngine* engine, bool enabled,
+                                     TFRDPClipboardFilesFn onFiles) {
+	if (!engine)
+		return;
+	engine->fileClipEnabled = enabled;
+	engine->onClipboardFiles = onFiles;
+}
+
 void tfrdp_engine_notify_clipboard_changed(TFRDPEngine* engine, bool hasText) {
 	if (!engine)
 		return;
 	UINT rc = CHANNEL_RC_OK;
 	bool sent = false;
 	pthread_mutex_lock(&engine->clipMutex);
+	/* 本地文本变化：本地不再持有文件列表（粘贴板已被文本覆盖） */
+	if (engine->fileClipEnabled)
+		tf_clip_local_clear_locked(engine);
 	if (engine->clip) {
 		/* 锁内调用：ClientFormatList 内部同步拷贝入 wStream 后立即发送，
 		   通道断开路径同锁互斥——不会使用已释放的 context */
-		rc = tf_cliprdr_send_format_list_locked(engine, hasText);
+		rc = tf_cliprdr_send_format_list_ex(engine, hasText, false);
 		sent = true;
 	}
 	pthread_mutex_unlock(&engine->clipMutex);
 	if (sent && rc != CHANNEL_RC_OK)
 		tf_log(engine, "cliprdr: ClientFormatList rc=%u", rc);
+}
+
+uint32_t tfrdp_engine_refresh_local_files(TFRDPEngine* engine, bool hasText) {
+	if (!engine || !engine->fileClipEnabled)
+		return 0;
+
+	/* 1) 主线程读 NSPasteboard 文件 URL（macOS 限定主线程；库内部走 generalPasteboard） */
+	pthread_mutex_lock(&engine->clipMutex);
+	CliprdrFileContext* file = engine->clipFile;
+	pthread_mutex_unlock(&engine->clipMutex);
+
+	size_t uriLen = 0;
+	char* uriList = file ? cliprdr_file_context_get_local_uri_list(file, &uriLen) : NULL;
+
+	/* 2) 锁内重建条目 / 描述符（顺序完全确定：顶层按粘贴板顺序，目录内按名排序） */
+	pthread_mutex_lock(&engine->clipMutex);
+	uint32_t topCount = tf_clip_build_from_uri_list_locked(engine, uriList, uriLen);
+	if (uriList)
+		engine->localUriList = uriList; /* 归 engine 所有，随列表一起释放 */
+	uriList = NULL;
+	free(uriList);
+
+	const bool hasFiles =
+	    engine->clipFileReady && engine->localDescriptorCount > 0;
+	const uint32_t entryCount = engine->localEntryCount;
+	UINT rc = CHANNEL_RC_OK;
+	bool sent = false;
+	if (engine->clip) {
+		rc = tf_cliprdr_send_format_list_ex(engine, hasText, hasFiles);
+		sent = true;
+	}
+	pthread_mutex_unlock(&engine->clipMutex);
+
+	if (sent && rc != CHANNEL_RC_OK)
+		tf_log(engine, "cliprdr: 文件格式通告 rc=%u", rc);
+	tf_log(engine, "cliprdr: 本地文件列表刷新（顶层 %u 项，展开 %u 项）", topCount, entryCount);
+	return topCount;
+}
+
+void tfrdp_engine_pump_main(TFRDPEngine* engine) {
+	if (!engine)
+		return;
+	bool pending = false;
+	pthread_mutex_lock(&engine->clipMutex);
+	pending = engine->serverFilesPending;
+	pthread_mutex_unlock(&engine->clipMutex);
+	if (pending)
+		tf_clip_offer_server_files(engine);
+}
+
+uint32_t tfrdp_engine_local_file_count(TFRDPEngine* engine) {
+	if (!engine)
+		return 0;
+	pthread_mutex_lock(&engine->clipMutex);
+	const uint32_t count = engine->localEntryCount;
+	pthread_mutex_unlock(&engine->clipMutex);
+	return count;
+}
+
+uint32_t tfrdp_engine_remote_file_count(TFRDPEngine* engine) {
+	if (!engine)
+		return 0;
+	pthread_mutex_lock(&engine->clipMutex);
+	const uint32_t count = engine->serverFileCount;
+	pthread_mutex_unlock(&engine->clipMutex);
+	return count;
+}
+
+uint32_t tfrdp_debug_build_local_files(TFRDPEngine* engine, const char* uriList) {
+	if (!engine)
+		return 0;
+	if (!engine->fileClipEnabled)
+		return 0;
+	const size_t len = uriList ? strlen(uriList) : 0;
+	pthread_mutex_lock(&engine->clipMutex);
+	const uint32_t top = tf_clip_build_from_uri_list_locked(engine, uriList, len);
+	pthread_mutex_unlock(&engine->clipMutex);
+	return top;
+}
+
+uint32_t tfrdp_debug_local_entry_count(TFRDPEngine* engine) {
+	return tfrdp_engine_local_file_count(engine);
+}
+
+bool tfrdp_debug_local_entry_name(TFRDPEngine* engine, uint32_t index, char* out, size_t cap) {
+	if (!engine || !out || cap == 0)
+		return false;
+	bool ok = false;
+	pthread_mutex_lock(&engine->clipMutex);
+	if (index < engine->localEntryCount && engine->localEntries[index].relative) {
+		snprintf(out, cap, "%s", engine->localEntries[index].relative);
+		ok = true;
+	}
+	pthread_mutex_unlock(&engine->clipMutex);
+	return ok;
 }
 
 void tfrdp_engine_send_clipboard_response(TFRDPEngine* engine, const char* utf8Text) {
@@ -1096,6 +1863,9 @@ void tfrdp_engine_destroy(TFRDPEngine* engine) {
 	free(engine->staging);
 	engine->staging = NULL;
 	pthread_mutex_unlock(&engine->frameMutex);
+	/* 文件剪贴板：RDP 线程已结束（文件上下文随通道断开释放），此处回收列表数据 */
+	tf_clip_local_clear_locked(engine);
+	tf_clip_remote_clear_locked(engine);
 	pthread_mutex_destroy(&engine->frameMutex);
 	pthread_mutex_destroy(&engine->inputMutex);
 	pthread_mutex_destroy(&engine->clipMutex);

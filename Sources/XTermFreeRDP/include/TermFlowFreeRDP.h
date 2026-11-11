@@ -70,12 +70,21 @@ typedef void (*TFRDPClipboardTextFn)(void* user, const char* utf8Text);
 /// 剪贴板：服务器请求 Mac 剪贴板数据（RDP 线程；远程用户粘贴时触发。
 /// Swift 主线程读 NSPasteboard 后调 tfrdp_engine_send_clipboard_response 回应）
 typedef void (*TFRDPClipboardRequestFn)(void* user);
+/// 剪贴板：远程复制了文件（主线程回调，C 层已跳主线程）。count 为顶层条目数，
+/// 全部内容仍在远程，Local 端粘贴时才逐块下载（FreeRDP 3.33.0 上游语义）。
+typedef void (*TFRDPClipboardFilesFn)(void* user, int32_t count);
 
 TFRDPEngine* tfrdp_engine_create(const TFRDPConnectionParams* params, void* user,
                                  TFRDPStateChangedFn onState, TFRDPFrameReadyFn onFrame,
                                  TFRDPDesktopResizeFn onResize, TFRDPLogFn onLog,
                                  TFRDPClipboardTextFn onClipboardText,
                                  TFRDPClipboardRequestFn onClipboardRequest);
+
+/// 文件剪贴板开关（create 之后、start 之前调用）。
+/// enabled=true 时挂接 FreeRDP 文件上下文；false 时保持纯文本剪贴板（v0.28.39 行为）。
+/// onFiles 可为 NULL。默认关闭，须显式启用（UI 设置默认开启，见 docs/RDP_CLIPBOARD_FILE_AUDIT.md）。
+void tfrdp_engine_set_file_clipboard(TFRDPEngine* engine, bool enabled,
+                                     TFRDPClipboardFilesFn onFiles);
 
 /// 启动连接线程（幂等保护；重复调用返回 false）
 bool tfrdp_engine_start(TFRDPEngine* engine);
@@ -111,13 +120,38 @@ void tfrdp_engine_send_unicode_key(TFRDPEngine* engine, bool down, uint16_t code
 void tfrdp_engine_request_resize(TFRDPEngine* engine, int32_t width, int32_t height,
                                  uint32_t desktop_scale_percent);
 
-/// ---- 剪贴板（Phase 3：首版仅 UTF-8 文本双向；主线程调用） ----
+/// ---- 剪贴板（主线程调用） ----
 /// Mac 剪贴板内容变化 → 向服务器通告格式（hasText：CF_UNICODETEXT / 清空通告）。
-/// Swift 侧轮询 NSPasteboard.changeCount 检出变化后调用。
+/// Swift 侧轮询 NSPasteboard.changeCount 检出变化后调用。会一并清除本地文件列表。
 void tfrdp_engine_notify_clipboard_changed(TFRDPEngine* engine, bool hasText);
 /// 响应服务器的数据请求（utf8Text = Mac 剪贴板文本；NULL = 无文本/失败——回 CB_RESPONSE_FAIL）。
 /// 由 onClipboardRequest 回调链路触发；服务器的请求在 RDP 线程，本函数主线程调用安全。
 void tfrdp_engine_send_clipboard_response(TFRDPEngine* engine, const char* utf8Text);
+
+/// ---- 文件剪贴板（主线程调用；需先 tfrdp_engine_set_file_clipboard(true)） ----
+/// 重读本地 NSPasteboard 的文件列表（Finder 复制的文件/文件夹）并向服务器通告。
+/// NSPasteboard 访问限定在主线程（AppKit 约束）；文件内容不读取，仅枚举列表。
+/// hasText：粘贴板同时含文本时一并发 CF_UNICODETEXT 通告。
+/// 返回本地顶层条目数（0 = 粘贴板无文件，已退化为纯文本通告）。
+uint32_t tfrdp_engine_refresh_local_files(TFRDPEngine* engine, bool hasText);
+/// 本地文件列表条目数（诊断/测试用；不触发粘贴板访问）
+uint32_t tfrdp_engine_local_file_count(TFRDPEngine* engine);
+/// 远程文件列表顶层条目数（诊断/测试用）
+uint32_t tfrdp_engine_remote_file_count(TFRDPEngine* engine);
+/// 主线程泵（连接期每 0.5s 调用一次）：把远程到达的文件列表挂到本机粘贴板。
+/// NSPasteboard 只能在主线程操作，故由调用方定时驱动，C 层不自建跨线程跳转
+///（避免销毁竞态）。无待处理事项时开销为一次加锁读标志。
+void tfrdp_engine_pump_main(TFRDPEngine* engine);
+
+/// ---- 诊断（单测） ----
+/// 以给定 uri-list 构造本地文件列表，走与真实刷新完全相同的解析/展开/描述符路径，
+/// 不访问 NSPasteboard、不要求通道已连接。返回顶层条目数（0 = 无可发送条目）。
+uint32_t tfrdp_debug_build_local_files(TFRDPEngine* engine, const char* uriList);
+/// 本地展开后的条目总数（含目录子项）
+uint32_t tfrdp_debug_local_entry_count(TFRDPEngine* engine);
+/// 取第 index 条目的服务器可见名（`dir\sub\file`），写入 out（NUL 结尾）。
+/// 返回 false = 索引越界或缓冲区不足。
+bool tfrdp_debug_local_entry_name(TFRDPEngine* engine, uint32_t index, char* out, size_t cap);
 
 /// ---- 纯函数（单测可直接验证） ----
 /// 脏区合并：向 rects[*count] 加入 add——相交即并（union）；容量满则全体收敛为

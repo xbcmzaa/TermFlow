@@ -18,6 +18,9 @@ struct RDPWorkspaceView: View {
     @Environment(\.displayScale) private var displayScale
     @State private var showDisconnectConfirm = false
     @State private var lastLayoutSize: CGSize = .zero
+    /// v0.28.40：远程文件进入剪贴板的临时提示（8 秒后自动消失）
+    @State private var fileClipNotice: String?
+    @State private var fileClipNoticeTask: Task<Void, Never>?
     // v0.28.38：RDP 显示设置（缩放档/画面模式）——状态栏菜单读写并驱动重算
     @ObservedObject private var settings = TerminalSettings.shared
 
@@ -60,6 +63,18 @@ struct RDPWorkspaceView: View {
         .onChange(of: displayScale) { _, _ in
             // 首次连接前窗口换屏（backingScale 变化）→ 以新倍率重算初始尺寸
             reportLayout(lastLayoutSize)
+        }
+        // v0.28.40：远程复制文件 → 状态条临时提示（内容在粘贴时才传输，不伪造进度）
+        .task {
+            session.engine.onFileClipboardAvailable = { count in
+                fileClipNoticeTask?.cancel()
+                fileClipNotice = "远程 \(count) 项文件已在粘贴板 · 粘贴时下载内容"
+                fileClipNoticeTask = Task {
+                    try? await Task.sleep(for: .seconds(8))
+                    guard !Task.isCancelled else { return }
+                    await MainActor.run { fileClipNotice = nil }
+                }
+            }
         }
     }
 
@@ -227,6 +242,14 @@ struct RDPWorkspaceView: View {
                 .help("本地画面缩放模式：Fit 保持比例完整显示 / Fill 填满裁切 / 100% 原始像素。不影响远程分辨率。")
             }
             Spacer()
+            // v0.28.40：文件剪贴板提示（仅真实事件触发，8 秒淡出）
+            if let fileClipNotice {
+                Label(fileClipNotice, systemImage: "doc.on.clipboard")
+                    .font(.system(size: 10))
+                    .foregroundStyle(Color.orange)
+                    .transition(.opacity)
+                    .help("文件列表已就绪，文件内容在粘贴时按块传输；大文件粘贴时会有等待")
+            }
             // v0.28.39：窗口宿主切换（同一会话/引擎，不重连）
             if session.isDetached {
                 Button {

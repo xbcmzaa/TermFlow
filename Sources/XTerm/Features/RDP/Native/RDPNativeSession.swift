@@ -45,14 +45,16 @@ final class RDPNativeSession: ObservableObject, Identifiable {
     ///   - initialSize: 延迟启动兜底尺寸 / 立即启动时的初始尺寸
     ///   - deferredStart: true = 等待宿主视图测量后再连接（v0.28.39 首次自适应）
     init(config: SessionConfig, username: String, domain: String?, password: String,
-         fingerprint: String?, initialSize: CGSize, deferredStart: Bool = false) {
+         fingerprint: String?, initialSize: CGSize, deferredStart: Bool = false,
+         fileClipboardEnabled: Bool = true) {
         self.id = UUID()
         self.config = config
         self.fallbackInitialSize = initialSize
         let engine = RDPNativeEngine(config: config, username: username, domain: domain,
                                       password: password, fingerprint: fingerprint,
                                       initialSize: initialSize,
-                                      startImmediately: !deferredStart)
+                                      startImmediately: !deferredStart,
+                                      fileClipboardEnabled: fileClipboardEnabled)
         self.engine = engine
         self.phase = engine.phase
         if !deferredStart { didStartEngine = true }

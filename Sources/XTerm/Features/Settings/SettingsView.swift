@@ -382,10 +382,14 @@ struct SettingsView: View {
                     Text("2560 × 1440").tag("2560x1440")
                     Text("3840 × 2160").tag("3840x2160")
                 }
+                Toggle("文件剪贴板", isOn: $settings.rdpFileClipboardEnabled)
             } header: {
                 Text("RDP")
             } footer: {
-                Text("新建 RDP 会话的初始分辨率，可在会话编辑器中单独调整。")
+                Text("新建 RDP 会话的初始分辨率，可在会话编辑器中单独调整。\n"
+                     + "文件剪贴板：支持 Mac 与 Windows 之间复制文件/文件夹；"
+                     + "文件内容在粘贴时才传输（远程复制的大文件在粘贴时会等待下载）。"
+                     + "关闭后仅同步文本。")
             }
 
             Section {

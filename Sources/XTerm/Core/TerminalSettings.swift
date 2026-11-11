@@ -115,6 +115,11 @@ final class TerminalSettings: ObservableObject {
     @Published var rdpDefaultResolution: String {
         didSet { defaults.set(rdpDefaultResolution, forKey: "app.connections.rdpResolution") }
     }
+    /// RDP 文件剪贴板（v0.28.40）：Mac ↔ Windows 复制文件/文件夹。默认开启。
+    /// 关闭时仅同步文本（v0.28.39 行为），连接期生效。
+    @Published var rdpFileClipboardEnabled: Bool {
+        didSet { defaults.set(rdpFileClipboardEnabled, forKey: "app.connections.rdpFileClipboard") }
+    }
     /// 新建 VNC 会话默认画质（值域同 ProtocolSettings.quality）
     @Published var vncDefaultQuality: String {
         didSet { defaults.set(vncDefaultQuality, forKey: "app.connections.vncQuality") }
@@ -247,6 +252,9 @@ final class TerminalSettings: ObservableObject {
         sshConnectTimeoutSeconds = sshTimeout > 0 ? sshTimeout : 30
         rdpDefaultResolution = defaults.string(forKey: "app.connections.rdpResolution") ?? "auto"
         vncDefaultQuality = defaults.string(forKey: "app.connections.vncQuality") ?? "balanced"
+        // 文件剪贴板默认开启（object(forKey:) 区分「未设置」与「显式关闭」）
+        rdpFileClipboardEnabled =
+            defaults.object(forKey: "app.connections.rdpFileClipboard") as? Bool ?? true
         // RDP 显示（v0.28.38）
         rdpUIScalePercent = defaults.object(forKey: "app.rdp.uiScale") as? Int ?? 0
         rdpZoomMode = defaults.string(forKey: "app.rdp.zoom") ?? "fit"

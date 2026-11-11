@@ -95,10 +95,15 @@ final class RDPNativeEngine: ObservableObject {
     private let domain: String?
     private var password: String?
     private let fingerprint: String?
+    /// v0.28.40：文件剪贴板开关（设置项，默认开启；create 后、start 前传给 C 层）
+    private let fileClipboardEnabled: Bool
 
     /// 帧通道：RDP 线程回调 → 主线程（RDPMetalView 消费）
     var onFrameReady: (() -> Void)?
     var onDesktopResize: ((CGSize) -> Void)?
+    /// 文件剪贴板（v0.28.40）：远程复制了文件 → 已挂到本机粘贴板（主线程）。
+    /// 参数为顶层条目数；UI 据此提示「已在粘贴板，粘贴时下载」。
+    var onFileClipboardAvailable: ((Int) -> Void)?
 
     /// 剪贴板轮询（Phase 3）：connected 期间每 0.5s 检查 NSPasteboard.changeCount，
     /// 变化（非远程写入推进的基准）→ 通告服务器格式（有文本 → CF_UNICODETEXT）。
@@ -126,12 +131,14 @@ final class RDPNativeEngine: ObservableObject {
     ///   - startImmediately: false = 延迟启动（v0.28.39 首次自适应；宿主视图测量后
     ///     再 start），true = 立即连接（测试/无视图场景，行为与 v0.28.38 一致）
     init(config: SessionConfig, username: String, domain: String?, password: String,
-         fingerprint: String?, initialSize: CGSize, startImmediately: Bool = true) {
+         fingerprint: String?, initialSize: CGSize, startImmediately: Bool = true,
+         fileClipboardEnabled: Bool = true) {
         self.config = config
         self.username = username
         self.domain = domain
         self.password = password
         self.fingerprint = fingerprint
+        self.fileClipboardEnabled = fileClipboardEnabled
         box = Box()
 
         if startImmediately {
@@ -204,6 +211,8 @@ final class RDPNativeEngine: ObservableObject {
         }
         engine = e
         box.engine = self
+        // v0.28.40：文件剪贴板开关（须在 start 前设置——通道连接时读取）
+        tfrdp_engine_set_file_clipboard(e, fileClipboardEnabled, tfrdp_on_clip_files)
 
         guard tfrdp_engine_start(e) else {
             tfrdp_engine_destroy(e)
@@ -346,6 +355,15 @@ final class RDPNativeEngine: ObservableObject {
         }
     }
 
+    /// 远程文件已挂到本机粘贴板（C 层主线程回调）：推进 changeCount 基准——
+/// 否则下一轮轮询会把自己挂载的文件误判为本地复制，读取 file-url 会触发
+/// provider 立即下载（阻塞主线程，用户明确要求避免）。
+    func handleRemoteFilesAvailable(_ count: Int) {
+        pasteboardChangeBaseline = NSPasteboard.general.changeCount
+        Self.rdpLog.notice("rdp: 远程文件已在粘贴板（顶层 \(count) 项，粘贴时下载内容）")
+        onFileClipboardAvailable?(count)
+    }
+
     /// 轮询启动/停止（connected 期间持续；断开/失败即停）
     private func startPasteboardPolling() {
         guard pasteboardTimer == nil else { return }
@@ -364,10 +382,30 @@ final class RDPNativeEngine: ObservableObject {
 
     private func pollPasteboard() {
         guard let engine else { return }
+        // 先泵：把远程到达的文件列表挂到本机粘贴板（NSPasteboard 只能主线程操作）。
+        // offer 会改变 changeCount，回调里会推进基准，避免把自己挂载的内容误判为本地复制
+        // 再去读粘贴板——那会触发 provider 立即下载（阻塞主线程）。
+        tfrdp_engine_pump_main(engine)
+
         let pasteboard = NSPasteboard.general
         let current = pasteboard.changeCount
         guard current != pasteboardChangeBaseline else { return }
         pasteboardChangeBaseline = current
+
+        // 只查类型不读数据：读 file-url 会触发我们的惰性 provider 立刻下载远程文件
+        let hasFiles = pasteboard.types?.contains(.fileURL) == true
+        if hasFiles {
+            let count = tfrdp_engine_refresh_local_files(engine, false)
+            if count > 0 {
+                Self.rdpLog.notice("rdp: 本地文件已通告服务器（顶层 \(count) 项，粘贴时传输内容）")
+            } else {
+                // 文件无法表示（超长名等）或读取失败：退化为纯文本通告
+                let hasText = (pasteboard.string(forType: .string)?.isEmpty == false)
+                tfrdp_engine_notify_clipboard_changed(engine, hasText)
+            }
+            return
+        }
+
         let hasText = (pasteboard.string(forType: .string)?.isEmpty == false)
         tfrdp_engine_notify_clipboard_changed(engine, hasText)
         if hasText { Self.rdpLog.notice("rdp: 本地剪贴板变化已通告服务器（含文本）") }
@@ -602,5 +640,17 @@ private func tfrdp_on_clip_request(_ user: UnsafeMutableRawPointer?) {
     Task { @MainActor in
         guard !target.closed else { return }
         target.handleClipboardRequest()
+    }
+}
+
+// MARK: - 文件剪贴板回调（v0.28.40；C 层已在主线程调用）
+
+private func tfrdp_on_clip_files(_ user: UnsafeMutableRawPointer?, _ count: Int32) {
+    guard let user,
+          let target = Unmanaged<RDPNativeEngine.Box>.fromOpaque(user)
+              .takeUnretainedValue().engine else { return }
+    Task { @MainActor in
+        guard !target.closed else { return }
+        target.handleRemoteFilesAvailable(Int(count))
     }
 }

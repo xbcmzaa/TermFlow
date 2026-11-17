@@ -83,6 +83,11 @@ final class SuggestionController: ObservableObject {
         if activeProfile?.cliMode != .unknown {
             activeProfile?.cliMode = .unknown
         }
+        // B3-C：断开 / 重连时清除旁路观察值 —— 新会话必须从 unknown 重新观察，
+        // 旧会话的模式不得被当作当前事实（否则面板会按过期模式过滤命令）。
+        if let sessionID = sessionAdapter?.config.id {
+            ObservedCLIModeStore.shared.clear(sessionID: sessionID)
+        }
         activeFingerprint = nil
         hide()
     }
@@ -319,6 +324,12 @@ final class SuggestionController: ObservableObject {
         if let confirmed, confirmed != profile.cliMode {
             profile.cliMode = confirmed
             activeProfile = profile
+            // B3-C（ADR-023）：把**已确认**的模式旁路给命令中心（面板据此刻过滤网络命令）。
+            // 只写观察值，不改变补全引擎的候选 / 排序 / 键盘行为；
+            // 会话 ID 取自会话配置（SSH 与 Raw 适配层都有 `config`）。
+            if let sessionID = sessionAdapter?.config.id {
+                ObservedCLIModeStore.shared.update(confirmed, for: sessionID)
+            }
         }
 
         // 网络指纹：上下文 + 模式 + 抑制 + 设置（cliMode 参与指纹——模式确认

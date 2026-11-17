@@ -239,9 +239,22 @@ struct CommandCenterContext: Equatable, Hashable, Sendable {
     var isConnected: Bool
     var detectionSource: DetectionSource
     /// 当前会话的 CLI 模式（v0.31.1：参与直接执行权限判定）。
-    /// 终端提示符检测不存在，恒为 .unknown（如实：未识别）；
+    ///
+    /// **只有两处会写非 unknown 值**（B3-C / ADR-023）：
+    /// `ObservedCLIModeStore.apply(to:sessionID:)` —— 来自提示符被动检测器的**已确认**结果。
+    /// `resolve` 自身仍恒 `.unknown`（如实：解析阶段没有任何模式证据）。
     /// unknown 时带模式要求的命令一律不提供直接执行（保守策略），插入终端不受限。
     var currentCLIMode: CLIMode
+    /// `currentCLIMode` 是否来自**已确认的观察**（提示符跨代次稳定匹配）。
+    ///
+    /// 这是事实等级（`CommandFactLevels.cliMode`）的唯一判据：
+    /// - `true` + 非 unknown → `.observed` → **允许**确定性过滤（B2 的 G-6 由此解除）；
+    /// - `false` → `.unknown` → 只可用于搜索 / 排序 / 辅助提示，**不得**过滤命令。
+    ///
+    /// 为什么必须显式标记而不是「非 unknown 即 observed」：
+    /// 将来若出现「手动指定模式」或「设备探测模式」，它们的可信度来源不同（observed / probed），
+    /// 用值本身判断会让三者混成一个等级。
+    var cliModeObserved: Bool
     /// systemd 可用（PID 1 实测探测，经监控采集回写 commandInit；
     /// 未探测到 = false，systemd 依赖命令被保守过滤，不凭发行版名称推断）
     var systemdAvailable: Bool
@@ -256,6 +269,7 @@ struct CommandCenterContext: Equatable, Hashable, Sendable {
          isConnected: Bool = false,
          detectionSource: DetectionSource = .none,
          currentCLIMode: CLIMode = .unknown,
+         cliModeObserved: Bool = false,
          systemdAvailable: Bool = false) {
         self.sessionProtocol = sessionProtocol
         self.environment = environment
@@ -267,6 +281,7 @@ struct CommandCenterContext: Equatable, Hashable, Sendable {
         self.isConnected = isConnected
         self.detectionSource = detectionSource
         self.currentCLIMode = currentCLIMode
+        self.cliModeObserved = cliModeObserved
         self.systemdAvailable = systemdAvailable
     }
 

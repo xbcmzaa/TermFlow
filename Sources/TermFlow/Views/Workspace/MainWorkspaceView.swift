@@ -709,26 +709,38 @@ struct MainWorkspaceView: View {
     }
 
     /// 左栏「命令」页的上下文：取当前激活标签的真实会话配置
+    ///
+    /// B3-C：解析后统一叠加「提示符已确认的 CLI 模式」（`ObservedCLIModeStore`）。
+    /// 叠加只发生在网络设备 CLI 环境下，Linux / 桌面 / 通用终端逐字段不变。
     private var activeCommandContext: CommandCenterContext? {
         guard let tab = appState.openTabs.first(where: { $0.id == appState.activeTabID }) else {
             return nil
         }
         switch tab {
         case .terminal(let session):
-            return CommandCenterContext.resolve(for: session.config,
-                                                isConnected: session.phase == .connected)
+            return observedCommandContext(for: session.config,
+                                          isConnected: session.phase == .connected)
         case .vnc(let model):
-            return CommandCenterContext.resolve(for: model.config,
-                                                isConnected: model.phase == .connected)
+            return observedCommandContext(for: model.config,
+                                          isConnected: model.phase == .connected)
         case .telnet(let session):
-            return CommandCenterContext.resolve(for: session.config,
-                                                isConnected: session.phase == .connected)
+            return observedCommandContext(for: session.config,
+                                          isConnected: session.phase == .connected)
         case .serial(let session):
-            return CommandCenterContext.resolve(for: session.config,
-                                                isConnected: session.phase == .connected)
+            return observedCommandContext(for: session.config,
+                                          isConnected: session.phase == .connected)
         case .rdp, .files:
             return nil
         }
+    }
+
+    /// 解析上下文 + 叠加 CLI 模式观察值（唯一入口，避免各分支各写一遍）
+    private func observedCommandContext(for config: SessionConfig,
+                                        isConnected: Bool) -> CommandCenterContext? {
+        ObservedCLIModeStore.shared.apply(
+            to: CommandCenterContext.resolve(for: config, isConnected: isConnected),
+            sessionID: config.id
+        )
     }
 
     private var realSessions: [TerminalSession] {

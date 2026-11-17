@@ -96,13 +96,24 @@ struct QuickCommandPanel: View {
                                    recentIDs: stateStore.recentIDs())
     }
 
-    /// 网络设备会话 + CLI 模式未确认 → 只显示模式无关命令（B2 审计 G-6）。
+    /// 网络设备会话的 CLI 模式状态条（B2 提示 + B3 确认态）。
     ///
-    /// 不是"收紧"：`NetworkCommandNode.isVisible(in: .unknown)` 一直是这条规则，
-    /// 只是接入面板后用户第一次会看到"命令比预期少"，因此显式说明原因。
-    private var showsUnconfirmedModeNotice: Bool {
-        guard let context, context.isConnected else { return false }
-        return context.environment.isNetworkCLI && context.currentCLIMode == .unknown
+    /// 三种状态，**只表达事实，不改变过滤**：
+    /// - 非网络会话 → 无条；
+    /// - 网络会话 + 模式未确认 → 警示条（B2 既有文案），因为用户会看到「命令比预期少」；
+    /// - 网络会话 + 模式已确认（提示符跨代次稳定匹配）→ 信息条，标明当前模式，
+    ///   解释「为什么这条命令出现了 / 没出现」。
+    ///
+    /// 过滤规则本身仍由 `NetworkCommandNode.isVisible(in:)` 决定 —— 本视图不复制任何模式规则。
+    private enum NetworkModeBanner: Equatable {
+        case confirmed(String)
+        case unconfirmed
+    }
+
+    private var networkModeBanner: NetworkModeBanner? {
+        guard let context, context.isConnected, context.environment.isNetworkCLI else { return nil }
+        guard context.cliModeObserved, context.currentCLIMode != .unknown else { return .unconfirmed }
+        return .confirmed(context.currentCLIMode.label)
     }
 
     // MARK: - 视图
@@ -117,7 +128,7 @@ struct QuickCommandPanel: View {
             VStack(alignment: .leading, spacing: 0) {
                 header
                 categoryBar
-                if showsUnconfirmedModeNotice { networkModeNotice }
+                if let banner = networkModeBanner { networkModeNotice(banner) }
                 Divider().background(TermFlowPalette.divider)
                 commandList
                 if !canFill { fillTargetNotice }
@@ -264,23 +275,39 @@ struct QuickCommandPanel: View {
         .frame(height: 34)
     }
 
-    // MARK: 网络模式提示（B2）
+    // MARK: 网络模式提示（B2 未确认 / B3 已确认）
 
-    private var networkModeNotice: some View {
+    @ViewBuilder
+    private func networkModeNotice(_ banner: NetworkModeBanner) -> some View {
         HStack(spacing: 6) {
-            Image(systemName: "questionmark.circle")
+            Image(systemName: banner == .unconfirmed ? "questionmark.circle" : "checkmark.circle")
                 .font(.system(size: 10))
-                .foregroundStyle(TermFlowPalette.statusWarn)
-            Text("CLI 模式未确认：仅显示模式无关的网络命令；系统视图 / 接口视图等命令需确认模式后出现")
+                .foregroundStyle(banner == .unconfirmed ? TermFlowPalette.statusWarn : TermFlowPalette.textTertiary)
+            Text(bannerText(banner))
                 .font(.system(size: 10))
                 .foregroundStyle(TermFlowPalette.textSecondary)
                 .lineLimit(1)
             Spacer(minLength: 0)
+            if case .confirmed = banner {
+                Text("来自提示符识别")
+                    .font(.system(size: 9))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+            }
         }
         .padding(.horizontal, 16)
         .frame(height: 22)
-        .background(TermFlowPalette.statusWarn.opacity(0.06))
+        .background((banner == .unconfirmed ? TermFlowPalette.statusWarn : TermFlowPalette.textTertiary)
+            .opacity(0.06))
         .overlay(alignment: .bottom) { Rectangle().fill(TermFlowPalette.divider).frame(height: 1) }
+    }
+
+    private func bannerText(_ banner: NetworkModeBanner) -> String {
+        switch banner {
+        case .confirmed(let label):
+            return "当前 CLI 模式：\(label)（只显示该模式下可用的网络命令）"
+        case .unconfirmed:
+            return "CLI 模式未确认：仅显示模式无关的网络命令；系统视图 / 接口视图等命令需确认模式后出现"
+        }
     }
 
     // MARK: 命令列表

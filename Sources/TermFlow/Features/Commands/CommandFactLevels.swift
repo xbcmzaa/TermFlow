@@ -64,7 +64,7 @@ struct CommandFactLevels: Hashable, Sendable {
     let vendor: ContextFactLevel
     /// Shell 类型（**恒 `.unknown`**：`commandShell` 双生产者）
     let shell: ContextFactLevel
-    /// CLI 模式（**恒 `.unknown`**：当前无写入通道）
+    /// CLI 模式（**条件投影**：仅「提示符已确认」时为 `.observed`，否则 `.unknown`）
     let cliMode: ContextFactLevel
     /// systemd 可用性（**恒 `.unknown`**：`commandInit` 双生产者）
     let systemd: ContextFactLevel
@@ -80,9 +80,21 @@ struct CommandFactLevels: Hashable, Sendable {
             // 字段值仍可读、可用于搜索 / 排序 / 辅助提示，
             // 但**不得**作为确定性过滤依据。
             shell: .unknown,
-            cliMode: .unknown,
+            // B3-C（ADR-023）：唯一例外 —— 提示符被动检测器**已确认**的模式是 observed 级证据。
+            // 判据是 `cliModeObserved` 标记（写入方只有 `ObservedCLIModeStore`），
+            // **不是**「值非 unknown」：否则将来任何写值路径都会自动获得过滤权。
+            cliMode: cliModeLevel(of: context),
             systemd: .unknown
         )
+    }
+
+    /// CLI 模式等级：已确认观察 → `.observed`；其余（含值为未知 / 来源不可辨）→ `.unknown`
+    ///
+    /// 注意 `.inferred` **永不**在 CLI 模式上出现 —— 本字段没有任何推断来源
+    /// （任务书 §5.2：禁止仅凭命令字符串猜测模式）。
+    private static func cliModeLevel(of context: CommandCenterContext) -> ContextFactLevel {
+        guard context.currentCLIMode != .unknown, context.cliModeObserved else { return .unknown }
+        return .observed
     }
 
     /// 环境等级：手动指定 = `.observed`；SSH 探测 = `.probed`；其余（含通用终端）= `.unknown`

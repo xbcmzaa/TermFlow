@@ -242,6 +242,9 @@ final class CommandCenterQueryService: CommandQueryService, @unchecked Sendable 
             context.isConnected ? "1" : "0",
             context.detectionSource.rawValue,
             context.currentCLIMode.rawValue,
+            // B3-C：模式值相同但「是否已确认」不同 → 过滤结果不同（网络命令可见集合），
+            // 两者必须分开缓存，否则未确认会话会复用已确认会话的索引。
+            context.cliModeObserved ? "o" : "-",
             context.systemdAvailable ? "1" : "0",
         ].joined(separator: "|")
     }

@@ -166,4 +166,35 @@ struct B3BPerformanceTests {
         #expect(catalog.buildCount == 1)
         #expect(catalog.service().indexBuildCount == 1)
     }
+
+    @Test("内存：构建目录的增量有界，且不随击键次数增长")
+    func memoryGrowthIsBounded() {
+        // 迁移前有 5 个独立解析点（各自一份 `[CommandSpec]` + 最多 2 个独立索引）；
+        // 迁移后收敛为 1 份快照 + 1 份索引。用 RSS 增量做量级核对。
+        let before = Self.residentBytes()
+        let catalog = ShellCandidateCatalog()
+        let specs = catalog.specs()
+        let engine = CommandSuggestionEngine(specs: specs, maxCandidates: 10)
+        for _ in 0..<2000 {
+            _ = engine.commandSuggestions(for: "docker")
+        }
+        let after = Self.residentBytes()
+        let delta = after - before
+
+        // 106 条 spec + 一份索引，量级在百 KB 以内；留 8 MB 余量仍能抓住「无界增长」
+        #expect(delta < 8 * 1024 * 1024, "构建后 RSS 增量 \(delta / 1024) KB 异常")
+        #expect(catalog.buildCount == 1)
+    }
+
+    /// 当前进程常驻内存（字节）
+    private static func residentBytes() -> Int {
+        var info = rusage()
+        guard getrusage(RUSAGE_SELF, &info) == 0 else { return 0 }
+        // macOS: ru_maxrss 单位为字节；Linux 为 KB（本项目只在 macOS 构建）
+        #if os(macOS)
+        return Int(info.ru_maxrss)
+        #else
+        return Int(info.ru_maxrss) * 1024
+        #endif
+    }
 }

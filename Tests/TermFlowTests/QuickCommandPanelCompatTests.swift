@@ -222,15 +222,20 @@ struct QuickCommandPanelCompatTests {
 
     // MARK: - 二、上下文矩阵（含 VNC / RDP）
 
-    @Test("C1 矩阵：11 种面板状态全部与清理前一致",
+    @Test("C1 矩阵：11 种面板状态 —— 旧路径部分逐字段不变，设备会话末尾追加本厂商知识库",
           arguments: panelStates())
     func compatibilityAcrossPanelStates(state: PanelState) throws {
         let h = try Self.harness(Self.fixtureSnippets())
         let items = Self.panel(h, context: state.context).allItems
         let baseline = Self.baseline(h, context: state.context)
+        // B2 起设备会话会刻意多出厂商知识库（追加在末尾、不重排旧条目）——
+        // 判据因此是「旧路径部分逐字段相等 + 追加段与 Adapter 产出逐位相等」。
+        let expectedIDs = baseline.map(\.id)
+            + VendorKnowledgeTestSupport.visibleNetworkIDs(state.context)
 
-        #expect(items.map(\.id) == baseline.map(\.id), "\(state.label)：ID 数组必须逐位相等")
-        #expect(items == baseline, "\(state.label)：展示字段必须全等")
+        #expect(items.map(\.id) == expectedIDs, "\(state.label)：ID 数组必须逐位相等")
+        #expect(Array(items.prefix(baseline.count)) == baseline,
+                "\(state.label)：旧路径部分 13 个字段必须全等")
 
         if state.context == nil || state.context?.isConnected == false {
             #expect(items.allSatisfy { $0.source == .custom }, "\(state.label)：不得凭空出现预置")

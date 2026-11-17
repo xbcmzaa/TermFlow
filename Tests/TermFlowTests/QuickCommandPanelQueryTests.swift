@@ -353,8 +353,15 @@ struct QuickCommandPanelQueryTests {
         if context.isConnected {
             let unified = Self.unifiedItems(snippets: snippets, presetStateStore: store,
                                             context: context, model: QuickCommandPanelModel())
-            #expect(unified.map(\.id) == legacy.map(\.id))
-            #expect(unified == legacy)
+            // B2 起：**设备会话**的面板会刻意追加该厂商的网络知识命令（追加在末尾、不重排旧条目）。
+            // 因此判据从「完全相等」升级为「旧路径部分逐字段相等 + 末尾追加集合与顺序完全相等」。
+            let expectedIDs = legacy.map(\.id)
+                + VendorKnowledgeTestSupport.visibleNetworkIDs(context)
+            #expect(unified.map(\.id) == expectedIDs, "完整 ID 数组必须逐位相等（含 B2 追加段）")
+            #expect(Array(unified.prefix(legacy.count)) == legacy,
+                    "旧路径部分（自定义 + 预置）13 个字段必须全等")
+            #expect(unified.dropFirst(legacy.count).allSatisfy { $0.source == .vendor },
+                    "追加段必须全部是厂商知识库条目")
         } else {
             // 未连接：旧路径预置恒为空，统一层不得介入
             #expect(legacy.allSatisfy { $0.source == .custom })

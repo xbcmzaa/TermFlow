@@ -377,6 +377,13 @@ struct CommandQueryDedupToggleTests {
         let on = elapsed(deduplicates: true)
         let off = elapsed(deduplicates: false)
 
+        print("""
+        [D7-T-13] 300 条 × 200 次查询：去重开 \(String(format: "%.1f", on * 1000)) ms / \
+        关 \(String(format: "%.1f", off * 1000)) ms，单次约 \
+        \(String(format: "%.3f", on / 200 * 1000)) / \(String(format: "%.3f", off / 200 * 1000)) ms，\
+        索引构建次数 \(service.indexBuildCount)
+        """)
+
         // Debug `-Onone` 下的宽松上界：只拦截「数量级退化」，不作为 2 ms 目标的达成证据
         #expect(on < 2.0)
         #expect(off < 2.0)

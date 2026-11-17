@@ -296,6 +296,71 @@ struct QuickCommandPanelQueryTests {
         #expect(searchedA.map(\.id) == searchedB.map(\.id))
     }
 
+    // MARK: - TCR-1 矩阵：跨协议 / 跨厂商 / 跨环境
+
+    /// 覆盖面板真实会遇到的上下文组合：
+    /// Linux SSH、Cisco、Huawei、H3C、Ruijie、Telnet、Serial、通用终端。
+    /// 每个上下文都要求 ID 数组**逐位相等**，且字段全等。
+    nonisolated static func contextMatrix() -> [CommandCenterContext] {
+        var contexts: [CommandCenterContext] = [
+            CommandCenterContext(sessionProtocol: .ssh, environment: .linuxPosix,
+                                 vendor: .linux, shell: .bash, isConnected: true,
+                                 detectionSource: .manual, systemdAvailable: true),
+            CommandCenterContext(sessionProtocol: .ssh, environment: .linuxBusybox,
+                                 vendor: .linux, shell: .ash, isConnected: true,
+                                 detectionSource: .manual, systemdAvailable: false),
+            CommandCenterContext(sessionProtocol: .ssh, environment: .ciscoIOS,
+                                 vendor: .cisco, isConnected: true,
+                                 detectionSource: .manual, currentCLIMode: .privilegedView),
+            CommandCenterContext(sessionProtocol: .ssh, environment: .huaweiVRP,
+                                 vendor: .huawei, isConnected: true,
+                                 detectionSource: .manual, currentCLIMode: .userView),
+            CommandCenterContext(sessionProtocol: .ssh, environment: .h3cComware,
+                                 vendor: .h3c, isConnected: true,
+                                 detectionSource: .manual, currentCLIMode: .userView),
+            CommandCenterContext(sessionProtocol: .ssh, environment: .ruijieRGOS,
+                                 vendor: .ruijie, isConnected: true,
+                                 detectionSource: .manual, currentCLIMode: .userView),
+            CommandCenterContext(sessionProtocol: .telnet, environment: .genericTerminal,
+                                 vendor: .unknown, isConnected: true, detectionSource: .manual),
+            CommandCenterContext(sessionProtocol: .serial, environment: .genericTerminal,
+                                 vendor: .unknown, isConnected: true, detectionSource: .manual),
+        ]
+        // 未连接（旧路径恒不取预置）
+        contexts.append(CommandCenterContext(sessionProtocol: .ssh, environment: .linuxPosix,
+                                             vendor: .linux, shell: .bash, isConnected: false))
+        return contexts
+    }
+
+    @Test("TCR-1 矩阵：每个上下文下两条路径逐位一致",
+          arguments: contextMatrix())
+    func tcr1AcrossContexts(context: CommandCenterContext) {
+        let store = Self.inMemoryPresetStore()
+        let snippets = [
+            Self.makeSnippet(id: "AAAAAAAA-0000-0000-0000-000000000001", name: "磁盘", content: "df -h"),
+            Self.makeSnippet(id: "AAAAAAAA-0000-0000-0000-000000000002", name: "内存", content: "free -m"),
+            // 旧命令形态（无任何适用范围标注）：仅 SSH 可见
+            Self.makeSnippet(id: "AAAAAAAA-0000-0000-0000-000000000003", name: "旧命令",
+                             content: "uptime", protocolsRaw: nil,
+                             environmentsRaw: nil, vendorsRaw: nil),
+            // 限定 telnet：仅在 telnet 上下文可见
+            Self.makeSnippet(id: "AAAAAAAA-0000-0000-0000-000000000004", name: "telnet 命令",
+                             content: "show version", protocolsRaw: "telnet",
+                             environmentsRaw: nil, vendorsRaw: nil),
+        ]
+
+        let legacy = Self.legacyItems(snippets: snippets, presetStateStore: store, context: context)
+        if context.isConnected {
+            let unified = Self.unifiedItems(snippets: snippets, presetStateStore: store,
+                                            context: context, model: QuickCommandPanelModel())
+            #expect(unified.map(\.id) == legacy.map(\.id))
+            #expect(unified == legacy)
+        } else {
+            // 未连接：旧路径预置恒为空，统一层不得介入
+            #expect(legacy.allSatisfy { $0.source == .custom })
+        }
+    }
+
     // MARK: - 缓存与索引构建次数
 
     @Test("缓存：重复取数只构建一次索引；数据变化才重建服务")

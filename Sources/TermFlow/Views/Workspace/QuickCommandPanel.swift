@@ -40,6 +40,8 @@ struct QuickCommandPanel: View {
     @FocusState private var focusArea: FocusArea?
     @State private var parameterPreset: PresetCommand?
     @State private var detailPreset: PresetCommand?
+    /// 网络知识库命令详情（B2；数据来自 `model.command(id:)`，不走预置库）
+    @State private var detailCommand: UnifiedCommand?
     /// 插入冲突：当前终端已有未完成输入，等待用户明确选择
     @State private var pendingInsert: (item: QuickCommandItem, command: String)?
     @State private var showConflictAlert = false
@@ -78,6 +80,15 @@ struct QuickCommandPanel: View {
                                    recentIDs: stateStore.recentIDs())
     }
 
+    /// 网络设备会话 + CLI 模式未确认 → 只显示模式无关命令（B2 审计 G-6）。
+    ///
+    /// 不是"收紧"：`NetworkCommandNode.isVisible(in: .unknown)` 一直是这条规则，
+    /// 只是接入面板后用户第一次会看到"命令比预期少"，因此显式说明原因。
+    private var showsUnconfirmedModeNotice: Bool {
+        guard let context, context.isConnected else { return false }
+        return context.environment.isNetworkCLI && context.currentCLIMode == .unknown
+    }
+
     // MARK: - 视图
 
     var body: some View {
@@ -90,6 +101,7 @@ struct QuickCommandPanel: View {
             VStack(alignment: .leading, spacing: 0) {
                 header
                 categoryBar
+                if showsUnconfirmedModeNotice { networkModeNotice }
                 Divider().background(TermFlowPalette.divider)
                 commandList
                 if !canFill { fillTargetNotice }
@@ -133,6 +145,10 @@ struct QuickCommandPanel: View {
         }
         .sheet(item: $detailPreset) { preset in
             PresetDetailSheet(preset: preset, vendor: context?.vendor)
+        }
+        // B2：网络知识库命令详情（与预置详情同一版式族，入口只在厂商知识库条目上出现）
+        .sheet(item: $detailCommand) { command in
+            NetworkCommandDetailSheet(command: command, vendor: context?.vendor)
         }
         .alert("终端已有未完成的输入", isPresented: $showConflictAlert) {
             Button("替换", role: .destructive) {
@@ -230,6 +246,25 @@ struct QuickCommandPanel: View {
             .padding(.horizontal, 16)
         }
         .frame(height: 34)
+    }
+
+    // MARK: 网络模式提示（B2）
+
+    private var networkModeNotice: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "questionmark.circle")
+                .font(.system(size: 10))
+                .foregroundStyle(TermFlowPalette.statusWarn)
+            Text("CLI 模式未确认：仅显示模式无关的网络命令；系统视图 / 接口视图等命令需确认模式后出现")
+                .font(.system(size: 10))
+                .foregroundStyle(TermFlowPalette.textSecondary)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 22)
+        .background(TermFlowPalette.statusWarn.opacity(0.06))
+        .overlay(alignment: .bottom) { Rectangle().fill(TermFlowPalette.divider).frame(height: 1) }
     }
 
     // MARK: 命令列表
@@ -373,6 +408,11 @@ struct QuickCommandPanel: View {
             if let preset = presetFor(item) {
                 Button("查看详情…") { detailPreset = preset }
                 Button("复制为自定义命令") { copyAsCustom(preset) }
+            }
+            // B2：网络知识库条目只提供「详情」，**不提供「直接执行」**
+            // （任务书 §七：知识库命令默认只是知识 / 插入建议，不得自动执行）
+            if item.isVendorKnowledge, let command = model.command(id: item.id) {
+                Button("查看详情…") { detailCommand = command }
             }
             Divider()
             Button(stateStore.isFavorite(item.id) ? "取消收藏" : "收藏") {

@@ -47,17 +47,17 @@ struct QuickCommandPanel: View {
 
     // MARK: - 数据源（经适配层，不碰表）
 
-    /// 面板条目。
+    /// 面板条目（**真实取数路径，测试直接校验这里**）。
     ///
     /// **两条通路（D1）**：
     /// - 上下文可用（`context != nil && isConnected`）→ 统一查询（B1-B1），
     ///   显式 `deduplicatesResults = false` + `preservesSourceOrder = true`，
     ///   条目集合与顺序都与旧路径一致；
-    /// - 其余情况（`context == nil` / 未连接）→ **旧路径一字不改**。
+    /// - 其余情况（`context == nil` / 未连接）→ **回退通路** `makeSnippetItems`
+    ///   （B1-C 已删除其中的预置组装：该分支自 B1-B1 起输入恒为空）。
     ///
-    /// 未连接时旧路径的预置恒为空（`PresetCommandLibrary.visible` 根本不被调用），
-    /// 因此这里不是「收紧」，而是保持旧语义。
-    private var allItems: [QuickCommandItem] {
+    /// 未连接时回退通路的预置恒为空，因此这里不是「收紧」，而是保持旧语义。
+    var allItems: [QuickCommandItem] {
         let snippets = store.snippets.filter(\.showInQuickBar)
 
         if let context, context.isConnected {
@@ -66,10 +66,8 @@ struct QuickCommandPanel: View {
                                context: context)
         }
 
-        // 旧路径（Phase A 之前的面板取数，保留为回退通路）
-        return QuickCommandCatalog.makeItems(snippets: snippets,
-                                             presets: [],
-                                             context: context)
+        // 回退通路（Phase A 之前的面板取数；预置组装已移交统一查询）
+        return QuickCommandCatalog.makeSnippetItems(snippets: snippets, context: context)
     }
 
     private var filteredItems: [QuickCommandItem] {

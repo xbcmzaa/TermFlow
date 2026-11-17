@@ -65,8 +65,15 @@ struct QuickCommandPanelTests {
             description: "查看运行时间", category: "基础信息",
             protocols: [.ssh], environments: [.genericTerminal], vendors: [.unknown]
         )
+        let context = CommandCenterContext(sessionProtocol: .ssh, environment: .genericTerminal,
+                                           vendor: .unknown, isConnected: true,
+                                           detectionSource: .manual)
 
-        let items = QuickCommandCatalog.makeItems(snippets: [snippet], presets: [preset], context: nil)
+        // B1-C：两来源装配的唯一生产入口已收敛到统一查询（面板回退通路只出自定义命令）
+        let commands = UserSnippetAdapter(snippets: [snippet]).entries(context: context)
+            + PresetCommandAdapter(presets: [preset]).entries(context: context)
+        let items = QuickCommandCatalog.items(from: commands)
+
         #expect(items.count == 2)
         let custom = items.first { $0.source == .custom }
         let system = items.first { $0.source == .system }
@@ -91,7 +98,7 @@ struct QuickCommandPanelTests {
         }
 
         let start = Date()
-        let items = QuickCommandCatalog.makeItems(snippets: snippets, presets: [], context: nil)
+        let items = QuickCommandCatalog.makeSnippetItems(snippets: snippets, context: nil)
         #expect(items.count == 300)
 
         let network = QuickCommandCatalog.filter(items: items, category: .network,

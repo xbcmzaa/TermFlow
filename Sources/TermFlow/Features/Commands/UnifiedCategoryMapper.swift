@@ -77,7 +77,7 @@ enum UnifiedCategoryMapper {
 
     /// 无法映射时的兜底（按来源区分，与现有面板行为保持一致）
     ///
-    /// - 用户自定义 → `.custom`（与 `QuickCommandCatalog.makeItems` 既有兜底一致）
+    /// - 用户自定义 → `.custom`（与 `QuickCommandCatalog.makeSnippetItems` 既有兜底一致）
     /// - 系统预置 → `.systemInfo`（同上）
     /// - Shell 知识库 → `.custom`（既有 5 类枚举已全部可映射，此处仅防御）
     /// - 厂商知识库 → `.network`（节点分类恒 `.network`）

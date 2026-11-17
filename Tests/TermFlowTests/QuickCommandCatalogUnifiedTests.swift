@@ -4,10 +4,10 @@ import Testing
 
 // MARK: - B1-A：统一命令 → 面板条目映射测试
 //
-// 本套测试只验证**映射层**，不接任何调用方（面板仍走 `makeItems`）。
+// 本套测试只验证**映射层**（不经过查询服务）。
 //
 // 核心手法：**同一份来源数据，两条路径各产出一次 `QuickCommandItem`，直接比较值相等**。
-//   - 路径 A（现状）：`QuickCommandCatalog.makeItems(...)`
+//   - 路径 A（冻结基线）：`LegacyPanelReference.items(...)`（清理前 `makeItems` 的逐行副本）
 //   - 路径 B（统一层）：`Adapter.entries(context:)` → `QuickCommandCatalog.items(from:)`
 // `QuickCommandItem` 是 `Hashable` 值类型，`==` 覆盖全部 13 个字段 ——
 // 任何字段漂移（分类、风险徽标、验证状态、标签、厂商文案…）都会让断言失败，
@@ -71,11 +71,11 @@ struct QuickCommandCatalogUnifiedTests {
                       parameters: parameters, verified: verified, tags: tags)
     }
 
-    /// 路径 A：现状面板取数（预置假设已按 visible 过滤，这里直接给已匹配的预置）
+    /// 路径 A：清理前的面板组装（冻结基线；预置假设已按 visible 过滤）
     static func legacyItems(snippets: [Snippet],
                             presets: [PresetCommand],
                             context: CommandCenterContext) -> [QuickCommandItem] {
-        QuickCommandCatalog.makeItems(snippets: snippets, presets: presets, context: context)
+        LegacyPanelReference.items(snippets: snippets, presets: presets, context: context)
     }
 
     /// 路径 B：统一层取数（Adapter → 映射）
@@ -89,7 +89,7 @@ struct QuickCommandCatalogUnifiedTests {
 
     // MARK: - TCR-5 黄金用例：逐字段等价
 
-    @Test("TCR-5 自定义命令：统一映射与 makeItems 逐字段完全相等")
+    @Test("TCR-5 自定义命令：统一映射与旧面板组装逐字段完全相等")
     func snippetGoldenEqualsLegacy() {
         let context = Self.linuxContext()
         let snippet = Self.makeSnippet(riskRaw: "low", outputSensitivityRaw: "sensitive")
@@ -115,7 +115,7 @@ struct QuickCommandCatalogUnifiedTests {
         #expect(!item.requiresParameters)
     }
 
-    @Test("TCR-5 系统预置：统一映射与 makeItems 逐字段完全相等")
+    @Test("TCR-5 系统预置：统一映射与旧面板组装逐字段完全相等")
     func presetGoldenEqualsLegacy() {
         let context = Self.linuxContext()
         let preset = Self.makePreset(verified: false, tags: ["基础", "状态"])

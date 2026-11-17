@@ -3,7 +3,9 @@ import Foundation
 // MARK: - 快捷命令面板展示模型 / 适配层（v0.36.0）
 //
 // 面板 UI 只依赖这里的 QuickCommandItem，不直接依赖 SnippetStore / snippet 表 / 补全知识库。
-// 未来统一命令中心接入时，只需在 makeItems 增加新的来源适配，UI 无需重写。
+// 来源适配有两个入口（B1-C 后）：
+//   - 已连接上下文：`items(from:)`（统一查询结果 → 面板条目，唯一映射点）
+//   - 上下文不可用：`makeSnippetItems(snippets:context:)`（回退通路，只出自定义命令）
 // 本适配层不修改任何既有模型、不迁移任何数据。
 
 /// 命令来源（对应任务书 §9.3 的来源标识预留，不新增无关字段）
@@ -64,12 +66,18 @@ struct QuickCommandItem: Identifiable, Hashable, Sendable {
 
 enum QuickCommandCatalog {
 
-    /// 从两个既有数据源组装面板列表。
-    /// - snippets: 已经过滤 showInQuickBar 的自定义命令（由调用方负责）
-    /// - presets: 已经过上下文匹配与启停过滤的预置命令（PresetCommandLibrary.visible）
-    static func makeItems(snippets: [Snippet],
-                          presets: [PresetCommand],
-                          context: CommandCenterContext?) -> [QuickCommandItem] {
+    /// **回退通路（B1-C 保留）**：只从自定义命令组装面板列表。
+    ///
+    /// 使用场景仅限「上下文不可用」：
+    /// - `context == nil`（RDP / 文件页 / 无打开标签）→ **不做任何上下文过滤**；
+    /// - `context != nil` 但**未连接** → 只做 `Snippet.isVisible(in:)` 的既有三道门。
+    ///
+    /// 已连接上下文一律走统一查询（`QuickCommandPanelModel.items`），
+    /// 预置命令的组装权已完全移交 `PresetCommandAdapter`（B1-C 清理）。
+    ///
+    /// - Parameter snippets: 已经过滤 `showInQuickBar` 的自定义命令（由调用方负责）
+    static func makeSnippetItems(snippets: [Snippet],
+                                 context: CommandCenterContext?) -> [QuickCommandItem] {
         var items: [QuickCommandItem] = []
 
         for snippet in snippets {
@@ -89,34 +97,6 @@ enum QuickCommandCatalog {
                 isSensitive: snippet.outputSensitivity == .sensitive,
                 requiresParameters: false,
                 verified: true
-            ))
-        }
-
-        for preset in presets {
-            let platforms = preset.environments.map(\.rawValue).sorted()
-            let vendorLabel: String?
-            if preset.vendors.isEmpty {
-                vendorLabel = nil
-            } else if preset.vendors.count == 1 {
-                vendorLabel = preset.vendors.first?.rawValue
-            } else {
-                vendorLabel = "多厂商"
-            }
-            items.append(QuickCommandItem(
-                id: "preset:\(preset.id)",
-                name: preset.name,
-                detail: preset.description,
-                content: preset.commandTemplate,
-                category: QuickCommandCategory.map(category: preset.category, tags: preset.tags)
-                    ?? .systemInfo,
-                tags: preset.tags,
-                source: .system,
-                platformLabel: platforms.isEmpty ? nil : platforms.joined(separator: "/"),
-                vendorLabel: vendorLabel,
-                riskLabel: preset.risk.label,
-                isSensitive: preset.outputSensitivity == .sensitive,
-                requiresParameters: preset.requiresParameters,
-                verified: preset.verified
             ))
         }
 
@@ -153,9 +133,9 @@ enum QuickCommandCatalog {
 
 // MARK: - 统一命令 → 面板条目（Phase B / B1-A）
 //
-// 本扩展是「统一层 → 面板展示模型」的**唯一转换点**。
-// B1-A 只建立映射，**不接任何调用方**：面板仍走 `makeItems`，四个来源数据一字未改，
-// 查询服务不会被触发，命令执行路径零接触。
+// 本扩展是「统一层 → 面板展示模型」的**唯一转换点**（B1-B 起由面板实际使用）。
+// 旧的双来源组装实现已在 B1-C 删除；其**逐行冻结副本**保留在测试目标
+// （`Tests/TermFlowTests/LegacyPanelReference.swift`），仅作为等价性比对的独立参照。
 //
 // 三条展示规则直接来自 D3（保持面板现有语义），每一条都对应一个真实回归风险：
 //
@@ -173,7 +153,7 @@ enum QuickCommandCatalog {
 // └──────────────────────────────────────────────────────────────────────────────┘
 //
 // 本层**不排序、不去重、不过滤**：输入顺序即输出顺序，条目数量由查询层决定。
-// 排序（D2：保持现状插入序）属 B1-B 的 `preservesSourceOrder`，不在此实现。
+// 排序（D2：保持现状插入序）由 `preservesSourceOrder` 在查询层实现，不在此处。
 
 extension QuickCommandCatalog {
 
@@ -182,8 +162,9 @@ extension QuickCommandCatalog {
     /// - Parameter commands: 查询层已经过滤 / 去重后的结果（顺序保持原样）
     /// - Returns: 与输入等长、同序的面板条目
     ///
-    /// 字段对应关系（逐字段见 `makeItem(from:)`）与现有 `makeItems` **逐字段等价**，
-    /// 由 `QuickCommandCatalogUnifiedTests` 用「同一份数据两条路径产出相同 `QuickCommandItem`」锁定。
+    /// 字段对应关系（逐字段见 `makeItem(from:)`）与旧面板组装**逐字段等价**，
+    /// 由 `QuickCommandCatalogUnifiedTests` / `QuickCommandPanelQueryTests` 用
+    /// 「同一份数据两条路径产出相同 `QuickCommandItem`」对冻结基线 `LegacyPanelReference` 锁定。
     static func items(from commands: [UnifiedCommand]) -> [QuickCommandItem] {
         commands.map { makeItem(from: $0) }
     }
@@ -217,7 +198,7 @@ extension QuickCommandCatalog {
 
     // MARK: 规则 ① 分类
 
-    /// 面板分类：**委托面板自己的映射表**（与 `makeItems` 同一条表达式，规则零复制）。
+    /// 面板分类：**委托面板自己的映射表**（与 `makeSnippetItems` 同一条表达式，规则零复制）。
     ///
     /// 不使用 `command.category`：统一层的 G8 细分是给统一层消费者用的，
     /// 面板侧沿用现状，避免自定义命令离开「自定义」分类。
@@ -227,7 +208,7 @@ extension QuickCommandCatalog {
                                                  tags: command.tags) {
             return mapped
         }
-        // 兜底与 `makeItems` 一致：自定义 → .custom，预置 → .systemInfo。
+        // 兜底与 `makeSnippetItems` 一致：自定义 → .custom，预置 → .systemInfo。
         // 知识库两类在 B1 不使用；这里给出保守值，B2 接入前须复核（计划 §3.4-①）。
         switch command.source {
         case .userSnippet: return .custom
@@ -239,7 +220,7 @@ extension QuickCommandCatalog {
 
     // MARK: 规则 ② 平台 / 厂商标签
 
-    /// 平台标签：**只取环境维度**（`makeItems` 现状即如此，协议不参与标签）。
+    /// 平台标签：**只取环境维度**（`makeSnippetItems` 现状即如此，协议不参与标签）。
     ///
     /// 若改成「协议 + 环境」拼接，仅有协议限制的命令会凭空多出一个标签 —— 属可见变化。
     private static func platformLabel(from scope: PlatformScope?) -> String? {
@@ -249,7 +230,7 @@ extension QuickCommandCatalog {
     }
 
     /// 厂商标签（两种来源规则不同，**不得合并**）：
-    /// - 自定义：取声明集合首元素（`makeItems` 现状；用户只选一个时就是它）
+    /// - 自定义：取声明集合首元素（`makeSnippetItems` 现状；用户只选一个时就是它）
     /// - 预置：空 → nil，单个 → 名称，多个 → 「多厂商」
     private static func vendorLabel(for source: CommandSourceKind,
                                     vendors: Set<DeviceVendor>) -> String? {

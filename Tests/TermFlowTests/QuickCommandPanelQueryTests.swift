@@ -7,7 +7,7 @@ import Testing
 // 核心判据是 **TCR-1：切换前后命令 ID 数组逐位相等**。
 // 做法：同一份来源数据，两条路径各取一次面板条目，直接比较**完整 ID 数组**（不是条数）。
 //
-//   路径 A（旧）：`PresetCommandLibrary.visible` + `QuickCommandCatalog.makeItems`
+//   路径 A（旧）：`PresetCommandLibrary.visible` + `LegacyPanelReference.items`（冻结基线）
 //   路径 B（新）：`QuickCommandPanelModel.items` → 统一查询 → 映射
 //
 // 顺序必须逐一相等：只比条数会漏掉「顺序被排序重排」这类回归。
@@ -53,7 +53,7 @@ struct QuickCommandPanelQueryTests {
         return snippet
     }
 
-    /// 旧路径（面板切换前的实现，原样复刻）
+    /// 旧路径（面板切换前的实现；组装部分为 B1-C 的冻结基线，预置过滤仍是生产代码）
     static func legacyItems(snippets: [Snippet],
                             presetStateStore: CommandPresetStateStore,
                             context: CommandCenterContext?) -> [QuickCommandItem] {
@@ -65,7 +65,7 @@ struct QuickCommandPanelQueryTests {
         } else {
             presets = []
         }
-        return QuickCommandCatalog.makeItems(snippets: visible, presets: presets, context: context)
+        return LegacyPanelReference.items(snippets: visible, presets: presets, context: context)
     }
 
     /// 新路径（面板切换后的实现）

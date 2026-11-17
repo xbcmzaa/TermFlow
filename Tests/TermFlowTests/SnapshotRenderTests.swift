@@ -2047,6 +2047,7 @@ struct SnapshotRenderTests {
             QuickCommandPanel(store: store, stateStore: stateStore,
                               presetStateStore: presetStates, context: nil,
                               appState: appState,
+                              model: QuickCommandPanelModel(),
                               fillCommand: { _, _ in true },
                               canFill: true, focusSessionID: nil,
                               currentInputLine: { "" }, clearInputLine: {},

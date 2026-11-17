@@ -20,6 +20,9 @@ struct MainWorkspaceView: View {
 
     @StateObject private var context = WorkspaceContextModel()
     @StateObject private var settings = TerminalSettings.shared
+    /// Phase B（B1-B1）：快捷命令面板的统一查询数据通路。
+    /// 由工作台持有（而非面板内部），面板反复打开 / 关闭时不重建索引。
+    @StateObject private var quickCommandModel = QuickCommandPanelModel()
     // v0.28.0：概览已移除；会话成为主入口（左栏分组树 + 中央服务器列表）
     @State private var railSelection: RailItem = .connections
     /// 完整命令面板（⌘⇧P）
@@ -178,6 +181,7 @@ struct MainWorkspaceView: View {
                     presetStateStore: .shared,
                     context: activeCommandContext,
                     appState: appState,
+                    model: quickCommandModel,
                     fillCommand: fillQuickCommand,
                     canFill: quickCommandCanFill,
                     focusSessionID: quickCommandFocusID,

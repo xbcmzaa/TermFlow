@@ -13,6 +13,9 @@ struct QuickCommandPanel: View {
     @ObservedObject var presetStateStore: CommandPresetStateStore
     let context: CommandCenterContext?
     @ObservedObject var appState: AppState
+    /// Phase B（B1-B1）：统一查询数据通路。**生命周期由工作台持有**，
+    /// 面板每次打开复用同一实例，索引不会因重绘 / 重开而重建。
+    let model: QuickCommandPanelModel
 
     /// 填入终端（不带换行；回车由用户自行决定）。返回 false = 当前工作区无填入目标
     let fillCommand: (_ name: String, _ command: String) -> Bool
@@ -44,19 +47,28 @@ struct QuickCommandPanel: View {
 
     // MARK: - 数据源（经适配层，不碰表）
 
+    /// 面板条目。
+    ///
+    /// **两条通路（D1）**：
+    /// - 上下文可用（`context != nil && isConnected`）→ 统一查询（B1-B1），
+    ///   显式 `deduplicatesResults = false` + `preservesSourceOrder = true`，
+    ///   条目集合与顺序都与旧路径一致；
+    /// - 其余情况（`context == nil` / 未连接）→ **旧路径一字不改**。
+    ///
+    /// 未连接时旧路径的预置恒为空（`PresetCommandLibrary.visible` 根本不被调用），
+    /// 因此这里不是「收紧」，而是保持旧语义。
     private var allItems: [QuickCommandItem] {
         let snippets = store.snippets.filter(\.showInQuickBar)
-        let presets: [PresetCommand]
+
         if let context, context.isConnected {
-            presets = PresetCommandLibrary.visible(
-                in: context,
-                isEnabled: { presetStateStore.isEnabled($0) }
-            )
-        } else {
-            presets = []
+            return model.items(snippets: snippets,
+                               disabledPresetIDs: presetStateStore.disabledIDs,
+                               context: context)
         }
+
+        // 旧路径（Phase A 之前的面板取数，保留为回退通路）
         return QuickCommandCatalog.makeItems(snippets: snippets,
-                                             presets: presets,
+                                             presets: [],
                                              context: context)
     }
 

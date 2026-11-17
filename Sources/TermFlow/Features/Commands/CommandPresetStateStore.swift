@@ -42,6 +42,15 @@ final class CommandPresetStateStore: ObservableObject {
         states[presetID]?.enabled ?? true
     }
 
+    /// 被用户**停用**的预置 ID（裸业务 ID，不带 `preset:` 前缀）。
+    ///
+    /// 供统一命令中心以「停用集合」值快照传入 `PresetCommandAdapter`
+    /// （预置默认启用，因此「停用集合」与 `isEnabled` 语义等价）。
+    /// **只读投影，不写库、不改任何既有状态。**
+    var disabledIDs: Set<String> {
+        Set(states.compactMap { $0.value.enabled ? nil : $0.key })
+    }
+
     func sortKey(_ presetID: String) -> Int64 {
         states[presetID]?.sortKey ?? 0
     }

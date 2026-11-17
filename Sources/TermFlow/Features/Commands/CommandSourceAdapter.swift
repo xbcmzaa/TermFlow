@@ -140,6 +140,22 @@ struct CommandQuery: Sendable {
     var favoritesOnly: Bool = false
     /// 仅最近使用
     var recentOnly: Bool = false
+    /// 是否对结果做**跨来源去重**（ADR-010 / ADR-019）
+    ///
+    /// - `true`（默认）：同一条命令的多个来源折叠为**一条**（Phase A 行为，既有调用方零改动）
+    /// - `false`：各来源**各自作为独立结果出现**（面板保留「自定义命令与其源预置各占一条」）
+    ///
+    /// **只影响结果投影**：不改变索引内容、来源引用、命令 ID、收藏 / 最近使用状态，
+    /// 也不改变去重键与来源优先级（ADR-019 边界 3 / 5 / 6）。
+    var deduplicatesResults: Bool = true
+    /// 是否**保持来源插入序**（不排序）
+    ///
+    /// - `false`（默认）：按「收藏 → 最近 → 匹配质量 → 来源优先级 → 标题长度 → 标题 → ID」排序
+    /// - `true`：跳过排序，按索引内的来源插入序（自定义在前、预置在后）返回
+    ///
+    /// **为面板而设**（D2：默认列表顺序沿用现状）。只影响投影顺序，不改变结果集合。
+    /// 排序会因收藏 / 最近命中而重排，直译会让面板列表顺序发生变化 —— 属用户可见回归。
+    var preservesSourceOrder: Bool = false
     /// 结果上限（nil = 不限）
     var limit: Int?
 
@@ -151,7 +167,11 @@ struct CommandQuery: Sendable {
          sourceKinds: Set<CommandSourceKind> = [],
          favoritesOnly: Bool = false,
          recentOnly: Bool = false,
-         limit: Int? = nil) {
+         limit: Int? = nil,
+         deduplicatesResults: Bool = true,
+         preservesSourceOrder: Bool = false) {
+        self.deduplicatesResults = deduplicatesResults
+        self.preservesSourceOrder = preservesSourceOrder
         self.keyword = keyword
         self.categories = categories
         self.tags = tags

@@ -33,6 +33,8 @@ final class CommandCenterQueryService: CommandQueryService, @unchecked Sendable 
     private let cacheLimit = 16
     /// 动态用户状态（收藏 / 最近使用）；**不触发索引重建**
     private var dynamicState: DynamicCommandState
+    /// 实际写入缓存的索引构建次数（诊断 / 测试用：验证「翻转去重开关不重建索引」）
+    private var buildCount = 0
 
     init(adapters: [any CommandSourceAdapter],
          dynamicState: DynamicCommandState = .empty) {
@@ -95,6 +97,15 @@ final class CommandCenterQueryService: CommandQueryService, @unchecked Sendable 
         return cache.count
     }
 
+    /// 实际发生过的索引构建次数（测试与诊断用）
+    ///
+    /// 缓存命中、切换 `deduplicatesResults` / `preservesSourceOrder` **都不会**增加该计数。
+    var indexBuildCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return buildCount
+    }
+
     // MARK: 查询
 
     func query(_ query: CommandQuery, context: CommandCenterContext) -> [UnifiedCommand] {
@@ -107,7 +118,9 @@ final class CommandCenterQueryService: CommandQueryService, @unchecked Sendable 
                context: CommandCenterContext,
                state: DynamicCommandState) -> [UnifiedCommand] {
         let index = index(for: context)
-        var results = index.all
+        // 去重视图 / 原始视图：**同一次构建产出**，翻转开关不重建索引（ADR-019 约束 ①②）
+        let view = index.view(deduplicated: query.deduplicatesResults)
+        var results = view.commands
 
         // ── 来源过滤（空 = 全部来源）──
         if !query.sourceKinds.isEmpty {
@@ -144,19 +157,24 @@ final class CommandCenterQueryService: CommandQueryService, @unchecked Sendable 
         let keyword = query.keyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if !keyword.isEmpty {
             results = results.filter { command in
-                guard let haystack = index.searchHaystacks[command.id] else { return false }
+                guard let haystack = view.searchHaystacks[command.id] else { return false }
                 return Self.containsLowered(haystack, keyword)
             }
         }
 
-        // ── 排序 ──
-        let sorted = Self.sorted(results, keyword: keyword, state: state,
-                                 rankingTexts: index.rankingTexts)
-
-        if let limit = query.limit, limit >= 0, sorted.count > limit {
-            return Array(sorted.prefix(limit))
+        // ── 排序（`preservesSourceOrder` = 面板语义：保持来源插入序，跳过排序）──
+        let ordered: [UnifiedCommand]
+        if query.preservesSourceOrder {
+            ordered = results
+        } else {
+            ordered = Self.sorted(results, keyword: keyword, state: state,
+                                  rankingTexts: view.rankingTexts)
         }
-        return sorted
+
+        if let limit = query.limit, limit >= 0, ordered.count > limit {
+            return Array(ordered.prefix(limit))
+        }
+        return ordered
     }
 
     func byID(_ id: String, context: CommandCenterContext) -> UnifiedCommand? {
@@ -203,6 +221,7 @@ final class CommandCenterQueryService: CommandQueryService, @unchecked Sendable 
             cache.removeAll(keepingCapacity: true)
         }
         cache[key] = built
+        buildCount += 1
         lock.unlock()
         return built
     }
@@ -261,7 +280,13 @@ final class CommandCenterQueryService: CommandQueryService, @unchecked Sendable 
     /// ② 匹配质量：精确 > 前缀 > 模糊 > 关键词（权重取自 `MatchKind`，**不修改其本身**）
     /// ③ 来源优先级：用户自定义 > 系统预置 > 厂商知识库 > Shell 知识库
     /// ④ 名称短优先
-    /// ⑤ 字典序（稳定）
+    /// ⑤ 字典序
+    /// ⑥ **ID 字典序（总序收尾）** —— ADR-019 约束 ④
+    ///
+    /// 为什么必须有 ⑥：去重关闭后，同一条命令的多来源条目（甚至两个同名同长度的 Snippet）
+    /// 可以在 ①~⑤ **全部相等**，而 Swift `sorted(by:)` **不保证稳定** →
+    /// 顺序不确定会破坏 TCR-1 的逐位比较。加上 `id` 后判定键成为全序，
+    /// 对**原本已确定**的顺序零影响（只在全等并列组内生效）。
     ///
     /// - Parameter rankingTexts: 索引预计算的小写标题 / 命令（避免排序期逐条 `lowercased()` 分配）；
     ///   传空字典时退化为现算（仅测试与无索引场景使用）。
@@ -276,6 +301,7 @@ final class CommandCenterQueryService: CommandQueryService, @unchecked Sendable 
             let sourcePriority: Int
             let titleLength: Int
             let title: String
+            let id: String
         }
 
         let keyed = commands.map { command -> (Key, UnifiedCommand) in
@@ -298,7 +324,8 @@ final class CommandCenterQueryService: CommandQueryService, @unchecked Sendable 
                                          commandLower: texts?.command),
                         sourcePriority: command.source.dedupPriority,
                         titleLength: command.title.count,
-                        title: command.title),
+                        title: command.title,
+                        id: command.id),
                     command)
         }
 
@@ -312,7 +339,8 @@ final class CommandCenterQueryService: CommandQueryService, @unchecked Sendable 
             if lhs.0.titleLength != rhs.0.titleLength {
                 return lhs.0.titleLength < rhs.0.titleLength
             }
-            return lhs.0.title < rhs.0.title
+            if lhs.0.title != rhs.0.title { return lhs.0.title < rhs.0.title }
+            return lhs.0.id < rhs.0.id
         }.map(\.1)
     }
 

@@ -42,25 +42,29 @@ struct DynamicCommandState: Sendable, Equatable {
 
 /// 静态知识索引（不可变快照；构建后只读，原子替换）
 ///
-/// `all` 中的命令**已去重**（同一条命令的多个来源折叠为一条，全部来源引用保留）。
+/// **同一份快照同时持有两份视图**（ADR-019 约束 ①）：
+/// - `deduplicated`：跨来源去重后的结果（Phase A 的 `all` 即此视图）；
+/// - `original`：各 Adapter 的原始条目（未折叠），供 `deduplicatesResults == false` 使用。
+///
+/// 两份视图在**同一次** `build` 中产出、共用同一个上下文签名缓存条目 ——
+/// 因此翻转去重开关**不会**触发索引重建（Phase B 验收条件 6）。
 struct KnowledgeIndex: Sendable {
 
-    /// 全部命令（已去重）
-    let all: [UnifiedCommand]
-    /// 名称 / 别名 / 标签 的小写 token → 命令 ID 倒排
-    let tokenBuckets: [String: Set<String>]
-    /// 分类 → 命令 ID
-    let categoryBuckets: [UnifiedCommandCategory: Set<String>]
-    /// 来源 → 命令 ID
-    let sourceBuckets: [CommandSourceKind: Set<String>]
+    /// 一种结果视图（折叠 / 原始）。
+    ///
+    /// `commandsByID` / `searchHaystacks` / `rankingTexts` **必须各一份**（ADR-019 约束 ②）：
+    /// 同一 ID 在两视图中的取值不同（折叠视图是合并后的命令，原始视图是未合并的命令）。
+    struct View: Sendable {
+        let commands: [UnifiedCommand]
+        let commandsByID: [String: UnifiedCommand]
+        let searchHaystacks: [String: String]
+        let rankingTexts: [String: RankingText]
 
-    // ── 实现附加字段（不改变上表语义，只为查询期避免重复计算）──
-    /// ID → 命令（`byID` 查询用；O(1)）
-    let commandsByID: [String: UnifiedCommand]
-    /// ID → 预计算的小写搜索文本（构建期算一次，查询期不再拼串）
-    let searchHaystacks: [String: String]
-    /// ID → 预计算的小写标题 / 命令文本（排序期计算匹配质量用，避免逐次 `lowercased()` 分配）
-    let rankingTexts: [String: RankingText]
+        static let empty = View(commands: [], commandsByID: [:],
+                                searchHaystacks: [:], rankingTexts: [:])
+
+        func command(id: String) -> UnifiedCommand? { commandsByID[id] }
+    }
 
     /// 排序期需要的小写文本（构建期算一次）
     struct RankingText: Sendable, Hashable {
@@ -68,37 +72,44 @@ struct KnowledgeIndex: Sendable {
         let command: String
     }
 
-    static let empty = KnowledgeIndex(all: [],
+    /// 折叠视图（已去重）
+    let deduplicated: View
+    /// 原始视图（未去重，保持 Adapter 输出顺序）
+    let original: View
+
+    /// 名称 / 别名 / 标签 的小写 token → 命令 ID 倒排（**基于折叠视图**；查询期不使用）
+    let tokenBuckets: [String: Set<String>]
+    /// 分类 → 命令 ID（**基于折叠视图**；查询期不使用）
+    let categoryBuckets: [UnifiedCommandCategory: Set<String>]
+    /// 来源 → 命令 ID（**基于折叠视图**；查询期不使用）
+    let sourceBuckets: [CommandSourceKind: Set<String>]
+
+    // ── Phase A 兼容访问器（一律指向折叠视图，既有调用点零改动）──
+    var all: [UnifiedCommand] { deduplicated.commands }
+    var commandsByID: [String: UnifiedCommand] { deduplicated.commandsByID }
+    var searchHaystacks: [String: String] { deduplicated.searchHaystacks }
+    var rankingTexts: [String: RankingText] { deduplicated.rankingTexts }
+
+    static let empty = KnowledgeIndex(deduplicated: .empty,
+                                      original: .empty,
                                       tokenBuckets: [:],
                                       categoryBuckets: [:],
-                                      sourceBuckets: [:],
-                                      commandsByID: [:],
-                                      searchHaystacks: [:],
-                                      rankingTexts: [:])
+                                      sourceBuckets: [:])
 
-    /// 构建索引（**含去重**）。
+    /// 取指定视图（`true` = 折叠视图）
+    func view(deduplicated flag: Bool) -> View { flag ? deduplicated : original }
+
+    /// 构建索引（**同时产出折叠视图与原始视图**，一次构建）。
     ///
     /// - Parameter commands: 各 Adapter 产出的原始条目（可含重复命令）
-    /// - Returns: 去重后的不可变索引快照
     static func build(_ commands: [UnifiedCommand]) -> KnowledgeIndex {
-        let deduplicated = CommandDeduplication.deduplicate(commands)
+        let foldedCommands = CommandDeduplication.deduplicate(commands)
 
         var tokenBuckets: [String: Set<String>] = [:]
         var categoryBuckets: [UnifiedCommandCategory: Set<String>] = [:]
         var sourceBuckets: [CommandSourceKind: Set<String>] = [:]
-        var byID: [String: UnifiedCommand] = [:]
-        var haystacks: [String: String] = [:]
-        var ranking: [String: RankingText] = [:]
-        haystacks.reserveCapacity(deduplicated.count)
-        byID.reserveCapacity(deduplicated.count)
-        ranking.reserveCapacity(deduplicated.count)
 
-        for command in deduplicated {
-            byID[command.id] = command
-            haystacks[command.id] = command.searchableText.lowercased()
-            ranking[command.id] = RankingText(title: command.title.lowercased(),
-                                              command: command.command.lowercased())
-
+        for command in foldedCommands {
             categoryBuckets[command.category, default: []].insert(command.id)
             sourceBuckets[command.source, default: []].insert(command.id)
             for token in Self.tokens(of: command) {
@@ -106,17 +117,38 @@ struct KnowledgeIndex: Sendable {
             }
         }
 
-        return KnowledgeIndex(all: deduplicated,
+        return KnowledgeIndex(deduplicated: makeView(foldedCommands),
+                              original: makeView(commands),
                               tokenBuckets: tokenBuckets,
                               categoryBuckets: categoryBuckets,
-                              sourceBuckets: sourceBuckets,
-                              commandsByID: byID,
-                              searchHaystacks: haystacks,
-                              rankingTexts: ranking)
+                              sourceBuckets: sourceBuckets)
     }
 
-    /// 取一条命令（nil = 不在索引内）
-    func command(id: String) -> UnifiedCommand? { commandsByID[id] }
+    /// 为一批命令构建视图（ID / 搜索文本 / 排序文本各一份）
+    private static func makeView(_ commands: [UnifiedCommand]) -> View {
+        var byID: [String: UnifiedCommand] = [:]
+        var haystacks: [String: String] = [:]
+        var ranking: [String: RankingText] = [:]
+        byID.reserveCapacity(commands.count)
+        haystacks.reserveCapacity(commands.count)
+        ranking.reserveCapacity(commands.count)
+
+        for command in commands {
+            // 防御：同 ID 重复时保留首次（原始视图正常不会出现；折叠视图 ID 唯一）
+            if byID[command.id] == nil { byID[command.id] = command }
+            haystacks[command.id] = command.searchableText.lowercased()
+            ranking[command.id] = RankingText(title: command.title.lowercased(),
+                                              command: command.command.lowercased())
+        }
+
+        return View(commands: commands,
+                    commandsByID: byID,
+                    searchHaystacks: haystacks,
+                    rankingTexts: ranking)
+    }
+
+    /// 取一条命令（nil = 不在索引内）。**始终查折叠视图**（ADR-019 约束 ③）
+    func command(id: String) -> UnifiedCommand? { deduplicated.commandsByID[id] }
 
     /// token 分词：标题分词 + 标签全文（小写）。
     ///

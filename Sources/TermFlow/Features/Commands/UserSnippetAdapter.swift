@@ -60,6 +60,8 @@ struct UserSnippetAdapter: CommandSourceAdapter {
             rawCategory: snippet.category,
             parameters: [],
             safety: safety,
+            // 未标注 ≠ 显式只读：`safety.risk` 是兜底值，这里保留用户是否真的标注过
+            declaredRisk: snippet.risk,
             execution: execution,
             // Snippet 无 verified 字段 → false（不推断为「已验证」）
             verified: false,

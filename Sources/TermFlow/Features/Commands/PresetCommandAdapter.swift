@@ -71,6 +71,8 @@ struct PresetCommandAdapter: CommandSourceAdapter {
             rawCategory: preset.category,
             parameters: parameters,
             safety: safety,
+            // 预置命令的 `risk` 非可选（代码内置，恒为显式值）
+            declaredRisk: preset.risk,
             execution: execution,
             verified: preset.verified,
             versionConstraint: nil,

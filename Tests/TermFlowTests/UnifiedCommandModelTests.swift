@@ -325,6 +325,7 @@ struct UnifiedCommandModelTests {
             rawCategory: "basic",
             parameters: [],
             safety: safety,
+            declaredRisk: risk,
             execution: execution,
             verified: false,
             versionConstraint: nil,

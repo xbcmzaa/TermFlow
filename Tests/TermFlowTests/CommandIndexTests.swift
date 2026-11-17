@@ -53,6 +53,7 @@ struct CommandIndexTests {
                                                rawCategory: "network",
                                                parameters: [],
                                                safety: safety,
+                                               declaredRisk: safety.risk,
                                                execution: execution,
                                                verified: false,
                                                versionConstraint: nil,

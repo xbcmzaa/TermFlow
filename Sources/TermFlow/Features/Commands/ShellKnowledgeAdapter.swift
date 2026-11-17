@@ -66,6 +66,8 @@ struct ShellKnowledgeAdapter: CommandSourceAdapter {
             rawCategory: spec.category.rawValue,
             parameters: parameters,
             safety: safety,
+            // 来源**无** risk 字段 → `nil`（不得用兜底的 `.readOnly` 冒充「已标注只读」）
+            declaredRisk: nil,
             execution: execution,
             // 无 verified 字段 → false（**不推断**）
             verified: false,

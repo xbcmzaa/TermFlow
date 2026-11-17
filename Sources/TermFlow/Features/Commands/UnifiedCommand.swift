@@ -106,6 +106,16 @@ struct CommandSourceReference: Hashable, Sendable {
     let parameters: [UnifiedCommandParameter]
     /// 该来源**自己**的安全信息
     let safety: CommandSafety
+    /// 该来源**显式标注**的风险等级（`nil` = 来源未标注，例如旧 Snippet 的 `riskRaw` 为空）
+    ///
+    /// 与 `safety.risk` 的区别（**不得混用**）：
+    /// - `safety.risk` 是**保守兜底后的生效值**（未标注一律按 `.readOnly`），供安全判定使用；
+    /// - 本字段保留「来源是否真的标注过」，仅供展示层决定是否出现风险徽标
+    ///   （面板现状：未标注 → 无徽标；显式 `.readOnly` → 显示「只读」，二者不可合并）。
+    ///
+    /// **不参与任何安全判定** —— 判定一律读 `safety.risk`（兜底值），
+    /// 避免把「未标注」解释成「已确认只读」。
+    let declaredRisk: CommandRisk?
     /// 该来源**自己**的执行策略
     let execution: CommandExecutionPolicy
     /// 该来源**自己**的验证状态（预置 / 网络节点的 `verified`）
@@ -239,6 +249,9 @@ struct UnifiedCommand: Identifiable, Hashable, Sendable {
 
     /// 主导来源的原始分类（**投影自 `sourceReferences`**，非独立存储）
     var rawCategory: String? { sourceReferences.first?.rawCategory }
+
+    /// 主导来源**显式标注**的风险（`nil` = 未标注；**仅用于展示**，安全判定读 `safety.risk`）
+    var rawRisk: CommandRisk? { sourceReferences.first?.declaredRisk }
 
     /// 是否被多个来源共同提供（去重折叠后 `sourceReferences.count > 1`）
     var hasMultipleSources: Bool { sourceReferences.count > 1 }

@@ -89,6 +89,8 @@ struct NetworkKnowledgeAdapter: CommandSourceAdapter {
             rawCategory: node.category.rawValue,
             parameters: parameters,
             safety: safety,
+            // 节点 `risk` 非可选（知识库显式声明）→ 视为已标注
+            declaredRisk: node.risk,
             execution: execution,
             verified: node.verified,
             versionConstraint: node.softwareRange,

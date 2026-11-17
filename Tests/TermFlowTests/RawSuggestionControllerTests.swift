@@ -1,5 +1,6 @@
 import Testing
 import Foundation
+import Combine
 import AppKit
 import SwiftTerm
 @testable import TermFlow
@@ -27,7 +28,7 @@ final class MockRawSuggestionSession: ObservableObject, RawTerminalSession, Iden
         self.statusText = statusText
     }
 
-    var connectionPhase: RawConnectionPhase { .connected }
+    var connectionPhase: RawConnectionPhase { phase }
     var connectStage: Int { 3 }
     var connectStartedAt: Date? { nil }
     var connectLog: [ConnectionProgressEntry] { [] }
@@ -37,7 +38,17 @@ final class MockRawSuggestionSession: ObservableObject, RawTerminalSession, Iden
     func reconnect() {}
     func send(_ bytes: [UInt8]) { sentBytes.append(bytes) }
     func resize(cols: Int, rows: Int) {}
-    func disconnect() { statusText = "已断开" }
+    func disconnect() { phase = .closed; statusText = "已断开" }
+
+    /// B3-C 生命周期测试用：可驱动的连接相位（真实 Telnet/Serial 的 `$phase` 同构）
+    @Published private(set) var phase: RawConnectionPhase = .connected
+
+    var phaseChanges: AnyPublisher<RawConnectionPhase, Never>? {
+        $phase.eraseToAnyPublisher()
+    }
+
+    /// 模拟连接相位变化（断开 / 重连 / 失败）
+    func setPhase(_ next: RawConnectionPhase) { phase = next }
 
     /// 模拟设备输出（feed 链路：sink → view.feed——与 RawTerminalSurface 输出桥同构）
     func emit(_ text: String) {

@@ -29,8 +29,6 @@ struct MainWorkspaceView: View {
     @State private var showCommandPalette = false
     /// ⌘K 全局快捷命令面板：所有工作区共用同一状态与语义
     @State private var showQuickCommandPanel = false
-    /// 命令管理弹窗（底栏入口与面板「管理命令」共用）
-    @State private var showCommandManager = false
     /// v0.28.9：传输中心浮层（左导航栏「传输」按钮触发；v0.28.132 改为系统 Popover）
     @State private var showTransferCenter = false
     /// v0.28.58：广播文件向导（左下角功能菜单触发）
@@ -67,7 +65,8 @@ struct MainWorkspaceView: View {
                                      DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                                          showFileBroadcast = true
                                      }
-                                 })
+                                 },
+                                 onOpenCommandCenter: { openCommandCenter() })
 
             panesRow
         }
@@ -130,6 +129,18 @@ struct MainWorkspaceView: View {
             if ProcessInfo.processInfo.environment["TERMFLOW_OPEN_SETTINGS_AI"] == "1" {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
                     openWindow(id: TermFlowAppDelegate.settingsWindowID)
+                    // 截图核对：可把设置窗口拉高，便于完整截到目标分组（B4 设置迁移核对用）
+                    if let raw = ProcessInfo.processInfo.environment["TERMFLOW_SETTINGS_HEIGHT"],
+                       let height = Double(raw) {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                            guard let window = NSApp.windows.first(where: {
+                                TermFlowAppDelegate.isSettingsWindow($0)
+                            }) else { return }
+                            var frame = window.frame
+                            frame.size.height = height
+                            window.setFrame(frame, display: true)
+                        }
+                    }
                 }
             }
 #endif
@@ -165,12 +176,10 @@ struct MainWorkspaceView: View {
                     onNewSession: onNewSession, onEditSession: onEditSession,
                     fillSnippet: fillActiveTerminal,
                     onOpenSFTP: openSFTPForActiveSession,
-                    railSelection: $railSelection, isPresented: $showCommandPalette
+                    railSelection: $railSelection, isPresented: $showCommandPalette,
+                    onOpenCommandCenter: { openCommandCenter() }
                 )
             }
-        }
-        .sheet(isPresented: $showCommandManager) {
-            CommandManagerView(store: snippetStore)
         }
         // v0.37.0：⌘K 全局唯一入口 — 所有工作区统一打开快捷命令面板
         .overlay {
@@ -189,7 +198,7 @@ struct MainWorkspaceView: View {
                     clearInputLine: clearQuickCommandInput,
                     onManage: {
                         showQuickCommandPanel = false
-                        showCommandManager = true
+                        openCommandCenter()
                     },
                     isPresented: $showQuickCommandPanel
                 )
@@ -211,7 +220,6 @@ struct MainWorkspaceView: View {
         // v0.37.0：⌘K（注册的 quickCommandPanel）在所有工作区打开同一个快捷命令面板，
         // 不判断 activeTab、不做任何工作区分流；⌘⇧P 才打开原完整命令面板。
         .onReceive(NotificationCenter.default.publisher(for: .termFlowToggleQuickCommandPanel)) { _ in
-            showCommandManager = false
             showQuickCommandPanel.toggle()
         }
         .onReceive(NotificationCenter.default.publisher(for: .termFlowToggleLegacyCommandPalette)) { _ in
@@ -222,11 +230,11 @@ struct MainWorkspaceView: View {
         .onReceive(NotificationCenter.default.publisher(for: .termFlowOpenSettings)) { _ in
             openWindow(id: TermFlowAppDelegate.settingsWindowID)
         }
-        // v0.37.0：命令管理弹窗单一归属（本视图）——SSH 底栏「管理」经通知上浮，
-        // 避免同一管理界面出现两个互相独立的 sheet 实例
+        // B4：命令中心窗口单一归属（本视图）——SSH 底栏 / Telnet·串口底栏「管理」
+        // 经通知上浮，避免多处各自持有一份管理界面状态
         .onReceive(NotificationCenter.default.publisher(for: .termFlowOpenCommandManager)) { _ in
             showQuickCommandPanel = false
-            showCommandManager = true
+            openCommandCenter()
         }
         // v0.11.2：面板控制桥接菜单栏「视图」菜单（工具栏已撤常驻折叠按钮）
         .focusedSceneValue(\.workspacePanels, WorkspacePanelController(
@@ -300,17 +308,18 @@ struct MainWorkspaceView: View {
                                     }
                                 },
                                 onOpenNewTerminal: { config in appState.connect(config) })
-                case .files:
-                    FileWorkspaceView(context: context, appState: appState, onOpenSFTP: openSFTPForActiveSession)
-            case .snippets:
-                SnippetsPane(snippetStore: snippetStore,
-                             context: activeCommandContext,
-                             fillSnippet: fillActiveTerminal)
+            case .files:
+                FileWorkspaceView(context: context, appState: appState, onOpenSFTP: openSFTPForActiveSession)
             }
         }
         .frame(width: CGFloat(context.layout.leftPanelWidth))
         .background(TermFlowPalette.panelBackground)
         .termFlowPanelCard()
+    }
+
+    /// B4：打开命令中心（统一命令入口：快捷命令 + 命令补全）
+    private func openCommandCenter() {
+        openWindow(id: CommandCenterWindow.windowID)
     }
 
     // MARK: 右侧固定功能导航 + 内容区
@@ -708,39 +717,12 @@ struct MainWorkspaceView: View {
         return true
     }
 
-    /// 左栏「命令」页的上下文：取当前激活标签的真实会话配置
+    /// 当前激活标签的命令上下文
     ///
-    /// B3-C：解析后统一叠加「提示符已确认的 CLI 模式」（`ObservedCLIModeStore`）。
-    /// 叠加只发生在网络设备 CLI 环境下，Linux / 桌面 / 通用终端逐字段不变。
+    /// B4：判定逻辑已抽到 `AppState.activeCommandContext`（`AppState+CommandContext.swift`），
+    /// 主工作台与命令中心窗口共用同一份 —— 不会出现「两边看到的会话上下文不一样」。
     private var activeCommandContext: CommandCenterContext? {
-        guard let tab = appState.openTabs.first(where: { $0.id == appState.activeTabID }) else {
-            return nil
-        }
-        switch tab {
-        case .terminal(let session):
-            return observedCommandContext(for: session.config,
-                                          isConnected: session.phase == .connected)
-        case .vnc(let model):
-            return observedCommandContext(for: model.config,
-                                          isConnected: model.phase == .connected)
-        case .telnet(let session):
-            return observedCommandContext(for: session.config,
-                                          isConnected: session.phase == .connected)
-        case .serial(let session):
-            return observedCommandContext(for: session.config,
-                                          isConnected: session.phase == .connected)
-        case .rdp, .files:
-            return nil
-        }
-    }
-
-    /// 解析上下文 + 叠加 CLI 模式观察值（唯一入口，避免各分支各写一遍）
-    private func observedCommandContext(for config: SessionConfig,
-                                        isConnected: Bool) -> CommandCenterContext? {
-        ObservedCLIModeStore.shared.apply(
-            to: CommandCenterContext.resolve(for: config, isConnected: isConnected),
-            sessionID: config.id
-        )
+        appState.activeCommandContext
     }
 
     private var realSessions: [TerminalSession] {
@@ -770,9 +752,9 @@ struct MainWorkspaceView: View {
 enum RailItem: String, CaseIterable, Identifiable {
     case connections
     case files
-    case snippets
     // v0.28.0：overview 移除（会话成为主入口：左栏分组树 + 中央服务器列表）；
     // v0.11.2：settings 不再是导航项（改独立设置窗口）
+    // B4：snippets 移除 —— 命令相关内容统一到「命令中心」窗口（Rail 里的「命令」按钮）
 
     var id: String { rawValue }
 
@@ -780,7 +762,6 @@ enum RailItem: String, CaseIterable, Identifiable {
         switch self {
         case .connections: return "network"
          case .files: return "folder"
-         case .snippets: return "terminal"
           }
     }
 
@@ -788,7 +769,6 @@ enum RailItem: String, CaseIterable, Identifiable {
         switch self {
         case .connections: return "会话"
         case .files: return "文件"
-        case .snippets: return "命令"
         }
     }
 }

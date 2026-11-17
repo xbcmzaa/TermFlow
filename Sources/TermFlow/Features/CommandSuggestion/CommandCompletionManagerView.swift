@@ -79,10 +79,10 @@ struct CommandCompletionManagerView: View {
             // 红绿灯让位区（隐藏标题栏窗口：系统按钮浮于内容左上角）
             Color.clear.frame(width: 84)
             VStack(alignment: .leading, spacing: 2) {
-                Text("命令管理")
+                Text("命令补全管理")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(TermFlowPalette.textPrimary)
-                Text("命令 \(store.visiblePromptCount) 条 · 自定义 \(store.customCommands.count) 条")
+                Text("补全提示 \(store.visiblePromptCount) 条 · 自定义 \(store.customCommands.count) 条")
                     .font(.system(size: 10))
                     .foregroundStyle(TermFlowPalette.textSecondary)
             }

@@ -15,7 +15,6 @@ struct RawSessionQuickBar<Session: RawTerminalSession & ObservableObject>: View 
 
     @State private var parameterPreset: PresetCommand?
     @State private var detailPreset: PresetCommand?
-    @State private var showManage = false
 
     private var isConnected: Bool { session.statusText == "已连接" }
 
@@ -42,7 +41,8 @@ struct RawSessionQuickBar<Session: RawTerminalSession & ObservableObject>: View 
             }
 
             Button {
-                showManage = true
+                // B4：命令管理统一到「命令中心」窗口（单一归属：本工作区上浮到 MainWorkspaceView）
+                NotificationCenter.default.post(name: .termFlowOpenCommandManager, object: nil)
             } label: {
                 HStack(spacing: 3) {
                     Image(systemName: "plus")
@@ -147,9 +147,6 @@ struct RawSessionQuickBar<Session: RawTerminalSession & ObservableObject>: View 
         .sheet(item: $detailPreset) { preset in
             PresetDetailSheet(preset: preset, vendor: context.vendor)
         }
-        .sheet(isPresented: $showManage) {
-            CommandManagerView(store: store)
-        }
     }
 
     // MARK: 预置 chip
@@ -234,19 +231,8 @@ struct RawSessionQuickBar<Session: RawTerminalSession & ObservableObject>: View 
     }
 
     private func copyAsCustom(_ preset: PresetCommand) {
-        let snippet = Snippet(
-            name: preset.name,
-            content: preset.commandTemplate,
-            note: preset.description,
-            category: preset.category,
-            showInQuickBar: true,
-            protocolsRaw: preset.protocols.map(\.rawValue).sorted().joined(separator: ","),
-            environmentsRaw: preset.environments.map(\.rawValue).sorted().joined(separator: ","),
-            vendorsRaw: preset.vendors.map(\.rawValue).sorted().joined(separator: ","),
-            riskRaw: preset.risk.rawValue,
-            outputSensitivityRaw: preset.outputSensitivity.rawValue
-        )
-        _ = store.upsert(snippet)
+        // B4：复制逻辑收敛到 `PresetCommand.makeCustomSnippet()`（原先此处与管理页、面板各有一份逐字拷贝）
+        _ = store.upsert(preset.makeCustomSnippet())
     }
 
     // MARK: 自定义命令（点击即发送；断开状态不发送，不向失效会话投递）

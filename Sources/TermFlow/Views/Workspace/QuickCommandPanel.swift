@@ -350,7 +350,7 @@ struct QuickCommandPanel: View {
             Text(searchText.isEmpty ? "该分类暂无命令" : "未找到匹配的命令")
                 .font(.system(size: 12))
                 .foregroundStyle(TermFlowPalette.textSecondary)
-            Button("管理命令…") {
+            Button("命令中心…") {
                 close()
                 onManage()
             }
@@ -678,19 +678,8 @@ struct QuickCommandPanel: View {
     }
 
     private func copyAsCustom(_ preset: PresetCommand) {
-        let snippet = Snippet(
-            name: preset.name,
-            content: preset.commandTemplate,
-            note: preset.description,
-            category: preset.category,
-            showInQuickBar: true,
-            protocolsRaw: preset.protocols.map(\.rawValue).sorted().joined(separator: ","),
-            environmentsRaw: preset.environments.map(\.rawValue).sorted().joined(separator: ","),
-            vendorsRaw: preset.vendors.map(\.rawValue).sorted().joined(separator: ","),
-            riskRaw: preset.risk.rawValue,
-            outputSensitivityRaw: preset.outputSensitivity.rawValue
-        )
-        _ = store.upsert(snippet)
+        // B4：复制逻辑收敛到 `PresetCommand.makeCustomSnippet()`（原先此处与快捷栏各有一份逐字拷贝）
+        _ = store.upsert(preset.makeCustomSnippet())
     }
 }
 

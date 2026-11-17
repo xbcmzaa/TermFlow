@@ -19,6 +19,8 @@ struct TermFlowCommandPalette: View {
     var onOpenSFTP: () -> Bool
     @Binding var railSelection: RailItem
     @Binding var isPresented: Bool
+    /// B4：打开命令中心（旧的「管理命令」入口从左栏命令面板迁到命令中心窗口）
+    var onOpenCommandCenter: () -> Void = {}
 
     @State private var searchText = ""
     @State private var selectedIndex = 0
@@ -151,11 +153,11 @@ struct TermFlowCommandPalette: View {
         ))
         list.append(PaletteEntry(
             group: "工作区", icon: "terminal",
-            title: "管理命令", subtitle: "左栏命令面板（未展开时自动展开）",
+            title: "命令中心", subtitle: "快捷命令与命令补全的统一入口",
             shortcut: nil, disabledNote: nil,
             action: {
-                railSelection = .snippets
-                if !context.layout.leftPanelVisible { context.toggleLeftPanel() }
+                isPresented = false
+                onOpenCommandCenter()
             }
         ))
 

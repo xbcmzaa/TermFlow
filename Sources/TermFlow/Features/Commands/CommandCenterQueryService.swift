@@ -1,0 +1,370 @@
+import Darwin
+import Foundation
+
+// MARK: - 统一命令中心 · 查询服务（Phase A）
+//
+// 架构依据：`docs/COMMAND_CENTER_ARCHITECTURE.md` §4.3 / §4.4 / §4.5 / §4.6 / §4.7 / §4.8 / §4.9。
+//
+// 职责：组合多个 Adapter → 去重成静态索引 → 按查询条件过滤 + 排序 → 返回结果。
+//
+// **本阶段不接入任何消费者**：不改面板、不改补全、不改 AI、不改任何执行路径。
+// 因此这里没有任何「执行」代码 —— 统一层只产出元数据与数据视图。
+
+// MARK: - 查询服务
+
+/// 统一查询服务实现
+///
+/// ## 缓存（架构 §4.6.1 第 1 类）
+/// 统一层**自持**一份「按上下文签名分桶」的索引快照：
+/// - Key = 上下文签名（**不含 `sessionID`**，同厂商多分屏天然复用）；
+/// - 失效 = 来源数据变化（`invalidateCache()`）或上下文签名变化；
+/// - 并发 = `NSLock` 保护的「单写多读 + 整份替换」，不暴露可变内部状态。
+///
+/// **不触碰**现有两类缓存（Shell 补全组装缓存 / 网络补全解析缓存），
+/// 也不给任何 Repository 加缓存（Q-9 未决）。
+final class CommandCenterQueryService: CommandQueryService, @unchecked Sendable {
+
+    private let adapters: [any CommandSourceAdapter]
+
+    private let lock = NSLock()
+    /// 上下文签名 → 索引快照
+    private var cache: [String: KnowledgeIndex] = [:]
+    /// 缓存上限（防御性：上下文种类通常为个位数；超限时整体清空，不引入 LRU 复杂度）
+    private let cacheLimit = 16
+    /// 动态用户状态（收藏 / 最近使用）；**不触发索引重建**
+    private var dynamicState: DynamicCommandState
+
+    init(adapters: [any CommandSourceAdapter],
+         dynamicState: DynamicCommandState = .empty) {
+        self.adapters = adapters
+        self.dynamicState = dynamicState
+    }
+
+    /// 用四类既有来源的默认快照构造（Shell / 网络知识库的解析由调用方按需提供）
+    ///
+    /// - Note: 网络知识库**必须**按当前厂商单独构造，不做「四厂商合并」的默认值 —— 那是懒加载红线。
+    convenience init(snippets: [Snippet] = [],
+                     presets: [PresetCommand] = PresetCommandLibrary.all,
+                     disabledPresetIDs: Set<String> = [],
+                     shellSpecs: [CommandSpec]? = nil,
+                     network: (vendor: DeviceVendor, commands: [NetworkCommandNode])? = nil,
+                     dynamicState: DynamicCommandState = .empty) {
+        var adapters: [any CommandSourceAdapter] = [
+            UserSnippetAdapter(snippets: snippets),
+            PresetCommandAdapter(presets: presets, disabledPresetIDs: disabledPresetIDs),
+        ]
+        if let shellSpecs {
+            adapters.append(ShellKnowledgeAdapter(specs: shellSpecs))
+        }
+        if let network {
+            adapters.append(NetworkKnowledgeAdapter(vendor: network.vendor,
+                                                    commands: network.commands))
+        }
+        self.init(adapters: adapters, dynamicState: dynamicState)
+    }
+
+    // MARK: 动态状态
+
+    /// 更新动态用户状态（收藏 / 最近使用变化时调用；**不重建索引**）
+    func updateDynamicState(_ state: DynamicCommandState) {
+        lock.lock()
+        dynamicState = state
+        lock.unlock()
+    }
+
+    /// 当前动态状态（快照）
+    func currentDynamicState() -> DynamicCommandState {
+        lock.lock()
+        defer { lock.unlock() }
+        return dynamicState
+    }
+
+    // MARK: 缓存控制
+
+    /// 失效全部索引快照（来源数据变化时调用）
+    func invalidateCache() {
+        lock.lock()
+        cache.removeAll(keepingCapacity: true)
+        lock.unlock()
+    }
+
+    /// 当前缓存的上下文签名数量（测试与诊断用）
+    var cachedContextCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return cache.count
+    }
+
+    // MARK: 查询
+
+    func query(_ query: CommandQuery, context: CommandCenterContext) -> [UnifiedCommand] {
+        let state = currentDynamicState()
+        return self.query(query, context: context, state: state)
+    }
+
+    /// 带显式动态状态的查询（消费者可传入自己那一份快照，避免与全局状态耦合）
+    func query(_ query: CommandQuery,
+               context: CommandCenterContext,
+               state: DynamicCommandState) -> [UnifiedCommand] {
+        let index = index(for: context)
+        var results = index.all
+
+        // ── 来源过滤（空 = 全部来源）──
+        if !query.sourceKinds.isEmpty {
+            results = results.filter { query.sourceKinds.contains($0.source) }
+        }
+
+        // ── 分类过滤（虚拟分类视为开关，不对应具体命令分类）──
+        let virtualCategories = query.categories.filter(\.isVirtual)
+        let realCategories = query.categories.filter { !$0.isVirtual }
+        if !realCategories.isEmpty {
+            results = results.filter { realCategories.contains($0.category) }
+        }
+
+        let favoritesOnly = query.favoritesOnly || virtualCategories.contains(.favorites)
+        let recentOnly = query.recentOnly || virtualCategories.contains(.recent)
+        if favoritesOnly {
+            results = results.filter { state.isFavorite($0.id) }
+        }
+        if recentOnly {
+            results = results.filter { state.recentRank(of: $0.id) != nil }
+        }
+
+        // ── 标签过滤（交集非空即命中）──
+        if !query.tags.isEmpty {
+            results = results.filter { !query.tags.isDisjoint(with: $0.tags) }
+        }
+
+        // ── 平台过滤（**仅** platformScope；nil = 不过滤）──
+        if let platform = query.platform {
+            results = results.filter { Self.matches(platformScope: $0.platformScope, platform: platform) }
+        }
+
+        // ── 关键词过滤 ──
+        let keyword = query.keyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !keyword.isEmpty {
+            results = results.filter { command in
+                guard let haystack = index.searchHaystacks[command.id] else { return false }
+                return Self.containsLowered(haystack, keyword)
+            }
+        }
+
+        // ── 排序 ──
+        let sorted = Self.sorted(results, keyword: keyword, state: state,
+                                 rankingTexts: index.rankingTexts)
+
+        if let limit = query.limit, limit >= 0, sorted.count > limit {
+            return Array(sorted.prefix(limit))
+        }
+        return sorted
+    }
+
+    func byID(_ id: String, context: CommandCenterContext) -> UnifiedCommand? {
+        let index = index(for: context)
+        if let direct = index.command(id: id) { return direct }
+        // 折叠来源的 ID：去重后统一命令的 `id` 取主导来源，
+        // 被折叠来源的原始 ID 仍应可反查（否则调用方拿着 `preset:` ID 会查不到）。
+        return index.all.first { command in
+            command.sourceReferences.contains { reference in
+                Self.unifiedID(for: reference) == id
+            }
+        }
+    }
+
+    // MARK: 索引
+
+    /// 取（或构建）某上下文对应的索引快照
+    func index(for context: CommandCenterContext) -> KnowledgeIndex {
+        let key = Self.signature(of: context)
+
+        lock.lock()
+        if let cached = cache[key] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        // 构建在锁外进行：构建只读 adapters 与不可变快照，不持有锁更安全；
+        // 并发首次构建可能重复一次（幂等），随后仍以先写入者为准。
+        var entries: [UnifiedCommand] = []
+        entries.reserveCapacity(256)
+        for adapter in adapters {
+            entries.append(contentsOf: adapter.entries(context: context))
+        }
+        let built = KnowledgeIndex.build(entries)
+
+        lock.lock()
+        if let existing = cache[key] {
+            lock.unlock()
+            return existing
+        }
+        if cache.count >= cacheLimit {
+            // 上下文种类异常增多时整体重置：宁可重建，也不无限增长
+            cache.removeAll(keepingCapacity: true)
+        }
+        cache[key] = built
+        lock.unlock()
+        return built
+    }
+
+    // MARK: 上下文签名
+
+    /// 上下文签名：**影响 Adapter 过滤结果**的字段集合。
+    ///
+    /// **不含 `sessionID`** —— 同配置的多个分屏必须复用同一份索引（架构 §4.6.1）。
+    static func signature(of context: CommandCenterContext) -> String {
+        [
+            context.sessionProtocol.rawValue,
+            context.environment.rawValue,
+            context.vendor.rawValue,
+            context.shell.rawValue,
+            context.platform ?? "",
+            context.softwareVersion ?? "",
+            context.isConnected ? "1" : "0",
+            context.detectionSource.rawValue,
+            context.currentCLIMode.rawValue,
+            context.systemdAvailable ? "1" : "0",
+        ].joined(separator: "|")
+    }
+
+    // MARK: 平台匹配
+
+    /// 平台过滤：`platformScope` 为 nil 或environments 为 nil（不限）→ 命中
+    private static func matches(platformScope: PlatformScope?, platform: TargetEnvironment) -> Bool {
+        guard let environments = platformScope?.environments else { return true }
+        return environments.contains(platform)
+    }
+
+    // MARK: 引用 ID
+
+    /// 来源引用 → 它的统一 ID（用于 `byID` 反查被折叠来源）
+    static func unifiedID(for reference: CommandSourceReference) -> String {
+        switch reference.source {
+        case .userSnippet:
+            return CommandID.snippetPrefix + reference.originalID
+        case .systemPreset:
+            return CommandID.presetPrefix + reference.originalID
+        case .shellKnowledge:
+            return CommandID.shellKnowledgePrefix + reference.originalID
+        case .vendorKnowledge:
+            // originalID 为完整路径；厂商从该引用自己的厂商声明取（**逐来源保真**）
+            let vendor = reference.vendorScope?.declaredVendors.first
+            guard let vendor else { return CommandID.vendorKnowledgePrefix + reference.originalID }
+            return CommandID.vendorKnowledge(vendor: vendor, path: reference.originalID)
+        }
+    }
+
+    // MARK: 排序
+
+    /// 排序（架构 §4.8）：
+    /// ① 收藏 + 最近使用命中优先
+    /// ② 匹配质量：精确 > 前缀 > 模糊 > 关键词（权重取自 `MatchKind`，**不修改其本身**）
+    /// ③ 来源优先级：用户自定义 > 系统预置 > 厂商知识库 > Shell 知识库
+    /// ④ 名称短优先
+    /// ⑤ 字典序（稳定）
+    ///
+    /// - Parameter rankingTexts: 索引预计算的小写标题 / 命令（避免排序期逐条 `lowercased()` 分配）；
+    ///   传空字典时退化为现算（仅测试与无索引场景使用）。
+    static func sorted(_ commands: [UnifiedCommand],
+                       keyword: String,
+                       state: DynamicCommandState,
+                       rankingTexts: [String: KnowledgeIndex.RankingText] = [:]) -> [UnifiedCommand] {
+        struct Key {
+            let group: Int
+            let recentRank: Int
+            let match: Int
+            let sourcePriority: Int
+            let titleLength: Int
+            let title: String
+        }
+
+        let keyed = commands.map { command -> (Key, UnifiedCommand) in
+            let isFavorite = state.isFavorite(command.id)
+            let recentRank = state.recentRank(of: command.id)
+            let group: Int
+            if isFavorite {
+                group = 0
+            } else if recentRank != nil {
+                group = 1
+            } else {
+                group = 2
+            }
+            let texts = rankingTexts[command.id]
+            return (Key(group: group,
+                        recentRank: recentRank ?? Int.max,
+                        match: matchRank(command,
+                                         keyword: keyword,
+                                         titleLower: texts?.title,
+                                         commandLower: texts?.command),
+                        sourcePriority: command.source.dedupPriority,
+                        titleLength: command.title.count,
+                        title: command.title),
+                    command)
+        }
+
+        return keyed.sorted { lhs, rhs in
+            if lhs.0.group != rhs.0.group { return lhs.0.group < rhs.0.group }
+            if lhs.0.recentRank != rhs.0.recentRank { return lhs.0.recentRank < rhs.0.recentRank }
+            if lhs.0.match != rhs.0.match { return lhs.0.match < rhs.0.match }
+            if lhs.0.sourcePriority != rhs.0.sourcePriority {
+                return lhs.0.sourcePriority < rhs.0.sourcePriority
+            }
+            if lhs.0.titleLength != rhs.0.titleLength {
+                return lhs.0.titleLength < rhs.0.titleLength
+            }
+            return lhs.0.title < rhs.0.title
+        }.map(\.1)
+    }
+
+    /// 匹配质量（**复用 `MatchKind` 的权重**，不修改 `CommandMatcher` 本身）
+    ///
+    /// 统一层的匹配是「子串包含」，因此只用到其中四档：
+    /// exact(0) / prefix(1) / fuzzy(3) / keyword(5)。
+    private static func matchRank(_ command: UnifiedCommand,
+                                  keyword: String,
+                                  titleLower: String?,
+                                  commandLower: String?) -> Int {
+        guard !keyword.isEmpty else { return MatchKind.exact.rawValue }
+        let title = titleLower ?? command.title.lowercased()
+        let content = commandLower ?? command.command.lowercased()
+        if title == keyword { return MatchKind.exact.rawValue }
+        if title.hasPrefix(keyword) { return MatchKind.prefix.rawValue }
+        if content.hasPrefix(keyword) { return MatchKind.prefix.rawValue }
+        if containsLowered(title, keyword) || containsLowered(content, keyword) {
+            return MatchKind.fuzzy.rawValue
+        }
+        return MatchKind.keyword.rawValue
+    }
+
+    // MARK: 子串查找
+
+    /// UTF-8 字节级子串查找（`memmem`）。
+    ///
+    /// **为什么不用 `String.contains(_:)`**：Foundation 的实现走
+    /// `range(of:)` → CFString 的 ICU 路径，单次约 1 µs；
+    /// 10 000 条规模的线性过滤会因此达到 ~10 ms，远超架构 §11.2 的目标。
+    ///
+    /// **语义等价**：UTF-8 是自同步编码，字节序列包含关系与字符序列包含关系一致
+    /// （两者均已小写归一，故大小写语义不变）。
+    /// 非连续存储时退回标准库实现，保证正确性不依赖优化是否生效。
+    static func containsLowered(_ haystack: String, _ needle: String) -> Bool {
+        guard !needle.isEmpty else { return true }
+        if let fast = byteLevelContains(haystack, needle) { return fast }
+        return haystack.contains(needle)
+    }
+
+    /// 返回 nil 表示当前字符串无法提供连续 UTF-8 存储（调用方退回标准库实现）
+    private static func byteLevelContains(_ haystack: String, _ needle: String) -> Bool? {
+        var result: Bool?
+        _ = haystack.utf8.withContiguousStorageIfAvailable { hay -> Void in
+            let inner = needle.utf8.withContiguousStorageIfAvailable { pin -> Bool in
+                guard let hayBase = hay.baseAddress, let pinBase = pin.baseAddress else {
+                    return false
+                }
+                return memmem(hayBase, hay.count, pinBase, pin.count) != nil
+            }
+            result = inner
+        }
+        return result
+    }
+}

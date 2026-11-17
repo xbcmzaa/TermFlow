@@ -36,3 +36,36 @@ enum CommandExecutionPolicy: Hashable, Sendable {
     /// 允许程序自主发起执行 —— **Phase A 无任何构造路径**（凭证为 uninhabited 枚举）。
     case autoExecuteAllowed(AutoExecutionGrant)
 }
+
+// MARK: - 派生与读取（**不产生任何凭证**）
+
+extension CommandExecutionPolicy {
+
+    /// 由风险等级**派生**策略（ADR-008「`execution` 由 `risk` 派生，Adapter 不自由裁量」）。
+    ///
+    /// 依据：`CommandRisk.requiresConfirmation`（仅 `.high` 为 true）与
+    /// `PresetCommand.requiresConfirmation`（就是该计算属性）——
+    /// **既有实现本身就是派生的**，统一层沿用同一规则，不产生第二套安全逻辑。
+    ///
+    /// 本函数**永远不返回** `.autoExecuteAllowed`：
+    /// 该 case 需要 `AutoExecutionGrant` 实例，而后者无任何实例（编译期不可达）。
+    static func derived(from risk: CommandRisk) -> CommandExecutionPolicy {
+        risk.requiresConfirmation ? .requireConfirmation : .neverAutoExecute
+    }
+
+    /// 策略本身是否要求「程序发起执行前必须经用户确认」。
+    ///
+    /// **注意**：这只是策略维度的判定。完整的风险确认义务见
+    /// `UnifiedCommand.requiresUserConfirmation`（还要与 `safety.risk` 取「或」）。
+    var requiresUserConfirmation: Bool {
+        if case .requireConfirmation = self { return true }
+        return false
+    }
+
+    /// 策略是否允许**程序自主发起**执行。
+    /// Phase A 恒为 `false`（凭证无实例）。
+    var permitsAutomaticExecution: Bool {
+        if case .autoExecuteAllowed = self { return true }
+        return false
+    }
+}

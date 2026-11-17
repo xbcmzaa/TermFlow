@@ -24,8 +24,20 @@ struct Snippet: Codable, Identifiable, Equatable, Hashable {
     /// 输出敏感标注（OutputSensitivity rawValue；空 = 未标注）
     var outputSensitivityRaw: String?
 
-    /// 风险等级（未标注时为 nil）
+    /// 风险等级（未标注 / 标注非法时为 nil）
+    ///
+    /// **展示与「尽力解析」用**：非法值会得到 `nil`（看起来像未标注）。
+    /// 安全判定请用 `riskForExecution`（非法值从严），分类请用 `riskAssessment`。
     var risk: CommandRisk? { riskRaw.flatMap { CommandRisk(rawValue: $0) } }
+
+    /// 风险字段判定（B3-F）：未标注 / 已声明 / **标注无效**三态
+    ///
+    /// 与 `risk` 的区别：`risk` 把「非法值」和「没标注」都压成 `nil`，
+    /// 而两者的安全含义完全不同 —— 这里保留区分，供展示与执行侧使用。
+    var riskAssessment: SnippetRiskAssessment { SnippetRiskPolicy.assess(riskRaw) }
+
+    /// 执行侧应使用的风险值（B3-F）：非法标注 → `.high`（从严）
+    var riskForExecution: CommandRisk? { SnippetRiskPolicy.riskForExecution(riskRaw) }
     /// 输出敏感性（未标注时为 nil）
     var outputSensitivity: OutputSensitivity? { outputSensitivityRaw.flatMap { OutputSensitivity(rawValue: $0) } }
 
@@ -66,6 +78,13 @@ final class SnippetStore: ObservableObject {
     func upsert(_ snippet: Snippet) -> Snippet {
         var normalized = snippet
         normalized.name = normalized.name.trimmingCharacters(in: .whitespaces)
+        // B3-F（ADR-026）：风险字段写入白名单 —— 非法值不落库，并记录诊断。
+        // 不改任何既有合法值的语义，也不修改历史数据（只在写入这一刻把关）。
+        let risk = SnippetRiskPolicy.sanitizeForWrite(normalized.riskRaw)
+        normalized.riskRaw = risk.value
+        if let rejected = risk.rejected {
+            writeIssues.append(WriteIssue(snippetID: normalized.id, rejectedRiskRaw: rejected))
+        }
         if let idx = snippets.firstIndex(where: { $0.id == snippet.id }) {
             snippets[idx] = normalized
             write(normalized, sortKey: sortKey(of: normalized.id))
@@ -77,9 +96,28 @@ final class SnippetStore: ObservableObject {
         return normalized
     }
 
+    /// 一次写入中被拒绝的字段（诊断 / 测试 / 将来的 UI 提示用；不持久化）
+    struct WriteIssue: Equatable, Sendable {
+        let snippetID: UUID
+        /// 被拒绝的原始值（唯一保留它的地方 —— 库里不会存）
+        let rejectedRiskRaw: String
+    }
+
+    /// 本次进程内发生的写入拒绝（只增不减；仅供诊断，不落库、不进 UserDefaults）
+    private(set) var writeIssues: [WriteIssue] = []
+
     func delete(id: UUID) {
         snippets.removeAll { $0.id == id }
         try? db.run("DELETE FROM snippet WHERE id = ?", [.text(id.uuidString)])
+    }
+
+    /// 历史上带「非法风险标注」的命令 ID（只读诊断；**不迁移、不改写、不隐藏**）
+    ///
+    /// B3-F 要求「对历史非法值采用安全、可追踪的处理方式」：
+    /// - 安全 = 执行侧按 `.high` 从严（`Snippet.riskForExecution`）；
+    /// - 可追踪 = 这里列得出来（面板同时会把该条风险徽标显示为「标注无效」）。
+    var snippetsWithInvalidRisk: [UUID] {
+        snippets.filter { $0.riskAssessment.isInvalid }.map(\.id)
     }
 
     // MARK: - SQLite 读写

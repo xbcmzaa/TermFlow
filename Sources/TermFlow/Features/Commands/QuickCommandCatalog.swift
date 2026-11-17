@@ -122,7 +122,8 @@ enum QuickCommandCatalog {
                 source: .custom,
                 platformLabel: platforms.isEmpty ? nil : platforms.joined(separator: "/"),
                 vendorLabel: snippet.appliesToVendors.first?.rawValue,
-                riskLabel: snippet.risk?.label,
+                // B3-F：非法风险标注显示为「标注无效」，不静默等同于「未标注」
+                riskLabel: snippet.riskAssessment.isInvalid ? "标注无效" : snippet.risk?.label,
                 isSensitive: snippet.outputSensitivity == .sensitive,
                 requiresParameters: false,
                 verified: true
@@ -201,7 +202,12 @@ extension QuickCommandCatalog {
     // MARK: 单条映射
 
     private static func makeItem(from command: UnifiedCommand) -> QuickCommandItem {
-        QuickCommandItem(
+        // B3-F：判定「声明了风险但值非法」。判据是**组合**而非新字段：
+        // `declaredRisk == nil`（来源没声明过任何合法等级）+ `safety.risk == .high`
+        // （Adapter 只对「非法声明」兜底成 high，未标注/合法值都不会是 high）。
+        // 不新增存储字段 —— 非法值本身仍原样留在 `Snippet.riskRaw` 里。
+        let declaredRiskInvalid = isDeclaredRiskInvalid(command)
+        return QuickCommandItem(
             // ID 直接沿用统一 ID：`snippet:<UUID>` / `preset:<ID>` 前缀一字未改，
             // 收藏与最近使用（存的是完整 ID 字符串）因此不会失效。
             id: command.id,
@@ -218,13 +224,20 @@ extension QuickCommandCatalog {
             // B3-D：网络知识库条目的模式要求（模式无关 / 用户视图 / 系统视图 …）
             modeLabel: modeLabel(for: command.networkAttributes),
             // 未标注 → nil（无徽标）；显式标注 → 该等级文案（含显式 `.readOnly` → 「只读」）
-            riskLabel: command.rawRisk?.label,
+            // B3-F：来源声明了但读不懂 → 「标注无效」（不冒充未标注，也不冒充某个等级）
+            riskLabel: declaredRiskInvalid ? "标注无效" : command.rawRisk?.label,
             isSensitive: command.safety.outputSensitivity == .sensitive,
             // 预置：`parameters` 非空 ⇔ `PresetCommand.requiresParameters`
             // 自定义：Adapter 恒给空数组 ⇔ 面板恒 false（严格一致）
             requiresParameters: !command.parameters.isEmpty,
             verified: panelVerified(for: command)
         )
+    }
+
+    /// 主导来源是否「声明了风险但值非法」（B3-F；非法值在 Adapter 层已按 `.high` 兜底）
+    private static func isDeclaredRiskInvalid(_ command: UnifiedCommand) -> Bool {
+        command.source == .userSnippet && command.sourceReferences.first?.declaredRisk == nil
+            && command.safety.risk == .high
     }
 
     // MARK: 规则 ① 分类

@@ -40,7 +40,9 @@ struct UserSnippetAdapter: CommandSourceAdapter {
 
     private func makeCommand(from snippet: Snippet) -> UnifiedCommand {
         // 两个可选字段**显式兜底**（未标注 ≠ 高风险；未标注 ≠ 敏感输出）
-        let risk = snippet.risk ?? .readOnly
+        // B3-F：非法标注不得被兜底成 `.readOnly`（那等于把「读不懂的声明」当成「已确认安全」）。
+        // `riskForExecution` 对非法值给 `.high`（从严），未标注仍给 `.readOnly`（既有行为）。
+        let risk = snippet.riskForExecution ?? .readOnly
         let outputSensitivity = snippet.outputSensitivity ?? .normal
         let safety = CommandSafety(risk: risk, outputSensitivity: outputSensitivity)
         let execution = CommandExecutionPolicy.derived(from: risk)

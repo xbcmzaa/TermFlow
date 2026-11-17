@@ -254,7 +254,9 @@ struct RawSessionQuickBar<Session: RawTerminalSession & ObservableObject>: View 
     func run(_ command: Snippet) {
         guard isConnected, CommandSanitizer.isSafeToSend(command.content) else { return }
         // SEC-B：高风险 Snippet 必须先确认再执行（未标注 / 非高风险保持原行为）
-        CommandExecutionGate.perform(risk: command.risk, command: command.content) { content in
+        // B3-F：非法风险标注按 `.high` 交给门控（从严）—— 声明读不懂不等于没有风险。
+        // 门控函数本身未改（SEC-B 回归义务）。
+        CommandExecutionGate.perform(risk: command.riskForExecution, command: command.content) { content in
             session.send(Array((content + "\n").utf8))
         }
     }

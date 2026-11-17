@@ -30,6 +30,21 @@ protocol RawTerminalSession: AnyObject, Identifiable {
     func send(_ bytes: [UInt8])
     func resize(cols: Int, rows: Int)
     func disconnect()
+
+    /// 连接相位变化信号（B3-C 生命周期补齐）
+    ///
+    /// Telnet / Serial 与 SSH 走同一套补全控制器，但 SSH 有 `session.$phase` 可订阅、
+    /// Raw 没有 —— 结果是 Raw 断开 / 重连时 `resetDetectionState()` 从不触发，
+    /// 提示符检测器与 CLI 模式观察值会**跨连接残留**（新连接可能停在 user-view，
+    /// 面板却仍按上一轮的 system-view 过滤）。
+    ///
+    /// 默认实现返回 `nil`（其余实现——测试替身/快照替身——不订阅，行为与 B3 前一致）。
+    var phaseChanges: AnyPublisher<RawConnectionPhase, Never>? { get }
+}
+
+extension RawTerminalSession {
+    /// 默认不提供相位信号（不改变任何既有实现的编译与行为）
+    var phaseChanges: AnyPublisher<RawConnectionPhase, Never>? { nil }
 }
 
 /// Telnet 会话（v0.26.0）
@@ -66,6 +81,20 @@ final class TelnetSession: ObservableObject, Identifiable, RawTerminalSession {
         case .failed(let message): return .failed(message)
         case .closed: return .closed
         }
+    }
+
+    /// B3-C：把 `@Published phase` 暴露为相位信号（控制器据此在断开/重连时清理检测状态）
+    var phaseChanges: AnyPublisher<RawConnectionPhase, Never>? {
+        $phase.map { phase in
+            switch phase {
+            case .idle: return RawConnectionPhase.idle
+            case .connecting: return .connecting
+            case .connected: return .connected
+            case .failed(let message): return .failed(message)
+            case .closed: return .closed
+            }
+        }
+        .eraseToAnyPublisher()
     }
 
     private var connection: NWConnection?

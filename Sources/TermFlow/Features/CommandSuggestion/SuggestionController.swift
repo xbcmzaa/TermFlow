@@ -146,6 +146,7 @@ final class SuggestionController: ObservableObject {
 
     /// 视图挂载后接线（RealTerminalSurface.makeNSView 调用）——SSH 会话路径（行为零变化）
     func attach(view: TermFlowTerminalView, session: TerminalSession) {
+        purgeObservedModeForPreviousSession(nextSessionID: session.config.id)
         self.view = view
         let adapter = SSHSessionAdapter(session)
         self.sessionAdapter = adapter
@@ -165,15 +166,43 @@ final class SuggestionController: ObservableObject {
 
     /// v0.32.0：Raw 会话挂载（Phase B，Telnet/Serial；仅门控通过的会话调用）
     func attach(view: TermFlowTerminalView, rawSession: any RawTerminalSession) {
+        purgeObservedModeForPreviousSession(nextSessionID: rawSession.config.id)
         self.view = view
         let adapter = RawSessionAdapter(rawSession)
         self.sessionAdapter = adapter
         wireCommon(adapter: adapter)
+        // B3-C（生命周期补齐）：Telnet / Serial 与 SSH 同构的断开/重连沿。
+        //
+        // 为什么必须在这里订阅：SSH 路径早已有 `session.$phase` 订阅（v0.32.0 补充审计），
+        // Raw 路径此前没有 —— 于是 Raw 断开/重连时 `resetDetectionState()` 从不触发，
+        // 提示符检测器（代次/提示符证据）与 **CLI 模式观察值**会跨连接残留：
+        // 重连后设备可能停在 user-view，面板却仍按上一轮的 system-view 过滤命令。
+        //
+        // `dropFirst()`：`$phase` 订阅会同步回放当前值；挂载瞬间（idle / connecting）
+        // 不是「断开沿」，不得触发清理（否则会误收起已呈现的弹窗）。
+        if let changes = rawSession.phaseChanges {
+            phaseSubscription = changes
+                .dropFirst()
+                .sink { [weak self] phase in
+                    guard let self, phase != .connected else { return }
+                    self.resetDetectionState()
+                }
+        }
+    }
+
+    /// 控制器改挂到**另一个会话**时，清掉上一会话的 CLI 模式观察值。
+    ///
+    /// 场景：同一 pane 的控制器被复用给新会话（标签切换 / 视图重建）。
+    /// 不清的话，旧会话的模式会永久留在旁路表里（内存泄漏），且一旦旧会话被重新打开、
+    /// 在检测器确认之前，面板会读到上一轮的旧值 —— 这正是「跨连接污染」。
+    /// 同一个会话重复 attach 不清（那不是切换，清了会让已确认模式闪回 unknown）。
+    private func purgeObservedModeForPreviousSession(nextSessionID: UUID) {
+        guard let previous = sessionAdapter?.config.id, previous != nextSessionID else { return }
+        ObservedCLIModeStore.shared.clear(sessionID: previous)
     }
 
     /// 公共接线（两种 attach 共享）：远程 provider、引擎分派、检测器初始化
-    private func wireCommon(adapter: any SuggestionSessionAdapter) {
-        // P5：远程补全 provider（SSH 的 exec 代理是 nonisolated 值——一次捕获即可；
+    private func wireCommon(adapter: any SuggestionSessionAdapter) {        // P5：远程补全 provider（SSH 的 exec 代理是 nonisolated 值——一次捕获即可；
         // 「重连后自动指向新连接」由 TerminalSession.remoteExecProxy 内部的 execHandle
         // 动态保证。Raw 适配器 remoteExecProxy 恒 nil，remote 类候选自然禁用）
         let execProxy = adapter.remoteExecProxy

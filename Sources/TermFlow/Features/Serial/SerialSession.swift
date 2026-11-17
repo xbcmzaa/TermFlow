@@ -48,6 +48,20 @@ final class SerialSession: ObservableObject, Identifiable, RawTerminalSession {
         }
     }
 
+    /// B3-C：串口与 Telnet 同构——断开 / 重连时清理提示符检测与 CLI 模式观察值
+    var phaseChanges: AnyPublisher<RawConnectionPhase, Never>? {
+        $phase.map { phase in
+            switch phase {
+            case .idle: return RawConnectionPhase.idle
+            case .connecting: return .connecting
+            case .connected: return .connected
+            case .failed(let message): return .failed(message)
+            case .closed: return .closed
+            }
+        }
+        .eraseToAnyPublisher()
+    }
+
     private var descriptor: Int32 = -1
     private var readSource: DispatchSourceRead?
     private let ioQueue = DispatchQueue(label: "termflow.serial.io", qos: .userInitiated)

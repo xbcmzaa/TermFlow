@@ -13,7 +13,7 @@ enum QuickCommandSource: String, Sendable {
     case system      // 系统内置预置命令（PresetCommand）
     case custom      // 用户自定义命令（Snippet）
     case vendor      // 厂商知识库（网络设备，B2 起接入面板）
-    case shellKnowledge  // Shell 命令知识库（CommandSpec；**尚未接入面板**，D4）
+    case shellKnowledge  // Shell 命令知识库（CommandSpec；B3-B 起搜索态并入面板）
 
     var label: String {
         switch self {
@@ -40,6 +40,11 @@ struct QuickCommandItem: Identifiable, Hashable, Sendable {
     /// 适用平台 / 环境标签（如 linux.posix、cisco.ios）
     let platformLabel: String?
     let vendorLabel: String?
+    /// CLI 模式要求（仅网络知识库条目有值；`nil` = 该来源无模式维度）
+    ///
+    /// B3-D：面板行必须显示它 —— 四厂商共 30 条命令文本与预置重名，
+    /// 只靠厂商无法解释「为什么这条在用户视图可见、那条不可见」。
+    var modeLabel: String? = nil
     let riskLabel: String?
     let isSensitive: Bool
     let requiresParameters: Bool
@@ -210,6 +215,8 @@ extension QuickCommandCatalog {
             platformLabel: platformLabel(from: command.platformScope),
             vendorLabel: vendorLabel(for: command.source,
                                      vendors: command.vendorScope?.declaredVendors ?? []),
+            // B3-D：网络知识库条目的模式要求（模式无关 / 用户视图 / 系统视图 …）
+            modeLabel: modeLabel(for: command.networkAttributes),
             // 未标注 → nil（无徽标）；显式标注 → 该等级文案（含显式 `.readOnly` → 「只读」）
             riskLabel: command.rawRisk?.label,
             isSensitive: command.safety.outputSensitivity == .sensitive,
@@ -235,7 +242,8 @@ extension QuickCommandCatalog {
         // 兜底与 `makeSnippetItems` 一致：自定义 → .custom，预置 → .systemInfo。
         // B2 已核实：网络知识库 `rawCategory` 恒 "network" → 走上面的映射表得到 `.network`（D5），
         // 下方 `.vendorKnowledge` 分支只是防御性兜底（同样给 `.network`）。
-        // Shell 知识库仍未接入（D4），其兜底值在接入前须复核（计划 §3.4-①）。
+        // B3-B 已接入（搜索态）：`rawCategory` 为 Shell 分类原文（basic/system/network/…），
+        // 走上面的映射表；兜底 `custom` 只在该分类名无法映射时生效。
         switch command.source {
         case .userSnippet: return .custom
         case .systemPreset: return .systemInfo
@@ -245,7 +253,6 @@ extension QuickCommandCatalog {
     }
 
     // MARK: 规则 ② 平台 / 厂商标签
-
     /// 平台标签：**只取环境维度**（`makeSnippetItems` 现状即如此，协议不参与标签）。
     ///
     /// 若改成「协议 + 环境」拼接，仅有协议限制的命令会凭空多出一个标签 —— 属可见变化。
@@ -270,14 +277,26 @@ extension QuickCommandCatalog {
         }
     }
 
-    // MARK: 规则 ③ 来源 / 验证状态
+    /// CLI 模式要求标签（B3-D）：只有网络知识库条目有 `networkAttributes`。
+    ///
+    /// - `nil` → 该来源没有模式维度（自定义 / 预置 / Shell），面板不显示模式标签；
+    /// - 空集合 → 「模式无关」（与 `NetworkCommandNode.isVisible(in:)` 同语义，
+    ///   不是「未知」，两者**不得**混写）；
+    /// - 多模式 → 逐个列出（如「用户视图/系统视图」）。
+    private static func modeLabel(for attributes: NetworkAttributes?) -> String? {
+        guard let attributes else { return nil }
+        let modes = attributes.allowedModes.filter { $0 != .unknown }
+        guard !modes.isEmpty else { return "模式无关" }
+        return modes.map(\.label).joined(separator: "/")
+    }
 
+    // MARK: 规则 ③ 来源 / 验证状态
     /// 来源枚举映射。
     ///
     /// B2 起 `QuickCommandSource` 已按来源拆开：`.vendorKnowledge` → `.vendor`（厂商知识库），
     /// `.shellKnowledge` → `.shellKnowledge`（命令知识库）。两者**不得合并展示** ——
     /// 合并会让用户无法判断命令来自网络设备知识库还是 Shell 知识库。
-    /// Shell 知识库仍未接入面板（D4），该 case 当前无生产数据。
+    /// B3-B 起 Shell 知识库在**搜索态**进入面板（ADR-022），该 case 已有生产数据。
     private static func panelSource(for source: CommandSourceKind) -> QuickCommandSource {
         switch source {
         case .userSnippet: return .custom

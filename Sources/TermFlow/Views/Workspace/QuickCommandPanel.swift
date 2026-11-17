@@ -175,7 +175,7 @@ struct QuickCommandPanel: View {
         }
         // B2：网络知识库命令详情（与预置详情同一版式族，入口只在厂商知识库条目上出现）
         .sheet(item: $detailCommand) { command in
-            NetworkCommandDetailSheet(command: command, vendor: context?.vendor)
+            CommandKnowledgeDetailSheet(command: command, vendor: context?.vendor)
         }
         .alert("终端已有未完成的输入", isPresented: $showConflictAlert) {
             Button("替换", role: .destructive) {
@@ -397,8 +397,16 @@ struct QuickCommandPanel: View {
                             .font(.system(size: 9))
                             .foregroundStyle(TermFlowPalette.textTertiary)
                     }
+                    // B3-D：厂商用可读名（Huawei 而不是 huawei），
+                    // 取值仍来自 `vendorScope`（不是从命令文本推断）
                     if let vendor = item.vendorLabel {
-                        Text(vendor)
+                        Text(Self.vendorDisplayName(vendor))
+                            .font(.system(size: 9))
+                            .foregroundStyle(TermFlowPalette.textTertiary)
+                    }
+                    // B3-D：网络知识库的模式要求（模式无关 / 用户视图 / 系统视图 …）
+                    if let mode = item.modeLabel {
+                        Text(mode)
                             .font(.system(size: 9))
                             .foregroundStyle(TermFlowPalette.textTertiary)
                     }
@@ -658,6 +666,11 @@ struct QuickCommandPanel: View {
     private func presetFor(_ item: QuickCommandItem) -> PresetCommand? {
         guard let id = item.presetID else { return nil }
         return PresetCommandLibrary.byID(id)
+    }
+
+    /// 厂商可读名（`vendorScope` 存的是 rawValue；展示层给中文/规范名）
+    static func vendorDisplayName(_ raw: String) -> String {
+        DeviceVendor(rawValue: raw)?.label ?? raw
     }
 
     private func presetID(for preset: PresetCommand) -> String? {

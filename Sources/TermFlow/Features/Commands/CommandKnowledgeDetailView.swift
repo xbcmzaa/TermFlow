@@ -1,20 +1,24 @@
 import SwiftUI
 
-// MARK: - 网络命令详情（Phase B / B2）
+// MARK: - 命令知识详情（Phase B / B2 引入，B3-D 统一）
 //
-// 版式与 `PresetDetailView` 对齐（同一套 12pt 内边距 / 9 圆角 / infoRow），
-// **只做最小增量**：不重做面板 UI，只补齐网络命令独有的四类信息 ——
-// CLI 模式要求、模式切换、参数表（含必填 / 格式 / 枚举）、资料来源。
+// 版式与 `PresetDetailView` 对齐（同一套 12pt 内边距 / 9 圆角 / infoRow）。
 //
-// 数据来源**只有一个**：`UnifiedCommand`（统一层已把 `NetworkCommandNode` 全字段映射好）。
-// 本视图不读 JSON、不读 Repository、不推断任何缺失值：
-//   - `allowedModes` 为空 → 明确写「模式无关（任何模式可见）」；
-//   - 参数 `defaultValue` 全为空 → 明确写「知识库未声明默认值（不推断）」（审计 G-7）；
-//   - `softwareRange` 为空 → 该行不显示（不编造版本范围）。
+// 数据来源**只有一个**：`UnifiedCommand`（统一层已把各来源字段映射好）。
+// 本视图不读 JSON、不读 Repository、不读 SQLite，不推断任何缺失值：
+//   - 网络：`allowedModes` 为空 → 明确写「模式无关（任何模式可见）」；
+//     参数 `defaultValue` 全为空 → 明确写「知识库未声明默认值（不推断）」（B2 审计 G-7）；
+//     `softwareRange` 为空 → 该行不显示（不编造版本范围）；
+//   - Shell（B3-D）：知识库**没有**「使用示例」字段 → 不显示示例，也不拿命令名拼一个假的；
+//   - 来源段列 `sourceReferences` **全量**：被去重折叠的其他来源仍可追溯（任务书 §六）。
+//
+// B3-D 更名说明：原名 `NetworkCommandDetailView`，逻辑未变 —— 只是把「网络专属段」
+// 收敛为「有 `networkAttributes` 才出现」，从而四类来源共用同一版式（ADR-024），
+// 避免 Shell / 预置 / 自定义各写一套重复布局。
 
 // MARK: - 弹窗外壳（与 PresetDetailSheet 同构）
 
-struct NetworkCommandDetailSheet: View {
+struct CommandKnowledgeDetailSheet: View {
     @Environment(\.dismiss) private var dismiss
     let command: UnifiedCommand
     /// 当前会话厂商（用于 CLI 模式映射展示；nil = 无厂商语境）
@@ -28,7 +32,7 @@ struct NetworkCommandDetailSheet: View {
             }
             .padding(.horizontal, 12)
             .padding(.top, 10)
-            NetworkCommandDetailView(command: command, vendor: vendor)
+            CommandKnowledgeDetailView(command: command, vendor: vendor)
                 .padding(.horizontal, 12)
                 .padding(.bottom, 14)
         }
@@ -38,11 +42,12 @@ struct NetworkCommandDetailSheet: View {
 
 // MARK: - 详情内容
 
-struct NetworkCommandDetailView: View {
+struct CommandKnowledgeDetailView: View {
     let command: UnifiedCommand
     var vendor: DeviceVendor? = nil
 
     private var network: NetworkAttributes? { command.networkAttributes }
+    private var shell: ShellAttributes? { command.shellAttributes }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -73,6 +78,8 @@ struct NetworkCommandDetailView: View {
 
             infoBlock
             parameterBlock
+            shellBlock
+            sourceTraceBlock
             provenanceBlock
         }
         .padding(12)
@@ -141,9 +148,12 @@ struct NetworkCommandDetailView: View {
             if !vendorLabels.isEmpty {
                 infoRow("适用厂商", vendorLabels)
             }
-            infoRow("模式要求", modeRequirementText)
-            if let transition = modeTransitionText {
-                infoRow("模式切换", transition)
+            // B3-D：网络专属段（有 `networkAttributes` 才出现，Shell / 预置不显示「模式要求」）
+            if network != nil {
+                infoRow("模式要求", modeRequirementText)
+                if let transition = modeTransitionText {
+                    infoRow("模式切换", transition)
+                }
             }
             if let platform = network?.platform, !platform.isEmpty {
                 infoRow("适用平台", platform)
@@ -202,7 +212,7 @@ struct NetworkCommandDetailView: View {
     @ViewBuilder
     private var parameterBlock: some View {
         if command.parameters.isEmpty {
-            Text("该命令的可靠用法无需参数（知识库未声明参数）")
+            Text(emptyParameterText)
                 .font(.system(size: 10))
                 .foregroundStyle(TermFlowPalette.textTertiary)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -231,8 +241,73 @@ struct NetworkCommandDetailView: View {
         }
     }
 
-    private func parameterRow(_ parameter: UnifiedCommandParameter) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
+    /// 参数为空的如实说明（Shell 的开关型选项不算参数，因此不能笼统写「无需参数」）
+    private var emptyParameterText: String {
+        if let shell, !shell.options.isEmpty {
+            return "该命令没有带值参数；开关型选项见下方「选项」"
+        }
+        return "该命令的可靠用法无需参数（知识库未声明参数）"
+    }
+
+    // MARK: 选项 / 别名 / 子命令（Shell 知识库专属，B3-D）
+
+    @ViewBuilder
+    private var shellBlock: some View {
+        if let shell {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("选项 / 别名（\(shell.options.count) 个选项）")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                if shell.options.isEmpty {
+                    // 知识库没写就明说，不拿「常见参数」凑数
+                    infoRow("选项", "知识库未声明（不推断）")
+                } else {
+                    ForEach(shell.options.prefix(12), id: \.name) { option in
+                        HStack(alignment: .top, spacing: 6) {
+                            Text(option.name)
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .foregroundStyle(TermFlowPalette.textPrimary)
+                            Text(option.requiresValue ? "需带值" : "开关")
+                                .font(.system(size: 8))
+                                .foregroundStyle(TermFlowPalette.textTertiary)
+                            Text(option.summary)
+                                .font(.system(size: 10))
+                                .foregroundStyle(TermFlowPalette.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 0)
+                        }
+                    }
+                    if shell.options.count > 12 {
+                        Text("另有 \(shell.options.count - 12) 个选项未展开")
+                            .font(.system(size: 9))
+                            .foregroundStyle(TermFlowPalette.textTertiary)
+                    }
+                }
+                if !shell.aliases.isEmpty {
+                    infoRow("别名", shell.aliases.joined(separator: "、"))
+                }
+                if !shell.subcommands.isEmpty {
+                    infoRow("子命令", shell.subcommands.map(\.name).joined(separator: "、"))
+                }
+                infoRow("远端验证", command.requiresRemoteValidation
+                        ? "需要（在真实主机确认命令存在后才提示）"
+                        : "不需要")
+                // 知识库**没有**使用示例字段 —— 明确不提供，而不是编造
+                Text("使用示例：知识库未提供该字段（不编造）")
+                    .font(.system(size: 9))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(TermFlowPalette.panelSubBackground)
+            )
+        }
+    }
+
+    private func parameterRow(_ parameter: UnifiedCommandParameter) -> some View {        VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 6) {
                 Text(parameter.name)
                     .font(.system(size: 10, weight: .medium, design: .monospaced))
@@ -288,11 +363,57 @@ struct NetworkCommandDetailView: View {
         }
     }
 
+    // MARK: 来源追溯（B3-D：列全量 `sourceReferences`）
+
+    /// 多来源时逐条列出（主导来源在首位）。
+    ///
+    /// 为什么要有这一段：去重把 N 个来源折叠成一条展示项时，用户**看不到**其余来源。
+    /// 任务书 §六 要求「保留被去重来源的反向引用、不允许因去重而丢失其他厂商的命令信息」。
+    /// 单来源（常态）不显示本段，避免噪声。
+    @ViewBuilder
+    private var sourceTraceBlock: some View {
+        if command.sourceReferences.count > 1 {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("来源追溯（\(command.sourceReferences.count) 个来源，去重只影响展示）")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                ForEach(Array(command.sourceReferences.enumerated()), id: \.offset) { index, reference in
+                    HStack(alignment: .top, spacing: 6) {
+                        Text("\(index + 1).")
+                            .font(.system(size: 9, design: .monospaced))
+                            .foregroundStyle(TermFlowPalette.textTertiary)
+                        Text(reference.source.label)
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundStyle(index == 0 ? TermFlowPalette.accent : TermFlowPalette.textSecondary)
+                        Text(reference.originalCommand)
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundStyle(TermFlowPalette.textSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        if reference.verified {
+                            Text("已核实")
+                                .font(.system(size: 8))
+                                .foregroundStyle(TermFlowPalette.statusOK)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(TermFlowPalette.panelSubBackground)
+            )
+        }
+    }
+
     // MARK: 来源追溯
 
     private var provenanceBlock: some View {
         VStack(spacing: 6) {
-            infoRow("来源", CommandSourceKind.vendorKnowledge.label)
+            infoRow("来源", command.source.label)
             infoRow("命令 ID", command.id)
             if let original = command.sourceReferences.first?.originalCommand,
                original != command.command {

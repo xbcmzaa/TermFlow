@@ -1,0 +1,1520 @@
+import SwiftUI
+import AppKit
+
+// MARK: - 新建 / 编辑会话（v0.26.0：SSH / Telnet / 串口 / RDP / VNC）
+// 结构（自上而下）：
+//  头部（图标 + 标题 + 副标题 + 关闭）
+//  协议标签（统一容器内 5 个等宽分段）
+//  协议专属表单卡片（连接信息 / 串口连接 / 远程桌面连接 / VNC 远程桌面）
+//  可选设置折叠卡（按协议给出真实可用的高级项）
+//  底栏（测试连接 + 校验提示，取消 / 保存并连接 / 创建）
+//
+// 说明：
+//  - 输入框使用原生 roundedBorder，聚焦与禁用态由系统处理；
+//  - 「测试连接」对网络协议做 TCP 可达性探测，串口检查设备是否可打开；
+//  - 协议专属参数保存在 SessionConfig.protoSettings，随会话库持久化。
+
+struct SessionEditorView: View {
+    @EnvironmentObject var appState: AppState
+    @ObservedObject var model: SessionEditorModel
+
+    @State private var showOptional: Bool
+    @State private var revealPassword = false
+    /// v0.28.133：私钥口令显隐 / 拖拽悬停高亮
+    @State private var revealPassphrase = false
+    @State private var keyDropTargeted = false
+    @State private var selectedProtocol: SessionProtocol
+    @State private var testing = false
+    @State private var testResult: TCPProbe.Result?
+    @FocusState private var focusedField: Field?
+
+    private enum Field: Hashable {
+        case name, host, port, username, password, keyPath, group, domain
+        case serialPath, note, terminalType, timeout
+    }
+
+    init(model: SessionEditorModel, initiallyExpandedOptional: Bool = false) {
+        _model = ObservedObject(wrappedValue: model)
+        _showOptional = State(initialValue: initiallyExpandedOptional)
+        _selectedProtocol = State(initialValue: model.config.proto)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            protocolTabs
+
+            Rectangle()
+                .fill(TermFlowPalette.divider)
+                .frame(height: 1)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    protocolCards
+                    optionalCard
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 16)
+            }
+            .scrollIndicators(.automatic)
+
+            footer
+        }
+        .frame(width: 600)
+        // v0.28.133：私钥区块较长，弹窗高度跟随窗口自适应：
+        // 大窗口下一屏显示全部字段；窗口较矮时收紧滚动区，保证底部按钮不被窗口裁掉
+        .frame(minHeight: 600, maxHeight: .infinity)
+        .background(TermFlowPalette.windowBackground)
+        .onChange(of: selectedProtocol) { oldValue, newValue in
+            applyProtocolChange(from: oldValue, to: newValue)
+        }
+        .onChange(of: model.config.host) { _, _ in testResult = nil }
+        .onChange(of: model.portText) { _, _ in testResult = nil }
+        .onChange(of: model.config.protoSettings.serialPath) { _, _ in testResult = nil }
+    }
+
+    // MARK: - 头部
+
+    private var header: some View {
+        HStack(alignment: .center, spacing: 12) {
+            RoundedRectangle(cornerRadius: 9)
+                .fill(TermFlowPalette.accent.opacity(0.14))
+                .frame(width: 38, height: 38)
+                .overlay(
+                    Image(systemName: headerIcon)
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(TermFlowPalette.accent)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9)
+                        .strokeBorder(TermFlowPalette.accent.opacity(0.18))
+                )
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(model.isNew ? "新建会话" : "编辑会话")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(TermFlowPalette.textPrimary)
+                Text(subtitle)
+                    .font(.system(size: 11))
+                    .foregroundStyle(TermFlowPalette.textSecondary)
+            }
+
+            Spacer(minLength: 8)
+
+            TermFlowIconButton(systemImage: "xmark", help: "关闭") {
+                appState.activeSheet = nil
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 18)
+        .padding(.bottom, 14)
+    }
+
+    // 固定图标：不随协议切换变化，避免头部在 SSH / RDP 间跳动
+    private var headerIcon: String { "rectangle.stack" }
+
+    private var subtitle: String {
+        if !model.isNew { return "修改后保存即生效；密码留空保持不变" }
+        switch selectedProtocol {
+        case .serial: return "选择串口与波特率即可，其余可选"
+        default: return "只需填写主机和认证，其余可选"
+        }
+    }
+
+    // MARK: - 协议标签
+
+    private var protocolTabs: some View {
+        TermFlowSegmentedPicker(
+            items: SessionProtocol.allCases,
+            selection: $selectedProtocol,
+            title: { $0.label },
+            icon: { protocolSymbol($0) }
+        )
+        .help(selectedProtocol.label)
+        .padding(.horizontal, 20)
+        .padding(.bottom, 14)
+    }
+
+    /// 协议图标：与分段控件、头部图标保持同一语义
+    private func protocolSymbol(_ proto: SessionProtocol) -> String {
+        switch proto {
+        case .ssh: return "terminal"
+        case .telnet: return "network"
+        case .serial: return "cable.connector"
+        case .rdp: return "display"
+        case .vnc: return "rectangle.on.rectangle"
+        }
+    }
+
+    // MARK: - 协议表单
+
+    @ViewBuilder
+    private var protocolCards: some View {
+        switch selectedProtocol {
+        case .ssh:
+            sshConnectionCard
+        case .telnet:
+            telnetConnectionCard
+        case .serial:
+            serialConnectionCard
+        case .rdp:
+            rdpConnectionCard
+        case .vnc:
+            vncConnectionCard
+        }
+    }
+
+    // MARK: SSH
+
+    private var sshConnectionCard: some View {
+        card {
+            cardHeader("连接信息", icon: "list.bullet.rectangle")
+
+            VStack(alignment: .leading, spacing: 5) {
+                fieldLabel("名称")
+                textInput("留空自动生成", text: $model.config.name, field: .name)
+            }
+
+            hostPortRow(hostPlaceholder: "10.0.1.21 或 example.com",
+                        portPlaceholder: "22（默认）")
+
+            VStack(alignment: .leading, spacing: 5) {
+                fieldLabel("用户名", required: true)
+                textInput("登录账号", text: $model.config.username, field: .username)
+            }
+
+            VStack(alignment: .leading, spacing: 7) {
+                fieldLabel("认证方式")
+                LazyVGrid(columns: [
+                    GridItem(.flexible(), spacing: 10),
+                    GridItem(.flexible(), spacing: 10),
+                ], spacing: 10) {
+                    authOption(.password, icon: "lock.fill")
+                    authOption(.key, icon: "key.fill")
+                }
+            }
+
+            if model.config.auth == .password {
+                VStack(alignment: .leading, spacing: 5) {
+                    fieldLabel("登录密码")
+                    passwordInput(placeholder: model.isNew ? "留空则连接时输入，不保存" : "留空保持原密码")
+                }
+            } else {
+                sshKeySection
+            }
+        }
+    }
+
+    // MARK: SSH 私钥（v0.28.133：拖拽文件 / 粘贴原文 / 填写路径 / 口令）
+
+    private var sshKeySection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            keyDropZone
+
+            VStack(alignment: .leading, spacing: 5) {
+                Label("或粘贴私钥内容", systemImage: "key")
+                    .font(.system(size: 11))
+                    .foregroundStyle(TermFlowPalette.textSecondary)
+                privateKeyEditor
+                hintText(model.privateKeyText.isEmpty
+                         ? "OpenSSH 格式私钥原文"
+                         : "OpenSSH 格式私钥原文（保存后生效，优先于下方文件路径）")
+            }
+
+            keyPathDivider
+
+            textInput("例：~/.ssh/my_server_key", text: $model.config.keyPath, field: .keyPath)
+
+            VStack(alignment: .leading, spacing: 5) {
+                fieldLabel("私钥口令")
+                keyPassphraseInput
+            }
+        }
+    }
+
+    /// 拖拽区：拖入文件即写入路径，也可点击选择文件
+    private var keyDropZone: some View {
+        HStack(spacing: 12) {
+            ZStack {
+                Circle()
+                    .fill(TermFlowPalette.accent.opacity(keyDropTargeted ? 0.20 : 0.10))
+                    .frame(width: 30, height: 30)
+                Image(systemName: "key")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(TermFlowPalette.accent)
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(keyDropTitle)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(TermFlowPalette.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(keyDropSubtitle)
+                    .font(.system(size: 10))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14)
+        .frame(maxWidth: .infinity)
+        .frame(height: 56)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(keyDropTargeted ? TermFlowPalette.accent.opacity(0.08)
+                                      : TermFlowPalette.panelSubBackground.opacity(0.75))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(
+                    keyDropTargeted ? TermFlowPalette.accent : TermFlowPalette.divider,
+                    style: StrokeStyle(lineWidth: 1.5, dash: [5, 4])
+                )
+        )
+        .contentShape(Rectangle())
+        .clickableCursor()
+        .onTapGesture { chooseKeyFile() }
+        .dropDestination(for: URL.self) { urls, _ in
+            guard let url = urls.first, url.isFileURL else { return false }
+            acceptDroppedKey(url)
+            return true
+        } isTargeted: { targeting in
+            keyDropTargeted = targeting
+        }
+        .help("把私钥文件拖到这里，或点击选择文件（支持 ed25519 / ECDSA）")
+    }
+
+    private var trimmedKeyPath: String {
+        model.config.keyPath.trimmingCharacters(in: .whitespaces)
+    }
+
+    private var keyDropTitle: String {
+        if !model.privateKeyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "已粘贴私钥内容"
+        }
+        if trimmedKeyPath.isEmpty { return "拖拽私钥文件到此处" }
+        if ManagedKeyFile.isManaged(path: trimmedKeyPath) { return "已保存粘贴的私钥内容" }
+        return (trimmedKeyPath as NSString).lastPathComponent
+    }
+
+    private var keyDropSubtitle: String {
+        if !model.privateKeyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "保存后写入受管密钥文件（优先于下方路径）"
+        }
+        if trimmedKeyPath.isEmpty { return "支持 ed25519 / ECDSA 私钥，也可点击选择文件" }
+        if ManagedKeyFile.isManaged(path: trimmedKeyPath) { return "本地受管密钥文件（仅本机，权限 0600）" }
+        return trimmedKeyPath
+    }
+
+    /// 私钥原文输入（TextEditor 无占位符，用叠层文字模拟参考截图）
+    private var privateKeyEditor: some View {
+        ZStack(alignment: .topLeading) {
+            TextEditor(text: $model.privateKeyText)
+                .font(.system(size: 10.5, design: .monospaced))
+                .scrollContentBackground(.hidden)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 4)
+            if model.privateKeyText.isEmpty {
+                Text("-----BEGIN OPENSSH PRIVATE KEY-----\n...")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 9)
+                    .allowsHitTesting(false)
+            }
+        }
+        .frame(height: 64)
+        .background(
+            RoundedRectangle(cornerRadius: 8).fill(TermFlowPalette.panelSubBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8).strokeBorder(TermFlowPalette.divider)
+        )
+    }
+
+    private var keyPathDivider: some View {
+        HStack(spacing: 10) {
+            Rectangle().fill(TermFlowPalette.divider).frame(height: 1)
+            Text("或填写文件路径")
+                .font(.system(size: 10))
+                .foregroundStyle(TermFlowPalette.textTertiary)
+                .fixedSize()
+            Rectangle().fill(TermFlowPalette.divider).frame(height: 1)
+        }
+    }
+
+    private var keyPassphraseInput: some View {
+        HStack(spacing: 6) {
+            Group {
+                if revealPassphrase {
+                    TextField("私钥文件带口令加密时填写，不加密可留空",
+                              text: $model.keyPassphraseInput)
+                } else {
+                    SecureField("私钥文件带口令加密时填写，不加密可留空",
+                                text: $model.keyPassphraseInput)
+                }
+            }
+            .textFieldStyle(.roundedBorder)
+            .controlSize(.large)
+
+            TermFlowIconButton(
+                systemImage: revealPassphrase ? "eye.slash" : "eye",
+                size: .compact,
+                help: revealPassphrase ? "隐藏口令" : "显示口令"
+            ) {
+                revealPassphrase.toggle()
+            }
+        }
+    }
+
+    private func acceptDroppedKey(_ url: URL) {
+        // 拖入文件：路径生效，清空粘贴内容，避免两处来源同时存在
+        model.config.keyPath = url.path
+        model.privateKeyText = ""
+    }
+
+    // MARK: Telnet
+
+    private var telnetConnectionCard: some View {
+        card {
+            cardHeader("连接信息", icon: "network")
+
+            VStack(alignment: .leading, spacing: 5) {
+                fieldLabel("名称")
+                textInput("留空自动生成", text: $model.config.name, field: .name)
+            }
+
+            hostPortRow(hostPlaceholder: "192.168.1.1",
+                        portPlaceholder: "23（默认）")
+
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 5) {
+                    fieldLabel("登录用户名")
+                    textInput("root", text: $model.config.username, field: .username)
+                }
+                VStack(alignment: .leading, spacing: 5) {
+                    fieldLabel("终端编码")
+                    Menu {
+                        ForEach(Self.terminalEncodings, id: \.self) { encoding in
+                            Button(encoding) { model.config.protoSettings.terminalEncoding = encoding }
+                        }
+                    } label: {
+                        TermFlowMenuLabel(title: model.config.protoSettings.terminalEncoding)
+                    }
+                    .menuStyle(.button).buttonStyle(.plain)
+                    .menuIndicator(.hidden).clickableCursor()
+                }
+                .frame(width: 160)
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                fieldLabel("登录密码")
+                passwordInput(placeholder: model.isNew ? "留空则在登录提示时手动输入" : "留空保持原密码")
+            }
+
+            warningText("Telnet 明文传输，仅在可信内网使用")
+        }
+    }
+
+    // MARK: 串口
+
+    private var serialConnectionCard: some View {
+        card {
+            cardHeader("串口连接", icon: "cable.connector")
+
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 5) {
+                    fieldLabel("名称")
+                    textInput("留空自动生成", text: $model.config.name, field: .name)
+                }
+                VStack(alignment: .leading, spacing: 5) {
+                    fieldLabel("分组")
+                    textInput("如：生产环境", text: $model.config.group, field: .group)
+                }
+                .frame(width: 170)
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                fieldLabel("串口路径", required: true)
+                SerialPortPicker(path: $model.config.protoSettings.serialPath)
+            }
+
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 5) {
+                    fieldLabel("波特率")
+                    baudMenu
+                }
+                VStack(alignment: .leading, spacing: 5) {
+                    fieldLabel("终端编码")
+                    Menu {
+                        ForEach(Self.terminalEncodings, id: \.self) { encoding in
+                            Button(encoding) { model.config.protoSettings.terminalEncoding = encoding }
+                        }
+                    } label: {
+                        TermFlowMenuLabel(title: model.config.protoSettings.terminalEncoding)
+                    }
+                    .menuStyle(.button).buttonStyle(.plain)
+                    .menuIndicator(.hidden).clickableCursor()
+                }
+            }
+
+            // v0.32.0 Phase B 补充审计：串口实时补全默认禁用——
+            // 半双工混叠与慢回显（9600 等）尚未实机验证，显式开启视为实验性使用。
+            // 仅对「命令环境 = 网络设备」的串口会话生效；Telnet 不经此开关。
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("终端补全（实验性）", isOn: Binding(
+                    get: { model.config.protoSettings.serialCommandSuggestionEnabled == true },
+                    set: { model.config.protoSettings.serialCommandSuggestionEnabled = $0 }
+                ))
+                .font(.system(size: 11))
+                .toggleStyle(.checkbox)
+                hintText("串口为半双工线路，设备输出与输入回显可能混叠；9600 波特率慢回显尚未实机验证。"
+                         + "默认关闭——仅在「快捷命令环境」指定了网络设备且明确接受风险时开启。")
+            }
+        }
+    }
+
+    private var baudMenu: some View {
+        Menu {
+            ForEach(Self.baudRates, id: \.self) { rate in
+                Button("\(rate)") { model.config.protoSettings.baudRate = rate }
+            }
+        } label: {
+            TermFlowMenuLabel(title: "\(model.config.protoSettings.baudRate)")
+        }
+        .menuStyle(.button).buttonStyle(.plain)
+        .menuIndicator(.hidden).clickableCursor()
+    }
+
+    // MARK: RDP
+
+    private var rdpConnectionCard: some View {
+        card {
+            cardHeader("远程桌面连接", icon: "display")
+
+            VStack(alignment: .leading, spacing: 5) {
+                fieldLabel("名称")
+                textInput("留空自动生成", text: $model.config.name, field: .name)
+            }
+
+            hostPortRow(hostPlaceholder: "192.168.1.100",
+                        portPlaceholder: "3389（默认）")
+
+            VStack(alignment: .leading, spacing: 5) {
+                fieldLabel("RDP 引擎")
+                HStack(spacing: 6) {
+                    Text("FreeRDP")
+                        .font(.system(size: 12))
+                        .foregroundStyle(TermFlowPalette.textPrimary)
+                    Text(RDPLauncher.isEngineAvailable ? "内置可用" : "未随包提供")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(RDPLauncher.isEngineAvailable ? TermFlowPalette.statusOK : TermFlowPalette.statusWarn)
+                }
+                .help(RDPLauncher.isEngineAvailable
+                      ? "使用随包内置的 FreeRDP 运行时，无需额外安装"
+                      : "未找到内置运行时；可执行 brew install freerdp 后使用系统安装版本")
+            }
+
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 5) {
+                    fieldLabel("用户名")
+                    textInput("Windows 账号", text: $model.config.username, field: .username)
+                }
+                VStack(alignment: .leading, spacing: 5) {
+                    fieldLabel("域（可选）")
+                    textInput("CORP", text: $model.config.protoSettings.domain, field: .domain)
+                }
+                .frame(width: 170)
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                fieldLabel("登录密码")
+                passwordInput(placeholder: model.isNew ? "留空则连接时输入" : "留空保持原密码")
+            }
+
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 5) {
+                    fieldLabel("分辨率")
+                    Menu {
+                        ForEach(Self.resolutions, id: \.value) { item in
+                            Button(item.label) { model.config.protoSettings.resolution = item.value }
+                        }
+                    } label: {
+                        TermFlowMenuLabel(title: Self.resolutionLabel(model.config.protoSettings.resolution))
+                    }
+                    .menuStyle(.button).buttonStyle(.plain)
+                    .menuIndicator(.hidden).clickableCursor()
+                }
+                VStack(alignment: .leading, spacing: 5) {
+                    fieldLabel("色彩深度")
+                    Menu {
+                        ForEach([16, 24, 32], id: \.self) { depth in
+                            Button("\(depth) 位") { model.config.protoSettings.colorDepth = depth }
+                        }
+                    } label: {
+                        TermFlowMenuLabel(title: "\(model.config.protoSettings.colorDepth) 位")
+                    }
+                    .menuStyle(.button).buttonStyle(.plain)
+                    .menuIndicator(.hidden).clickableCursor()
+                }
+                .frame(width: 150)
+            }
+
+            hintText("使用内置 FreeRDP 引擎连接远程桌面；分辨率选择「连接时自适应」会跟随窗口大小。")
+        }
+    }
+
+    // MARK: VNC
+
+    private var vncConnectionCard: some View {
+        card {
+            cardHeader("VNC 远程桌面", icon: "display")
+
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 5) {
+                    fieldLabel("显示模式")
+                    Menu {
+                        Button("适应窗口") { model.config.protoSettings.displayMode = "fit" }
+                        Button("实际大小") { model.config.protoSettings.displayMode = "actual" }
+                    } label: {
+                        TermFlowMenuLabel(title: model.config.protoSettings.displayMode == "actual" ? "实际大小" : "适应窗口")
+                    }
+                    .menuStyle(.button).buttonStyle(.plain)
+                    .menuIndicator(.hidden).clickableCursor()
+                }
+                VStack(alignment: .leading, spacing: 5) {
+                    fieldLabel("画质")
+                    Menu {
+                        Button("高质量") { model.config.protoSettings.quality = "high" }
+                        Button("均衡") { model.config.protoSettings.quality = "balanced" }
+                        Button("低带宽") { model.config.protoSettings.quality = "low" }
+                    } label: {
+                        TermFlowMenuLabel(title: Self.qualityLabel(model.config.protoSettings.quality))
+                    }
+                    .menuStyle(.button).buttonStyle(.plain)
+                    .menuIndicator(.hidden).clickableCursor()
+                }
+                .frame(width: 150)
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                fieldLabel("名称")
+                textInput("留空自动生成", text: $model.config.name, field: .name)
+            }
+
+            hostPortRow(hostPlaceholder: "192.168.1.100",
+                        portPlaceholder: "5900（默认）")
+
+            VStack(alignment: .leading, spacing: 5) {
+                fieldLabel("VNC 密码（可选）")
+                passwordInput(placeholder: model.isNew ? "留空则连接时输入" : "留空保持原密码")
+                hintText("VNC 协议密码最多 8 位，超出部分无效。")
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                fieldLabel("连接模式")
+                TermFlowSegmentedPicker(
+                    items: [false, true],
+                    selection: $model.config.protoSettings.viewOnly,
+                    title: { $0 ? "只读观看" : "可交互" },
+                    icon: { $0 ? "eye" : "cursorarrow" }
+                )
+            }
+
+            hintText("目标机需运行 VNC 服务端（如 TigerVNC / TightVNC，默认端口 5900）。")
+        }
+    }
+
+    // MARK: - 可选设置
+
+    private var optionalCard: some View {
+        VStack(spacing: 0) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    showOptional.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 11))
+                        .foregroundStyle(TermFlowPalette.textSecondary)
+                    Text(selectedProtocol == .ssh ? "可选设置" : "高级选项")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(TermFlowPalette.textPrimary)
+                    Text(optionalSummary)
+                        .font(.system(size: 10))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                    Spacer(minLength: 8)
+                    Text(showOptional ? "收起" : "展开")
+                        .font(.system(size: 10))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                        .rotationEffect(.degrees(showOptional ? 180 : 0))
+                }
+                .padding(.horizontal, 14)
+                .frame(height: 40)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).clickableCursor()
+
+            if showOptional {
+                Rectangle()
+                    .fill(TermFlowPalette.divider)
+                    .frame(height: 1)
+
+                VStack(alignment: .leading, spacing: 18) {
+                    optionalContent
+                }
+                .padding(14)
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(TermFlowPalette.panelBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(TermFlowPalette.divider)
+        )
+    }
+
+    private var optionalSummary: String {
+        switch selectedProtocol {
+        case .ssh: return "分组 · 跳板机 · 登录命令 · 超时 · 备注"
+        case .telnet: return "终端行为与连接参数"
+        case .serial: return "数据位 / 停止位 / 校验位 / 流控"
+        case .rdp: return "分组 · 超时 · 网关 · 备注"
+        case .vnc: return "分组 · 超时 · 备注"
+        }
+    }
+
+    @ViewBuilder
+    private var optionalContent: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            switch selectedProtocol {
+            case .ssh: sshOptionalContent
+            case .telnet: telnetOptionalContent
+            case .serial: serialOptionalContent
+            case .rdp: rdpOptionalContent
+            case .vnc: vncOptionalContent
+            }
+
+            // v0.31.0 命令中心：快捷命令上下文手动指定
+            // （SSH/Telnet/串口指定设备环境与厂商，SSH 额外指定 Shell，VNC 指定桌面环境）
+            if selectedProtocol != .rdp {
+                commandContextSection
+            }
+        }
+    }
+
+    // MARK: 命令上下文（快捷命令环境/厂商/Shell 手动指定）
+
+    private var commandContextSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            fieldTitle("快捷命令环境", icon: "sparkles")
+            hintText(selectedProtocol == .vnc
+                     ? "未识别时只显示跨平台通用桌面动作；指定后按桌面系统过滤"
+                     : "未指定时按自动识别（SSH 依据系统探测）过滤；网络设备与精简环境建议手动指定")
+
+            HStack(spacing: 10) {
+                environmentMenu
+                if selectedProtocol != .vnc {
+                    vendorMenu
+                }
+                if selectedProtocol == .ssh {
+                    shellMenu
+                    initMenu
+                }
+            }
+        }
+    }
+
+    private var environmentMenu: some View {
+        let options: [TargetEnvironment?] = selectedProtocol == .vnc
+            ? [nil, .windowsDesktop, .linuxDesktop, .macosDesktop, .unknownDesktop]
+            : [nil, .linuxPosix, .linuxBusybox,
+               .ciscoIOS, .huaweiVRP, .h3cComware, .ruijieRGOS]
+        let current = model.config.protoSettings.commandEnvironment
+            .flatMap { TargetEnvironment(rawValue: $0) }
+        return Menu {
+            ForEach(Array(options.enumerated()), id: \.offset) { _, option in
+                Button {
+                    model.config.protoSettings.commandEnvironment = option?.rawValue
+                } label: {
+                    if option == current {
+                        Label(environmentMenuTitle(option), systemImage: "checkmark")
+                    } else {
+                        Text(environmentMenuTitle(option))
+                    }
+                }
+            }
+        } label: {
+            TermFlowMenuLabel(title: environmentMenuTitle(current))
+        }
+        .fixedSize()
+    }
+
+    private func environmentMenuTitle(_ option: TargetEnvironment?) -> String {
+        guard let option else {
+            return selectedProtocol == .vnc ? "未识别（通用动作）" : "自动识别"
+        }
+        return option.label
+    }
+
+    private var vendorMenu: some View {
+        let current = model.config.protoSettings.commandVendor
+            .flatMap { DeviceVendor(rawValue: $0) }
+        let options: [DeviceVendor?] = [nil, .linux, .cisco, .huawei, .h3c, .ruijie]
+        return Menu {
+            ForEach(Array(options.enumerated()), id: \.offset) { _, option in
+                Button {
+                    model.config.protoSettings.commandVendor = option?.rawValue
+                } label: {
+                    if option == current {
+                        Label(option?.label ?? "自动", systemImage: "checkmark")
+                    } else {
+                        Text(option?.label ?? "自动")
+                    }
+                }
+            }
+        } label: {
+            TermFlowMenuLabel(title: current?.label ?? "厂商：自动")
+        }
+        .fixedSize()
+    }
+
+    private var shellMenu: some View {
+        let current = model.config.protoSettings.commandShell
+            .flatMap { ShellType(rawValue: $0) }
+        let options: [ShellType?] = [nil, .bash, .zsh, .sh, .dash, .ash, .fish]
+        return Menu {
+            ForEach(Array(options.enumerated()), id: \.offset) { _, option in
+                Button {
+                    model.config.protoSettings.commandShell = option?.rawValue
+                } label: {
+                    if option == current {
+                        Label(option?.label ?? "未识别", systemImage: "checkmark")
+                    } else {
+                        Text(option?.label ?? "未识别")
+                    }
+                }
+            }
+        } label: {
+            TermFlowMenuLabel(title: "Shell：\(current?.label ?? "未识别")")
+        }
+        .fixedSize()
+    }
+
+    /// init 系统手动指定（v0.31.1）：systemd 依赖命令的显示只认实测/手动信号；
+    /// 未指定时依赖监控采集实测 PID 1 自动填充
+    private var initMenu: some View {
+        let current = model.config.protoSettings.commandInit
+        let options: [(value: String?, title: String)] = [
+            (nil, "自动识别"), ("systemd", "systemd"), ("init", "传统 init"), ("openrc", "OpenRC"),
+        ]
+        return Menu {
+            ForEach(Array(options.enumerated()), id: \.offset) { _, option in
+                Button {
+                    model.config.protoSettings.commandInit = option.value
+                } label: {
+                    if option.value == current {
+                        Label(option.title, systemImage: "checkmark")
+                    } else {
+                        Text(option.title)
+                    }
+                }
+            }
+        } label: {
+            let title = current.flatMap { value in
+                options.first { $0.value == value }?.title ?? value
+            } ?? "自动识别"
+            return TermFlowMenuLabel(title: "init：\(title)")
+        }
+        .fixedSize()
+        .help("systemd 相关命令（如服务状态、日志）只在实测到 systemd 或手动指定后显示")
+    }
+
+    @ViewBuilder
+    private var sshOptionalContent: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            fieldTitle("分组", icon: "folder")
+            textInput("如：生产环境（留空 = 未分组）", text: $model.config.group, field: .group)
+        }
+
+        VStack(alignment: .leading, spacing: 6) {
+            fieldTitle("跳板机", icon: "arrow.triangle.branch")
+            TermFlowMenuPicker(
+                items: [UUID?.none] + availableJumpHosts.map { Optional($0.id) },
+                selection: $model.config.jumpSessionID,
+                title: { id in
+                    guard let id, let host = availableJumpHosts.first(where: { $0.id == id })
+                    else { return "直接连接" }
+                    return host.displayName
+                }
+            )
+            hintText("按顺序经过跳板机连接目标服务器；跳板机自身可再设跳板，形成多级跳板链。")
+        }
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                fieldTitle("登录后执行命令", icon: "terminal")
+                localOnlyBadge
+                Spacer(minLength: 4)
+                Text("\(model.config.loginCommand.count) / 8,192")
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+            }
+
+            ZStack(alignment: .topLeading) {
+                if model.config.loginCommand.isEmpty {
+                    Text("例如：cd /opt/app")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 8)
+                }
+                TextEditor(text: $model.config.loginCommand)
+                    .font(.system(size: 11, design: .monospaced))
+                    .scrollContentBackground(.hidden)
+                    .padding(4)
+                    .frame(height: 64)
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 7)
+                    .fill(TermFlowPalette.panelSubBackground)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7)
+                    .strokeBorder(TermFlowPalette.divider)
+            )
+
+            hintText("仅本机保存，不参与云同步；普通 SSH 新终端就绪后执行一次，自动重连不执行。支持多行命令。")
+        }
+        .onChange(of: model.config.loginCommand) { _, newValue in
+            if newValue.count > 8192 {
+                model.config.loginCommand = String(newValue.prefix(8192))
+            }
+        }
+
+        VStack(alignment: .leading, spacing: 6) {
+            fieldTitle("连接超时", icon: "clock")
+            HStack(spacing: 8) {
+                TextField("30", value: $model.config.connectTimeoutSeconds, format: .number)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.large)
+                    .frame(width: 110)
+                Text("秒")
+                    .font(.system(size: 11))
+                    .foregroundStyle(TermFlowPalette.textSecondary)
+                Spacer(minLength: 0)
+            }
+            hintText("SSH 建连等待上限，3–300 秒，默认 30 秒；网络较慢时可适当加大。")
+        }
+
+        VStack(alignment: .leading, spacing: 6) {
+            fieldTitle("备注", icon: "note.text")
+            noteEditor
+        }
+
+        Toggle("收藏（会话列表中置顶）", isOn: $model.config.isFavorite)
+            .font(.system(size: 11))
+            .toggleStyle(.checkbox)
+    }
+
+    @ViewBuilder
+    private var telnetOptionalContent: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            fieldTitle("分组", icon: "folder")
+            textInput("如：生产环境（留空 = 未分组）", text: $model.config.group, field: .group)
+        }
+
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                fieldTitle("终端类型", icon: "terminal")
+                Menu {
+                    ForEach(Self.terminalTypes, id: \.self) { type in
+                        Button(type) { model.config.protoSettings.terminalType = type }
+                    }
+                } label: {
+                    TermFlowMenuLabel(title: model.config.protoSettings.terminalType)
+                }
+                .menuStyle(.button).buttonStyle(.plain)
+                .menuIndicator(.hidden).clickableCursor()
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                fieldTitle("连接超时（ms）", icon: "clock")
+                timeoutField
+            }
+            .frame(width: 160)
+        }
+
+        Toggle("收藏（会话列表中置顶）", isOn: $model.config.isFavorite)
+            .font(.system(size: 11))
+            .toggleStyle(.checkbox)
+    }
+
+    @ViewBuilder
+    private var serialOptionalContent: some View {
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                fieldTitle("数据位", icon: "number")
+                Menu {
+                    ForEach([5, 6, 7, 8], id: \.self) { bits in
+                        Button("\(bits)") { model.config.protoSettings.dataBits = bits }
+                    }
+                } label: {
+                    TermFlowMenuLabel(title: "\(model.config.protoSettings.dataBits)")
+                }
+                .menuStyle(.button).buttonStyle(.plain)
+                .menuIndicator(.hidden).clickableCursor()
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                fieldTitle("停止位", icon: "number")
+                Menu {
+                    ForEach([1, 2], id: \.self) { bits in
+                        Button("\(bits)") { model.config.protoSettings.stopBits = bits }
+                    }
+                } label: {
+                    TermFlowMenuLabel(title: "\(model.config.protoSettings.stopBits)")
+                }
+                .menuStyle(.button).buttonStyle(.plain)
+                .menuIndicator(.hidden).clickableCursor()
+            }
+        }
+
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                fieldTitle("校验位", icon: "checkmark.shield")
+                Menu {
+                    ForEach(Self.parityOptions, id: \.value) { item in
+                        Button(item.label) { model.config.protoSettings.parity = item.value }
+                    }
+                } label: {
+                    TermFlowMenuLabel(title: Self.parityLabel(model.config.protoSettings.parity))
+                }
+                .menuStyle(.button).buttonStyle(.plain)
+                .menuIndicator(.hidden).clickableCursor()
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                fieldTitle("流控", icon: "arrow.left.arrow.right")
+                Menu {
+                    ForEach(Self.flowOptions, id: \.value) { item in
+                        Button(item.label) { model.config.protoSettings.flowControl = item.value }
+                    }
+                } label: {
+                    TermFlowMenuLabel(title: Self.flowLabel(model.config.protoSettings.flowControl))
+                }
+                .menuStyle(.button).buttonStyle(.plain)
+                .menuIndicator(.hidden).clickableCursor()
+            }
+        }
+
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                fieldTitle("终端类型", icon: "terminal")
+                Menu {
+                    ForEach(Self.terminalTypes, id: \.self) { type in
+                        Button(type) { model.config.protoSettings.terminalType = type }
+                    }
+                } label: {
+                    TermFlowMenuLabel(title: model.config.protoSettings.terminalType)
+                }
+                .menuStyle(.button).buttonStyle(.plain)
+                .menuIndicator(.hidden).clickableCursor()
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                fieldTitle("连接超时（ms）", icon: "clock")
+                timeoutField
+            }
+            .frame(width: 160)
+        }
+
+        Toggle("收藏（会话列表中置顶）", isOn: $model.config.isFavorite)
+            .font(.system(size: 11))
+            .toggleStyle(.checkbox)
+    }
+
+    @ViewBuilder
+    private var rdpOptionalContent: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            fieldTitle("分组", icon: "folder")
+            textInput("如：生产环境（留空 = 未分组）", text: $model.config.group, field: .group)
+        }
+
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                fieldTitle("连接超时（ms）", icon: "clock")
+                timeoutField
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                fieldTitle("网关（预留）", icon: "network.badge.shield.half.filled")
+                textInput("rdp-gateway.example.com", text: $model.config.protoSettings.gateway, field: .domain)
+            }
+        }
+
+        VStack(alignment: .leading, spacing: 6) {
+            fieldTitle("备注", icon: "note.text")
+            noteEditor
+        }
+
+        Toggle("收藏（会话列表中置顶）", isOn: $model.config.isFavorite)
+            .font(.system(size: 11))
+            .toggleStyle(.checkbox)
+    }
+
+    @ViewBuilder
+    private var vncOptionalContent: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            fieldTitle("分组", icon: "folder")
+            textInput("如：生产环境（留空 = 未分组）", text: $model.config.group, field: .group)
+        }
+
+        VStack(alignment: .leading, spacing: 6) {
+            fieldTitle("连接超时（ms）", icon: "clock")
+            timeoutField
+        }
+
+        VStack(alignment: .leading, spacing: 6) {
+            fieldTitle("备注", icon: "note.text")
+            noteEditor
+        }
+
+        Toggle("收藏（会话列表中置顶）", isOn: $model.config.isFavorite)
+            .font(.system(size: 11))
+            .toggleStyle(.checkbox)
+    }
+
+    private var noteEditor: some View {
+        ZStack(alignment: .topLeading) {
+            if model.config.note.isEmpty {
+                Text("用途、负责人、注意事项…")
+                    .font(.system(size: 11))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 8)
+            }
+            TextEditor(text: $model.config.note)
+                .font(.system(size: 11))
+                .scrollContentBackground(.hidden)
+                .padding(4)
+                .frame(height: 46)
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 7)
+                .fill(TermFlowPalette.panelSubBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7)
+                .strokeBorder(TermFlowPalette.divider)
+        )
+    }
+
+    private var timeoutField: some View {
+        HStack(spacing: 8) {
+            TextField("10000", value: $model.config.protoSettings.connectTimeoutMs, format: .number)
+                .textFieldStyle(.roundedBorder)
+                .controlSize(.large)
+        }
+    }
+
+    // MARK: - 底栏
+
+    private var footer: some View {
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(TermFlowPalette.divider)
+                .frame(height: 1)
+
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Button {
+                        runConnectionTest()
+                    } label: {
+                        HStack(spacing: 6) {
+                            if testing {
+                                ProgressView()
+                                    .controlSize(.mini)
+                            } else {
+                                Image(systemName: "network")
+                            }
+                            Text(testing ? "测试中…" : "测试连接")
+                        }
+                        .font(.system(size: 12))
+                        .foregroundStyle(TermFlowPalette.textSecondary)
+                        .padding(.horizontal, 12)
+                        .frame(height: 30)
+                        .background(Capsule().fill(TermFlowPalette.segmentTrack))
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(testing || !canRunTest)
+                    .clickableCursor()
+
+                    if let result = testResult {
+                        Label(result.message,
+                              systemImage: result.reachable ? "checkmark.circle.fill" : "xmark.octagon.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(result.reachable ? TermFlowPalette.statusOK : TermFlowPalette.statusError)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+
+                Spacer(minLength: 12)
+
+                // 底部动作组：取消 / 保存并连接都用带边框的胶囊按钮，
+                // 避免此前 borderless 看起来像纯文字、与主按钮层级混乱
+                HStack(spacing: 8) {
+                    Button("取消") { appState.activeSheet = nil }
+                        .buttonStyle(.bordered)
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.large)
+                        .keyboardShortcut(.cancelAction)
+
+                    if !model.isNew {
+                        Button {
+                            appState.saveAndConnect(model)
+                        } label: {
+                            Label("保存并连接", systemImage: "play.fill")
+                                .labelStyle(.titleAndIcon)
+                        }
+                        .buttonStyle(.bordered)
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.large)
+                        .tint(TermFlowPalette.accent)
+                        .disabled(!model.isValid)
+                        .keyboardShortcut(.return, modifiers: .command)
+                        .help("保存修改后立即发起连接（⌘↩）")
+                    }
+
+                    TermFlowPrimaryButton(
+                        model.isNew ? "创建" : "保存",
+                        systemImage: "checkmark",
+                        controlSize: .large
+                    ) {
+                        appState.saveEditor(model)
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!model.isValid)
+                    .buttonBorderShape(.capsule)
+                }
+                .fixedSize()
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+        }
+        .background(TermFlowPalette.panelSubBackground)
+    }
+
+    // MARK: - 通用控件
+
+    private func card<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            content()
+        }
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(TermFlowPalette.panelBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(TermFlowPalette.divider)
+        )
+    }
+
+    private func cardHeader(_ title: String, icon: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: icon)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(TermFlowPalette.accent)
+            Text(title)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(TermFlowPalette.textSecondary)
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func hostPortRow(hostPlaceholder: String, portPlaceholder: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 5) {
+                fieldLabel("主机", required: true)
+                textInput(hostPlaceholder, text: $model.config.host, field: .host)
+            }
+            VStack(alignment: .leading, spacing: 5) {
+                fieldLabel("端口")
+                textInput(portPlaceholder, text: $model.portText, field: .port)
+            }
+            .frame(width: 110)
+        }
+    }
+
+    private func fieldLabel(_ text: String, required: Bool = false) -> some View {
+        HStack(spacing: 2) {
+            Text(text)
+                .font(.system(size: 11))
+                .foregroundStyle(TermFlowPalette.textSecondary)
+            if required {
+                Text("*")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(TermFlowPalette.statusError)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func fieldTitle(_ title: String, icon: String) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: icon)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(TermFlowPalette.textSecondary)
+            Text(title)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(TermFlowPalette.textPrimary)
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func hintText(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 10))
+            .foregroundStyle(TermFlowPalette.textTertiary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func warningText(_ text: String) -> some View {
+        Label(text, systemImage: "exclamationmark.triangle.fill")
+            .font(.system(size: 10))
+            .foregroundStyle(TermFlowPalette.statusWarn)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var localOnlyBadge: some View {
+        HStack(spacing: 3) {
+            Image(systemName: "lock.fill")
+                .font(.system(size: 8, weight: .semibold))
+            Text("仅本机")
+                .font(.system(size: 9, weight: .medium))
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(Capsule().fill(TermFlowPalette.accent.opacity(0.12)))
+        .foregroundStyle(TermFlowPalette.accent)
+    }
+
+    private func textInput(_ placeholder: String,
+                           text: Binding<String>,
+                           field: Field) -> some View {
+        TextField(placeholder, text: text)
+            .textFieldStyle(.roundedBorder)
+            .controlSize(.large)
+            .focused($focusedField, equals: field)
+    }
+
+    private func passwordInput(placeholder: String) -> some View {
+        HStack(spacing: 6) {
+            if revealPassword {
+                TextField(placeholder, text: $model.passwordInput)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.large)
+                    .focused($focusedField, equals: .password)
+            } else {
+                SecureField(placeholder, text: $model.passwordInput)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.large)
+                    .focused($focusedField, equals: .password)
+            }
+
+            TermFlowIconButton(
+                systemImage: revealPassword ? "eye.slash" : "eye",
+                size: .compact,
+                help: revealPassword ? "隐藏密码" : "显示密码"
+            ) {
+                revealPassword.toggle()
+            }
+        }
+    }
+
+    private func authOption(_ method: AuthMethod, icon: String) -> some View {
+        let selected = model.config.auth == method
+        return Button {
+            model.config.auth = method
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: icon)
+                    .font(.system(size: 11))
+                Text(method.label)
+                    .font(.system(size: 12))
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(selected ? TermFlowPalette.accent : TermFlowPalette.textSecondary)
+            .padding(.horizontal, 10)
+            .frame(height: 34)
+            .background(
+                RoundedRectangle(cornerRadius: 7)
+                    .fill(selected ? TermFlowPalette.accent.opacity(0.14) : TermFlowPalette.panelSubBackground)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7)
+                    .strokeBorder(selected ? TermFlowPalette.accent : TermFlowPalette.divider,
+                                  lineWidth: selected ? 1.2 : 1)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).clickableCursor()
+    }
+
+    // MARK: - 协议切换与默认值
+
+    private func applyProtocolChange(from oldValue: SessionProtocol, to newValue: SessionProtocol) {
+        model.config.proto = newValue
+        let trimmed = model.portText.trimmingCharacters(in: .whitespaces)
+        let oldDefault = oldValue.defaultPort.map(String.init) ?? ""
+        if trimmed.isEmpty || trimmed == oldDefault {
+            // 未自定义端口：清空输入，交给占位符展示该协议默认端口，避免跨协议带值
+            model.portText = ""
+            if let newDefault = newValue.defaultPort {
+                model.config.port = newDefault
+            }
+        }
+        if newValue == .serial, model.config.protoSettings.serialPath.isEmpty,
+           let first = SerialPortEnumerator.enumerate().first {
+            model.config.protoSettings.serialPath = first.path
+        }
+        testResult = nil
+    }
+
+    // MARK: - 测试连接与校验
+
+    private var portValue: Int? {
+        if selectedProtocol == .serial { return nil }
+        let trimmed = model.portText.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty { return selectedProtocol.defaultPort }
+        guard let port = Int(trimmed), (1...65535).contains(port) else { return nil }
+        return port
+    }
+
+    private var canRunTest: Bool {
+        switch selectedProtocol {
+        case .serial:
+            return !model.config.protoSettings.serialPath.trimmingCharacters(in: .whitespaces).isEmpty
+        default:
+            return !model.config.host.trimmingCharacters(in: .whitespaces).isEmpty && portValue != nil
+        }
+    }
+
+    private func runConnectionTest() {
+        if selectedProtocol == .serial {
+            let path = model.config.protoSettings.serialPath.trimmingCharacters(in: .whitespaces)
+            testResult = SerialPortEnumerator.isAvailable(path)
+                ? TCPProbe.Result(reachable: true, message: "串口可用：\(path)")
+                : TCPProbe.Result(reachable: false, message: "串口不存在或已被占用")
+            return
+        }
+
+        guard let port = portValue else {
+            testResult = TCPProbe.Result(reachable: false, message: "端口需为 1–65535")
+            return
+        }
+        let host = model.config.host.trimmingCharacters(in: .whitespaces)
+        guard !host.isEmpty else {
+            testResult = TCPProbe.Result(reachable: false, message: "请先填写主机地址")
+            return
+        }
+
+        testing = true
+        testResult = nil
+        Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                TCPProbe.probe(host: host, port: port)
+            }.value
+            testing = false
+            testResult = result
+        }
+    }
+
+    private var validationHint: (text: String, isError: Bool)? {
+        if selectedProtocol == .serial {
+            if model.config.protoSettings.serialPath.trimmingCharacters(in: .whitespaces).isEmpty {
+                return ("串口路径为必填项", false)
+            }
+        } else {
+            if model.config.host.trimmingCharacters(in: .whitespaces).isEmpty {
+                return ("主机地址为必填项", false)
+            }
+            if selectedProtocol == .ssh,
+               model.config.username.trimmingCharacters(in: .whitespaces).isEmpty {
+                return ("用户名为必填项", false)
+            }
+            let trimmed = model.portText.trimmingCharacters(in: .whitespaces)
+            if !trimmed.isEmpty, Int(trimmed).map({ (1...65535).contains($0) }) != true {
+                return ("端口需为 1–65535", true)
+            }
+        }
+        if selectedProtocol == .ssh {
+            if !(3...300).contains(model.config.connectTimeoutSeconds) {
+                return ("连接超时需为 3–300 秒", true)
+            }
+        } else if !(1_000...120_000).contains(model.config.protoSettings.connectTimeoutMs) {
+            return ("连接超时需为 1000–120000 毫秒", true)
+        }
+        return nil
+    }
+
+    // MARK: - 辅助
+
+    private var availableJumpHosts: [SessionConfig] {
+        appState.store.sessions.filter { appState.canJump(via: $0, to: model.config) }
+    }
+
+    private func chooseKeyFile() {
+        let panel = NSOpenPanel()
+        panel.title = "选择私钥文件"
+        panel.directoryURL = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".ssh")
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        if panel.runModal() == .OK, let url = panel.url {
+            acceptDroppedKey(url)
+        }
+    }
+
+    // MARK: - 选项常量
+
+    private static let terminalEncodings = ["UTF-8", "GBK", "GB18030", "Big5", "ISO-8859-1"]
+    private static let terminalTypes = ["xterm-256color", "xterm", "vt100", "ansi", "linux"]
+    private static let baudRates = [9_600, 19_200, 38_400, 57_600, 115_200, 230_400, 460_800, 921_600]
+    private static let parityOptions: [(value: String, label: String)] = [
+        ("none", "无校验"), ("even", "偶校验"), ("odd", "奇校验"), ("mark", "标记"), ("space", "空格"),
+    ]
+    private static let flowOptions: [(value: String, label: String)] = [
+        ("none", "无"), ("software", "软件（XON/XOFF）"), ("hardware", "硬件（RTS/CTS）"),
+    ]
+    private static let resolutions: [(value: String, label: String)] = [
+        ("auto", "连接时自适应"), ("1280x720", "1280 × 720"),
+        ("1920x1080", "1920 × 1080"), ("2560x1440", "2560 × 1440"),
+        ("3840x2160", "3840 × 2160（4K）"),
+    ]
+
+    private static func parityLabel(_ value: String) -> String {
+        parityOptions.first(where: { $0.value == value })?.label ?? "无校验"
+    }
+
+    private static func flowLabel(_ value: String) -> String {
+        flowOptions.first(where: { $0.value == value })?.label ?? "无"
+    }
+
+    private static func resolutionLabel(_ value: String) -> String {
+        resolutions.first(where: { $0.value == value })?.label ?? "连接时自适应"
+    }
+
+    private static func qualityLabel(_ value: String) -> String {
+        switch value {
+        case "high": return "高质量"
+        case "low": return "低带宽"
+        default: return "均衡"
+        }
+    }
+}

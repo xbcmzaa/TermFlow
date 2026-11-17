@@ -1,0 +1,1293 @@
+import SwiftUI
+import AppKit
+
+/// 统一滚动条样式：覆盖式（只显示滑块，不绘制轨道）。
+/// 系统若设置为「始终显示滚动条」，TextEditor 会出现整条轨道；在窗口内递归切换为 overlay。
+enum TermFlowScrollStyle {
+    static func applyOverlayScrollers(in window: NSWindow?) {
+        guard let root = window?.contentView else { return }
+        apply(in: root)
+    }
+
+    private static func apply(in view: NSView) {
+        if let scroll = view as? NSScrollView, scroll.scrollerStyle != .overlay {
+            scroll.scrollerStyle = .overlay
+        }
+        for subview in view.subviews {
+            apply(in: subview)
+        }
+    }
+}
+
+/// 视图挂载后对所在窗口应用一次覆盖式滚动条（用于启动后才创建的滚动视图）。
+/// 只在 makeNSView 时执行，避免输入时每次更新都遍历视图树。
+struct TermFlowOverlayScrollerAnchor: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async {
+            TermFlowScrollStyle.applyOverlayScrollers(in: view.window)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {}
+}
+
+extension View {
+    func termFlowOverlayScrollers() -> some View {
+        background(
+            TermFlowOverlayScrollerAnchor()
+                .allowsHitTesting(false)
+                .frame(width: 0, height: 0)
+        )
+    }
+}
+
+/// 键盘焦点可见性。
+/// 默认可见（键盘优先、不破坏离屏渲染测试）；一旦发生鼠标按下就隐藏，
+/// 直到再次按键。用来避免「点过的按钮永远套着蓝色焦点环」被误读为选中态。
+final class TermFlowFocusVisibility: ObservableObject, @unchecked Sendable {
+    // 单例只在主线程读写（NSEvent 本地监听回调与 DispatchQueue.main 更新）
+    nonisolated(unsafe) static let shared = TermFlowFocusVisibility()
+    /// 是否通过键盘操作获得/保留焦点。
+    /// 默认 false：窗口/面板打开时首个可聚焦控件自动获得焦点，
+    /// 若默认可见就会出现「一进来就带蓝框」的假选中态。
+    @Published private(set) var keyboardActive = false
+    private var monitor: Any?
+
+    private init() {
+        // 本地事件监听回调在主线程执行，直接更新即可
+        monitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.keyDown, .leftMouseDown, .rightMouseDown]
+        ) { [weak self] event in
+            guard let self else { return event }
+            let keyboard = event.type == .keyDown
+            if self.keyboardActive != keyboard {
+                self.keyboardActive = keyboard
+            }
+            return event
+        }
+    }
+}
+
+/// 页面文字按钮统一视觉（v0.28.82 紧凑型规范）：
+/// 标准 29pt / 主要 30pt、13pt 字、左右 11pt 内边距、7.5pt 连续圆角。
+/// 主次层级靠颜色与字重区分，不靠放大尺寸。
+/// 三种语义共用一个样式，避免各页面自行压缩高度。
+struct TermFlowPageButtonStyle: ButtonStyle {
+    enum Kind: Equatable { case standard, primary, destructive }
+
+    var kind: Kind = .standard
+
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorSchemeContrast) private var contrast
+    @State private var hovering = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: TermFlowControlTokens.pageButtonRadius,
+                                     style: .continuous)
+        return configuration.label
+            .font(.system(size: TermFlowControlTokens.pageButtonFont, weight: .medium))
+            .padding(.horizontal, TermFlowControlTokens.pageButtonPaddingH)
+            .padding(.vertical, TermFlowControlTokens.pageButtonPaddingV)
+            .frame(minHeight: height)
+            .foregroundStyle(foreground(isPressed: configuration.isPressed))
+            .background(shape.fill(fill(isPressed: configuration.isPressed)))
+            .overlay {
+                shape.strokeBorder(strokeWidth > 0
+                                   ? strokeColor.opacity(contrast == .increased ? 1 : 0.7)
+                                   : .clear,
+                                   lineWidth: strokeWidth)
+            }
+            .contentShape(shape)
+            .opacity(isEnabled ? 1 : 0.45)
+            .onHover { hovering = $0 }
+            .animation(.easeOut(duration: 0.12), value: hovering)
+    }
+
+    private var strokeWidth: CGFloat { kind == .primary ? 0 : 1 }
+
+    private var height: CGFloat {
+        kind == .primary
+            ? TermFlowControlTokens.pageButtonHeightPrimary
+            : TermFlowControlTokens.pageButtonHeight
+    }
+
+    private var strokeColor: Color {
+        kind == .destructive ? TermFlowPalette.statusError.opacity(0.55) : TermFlowPalette.divider
+    }
+
+    private func foreground(isPressed: Bool) -> Color {
+        switch kind {
+        case .primary:
+            return .white
+        case .destructive:
+            return TermFlowPalette.statusError
+        case .standard:
+            return TermFlowPalette.textPrimary
+        }
+    }
+
+    private func fill(isPressed: Bool) -> Color {
+        switch kind {
+        case .primary:
+            return TermFlowPalette.accent.opacity(isPressed ? 0.82 : (hovering ? 0.92 : 1))
+        case .destructive:
+            if isPressed { return TermFlowPalette.statusError.opacity(0.18) }
+            return hovering ? TermFlowPalette.statusError.opacity(0.10)
+                            : TermFlowPalette.segmentTrack
+        case .standard:
+            if isPressed { return TermFlowPalette.textPrimary.opacity(0.14) }
+            return hovering ? TermFlowPalette.textPrimary.opacity(0.08)
+                            : TermFlowPalette.segmentTrack
+        }
+    }
+}
+
+/// 唯一主按钮包装：页面主操作按钮（30pt / 13pt，见 TermFlowControlTokens.pageButton*）
+struct TermFlowPrimaryButton: View {
+    let title: String
+    var systemImage: String? = nil
+    var isLoading = false
+    /// 保留参数以兼容历史调用；页面按钮尺寸统一由 TermFlowPageButtonStyle 决定
+    var controlSize: ControlSize = .regular
+    let action: () -> Void
+
+    init(_ title: String,
+         systemImage: String? = nil,
+         isLoading: Bool = false,
+         controlSize: ControlSize = .regular,
+         action: @escaping () -> Void) {
+        self.title = title
+        self.systemImage = systemImage
+        self.isLoading = isLoading
+        self.controlSize = controlSize
+        self.action = action
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: TermFlowControlTokens.pageButtonIconGap) {
+                if isLoading {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(.white)
+                } else if let systemImage {
+                    Image(systemName: systemImage)
+                        .font(.system(size: TermFlowControlTokens.pageButtonIconFont,
+                                      weight: .semibold))
+                }
+                Text(title)
+                    .font(.system(size: TermFlowControlTokens.pageButtonFont, weight: .semibold))
+            }
+        }
+        .buttonStyle(TermFlowPageButtonStyle(kind: .primary))
+        .disabled(isLoading)
+        .clickableCursor()
+    }
+}
+
+/// 紧凑工具栏图标按钮。除此类原生系统没有完全等价物外，不新增自绘按钮样式。
+struct TermFlowIconButton: View {
+    enum Size { case compact, regular, toolbar }
+    enum Role { case normal, destructive }
+
+    let systemImage: String
+    var size: Size = .regular
+    var isActive = false
+    var role: Role = .normal
+    var help: String
+    let action: () -> Void
+
+    @FocusState private var isFocused: Bool
+    @ObservedObject private var focusVisibility = TermFlowFocusVisibility.shared
+
+    var body: some View {
+        Button {
+            action()
+            // 鼠标点击不清空焦点会让焦点环常驻，看起来像「一直选中」；
+            // 键盘焦点（Tab / 全键盘控制）仍保留焦点环，辅助功能不受影响
+            if let type = NSApp.currentEvent?.type,
+               type == .leftMouseDown || type == .leftMouseUp {
+                DispatchQueue.main.async { isFocused = false }
+            }
+        } label: {
+            Image(systemName: systemImage)
+                .font(.system(size: glyphSize, weight: .medium))
+                .frame(width: hitSize, height: hitSize)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(TermFlowIconButtonStyle(isActive: isActive, role: role))
+        // 视觉容器之外补足目标点击区域（负 inset 不会被布局裁切）
+        .contentShape(Rectangle().inset(by: -hitInset))
+        .focusable()
+        .focused($isFocused)
+        .focusEffectDisabled(!focusVisibility.keyboardActive)
+        .overlay {
+            RoundedRectangle(cornerRadius: TermFlowControlTokens.radiusMD)
+                .strokeBorder(TermFlowPalette.accent, lineWidth: 2)
+                .opacity(isFocused && focusVisibility.keyboardActive ? 1 : 0)
+                .allowsHitTesting(false)
+        }
+        .accessibilityLabel(Text(help))
+        .help(help)
+        .clickableCursor()
+    }
+
+    private var hitSize: CGFloat {
+        switch size {
+        case .compact: return TermFlowControlTokens.hitCompact
+        case .regular: return TermFlowControlTokens.hitStandard
+        case .toolbar: return TermFlowControlTokens.hitToolbar
+        }
+    }
+
+    private var glyphSize: CGFloat {
+        switch size {
+        case .compact: return TermFlowControlTokens.iconInline
+        case .regular: return TermFlowControlTokens.iconRegular
+        case .toolbar: return TermFlowControlTokens.iconToolbar
+        }
+    }
+
+    /// 点击区域补足量：视觉容器小于 44pt 时向外扩展
+    private var hitInset: CGFloat {
+        max(0, (TermFlowControlTokens.hitTarget - hitSize) / 2)
+    }
+}
+
+/// 透镜玻璃泡相对闲置灰块的外扩量
+private let termFlowLensBubbleGrow: CGFloat = 6.5
+
+/// 液态玻璃透镜的折射：把**玻璃下面**的内容（页签栏描边、页签文字）按透镜形状弯折。
+///
+/// 系统 glassEffect 只做采样 + 模糊 + 染色，不做像素位移，所以文字与描边经过镜片时
+/// 不会弯。这里用 distortionEffect 对内容层做一次位移（着色器见
+/// Resources/Shaders.metal 的 lensWarp），玻璃材质本身仍然交给系统。
+private struct LensRefraction: ViewModifier {
+    /// 透镜矩形（内容层自身坐标系，单位 pt）
+    var lens: LiquidSelectionGeometry
+    var isActive: Bool
+
+    /// 发生折射的边缘厚度
+    private static let edgeWidth: CGFloat = 11
+    /// 边缘最大位移；必须与 maxSampleOffset 一致
+    private static let bend: CGFloat = 5
+
+    /// 着色器随包分发才启用：缺 metallib 时保持原样，绝不能让内容层消失
+    private static let isShaderAvailable = Bundle.module
+        .url(forResource: "default", withExtension: "metallib") != nil
+
+    func body(content: Content) -> some View {
+        content.distortionEffect(
+            ShaderLibrary.bundle(Bundle.module).lensWarp(
+                .float4(lens.left, lens.top, lens.width, lens.height),
+                .float(LiquidSelectionShape.cornerRadius(for: lens)),
+                .float(Self.edgeWidth),
+                .float(Self.bend)
+            ),
+            maxSampleOffset: CGSize(width: Self.bend, height: Self.bend),
+            isEnabled: isActive && Self.isShaderAvailable
+        )
+    }
+}
+
+/// 分段选择器（v0.28.62）：图标 + 文字的 macOS 27 风格分段控件。
+/// 系统 Picker(.segmented) 不显示图标，故自绘；轨道/滑块/选中态统一走 palette token。
+struct TermFlowSegmentedPicker<Item: Hashable>: View {
+    let items: [Item]
+    @Binding var selection: Item
+    let title: (Item) -> String
+    let icon: (Item) -> String
+    /// 可选的选中态着色（默认 accent；批量删除等破坏性页签可传红色）
+    let selectedTint: (Item) -> Color?
+    /// v0.28.95：紧凑模式（窄面板）——只显示图标，文字进 tooltip，避免页签撑满面板
+    let compact: Bool
+    /// v0.28.136：Liquid Glass 外观（白底栏 + 可拖动的玻璃透镜），仅运维页签使用
+    let glass: Bool
+
+    /// v0.28.142：实测每个页签的真实 frame（不假设等宽）；窗口缩放后自动重算
+    @State private var tabFrames: [Int: CGRect] = [:]
+    /// Phase 9：选中玻璃位置逐帧跟随（尺寸恒定，不做形态变形）
+    @StateObject private var liquidSelection = LiquidSelectionAnimator()
+    /// Reduce Motion 分支：不做逐帧动画，只做简化的位置过渡
+    @State private var simpleSelection: LiquidSelectionGeometry?
+    /// 拖动玻璃透镜：起点页签、按下时透镜中心与拖动状态
+    @State private var isDraggingLens = false
+    @State private var dragStartIndex: Int?
+    @State private var dragStartCenterX: CGFloat?
+    /// 按住不放（仅按住、未拖动）：超时后出现玻璃泡
+    @State private var isPressingLens = false
+    @State private var holdGlass = false
+    @State private var holdTask: Task<Void, Never>?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.colorScheme) private var colorScheme
+
+    init(items: [Item], selection: Binding<Item>,
+         title: @escaping (Item) -> String,
+         icon: @escaping (Item) -> String,
+         selectedTint: @escaping (Item) -> Color? = { _ in nil },
+         compact: Bool = false,
+         glass: Bool = true) {
+        self.items = items
+        self._selection = selection
+        self.title = title
+        self.icon = icon
+        self.selectedTint = selectedTint
+        self.compact = compact
+        self.glass = glass
+    }
+
+    var body: some View {
+        if glass {
+            glassBody
+        } else {
+            segments
+                .padding(2)
+                .background(
+                    RoundedRectangle(cornerRadius: 10)
+                        .fill(TermFlowPalette.segmentTrack)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .strokeBorder(TermFlowPalette.divider, lineWidth: 1)
+                )
+        }
+    }
+
+    private var segments: some View {
+        HStack(spacing: 2) {
+            ForEach(Array(items.enumerated()), id: \.element) { index, item in
+                SegmentButton(
+                    title: title(item),
+                    icon: icon(item),
+                    isSelected: item == selection,
+                    tint: selectedTint(item),
+                    compact: compact,
+                    glass: glass,
+                    // 玻璃泡浮起时屏蔽 hover 底色：否则透镜旁边会多出一块灰，看起来像两个选中项
+                    suppressHover: isGlassActive
+                ) {
+                    selection = item
+                }
+                .background {
+                    // 玻璃模式：实测每个按钮的 frame，供选中玻璃精确定位（不假设等宽）
+                    if glass {
+                        GeometryReader { proxy in
+                            Color.clear.preference(
+                                key: TabFramesPreferenceKey.self,
+                                value: [index: proxy.frame(in: .named(Self.glassSpaceName))]
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        .animation(.spring(response: 0.3, dampingFraction: 0.86), value: selection)
+    }
+
+    private static var glassSpaceName: String { tabBarSpaceName }
+
+    /// Liquid Glass 页签栏（Phase 9）
+    /// 白色页签栏上没有灰色轨道：只有一块独立的玻璃透镜随选中页签横向滑动。
+    /// 透镜尺寸全程恒定（不拉伸、不挤压），可以被指针按住自由拖动，松手落到指针下的页签。
+    private var glassBody: some View {
+        GeometryReader { _ in
+            barTimeline
+                .coordinateSpace(name: Self.glassSpaceName)
+                .onPreferenceChange(TabFramesPreferenceKey.self) { frames in
+                    tabFrames = frames
+                    applySelection(animated: false)
+                }
+                .onChange(of: selection) { _, _ in applySelection(animated: true) }
+                .onChange(of: reduceMotion) { _, on in
+                    // 运行中切换「减弱动态效果」：简化分支不能沿用旧位置
+                    guard on else { return }
+                    simpleSelection = liquidSelection.geometry
+                }
+                .contentShape(Rectangle())
+                // 与页签按钮的点击并行：普通点击只做滑动切换；按住不放 / 横向拖动才出现玻璃
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            if !isPressingLens {
+                                isPressingLens = true
+                                scheduleHoldGlass()
+                            }
+                            let dx = value.translation.width
+                            let dy = value.translation.height
+                            // 横向拖动超过阈值才进入拖动
+                            if !isDraggingLens, abs(dx) >= 6, abs(dx) > abs(dy) {
+                                holdTask?.cancel()
+                                holdGlass = true
+                                isDraggingLens = true
+                                dragStartIndex = selectedIndex
+                                // 从透镜当前位置起步：拖动时透镜跟着指针位移，
+                                // 而不是在指针所在的页签上重新冒出来
+                                let geometry = liquidSelection.geometry
+                                dragStartCenterX = geometry.width >= 4
+                                    ? geometry.midX
+                                    : (tabFrames[selectedIndex]?.midX ?? value.startLocation.x)
+                            }
+                            guard isDraggingLens else { return }
+                            updateLensDrag(pointerX: value.location.x,
+                                           startPointerX: value.startLocation.x)
+                        }
+                        .onEnded { _ in
+                            endPress()
+                        }
+                )
+        }
+        .frame(height: barHeight)
+    }
+
+    /// 整条页签栏都在时间线里：折射着色器必须每帧拿到透镜位置，
+    /// 而位置只能在 body 求值时算出来（不能每帧写 @State 再触发一次重排）。
+    private var barTimeline: some View {
+        TimelineView(.animation(minimumInterval: glassFrameInterval,
+                                paused: !liquidSelection.isAnimating)) { _ in
+            barLayers(geometry: currentLensGeometry)
+        }
+    }
+
+    /// 当前透镜几何：减弱动态效果时用简化分支的位置（不逐帧推进）
+    private var currentLensGeometry: LiquidSelectionGeometry {
+        reduceMotion ? (simpleSelection ?? liquidSelection.geometry) : liquidSelection.advance()
+    }
+
+    /// 内容层 + 选中玻璃。
+    /// 底板描边与页签文字都要被透镜**折射**，所以各自挂一次着色器，玻璃夹在两者之间：
+    /// 文字仍在玻璃之上（选中文字保持清晰），但经过透镜时会跟着弯折。
+    private func barLayers(geometry: LiquidSelectionGeometry) -> some View {
+        let bubble = geometry.expanded(dx: termFlowLensBubbleGrow, dy: termFlowLensBubbleGrow)
+        // 操作中（按住不放 / 拖动）才有玻璃与折射；直接点击只是灰块平移
+        let refracting = isGlassActive && !reduceTransparency && !reduceMotion
+        return ZStack(alignment: .topLeading) {
+            barBackground
+                .modifier(LensRefraction(lens: bubble, isActive: refracting))
+            glassLayers(geometry: geometry)
+            // 标签必须在玻璃容器之外：容器会把自己的内容当作玻璃素材一起合成，
+            // 放在里面会让文字被玻璃的前景效果糊掉
+            segments
+                .padding(2)
+                .modifier(LensRefraction(lens: bubble, isActive: refracting))
+        }
+    }
+
+    /// 选中玻璃。底板不在这一层：它要参与折射，必须沉到玻璃下面。
+    /// 玻璃必须经由容器渲染才会落到内容层之后（否则会盖住页签文字）。
+    private func glassLayers(geometry: LiquidSelectionGeometry) -> some View {
+        ZStack(alignment: .topLeading) {
+            if #available(macOS 26.0, *) {
+                GlassEffectContainer(spacing: 0) { selectionGlassView(geometry: geometry) }
+            } else {
+                selectionGlassView(geometry: geometry)
+            }
+        }
+        .allowsHitTesting(false)
+    }
+
+    // MARK: - 选中玻璃（液态滑动）
+
+    private var selectedIndex: Int { items.firstIndex(of: selection) ?? 0 }
+
+    /// 页签栏高度：与页签自身高度 + 上下 2pt 内边距一致（不改变原有布局尺寸）
+    private var barHeight: CGFloat { compact ? 38 : 34 }
+
+    /// 选中玻璃：同一块玻璃持续存在（不做插入/移除），形态逐帧由自定义 Shape 生成。
+    /// Reduce Motion 时退回胶囊 + 位置/尺寸过渡，不执行形态变形。
+    @ViewBuilder
+    private func selectionGlassView(geometry: LiquidSelectionGeometry) -> some View {
+        if reduceMotion {
+            reducedMotionSelectionGlass
+        } else if geometry.width < 4 {
+            // 首帧尚未量到页签 frame：不渲染，避免选中玻璃在左端闪一下
+            Color.clear
+        } else {
+            liquidGlassChrome(geometry: geometry)
+        }
+    }
+
+    /// 当前屏幕的刷新上限（60…120Hz）
+    private var glassFrameInterval: Double {
+        let fps = min(120, max(60, NSScreen.main?.maximumFramesPerSecond ?? 60))
+        return 1.0 / Double(fps)
+    }
+
+    /// 闲置态：浅灰实心胶囊（无玻璃边、无投影），与参考图一致
+    @ViewBuilder
+    private func liquidGlassChrome(geometry: LiquidSelectionGeometry) -> some View {
+        // 操作中（按住不放 / 拖动）才出现玻璃；其余时间只是浅灰块
+        let active = isGlassActive && !reduceTransparency
+        let bubbleGeometry = geometry.expanded(dx: termFlowLensBubbleGrow,
+                                               dy: termFlowLensBubbleGrow)
+        let bubble = LiquidSelectionShape(geometry: bubbleGeometry)
+        ZStack {
+            LiquidSelectionShape(geometry: geometry)
+                .fill(solidSelectionFill)
+                .opacity(active ? 0 : 1)
+            // 用 .identity 切换玻璃，而不是增删视图：结构身份稳定，开关可动画
+            glassSurface(active: active, shape: bubble)
+        }
+    }
+
+    /// 系统玻璃材质本身（折射、边缘镜面、内阴影全部交给系统）。
+    ///
+    /// 之前用自定义白色填充 + 多圈描边"画"玻璃，把系统材质整个盖掉了，
+    /// 所以只剩一块白片、没有边缘折射。现在只保留系统材质和一层投影：
+    /// 折射需要镜片后面有可弯折的东西——页签栏这点由渐变底 + 描边 + 相邻页签提供。
+    @ViewBuilder
+    private func glassSurface<S: InsettableShape>(active: Bool, shape: S) -> some View {
+        if #available(macOS 26.0, *) {
+            // 投影单独画在玻璃下面：直接给玻璃加 shadow 会让系统材质离屏合成，折射会塌掉
+            ZStack {
+                if active {
+                    shape.fill(Color.black.opacity(0.001))
+                        .shadow(color: .black.opacity(colorScheme == .dark ? 0.45 : 0.14),
+                                radius: 6, y: 2)
+                }
+                Color.clear
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .glassEffect(active ? .regular.interactive() : .identity, in: shape)
+            }
+        } else if active {
+            shape.fill(.thinMaterial)
+                .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
+        } else {
+            Color.clear
+        }
+    }
+
+    /// 镜片边缘：外侧亮、内侧暗，模拟光在玻璃边缘被弯折
+    private var edgeBend: LinearGradient {
+        LinearGradient(
+            stops: [
+                .init(color: .white.opacity(colorScheme == .dark ? 0.30 : 0.60), location: 0),
+                .init(color: .black.opacity(colorScheme == .dark ? 0.26 : 0.10), location: 0.45),
+                .init(color: .black.opacity(colorScheme == .dark ? 0.34 : 0.16), location: 1)
+            ],
+            startPoint: .top, endPoint: .bottom
+        )
+    }
+
+    /// 外沿镜面高光
+    private var edgeHighlight: LinearGradient {
+        LinearGradient(
+            colors: colorScheme == .dark
+                ? [Color.white.opacity(0.65), Color.white.opacity(0.18)]
+                : [Color.white.opacity(0.95), Color.white.opacity(0.55)],
+            startPoint: .top, endPoint: .bottom
+        )
+    }
+
+    /// 折射色散：青→粉的极淡边缘
+    private var chromaticEdge: LinearGradient {
+        LinearGradient(
+            colors: [
+                Color(red: 0.55, green: 0.85, blue: 1.0).opacity(0.60),
+                Color.white.opacity(0.10),
+                Color(red: 1.0, green: 0.93, blue: 0.62).opacity(0.50),
+                Color(red: 1.0, green: 0.70, blue: 0.85).opacity(0.40)
+            ],
+            startPoint: .topLeading, endPoint: .bottomTrailing
+        )
+    }
+
+    /// 是否处于"操作中"（按住不放或拖动）——玻璃只在这个状态出现
+    private var isGlassActive: Bool {
+        isDraggingLens || holdGlass
+    }
+
+    /// 按住 0.2s 后才出现玻璃：直接点击切换不应出现玻璃
+    private func scheduleHoldGlass() {
+        holdTask?.cancel()
+        holdTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled else { return }
+            holdGlass = true
+        }
+    }
+
+    /// 松手：结束按住/拖动状态，回到浅灰块
+    private func endPress() {
+        holdTask?.cancel()
+        holdTask = nil
+        if isDraggingLens {
+            finishLensDrag()
+        }
+        isPressingLens = false
+        holdGlass = false
+    }
+
+    /// Reduce Motion：不改变形态，只用胶囊做简化的位置/尺寸过渡
+    @ViewBuilder
+    private var reducedMotionSelectionGlass: some View {
+        if let geometry = simpleSelection, geometry.width >= 4 {
+            let width = geometry.width
+            let height = max(geometry.height, 2)
+            simpleGlassChrome(width: width, height: height)
+                .position(x: geometry.left + width / 2, y: geometry.top + height / 2)
+                .animation(.easeOut(duration: 0.16), value: geometry)
+        } else {
+            Color.clear
+        }
+    }
+
+    @ViewBuilder
+    private func simpleGlassChrome(width: CGFloat, height: CGFloat) -> some View {
+        let outer = Capsule(style: .continuous)
+        let active = isGlassActive && !reduceTransparency
+        ZStack {
+            outer.fill(solidSelectionFill)
+                .opacity(active ? 0 : 1)
+            glassSurface(active: active, shape: outer.inset(by: -6.5))
+        }
+        .frame(width: width, height: height)
+        .allowsHitTesting(false)
+    }
+
+    /// 闲置态选中底色（参考图取样 #D5D5D5）：白底栏上读成一块浅灰胶囊
+    private var solidSelectionFill: Color {
+        colorScheme == .dark ? Color.white.opacity(0.18) : Color.black.opacity(0.165)
+    }
+
+    /// 闲置态：透镜比页签略收 2.5pt（参考图里灰块小于底栏高度）
+    private var lensInset: CGFloat { 2.5 }
+
+    /// 把选中区指向当前页签（位置滑动，尺寸始终一致）
+    private func applySelection(animated: Bool) {
+        // 拖动中由指针接管位置，不能被选中项变化拉回某个页签的矩形
+        guard !isDraggingLens else { return }
+        guard let frame = tabFrames[selectedIndex], frame.width > 1 else { return }
+        let inset = lensInset
+        let target = LiquidSelectionTarget(
+            left: frame.minX + inset,
+            right: frame.maxX - inset,
+            top: frame.minY + inset,
+            height: max(frame.height - inset * 2, 2),
+            trackLeft: 0,
+            // 轨道右缘 = 最后一个页签的右缘 + 内边距
+            trackRight: (tabFrames.values.map(\.maxX).max() ?? frame.maxX) + inset
+        )
+        guard animated else {
+            liquidSelection.snap(to: target)
+            simpleSelection = liquidSelection.geometry
+            return
+        }
+        guard !reduceMotion else {
+            // 同步动画器状态，避免稍后关闭 Reduce Motion 时从旧位置开始
+            liquidSelection.snap(to: target)
+            simpleSelection = liquidSelection.geometry
+            return
+        }
+        liquidSelection.glide(to: target)
+    }
+
+    /// 页签栏底：白底 + 极轻渐变 + 发丝描边（不放玻璃，也没有灰色轨道）。
+    /// 渐变是给玻璃折射用的输入——纯色平面上折射没有可弯折的东西。
+    private var barBackground: some View {
+        let shape = Capsule(style: .continuous)
+        return ZStack {
+            shape.fill(
+                LinearGradient(
+                    colors: colorScheme == .dark
+                        ? [Color.white.opacity(0.09), Color.white.opacity(0.04)]
+                        : [Color(white: 0.976), Color.white],
+                    startPoint: .top, endPoint: .bottom
+                )
+            )
+            shape.strokeBorder(TermFlowPalette.divider.opacity(colorScheme == .dark ? 0.85 : 0.55),
+                               lineWidth: 1)
+        }
+        .frame(height: barHeight)
+    }
+
+    /// 指针 x → 页签下标（实测 frame，页签不等宽也正确）
+    private func hitIndex(at x: CGFloat) -> Int? {
+        tabFrames.sorted { $0.key < $1.key }
+            .first { x >= $0.value.minX && x <= $0.value.maxX }?.key
+    }
+
+    // MARK: - 拖动玻璃透镜
+
+    /// 拖动：透镜尺寸完全不变，只按指针位移横向平移，并被夹在页签栏轨道内。
+    /// 选中项跟随透镜中心所在的页签（拖过哪个页签就选中哪个）。
+    private func updateLensDrag(pointerX: CGFloat, startPointerX: CGFloat) {
+        guard let startIndex = dragStartIndex ?? Optional(selectedIndex),
+              let startFrame = tabFrames[startIndex] else { return }
+        let trackRight = (tabFrames.values.map(\.maxX).max() ?? startFrame.maxX) + lensInset
+        let startRect = startFrame.insetBy(dx: lensInset, dy: lensInset)
+        let half = startRect.width / 2
+
+        let originCenter = dragStartCenterX ?? startRect.midX
+        let center = min(max(originCenter + (pointerX - startPointerX), half),
+                         max(trackRight - half, half))
+
+        if let index = hitIndex(at: center), items.indices.contains(index),
+           items[index] != selection {
+            selection = items[index]
+        }
+
+        let geometry = LiquidSelectionGeometry(left: center - half, right: center + half,
+                                               top: startRect.minY, height: startRect.height)
+
+        guard !reduceMotion else {
+            // 减弱动态效果：不做逐帧跟随，胶囊直接落到中心所在页签
+            if let index = hitIndex(at: center), let frame = tabFrames[index] {
+                let rect = frame.insetBy(dx: lensInset, dy: lensInset)
+                simpleSelection = LiquidSelectionGeometry(left: rect.minX, right: rect.maxX,
+                                                          top: rect.minY, height: rect.height)
+            }
+            return
+        }
+
+        liquidSelection.drag(to: LiquidSelectionTarget(
+            left: geometry.left, right: geometry.right,
+            top: geometry.top, height: geometry.height,
+            trackLeft: 0, trackRight: trackRight
+        ))
+    }
+
+    private func finishLensDrag() {
+        isDraggingLens = false
+        dragStartIndex = nil
+        dragStartCenterX = nil
+        applySelection(animated: true)
+    }
+
+    private struct SegmentButton: View {
+        let title: String
+        let icon: String
+        let isSelected: Bool
+        let tint: Color?
+        let compact: Bool
+        let glass: Bool
+        /// 拖动透镜时屏蔽页签的 hover 底色，避免玻璃下面出现第二块灰
+        let suppressHover: Bool
+        let action: () -> Void
+        @State private var hovering = false
+
+        var body: some View {
+            Button(action: action) {
+                Group {
+                    if compact {
+                        // v0.28.98：窄面板改为「图标 + 小字」上下排，保留页签名又不撑宽
+                        VStack(spacing: 1) {
+                            Image(systemName: icon)
+                                .font(.system(size: 11, weight: .medium))
+                            Text(title)
+                                .font(.system(size: 9, weight: isSelected ? .semibold : .regular))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        }
+                    } else {
+                        HStack(spacing: 6) {
+                            Image(systemName: icon)
+                                .font(.system(size: 12, weight: .medium))
+                            Text(title)
+                                .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                        }
+                    }
+                }
+                // 选中项默认用主文字色（黑），靠灰胶囊/玻璃透镜表达选中；
+                // 只有破坏性分段（如批量删除）才显式传红
+                .foregroundStyle(isSelected ? (tint ?? TermFlowPalette.textPrimary)
+                                            : TermFlowPalette.textSecondary)
+                .frame(maxWidth: .infinity)
+                .frame(height: compact ? 34 : 30)
+                .background {
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(background)
+                        .shadow(color: isSelected && !glass ? .black.opacity(0.12) : .clear,
+                                radius: 2, x: 0, y: 1)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(title)
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
+            .clickableCursor()
+            .help(title)
+            .onHover { hovering = $0 }
+        }
+
+        private var background: Color {
+            if isSelected {
+                // 玻璃模式由独立选中玻璃承载选中态，按钮自身不再铺底色
+                return glass ? .clear : TermFlowPalette.segmentSelected
+            }
+            return hovering && !suppressHover ? TermFlowPalette.textPrimary.opacity(0.05) : .clear
+        }
+    }
+}
+
+/// 下拉控件标签（v0.28.63）：与输入框同高同框，右侧统一 chevron。
+/// 用于 Menu 的 label，替换原先的小号白底胶囊，所有下拉列表复用。
+struct TermFlowMenuLabel: View {
+    let title: String
+    @State private var hovering = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(title)
+                .font(.system(size: 13))
+                .lineLimit(1)
+            Spacer(minLength: 8)
+            Image(systemName: "chevron.down")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(TermFlowPalette.textSecondary)
+        }
+        .foregroundStyle(TermFlowPalette.textPrimary)
+        .padding(.horizontal, 9)
+        .frame(height: 28)
+        .background(
+            RoundedRectangle(cornerRadius: 7)
+                .fill(TermFlowPalette.controlBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7)
+                .strokeBorder(hovering ? TermFlowPalette.accent.opacity(0.55) : TermFlowPalette.divider)
+        )
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
+    }
+}
+
+/// 带勾选态的菜单选择器：Menu + inline Picker，选中项显示系统勾选。
+struct TermFlowMenuPicker<Item: Hashable>: View {
+    let items: [Item]
+    @Binding var selection: Item
+    let title: (Item) -> String
+
+    var body: some View {
+        Menu {
+            Picker("", selection: $selection) {
+                ForEach(items, id: \.self) { item in
+                    Text(title(item)).tag(item)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.inline)
+        } label: {
+            TermFlowMenuLabel(title: title(selection))
+        }
+        .menuStyle(.button)
+        .menuIndicator(.hidden)
+        .buttonStyle(.plain)
+        .clickableCursor()
+    }
+}
+
+/// 全局统一搜索框（v0.28.69）：放大镜 + 12pt 输入 + 清空按钮。
+/// 统一高度 30 / 圆角 7，配色走 controlBackground + divider，聚焦时 accent 描边；
+/// 替换此前各处 `.roundedBorder + .controlSize(.small)` 造成的 22pt 小搜索框。
+struct TermFlowSearchField: View {
+    let placeholder: String
+    @Binding var text: String
+    /// nil = 撑满可用宽度；列表工具条传固定宽度
+    var width: CGFloat?
+    var height: CGFloat
+
+    @FocusState private var isFocused: Bool
+
+    init(_ placeholder: String,
+         text: Binding<String>,
+         width: CGFloat? = nil,
+         height: CGFloat = 30) {
+        self.placeholder = placeholder
+        self._text = text
+        self.width = width
+        self.height = height
+    }
+
+    var body: some View {
+        HStack(spacing: TermFlowControlTokens.gapSM) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: TermFlowControlTokens.iconRegular, weight: .medium))
+                .foregroundStyle(TermFlowPalette.textTertiary)
+
+            TextField(placeholder, text: $text)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12))
+                .foregroundStyle(TermFlowPalette.textPrimary)
+                .focused($isFocused)
+
+            if !text.isEmpty {
+                Button {
+                    text = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: TermFlowControlTokens.iconRegular))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                }
+                .buttonStyle(.plain)
+                .clickableCursor()
+                .help("清除搜索")
+            }
+        }
+        .padding(.horizontal, 9)
+        .frame(width: width, height: height)
+        .frame(maxWidth: width == nil ? .infinity : nil, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(TermFlowPalette.controlBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(isFocused ? TermFlowPalette.accent.opacity(0.55)
+                                        : TermFlowPalette.divider)
+        )
+    }
+}
+
+/// 全局统一表单输入框（v0.28.73）：与搜索框同高、同圆角、同聚焦描边，
+/// 替代系统 `.roundedBorder`（其高度/圆角/聚焦态与全局控件不一致）。
+struct TermFlowTextField: View {
+    let placeholder: String
+    @Binding var text: String
+    var width: CGFloat?
+    var height: CGFloat = 30
+    var monospaced = false
+    var isSecure = false
+    var onSubmit: (() -> Void)?
+
+    @FocusState private var isFocused: Bool
+
+    init(_ placeholder: String,
+         text: Binding<String>,
+         width: CGFloat? = nil,
+         height: CGFloat = 30,
+         monospaced: Bool = false,
+         isSecure: Bool = false,
+         onSubmit: (() -> Void)? = nil) {
+        self.placeholder = placeholder
+        self._text = text
+        self.width = width
+        self.height = height
+        self.monospaced = monospaced
+        self.isSecure = isSecure
+        self.onSubmit = onSubmit
+    }
+
+    var body: some View {
+        Group {
+            if isSecure {
+                SecureField(placeholder, text: $text)
+            } else {
+                TextField(placeholder, text: $text)
+            }
+        }
+        .textFieldStyle(.plain)
+        .font(.system(size: 12, design: monospaced ? .monospaced : .default))
+        .foregroundStyle(TermFlowPalette.textPrimary)
+        .focused($isFocused)
+        .onSubmit { onSubmit?() }
+        .padding(.horizontal, 9)
+        .frame(width: width, height: height)
+        .frame(maxWidth: width == nil ? .infinity : nil, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(TermFlowPalette.controlBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(isFocused ? TermFlowPalette.accent.opacity(0.55)
+                                        : TermFlowPalette.divider)
+        )
+    }
+}
+
+/// 次要操作按钮：原生 bordered Push Button，尺寸不低于 regular，
+/// 避免历史调用点的 `.small` 把按钮压成细条。
+// MARK: - 页面按钮尺寸
+
+/// HIG：页面内标准 Push Button 不低于常规尺寸。
+/// 历史调用点里的 `.small` / `.mini` 统一提升为 `.regular`，避免按钮被压成细条；
+/// 真正的工具栏/列表紧凑场景请各自使用原生 ToolbarItem 或图标按钮。
+func termFlowPageControlSize(_ size: ControlSize) -> ControlSize {
+    (size == .small || size == .mini) ? .regular : size
+}
+
+/// 页面标准按钮：与主按钮同尺寸（40pt），靠填充/描边区分层级。
+struct TermFlowSecondaryButton: View {
+    let title: String
+    var systemImage: String? = nil
+    /// 保留参数以兼容历史调用；页面按钮尺寸统一由 TermFlowPageButtonStyle 决定
+    var controlSize: ControlSize = .regular
+    let action: () -> Void
+
+    init(_ title: String,
+         systemImage: String? = nil,
+         controlSize: ControlSize = .regular,
+         action: @escaping () -> Void) {
+        self.title = title
+        self.systemImage = systemImage
+        self.controlSize = controlSize
+        self.action = action
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: TermFlowControlTokens.pageButtonIconGap) {
+                if let systemImage {
+                    Image(systemName: systemImage)
+                        .font(.system(size: TermFlowControlTokens.pageButtonIconFont,
+                                      weight: .medium))
+                }
+                Text(title)
+                    .font(.system(size: TermFlowControlTokens.pageButtonFont, weight: .medium))
+            }
+        }
+        .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
+        .clickableCursor()
+    }
+}
+
+private struct TermFlowIconButtonStyle: ButtonStyle {    let isActive: Bool
+    let role: TermFlowIconButton.Role
+
+    @State private var hovering = false
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(foreground)
+            .background(
+                RoundedRectangle(cornerRadius: TermFlowControlTokens.radiusMD)
+                    .fill(background(isPressed: configuration.isPressed))
+            )
+            .overlay {
+                if colorSchemeContrast == .increased {
+                    RoundedRectangle(cornerRadius: TermFlowControlTokens.radiusMD)
+                        .strokeBorder(foreground.opacity(isActive || hovering ? 0.8 : 0.35), lineWidth: 1)
+                }
+            }
+            .opacity(isEnabled ? 1 : 0.45)
+            .onHover { hovering = $0 }
+    }
+
+    private var foreground: Color {
+        if role == .destructive { return TermFlowPalette.statusError }
+        // 方向 B：图标始终单色，激活态只靠极浅填充表达，不把图标染成 accent
+        return hovering ? TermFlowPalette.textPrimary : TermFlowPalette.textSecondary
+    }
+
+    private func background(isPressed: Bool) -> Color {
+        if isPressed { return TermFlowPalette.textPrimary.opacity(0.14) }
+        if isActive { return TermFlowPalette.accent.opacity(0.10) }
+        return hovering ? TermFlowPalette.textPrimary.opacity(0.06) : Color.clear
+    }
+}
+
+/// 终端与文件会话共用的紧凑状态卡。
+struct TermFlowStateCard: View {
+    let icon: String
+    var tint: Color = TermFlowPalette.textTertiary
+    let title: String
+    let detail: String
+
+    var body: some View {
+        VStack(spacing: TermFlowControlTokens.gapSM) {
+            Image(systemName: icon)
+                .font(.system(size: 20, weight: .light))
+                .foregroundStyle(tint)
+            Text(title)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(TermFlowPalette.textPrimary)
+            Text(detail)
+                .font(.system(size: 10))
+                .foregroundStyle(TermFlowPalette.textSecondary)
+                .multilineTextAlignment(.center)
+        }
+        .padding(16)
+        .background(
+            RoundedRectangle(cornerRadius: TermFlowControlTokens.radiusLG)
+                .fill(TermFlowPalette.panelBackground.opacity(0.92))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: TermFlowControlTokens.radiusLG)
+                .strokeBorder(TermFlowPalette.divider)
+        )
+        .padding(10)
+    }
+}
+
+/// 一级会话与二级终端共用的标签。切换与关闭始终是两个并列 Button。
+struct TermFlowTab<MenuContent: View>: View {
+    enum Leading {
+        case none
+        case dot(Color)
+        case symbol(String, Color)
+        /// 状态点 + 协议图标（一级会话标签：在线状态 + 终端类型）
+        case dotSymbol(dot: Color, symbol: String, tint: Color)
+    }
+
+    let title: String
+    var detail: String? = nil
+    var leading: Leading = .none
+    /// 右侧数量徽标（一级会话标签的分屏数量）
+    var badge: String? = nil
+    /// 附着在标题后的状态图标（如广播输入开启时的广播图标）
+    var accessorySymbol: String? = nil
+    var accessoryTint: Color = TermFlowPalette.textTertiary
+    var accessoryHelp: String = ""
+    let isActive: Bool
+    var help: String
+    var closeHelp: String = "关闭"
+    let onSelect: () -> Void
+    let onClose: (() -> Void)?
+    @ViewBuilder let menu: () -> MenuContent
+
+    @State private var hovering = false
+    @ObservedObject private var focusVisibility = TermFlowFocusVisibility.shared
+    @FocusState private var isSelectFocused: Bool
+    @FocusState private var isCloseFocused: Bool
+
+    init(title: String,
+         detail: String? = nil,
+         leading: Leading = .none,
+         badge: String? = nil,
+         accessorySymbol: String? = nil,
+         accessoryTint: Color = TermFlowPalette.textTertiary,
+         accessoryHelp: String = "",
+         isActive: Bool,
+         help: String,
+         closeHelp: String = "关闭",
+         onSelect: @escaping () -> Void,
+         onClose: (() -> Void)?,
+         @ViewBuilder menu: @escaping () -> MenuContent) {
+        self.title = title
+        self.detail = detail
+        self.leading = leading
+        self.badge = badge
+        self.accessorySymbol = accessorySymbol
+        self.accessoryTint = accessoryTint
+        self.accessoryHelp = accessoryHelp
+        self.isActive = isActive
+        self.help = help
+        self.closeHelp = closeHelp
+        self.onSelect = onSelect
+        self.onClose = onClose
+        self.menu = menu
+    }
+
+    var body: some View {
+        HStack(spacing: TermFlowControlTokens.gapXS) {
+            Button(action: onSelect) {
+                HStack(spacing: TermFlowControlTokens.gapSM) {
+                    leadingView
+                    Text(title)
+                        .font(.system(size: 11, weight: isActive ? .semibold : .regular))
+                        .lineLimit(1)
+                    if let detail {
+                        Text(detail)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(TermFlowPalette.textTertiary)
+                            .lineLimit(1)
+                    }
+                    if let badge, !badge.isEmpty {
+                        Text(badge)
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundStyle(TermFlowPalette.textSecondary)
+                            .padding(.horizontal, 4)
+                            .frame(minWidth: 14, minHeight: 14)
+                            .background(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill(TermFlowPalette.panelSubBackground)
+                            )
+                    }
+                    if let accessorySymbol {
+                        Image(systemName: accessorySymbol)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(accessoryTint)
+                            .help(accessoryHelp)
+                    }
+                }
+                .foregroundStyle(isActive ? TermFlowPalette.textPrimary : TermFlowPalette.textSecondary)
+                .padding(.leading, 10)
+                .frame(height: 28)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focusable()
+            .focused($isSelectFocused)
+            .focusEffectDisabled(!focusVisibility.keyboardActive)
+            .clickableCursor()
+
+            if let onClose {
+                TermFlowIconButton(
+                    systemImage: "xmark",
+                    size: .compact,
+                    help: closeHelp,
+                    action: onClose
+                )
+                .focused($isCloseFocused)
+                .opacity(isActive || hovering || isSelectFocused || isCloseFocused ? 1 : 0)
+                .padding(.trailing, 4)
+            }
+        }
+        .frame(height: 28)
+        .background(
+            // v0.28.96：会话标签改为胶囊（四周全半圆），与面板圆角语言统一
+            Capsule(style: .continuous)
+                .fill(isActive
+                      ? TermFlowPalette.accent.opacity(TermFlowControlTokens.fillAlpha)
+                      : (hovering ? TermFlowPalette.rowHover : Color.clear))
+        )
+        .onHover { hovering = $0 }
+        .help(help)
+        .contextMenu { menu() }
+    }
+
+    @ViewBuilder
+    private var leadingView: some View {
+        switch leading {
+        case .none:
+            EmptyView()
+        case .dot(let color):
+            Circle()
+                .fill(color)
+                .frame(width: 6, height: 6)
+        case .symbol(let name, let color):
+            Image(systemName: name)
+                .font(.system(size: 10))
+                .foregroundStyle(color)
+        case .dotSymbol(let dot, let symbol, let tint):
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(dot)
+                    .frame(width: 6, height: 6)
+                Image(systemName: symbol)
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(tint)
+            }
+        }
+    }
+}
+
+// MARK: - 浮层卡片底板（v0.28.86：会话 / 服务器 / 监控面板）
+
+extension View {
+    /// 四周 14pt 连续圆角、不描边。面板与窗口上/下边缘统留 10pt 间隙，
+    /// 之前四角描边会在面板之间形成一条细线，已去掉。
+    func termFlowPanelCard(radius: CGFloat = 14) -> some View {
+        clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+    }
+}
+
+// MARK: - 页签 frame 采集（Liquid Glass 选中区定位，v0.28.138）
+
+/// 玻璃页签栏的命名坐标空间（静态存储属性不能放在泛型类型里）
+private let tabBarSpaceName = "termflow.glass.tabbar"
+
+/// 逐个页签上报自己的真实 frame：不假设等宽、不写死坐标，窗口缩放后自动重算
+private struct TabFramesPreferenceKey: PreferenceKey {
+    static var defaultValue: [Int: CGRect] { [:] }
+
+    static func reduce(value: inout [Int: CGRect], nextValue: () -> [Int: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}

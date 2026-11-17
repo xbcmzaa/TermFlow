@@ -1,0 +1,240 @@
+{
+  "vendor": "huawei",
+  "commands": [
+    {
+      "name": "display",
+      "summary": "查看设备运行状态与配置（只读命令族）",
+      "summary_en": "Display running status and configuration",
+      "vendor": "huawei",
+      "platform": "VRP 5 / VRP 8",
+      "allowedModes": [],
+      "mode_transition": null,
+      "verified": false,
+      "knowledge_source": "华为产品文档整理（未实机核实）",
+      "risk": "readOnly",
+      "children": [
+        {
+          "name": "version",
+          "summary": "查看系统版本信息",
+          "vendor": "huawei",
+          "allowedModes": [],
+          "mode_transition": null,
+          "verified": false,
+          "knowledge_source": "华为产品文档整理（未实机核实）",
+          "risk": "readOnly"
+        },
+        {
+          "name": "current-configuration",
+          "summary": "查看当前生效配置",
+          "vendor": "huawei",
+          "allowedModes": ["userView", "systemView", "interfaceConfig"],
+          "mode_transition": null,
+          "verified": false,
+          "knowledge_source": "华为产品文档整理（未实机核实）",
+          "risk": "readOnly"
+        },
+        {
+          "name": "interface",
+          "summary": "查看指定接口的状态与配置",
+          "vendor": "huawei",
+          "allowedModes": [],
+          "mode_transition": null,
+          "parameters": [
+            {
+              "name": "interface",
+              "type": "interface",
+              "summary": "接口名称，如 GigabitEthernet0/0/1",
+              "required": true,
+              "enumValues": null,
+              "format": "interface-name",
+              "remoteEnumeration": "reserved"
+            }
+          ],
+          "verified": false,
+          "knowledge_source": "华为产品文档整理（未实机核实）",
+          "risk": "readOnly"
+        },
+        {
+          "name": "clock",
+          "summary": "查看系统时钟",
+          "vendor": "huawei",
+          "allowedModes": [],
+          "mode_transition": null,
+          "verified": false,
+          "knowledge_source": "华为产品文档整理（未实机核实）",
+          "risk": "readOnly"
+        },
+        {
+          "name": "memory-usage",
+          "summary": "查看内存使用情况",
+          "vendor": "huawei",
+          "allowedModes": ["userView", "systemView", "interfaceConfig"],
+          "mode_transition": null,
+          "verified": false,
+          "knowledge_source": "华为产品文档整理（未实机核实）",
+          "risk": "readOnly"
+        },
+        {
+          "name": "cpu-usage",
+          "summary": "查看 CPU 占用情况",
+          "vendor": "huawei",
+          "allowedModes": ["userView", "systemView", "interfaceConfig"],
+          "mode_transition": null,
+          "verified": false,
+          "knowledge_source": "华为产品文档整理（未实机核实）",
+          "risk": "readOnly"
+        },
+        {
+          "name": "device",
+          "summary": "查看设备硬件信息",
+          "vendor": "huawei",
+          "allowedModes": ["userView", "systemView", "interfaceConfig"],
+          "mode_transition": null,
+          "verified": false,
+          "knowledge_source": "华为产品文档整理（未实机核实）",
+          "risk": "readOnly"
+        },
+        {
+          "name": "this",
+          "summary": "查看当前视图下的运行配置（接口视图常用）",
+          "vendor": "huawei",
+          "allowedModes": ["interfaceConfig", "systemView"],
+          "mode_transition": null,
+          "verified": false,
+          "knowledge_source": "华为产品文档整理（未实机核实）",
+          "risk": "readOnly"
+        },
+        {
+          "name": "ip",
+          "summary": "查看 IP 相关信息",
+          "vendor": "huawei",
+          "allowedModes": [],
+          "mode_transition": null,
+          "verified": false,
+          "knowledge_source": "华为产品文档整理（未实机核实）",
+          "risk": "readOnly",
+          "children": [
+            {
+              "name": "routing-table",
+              "summary": "查看 IP 路由表",
+              "vendor": "huawei",
+              "allowedModes": [],
+              "mode_transition": null,
+              "verified": false,
+              "knowledge_source": "华为产品文档整理（未实机核实）",
+              "risk": "readOnly"
+            }
+          ]
+        },
+        {
+          "name": "lldp",
+          "summary": "查看 LLDP 邻居发现信息",
+          "vendor": "huawei",
+          "allowedModes": [],
+          "mode_transition": null,
+          "verified": false,
+          "knowledge_source": "华为产品文档整理（未实机核实）",
+          "risk": "readOnly",
+          "children": [
+            {
+              "name": "neighbor",
+              "summary": "查看 LLDP 邻居设备列表",
+              "vendor": "huawei",
+              "allowedModes": [],
+              "mode_transition": null,
+              "verified": false,
+              "knowledge_source": "华为产品文档整理（未实机核实）",
+              "risk": "readOnly"
+            }
+          ]
+        },
+        {
+          "name": "logbuffer",
+          "summary": "查看日志缓冲区",
+          "vendor": "huawei",
+          "allowedModes": ["userView", "systemView", "interfaceConfig"],
+          "mode_transition": null,
+          "verified": false,
+          "knowledge_source": "华为产品文档整理（未实机核实）",
+          "risk": "readOnly"
+        }
+      ]
+    },
+    {
+      "name": "system-view",
+      "summary": "进入系统视图（配置模式）",
+      "summary_en": "Enter system view",
+      "vendor": "huawei",
+      "platform": "VRP 5 / VRP 8",
+      "allowedModes": ["userView"],
+      "mode_transition": { "type": "enter", "targetMode": "systemView" },
+      "verified": false,
+      "knowledge_source": "华为产品文档整理（未实机核实）",
+      "risk": "low",
+      "children": [
+        {
+          "name": "interface",
+          "summary": "进入指定接口的接口视图",
+          "vendor": "huawei",
+          "allowedModes": ["systemView"],
+          "mode_transition": { "type": "enter", "targetMode": "interfaceConfig" },
+          "parameters": [
+            {
+              "name": "interface",
+              "type": "interface",
+              "summary": "接口名称，如 GigabitEthernet0/0/1",
+              "required": true,
+              "enumValues": null,
+              "format": "interface-name",
+              "remoteEnumeration": "reserved"
+            }
+          ],
+          "verified": false,
+          "knowledge_source": "华为产品文档整理（未实机核实）",
+          "risk": "low"
+        }
+      ]
+    },
+    {
+      "name": "quit",
+      "summary": "退回上一级视图",
+      "vendor": "huawei",
+      "allowedModes": [],
+      "mode_transition": { "type": "exit", "targetMode": null },
+      "verified": false,
+      "knowledge_source": "华为产品文档整理（未实机核实）",
+      "risk": "low"
+    },
+    {
+      "name": "return",
+      "summary": "从任意视图直接返回用户视图",
+      "vendor": "huawei",
+      "allowedModes": ["systemView", "interfaceConfig"],
+      "mode_transition": { "type": "exit", "targetMode": "userView" },
+      "verified": false,
+      "knowledge_source": "华为产品文档整理（未实机核实）",
+      "risk": "low"
+    },
+    {
+      "name": "ping",
+      "summary": "测试与目标主机的网络连通性",
+      "vendor": "huawei",
+      "allowedModes": ["userView", "systemView", "interfaceConfig"],
+      "mode_transition": null,
+      "parameters": [
+        {
+          "name": "ip",
+          "type": "ip-address",
+          "summary": "目标主机 IP 地址",
+          "required": true,
+          "enumValues": null,
+          "format": "ip-address",
+          "remoteEnumeration": "reserved"
+        }
+      ],
+      "verified": false,
+      "knowledge_source": "华为产品文档整理（未实机核实）",
+      "risk": "readOnly"
+    }
+  ]
+}

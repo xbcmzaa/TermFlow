@@ -1,0 +1,920 @@
+import SwiftUI
+
+// MARK: - AI 助手应用级状态（Phase 4 流式 + Phase 5 持久化）
+// 对话、草稿与生成任务挂在 AppState 上，页面切换/视图重建不丢失。
+// 流式数据由注入的 AIChatStreaming 提供（生产为 AIProviderService，测试可注入假流）。
+// 生成任务按对话隔离：切换对话不会取消其他对话的生成，也不会串写消息。
+
+@MainActor
+final class AIAssistantStore: ObservableObject {
+
+    typealias Conversation = AIConversation
+    typealias Message = AIConversationMessage
+    typealias Role = AIChatRole
+    typealias MessageState = AIChatMessageState
+
+    private static let activeConversationKey = "termflow.ai.activeConversation.v1"
+    private static let persistThrottle: TimeInterval = 0.5
+
+    @Published private(set) var conversations: [Conversation]
+    @Published private(set) var activeConversationID: UUID
+    @Published var draft: String = ""
+    /// 数据库读写失败提示（不静默丢失）；不包含聊天内容
+    @Published private(set) var persistenceFailureMessage: String?
+    /// 仅用于驱动 UI 重绘；具体生成上下文按 conversationID 隔离
+    @Published private var generatingConversationIDs: Set<UUID> = []
+
+    private let streamer: any AIChatStreaming
+    private let repository: AIConversationRepository?
+    private let defaults: UserDefaults
+
+    /// 已授权服务器上下文的来源；未设置时普通对话照常工作
+    weak var contextProvider: (any AIContextProviding)?
+    /// 工具执行来源（Phase 7）；未设置或不可用时按普通对话处理
+    weak var taskRunner: (any AITaskRunning)?
+    /// Phase 12-C：真实任务摘要（由 AppState 从 AIOpsCoordinator 读取），单独注入、不参与压缩
+    var taskDigestProvider: ((UUID) -> String?)?
+    /// 上下文使用情况（按对话）；仅在用户展开「上下文」时展示
+    @Published private(set) var contextUsages: [UUID: AIContextUsage] = [:]
+    /// Phase 11：自动目标解析（由 AppState 注入）
+    var resolveTarget: ((UUID) -> AITargetResolution)?
+    /// 需要用户明确目标服务器时触发（视图据此打开服务器选择器）
+    @Published var targetSelectionPrompt: UUID?
+    /// Phase 10：工具执行不可用的具体原因（由 AppState 按绑定/连接状态给出）
+    var toolBlockingReason: ((UUID) -> String?)?
+    /// 对话被删除时通知执行协调器清理任务记录
+    var onConversationDeleted: ((UUID) -> Void)?
+    /// 访问模式变化时通知协调器（切回只读需要终止进行中的工具任务）
+    var onApprovalModeChanged: ((UUID, AIApprovalMode) -> Void)?
+
+    /// 已写入 ai_conversation 的对话（空对话只在内存，首条消息才落库）
+    private var persistedConversationIDs: Set<UUID> = []
+    private var generationIDs: [UUID: UUID] = [:]
+    private var generationTasks: [UUID: Task<Void, Never>] = [:]
+    private var streamingMessageIDs: [UUID: UUID] = [:]
+    private var lastPersistAt: [UUID: Date] = [:]
+    /// 本次生成实际注入的服务器上下文（按对话隔离；结束/失效即清除）
+    private var injectedPayloads: [UUID: AIContextPayload] = [:]
+
+    init(streamer: any AIChatStreaming = AIProviderService(),
+         repository: AIConversationRepository? = nil,
+         defaults: UserDefaults = .standard) {
+        self.streamer = streamer
+        self.repository = repository
+        self.defaults = defaults
+
+        var loaded: [Conversation] = []
+        var persisted: Set<UUID> = []
+        var loadFailed = false
+        if let repository {
+            do {
+                // 重启恢复：遗留 streaming → interrupted，保留部分响应，不自动重试
+                _ = try repository.repairUnfinishedMessages()
+                for var conversation in try repository.loadConversationsOrThrow() {
+                    conversation.messages = try repository.loadMessagesOrThrow(
+                        conversationID: conversation.id
+                    )
+                    loaded.append(conversation)
+                    persisted.insert(conversation.id)
+                }
+            } catch {
+                loadFailed = true
+            }
+        }
+        if loaded.isEmpty { loaded = [Conversation()] }
+
+        self.conversations = loaded
+        self.persistedConversationIDs = persisted
+        let stored = defaults.string(forKey: Self.activeConversationKey)
+            .flatMap(UUID.init(uuidString:))
+        self.activeConversationID = loaded.first(where: { $0.id == stored })?.id
+            ?? loaded[0].id
+        defaults.set(self.activeConversationID.uuidString,
+                     forKey: Self.activeConversationKey)
+        if loadFailed {
+            self.persistenceFailureMessage = "历史记录读取失败。当前可以继续对话，但历史可能无法恢复。"
+        }
+    }
+
+    /// 生产实例：数据库不可用时退化为内存会话，不阻塞应用启动
+    static let shared: AIAssistantStore = {
+        if let db = try? AppDatabase.shared() {
+            return AIAssistantStore(repository: AIConversationRepository(database: db))
+        }
+        return AIAssistantStore()
+    }()
+
+    var activeConversation: Conversation? {
+        conversations.first { $0.id == activeConversationID }
+    }
+
+    /// 历史列表数据源：空对话不展示，按最近活动时间倒序
+    var historyConversations: [Conversation] {
+        conversations
+            .filter { !$0.messages.isEmpty }
+            .sorted {
+                if $0.updatedAt == $1.updatedAt { return $0.createdAt > $1.createdAt }
+                return $0.updatedAt > $1.updatedAt
+            }
+    }
+
+    var isGenerating: Bool {
+        generatingConversationIDs.contains(activeConversationID)
+    }
+
+    /// 当前对话选择的目标服务器（仅选择，不代表已授权读取或已附加）。
+    var activeTargetConfigID: UUID? {
+        activeConversation?.targetConfigID
+    }
+
+    /// 设置当前对话的目标服务器；每个对话独立保存。
+    /// 该操作只改选择，不触发探针、不建立身份绑定、不影响活动标签。
+    func setTargetServer(_ configID: UUID?) {
+        setTargetServers([configID].compactMap { $0 })
+    }
+
+    /// 多服务器选择（首项为主执行目标）。仅保存选择，不代表授权读取或已附加。
+    func setTargetServers(_ configIDs: [UUID]) {
+        guard let index = conversations.firstIndex(where: { $0.id == activeConversationID }),
+              conversations[index].targetConfigIDs != configIDs else { return }
+        let conversationID = conversations[index].id
+
+        if let repository, persistedConversationIDs.contains(conversationID) {
+            do {
+                try repository.updateConversationTargets(id: conversationID,
+                                                         targetConfigIDs: configIDs)
+            } catch {
+                debugLogPersistenceFailure(error, conversationID: conversationID)
+                reportPersistenceFailure("保存目标服务器失败")
+                return
+            }
+        }
+        conversations[index].targetConfigIDs = configIDs
+    }
+
+    /// 当前对话已选择的服务器（按选择顺序，首项为主执行目标）
+    var activeTargetConfigIDs: [UUID] {
+        activeConversation?.targetConfigIDs ?? []
+    }
+
+    /// 计划模式：只读分析 + 输出方案，禁止任何变更执行。
+    func isPlanningMode(for conversationID: UUID) -> Bool {
+        conversations.first { $0.id == conversationID }?.planningMode ?? false
+    }
+
+    var activePlanningMode: Bool {
+        isPlanningMode(for: activeConversationID)
+    }
+
+    func setPlanningMode(_ enabled: Bool) {
+        guard let index = conversations.firstIndex(where: { $0.id == activeConversationID }),
+              conversations[index].planningMode != enabled else { return }
+        let conversationID = conversations[index].id
+        if let repository, persistedConversationIDs.contains(conversationID) {
+            do {
+                try repository.updateConversationPlanningMode(id: conversationID,
+                                                              enabled: enabled)
+            } catch {
+                debugLogPersistenceFailure(error, conversationID: conversationID)
+                reportPersistenceFailure("保存计划模式失败")
+                return
+            }
+        }
+        conversations[index].planningMode = enabled
+    }
+
+    /// 当前对话的访问模式（Phase 7）。
+    var activeApprovalMode: AIApprovalMode {
+        activeConversation?.approvalMode ?? .readOnly
+    }
+
+    func approvalMode(for conversationID: UUID) -> AIApprovalMode {
+        conversations.first { $0.id == conversationID }?.approvalMode ?? .readOnly
+    }
+
+    func targetConfigID(for conversationID: UUID) -> UUID? {
+        conversations.first { $0.id == conversationID }?.targetConfigID
+    }
+
+    func targetConfigIDs(for conversationID: UUID) -> [UUID] {
+        conversations.first { $0.id == conversationID }?.targetConfigIDs ?? []
+    }
+
+    /// 切换当前对话的访问模式；只改权限配置，不自动附加/授权服务器上下文。
+    func setApprovalMode(_ mode: AIApprovalMode) {
+        guard let index = conversations.firstIndex(where: { $0.id == activeConversationID }),
+              conversations[index].approvalMode != mode else { return }
+        let conversationID = conversations[index].id
+        let previous = conversations[index].approvalMode
+        if let repository, persistedConversationIDs.contains(conversationID) {
+            do {
+                try repository.updateConversationApprovalMode(id: conversationID, mode: mode)
+            } catch {
+                debugLogPersistenceFailure(error, conversationID: conversationID)
+                reportPersistenceFailure("保存访问模式失败")
+                return
+            }
+        }
+        conversations[index].approvalMode = mode
+        AISecurityAuditLog.shared.record(
+            type: .executionModeChanged,
+            conversationID: conversationID,
+            approvalMode: mode,
+            result: "changed",
+            metadata: "from=\(previous.rawValue); to=\(mode.rawValue)"
+        )
+        onApprovalModeChanged?(conversationID, mode)
+    }
+
+    func isGenerating(in conversationID: UUID) -> Bool {
+        generatingConversationIDs.contains(conversationID)
+    }
+
+    // MARK: 会话模型选择（schema 16）
+
+    /// 当前对话选择的模型；nil 表示跟随全局默认模型
+    var activeProviderID: UUID? {
+        activeConversation?.providerID
+    }
+
+    var activeModelID: String? {
+        activeConversation?.modelID
+    }
+
+    /// 保存当前对话的模型选择。providerID 与 modelID 必须成对；
+    /// 任一为空时成对清空（清除会话覆盖，回落全局默认）。
+    func setModelSelection(providerID: UUID?, modelID: String?) {
+        let normalizedModel = modelID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pair: (UUID?, String?) = (providerID == nil || (normalizedModel ?? "").isEmpty)
+            ? (nil, nil)
+            : (providerID, normalizedModel)
+
+        guard let index = conversations.firstIndex(where: { $0.id == activeConversationID }) else {
+            return
+        }
+        if conversations[index].providerID == pair.0,
+           conversations[index].modelID == pair.1 {
+            return
+        }
+        let conversationID = conversations[index].id
+        if let repository, persistedConversationIDs.contains(conversationID) {
+            do {
+                try repository.updateModelSelection(conversationID: conversationID,
+                                                    providerID: pair.0,
+                                                    modelID: pair.1)
+            } catch {
+                debugLogPersistenceFailure(error, conversationID: conversationID)
+                reportPersistenceFailure("保存模型选择失败")
+                return
+            }
+        }
+        conversations[index].providerID = pair.0
+        conversations[index].modelID = pair.1
+    }
+
+    var canSend: Bool {
+        !isGenerating && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    // MARK: 对话管理
+
+    func newConversation() {
+        // 不取消其他对话的生成任务
+        let conversation = Conversation()
+        conversations.insert(conversation, at: 0)
+        setActiveConversation(conversation.id)
+        draft = ""
+    }
+
+    func selectConversation(_ id: UUID) {
+        guard conversations.contains(where: { $0.id == id }) else { return }
+        // 切换只改变活动对话；后台生成继续写回原对话
+        setActiveConversation(id)
+    }
+
+    func deleteConversation(_ id: UUID) {
+        guard conversations.count > 1 else {
+            clearActiveConversation()
+            return
+        }
+        // 先删库；失败时保留内存与生成任务，避免数据库/内存不一致
+        if let repository, persistedConversationIDs.contains(id) {
+            do {
+                try repository.deleteConversation(id: id)
+                persistedConversationIDs.remove(id)
+            } catch {
+                debugLogPersistenceFailure(error, conversationID: id)
+                reportPersistenceFailure("删除对话失败")
+                return
+            }
+        }
+        // 正在生成的对话被删除：只取消该对话任务，且不再回写消息状态
+        cancelGeneration(in: id, markCancelled: false)
+        onConversationDeleted?(id)
+        conversations.removeAll { $0.id == id }
+        if activeConversationID == id, let first = conversations.first {
+            setActiveConversation(first.id)
+        }
+    }
+
+    /// 删除全部历史：取消全部生成任务，清库成功后再重置内存，保证两端一致
+    func deleteAllConversations() {
+        if let repository {
+            do {
+                try repository.deleteAllConversations()
+            } catch {
+                reportPersistenceFailure("删除全部历史失败")
+                return
+            }
+        }
+        for conversationID in Array(generatingConversationIDs) {
+            generationTasks[conversationID]?.cancel()
+            clearGeneration(conversationID)
+        }
+        for conversation in conversations {
+            onConversationDeleted?(conversation.id)
+        }
+        persistedConversationIDs.removeAll()
+        conversations = [Conversation()]
+        setActiveConversation(conversations[0].id)
+        draft = ""
+    }
+
+    func clearActiveConversation() {
+        let id = activeConversationID
+        cancelGeneration(in: id, markCancelled: true)
+        guard let index = conversations.firstIndex(where: { $0.id == id }) else { return }
+        let now = Date()
+
+        if let repository, persistedConversationIDs.contains(id) {
+            do {
+                try repository.deleteMessages(conversationID: id)
+                try repository.renameConversation(id: id, title: "新对话", at: now)
+                try repository.updateConversationTargets(id: id, targetConfigIDs: [])
+                try repository.updateConversationContextSummary(id: id, summary: "",
+                                                                at: nil, covered: 0)
+            } catch {
+                debugLogPersistenceFailure(error, conversationID: id)
+                reportPersistenceFailure("清空对话失败")
+                return
+            }
+        }
+
+        conversations[index].messages.removeAll()
+        conversations[index].title = "新对话"
+        conversations[index].updatedAt = now
+        conversations[index].targetConfigIDs = []
+        // Phase 12-C：清空对话同时清空摘要，避免旧摘要污染新对话
+        conversations[index].contextSummary = ""
+        conversations[index].contextSummaryAt = nil
+        conversations[index].contextSummaryCovered = 0
+        contextUsages[id] = nil
+    }
+
+    /// 用户确认提示
+    func dismissPersistenceFailure() {
+        persistenceFailureMessage = nil
+    }
+
+    private func setActiveConversation(_ id: UUID) {
+        activeConversationID = id
+        defaults.set(id.uuidString, forKey: Self.activeConversationKey)
+    }
+
+    /// 从后台任务入口切回指定对话（只切换激活对话，不取消任何运行中的任务）
+    func activateConversation(_ id: UUID) {
+        guard conversations.contains(where: { $0.id == id }) else { return }
+        guard id != activeConversationID else { return }
+        setActiveConversation(id)
+    }
+
+    // MARK: 上下文窗口
+
+    func contextUsage(for conversationID: UUID) -> AIContextUsage? {
+        contextUsages[conversationID]
+    }
+
+    /// Phase 12-C：按「最近完整消息 + 较早消息摘要 + 任务摘要」组织模型输入。
+    /// 压缩只影响本次请求；原始消息与任务记录不做任何删改。
+    private func makeContext(conversationID: UUID,
+                             index: Int) -> [AIChatMessage] {
+        let usable = conversations[index].messages.filter {
+            $0.role != .system && !$0.content.isEmpty && $0.state != .streaming
+        }
+        let digest = taskDigestProvider?(conversationID)
+        let plan = AIContextCompactor.plan(
+            messages: usable,
+            existingSummary: conversations[index].contextSummary,
+            existingCovered: conversations[index].contextSummaryCovered,
+            budget: TerminalSettings.shared.aiContextWindowTokens,
+            taskDigest: digest
+        )
+        contextUsages[conversationID] = plan.usage
+        persistContextSummary(plan, index: index, conversationID: conversationID)
+
+        var history = plan.messages
+        if !plan.summary.isEmpty {
+            history.insert(
+                AIChatMessage(
+                    role: .system,
+                    content: "以下是本对话较早内容的本地摘要（原文仍完整保存在本地历史中）：\n\(plan.summary)"
+                ),
+                at: 0
+            )
+        }
+        if let digest, !digest.isEmpty {
+            history.insert(AIChatMessage(role: .system, content: digest), at: 0)
+        }
+        return history
+    }
+
+    /// 摘要变化才写库；写失败明确提示，不静默丢失
+    private func persistContextSummary(_ plan: AIContextPlan,
+                                       index: Int,
+                                       conversationID: UUID) {
+        guard plan.summary != conversations[index].contextSummary
+            || plan.coveredMessageCount != conversations[index].contextSummaryCovered else {
+            return
+        }
+        let now = Date()
+        conversations[index].contextSummary = plan.summary
+        conversations[index].contextSummaryAt = now
+        conversations[index].contextSummaryCovered = plan.coveredMessageCount
+        guard let repository, persistedConversationIDs.contains(conversationID) else { return }
+        do {
+            try repository.updateConversationContextSummary(
+                id: conversationID,
+                summary: plan.summary,
+                at: now,
+                covered: plan.coveredMessageCount
+            )
+        } catch {
+            debugLogPersistenceFailure(error, conversationID: conversationID)
+            reportPersistenceFailure("保存上下文摘要失败")
+        }
+    }
+
+    // MARK: 发送（流式）
+
+    /// 会话曾显式选择的模型已被删除或 Provider 不存在：
+    /// 阻止本次发送，并在对话内留下明确提示（不静默换用全局默认模型）。
+    func reportConversationModelUnavailable() {
+        let conversationID = activeConversationID
+        guard let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+        let text = "原会话模型已不可用（服务提供方或模型已被删除），本次未发送。请在右上角模型菜单中重新选择模型。"
+        if conversations[index].messages.last?.role == .system,
+           conversations[index].messages.last?.content == text {
+            return
+        }
+        let notice = Message(role: .system, content: text)
+        conversations[index].messages.append(notice)
+        conversations[index].updatedAt = Date()
+        persistNewMessages([notice], conversationID: conversationID)
+    }
+
+    /// 未配置服务提供方/模型时只做本地记录，并明确提示，不伪造模型输出。
+    func send(provider: AIProviderConfig?, model: AIModelConfig?) {
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !isGenerating else { return }
+        let conversationID = activeConversationID
+        guard let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+
+        guard let provider, let model else {
+            let user = Message(role: .user, content: text)
+            let notice = Message(
+                role: .system,
+                content: "尚未配置 AI 模型。请在「设置 › AI 服务」中添加服务提供方与模型后重试。"
+            )
+            conversations[index].messages.append(contentsOf: [user, notice])
+            if conversations[index].title == "新对话" {
+                conversations[index].title = String(text.prefix(18))
+            }
+            conversations[index].updatedAt = Date()
+            draft = ""
+            persistNewMessages([user, notice], conversationID: conversationID)
+            return
+        }
+
+        // Phase 11：发送前自动识别目标服务器。
+        // 多候选且用户未明确时只询问，不自行选择；无服务器时保持普通聊天。
+        if conversations[index].targetConfigIDs.isEmpty, let resolveTarget {
+            switch resolveTarget(conversationID) {
+            case .resolved(let target):
+                setTargetServer(target.configID)
+            case .needsChoice(let candidates):
+                let names = candidates.prefix(3).map(\.displayName).joined(separator: "、")
+                appendSystemMessage(
+                    "检测到 \(candidates.count) 台已连接的服务器（\(names)），请先明确要操作哪一台后再发送。",
+                    to: conversationID
+                )
+                targetSelectionPrompt = conversationID
+                return
+            case .conversationTargetUnavailable(let reason):
+                appendSystemMessage("无法执行服务器操作：\(reason)", to: conversationID)
+                return
+            case .none:
+                break
+            }
+        }
+
+        // 服务器上下文：只有已确认且仍有效的授权才注入；否则按普通对话发送
+        var injected: AIContextPayload?
+        var contextNotice: String?
+        if let payload = contextProvider?.contextPayload(conversationID: conversationID) {
+            if payload.configID == conversations[index].targetConfigID,
+               contextProvider?.isContextPayloadValid(payload) == true {
+                injected = payload
+            } else {
+                contextNotice = "服务器上下文在发送前已失效，本次请求未附带服务器数据。"
+            }
+        }
+
+        // 工具执行：能自动解析目标 + Provider/模型支持工具调用
+        let mode = conversations[index].approvalMode
+        let runner = taskRunner
+        var usesTools = false
+        var hardBlockedReason: String?
+        if let runner,
+           runner.canHandleTools(conversationID: conversationID,
+                                 provider: provider,
+                                 model: model,
+                                 mode: mode) {
+            usesTools = true
+        } else if let runner, !conversations[index].targetConfigIDs.isEmpty {
+            // 已明确目标服务器但无法执行：不把问题交给模型自由发挥，
+            // 直接说明失败原因并保留草稿（避免无服务器数据时产生臆测）。
+            if !provider.kind.supportsToolCalling {
+                hardBlockedReason = "当前 AI 服务未实现工具调用"
+            } else if !model.capabilities.toolCalls {
+                hardBlockedReason = "当前模型未启用工具调用能力"
+            } else if let detail = runner.lastToolBlockedReason {
+                hardBlockedReason = detail
+            } else if let detail = toolBlockingReason?(conversationID) {
+                hardBlockedReason = detail
+            } else {
+                hardBlockedReason = "工具执行当前不可用"
+            }
+        }
+        if let hardBlockedReason {
+            appendSystemMessage("未执行服务器操作：\(hardBlockedReason)。请修正后重试。",
+                                to: conversationID)
+            return
+        }
+
+        // 上下文：最近消息完整保留，较早消息进入本地摘要；任务摘要单独注入（不参与压缩）
+        let history = makeContext(conversationID: conversationID, index: index)
+
+        let user = Message(role: .user, content: text)
+        conversations[index].messages.append(user)
+        if conversations[index].title == "新对话" {
+            conversations[index].title = String(text.prefix(18))
+        }
+        var toPersist: [Message] = [user]
+        if let contextNotice {
+            let notice = Message(role: .system, content: contextNotice)
+            conversations[index].messages.append(notice)
+            toPersist.append(notice)
+        }
+        // Provider / 模型快照跟随消息保存，不依赖当前设置恢复历史
+        let assistant = Message(
+            role: .assistant,
+            content: "",
+            state: .streaming,
+            providerID: provider.id,
+            providerName: provider.name,
+            modelID: model.modelID,
+            modelName: model.displayName
+        )
+        conversations[index].messages.append(assistant)
+        conversations[index].updatedAt = Date()
+        draft = ""
+        toPersist.append(assistant)
+
+        persistNewMessages(toPersist, conversationID: conversationID)
+
+        let generation = UUID()
+        generationIDs[conversationID] = generation
+        streamingMessageIDs[conversationID] = assistant.id
+        lastPersistAt[conversationID] = nil
+        generatingConversationIDs.insert(conversationID)
+
+        let stream: AsyncThrowingStream<AIStreamEvent, Error>
+        if usesTools, let runner {
+            // 工具执行路径：消息、上下文与工具循环由协调器负责；
+            // 最终文本仍写回当前对话的占位消息。
+            injectedPayloads[conversationID] = nil
+            stream = runner.run(conversationID: conversationID,
+                                provider: provider,
+                                model: model,
+                                userText: text,
+                                history: history,
+                                mode: mode,
+                                contextPayload: injected)
+        } else {
+            var messages = history + [AIChatMessage(role: .user, content: text)]
+            // 启用的本地技能作为方法论补充注入（不授予任何执行权限）
+            let skills = AISkillStore.shared.promptSection()
+            if !skills.isEmpty {
+                messages.insert(AIChatMessage(role: .system, content: skills), at: 0)
+            }
+            // 发送前最后一次校验：上下文在组装后失效则丢弃，不发送旧数据
+            if let injected, contextProvider?.isContextPayloadValid(injected) == true {
+                messages.insert(AIChatMessage(role: .system, content: injected.systemContent), at: 0)
+                injectedPayloads[conversationID] = injected
+            } else {
+                injectedPayloads[conversationID] = nil
+            }
+            stream = streamer.stream(provider: provider, model: model, messages: messages)
+        }
+
+        let task = Task { [weak self] in
+            var receivedCompletion = false
+            var completedText: String?
+            var completionReason: AIStreamEndReason?
+            do {
+                for try await event in stream {
+                    guard let self, self.generationIDs[conversationID] == generation else { return }
+                    switch event {
+                    case .delta(let delta):
+                        self.append(delta, to: assistant.id, in: conversationID)
+                        self.flushStreamingContent(conversationID: conversationID, force: false)
+                    case .completed(let response, let endReason):
+                        receivedCompletion = true
+                        completedText = response.text
+                        completionReason = endReason
+                    }
+                }
+                guard let self, self.generationIDs[conversationID] == generation else { return }
+                if receivedCompletion {
+                    if let completedText, !completedText.isEmpty,
+                       self.content(of: assistant.id, in: conversationID)?.isEmpty == true {
+                        self.setContent(completedText, of: assistant.id, in: conversationID)
+                    }
+                    self.setEndReason(completionReason, of: assistant.id, in: conversationID)
+#if DEBUG
+                    if let completionReason {
+                        NSLog("AI_STREAM_END source=%@", completionReason.rawValue)
+                    }
+#endif
+                    self.finishGeneration(conversationID: conversationID,
+                                          messageID: assistant.id, state: .complete)
+                } else {
+                    self.finishGeneration(conversationID: conversationID,
+                                          messageID: assistant.id, state: .interrupted)
+                }
+            } catch {
+                guard let self, self.generationIDs[conversationID] == generation else { return }
+                let state = self.state(for: error, messageID: assistant.id,
+                                       conversationID: conversationID)
+                self.finishGeneration(conversationID: conversationID,
+                                      messageID: assistant.id, state: state)
+                if state == .failed {
+                    self.appendSystemMessage("生成失败：\(error.localizedDescription)",
+                                             to: conversationID)
+                } else if (error as? AIProviderError) == .timeout {
+                    self.appendSystemMessage(
+                        "生成超时：\(error.localizedDescription)（已保留已接收内容）",
+                        to: conversationID
+                    )
+                }
+            }
+        }
+        generationTasks[conversationID] = task
+    }
+
+    /// 停止当前活动对话的生成；其他对话的生成不受影响
+    func stopGenerating() {
+        cancelGeneration(in: activeConversationID, markCancelled: true)
+    }
+
+    /// 当前仍在使用服务器上下文的对话（供绑定失效时取消生成）
+    var conversationsWithInjectedContext: [UUID] {
+        Array(injectedPayloads.keys)
+    }
+
+    func hasInjectedContext(in conversationID: UUID) -> Bool {
+        injectedPayloads[conversationID] != nil
+    }
+
+    /// 服务器上下文在流式期间失效：取消该对话生成并标记 cancelled。
+    /// 已发送给 Provider 的数据无法撤回；这里只阻止继续生成与后续写入。
+    func cancelGenerationForContextLoss(in conversationID: UUID) {
+        guard generatingConversationIDs.contains(conversationID),
+              injectedPayloads[conversationID] != nil else { return }
+        generationTasks[conversationID]?.cancel()
+        if let messageID = streamingMessageIDs[conversationID] {
+            updateMessage(messageID, in: conversationID) { $0.state = .cancelled }
+            persistMessage(messageID, in: conversationID)
+        }
+        clearGeneration(conversationID)
+        appendSystemMessage("服务器上下文已失效，已停止本次生成；已接收内容保留。",
+                            to: conversationID)
+    }
+
+    /// 正常退出前把节流窗口内的内容落库（由 AppState 终止观察者调用）
+    func flushPendingWrites() {
+        for conversationID in generatingConversationIDs {
+            flushStreamingContent(conversationID: conversationID, force: true)
+        }
+    }
+
+    /// 异常类型 → 消息终态：
+    /// - 用户取消 → cancelled
+    /// - 协议未正常结束 → interrupted
+    /// - 连接/超时在已收到文本后 → interrupted；完全无可用响应 → failed
+    /// - HTTP/限流/鉴权等 → failed（已收文本仍保留）
+    private func state(for error: Error, messageID: UUID,
+                       conversationID: UUID) -> MessageState {
+        if error is CancellationError { return .cancelled }
+        guard let providerError = error as? AIProviderError else { return .failed }
+        switch providerError {
+        case .cancelled:
+            return .cancelled
+        case .streamInterrupted:
+            return .interrupted
+        case .transport, .timeout:
+            let hasText = content(of: messageID, in: conversationID)?.isEmpty == false
+            return hasText ? .interrupted : .failed
+        default:
+            return .failed
+        }
+    }
+
+    /// 阶段 1 兼容入口：仅本地记录，不发网络
+    func sendDraft() {
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        let conversationID = activeConversationID
+        guard let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+
+        let user = Message(role: .user, content: text)
+        conversations[index].messages.append(user)
+        if conversations[index].title == "新对话" {
+            conversations[index].title = String(text.prefix(18))
+        }
+        let notice = Message(
+            role: .system,
+            content: "消息已记录到本地；模型请求将在后续阶段接入。"
+        )
+        conversations[index].messages.append(notice)
+        conversations[index].updatedAt = Date()
+        draft = ""
+        persistNewMessages([user, notice], conversationID: conversationID)
+    }
+
+    // MARK: 内部：生成生命周期
+
+    private func append(_ delta: String, to id: UUID, in conversationID: UUID) {
+        updateMessage(id, in: conversationID) { message in
+            message.content += delta
+        }
+    }
+
+    private func content(of id: UUID, in conversationID: UUID) -> String? {
+        guard let ci = conversations.firstIndex(where: { $0.id == conversationID }) else { return nil }
+        return conversations[ci].messages.first { $0.id == id }?.content
+    }
+
+    private func setContent(_ text: String, of id: UUID, in conversationID: UUID) {
+        updateMessage(id, in: conversationID) { message in
+            message.content = text
+        }
+    }
+
+    private func setEndReason(_ reason: AIStreamEndReason?, of id: UUID, in conversationID: UUID) {
+        updateMessage(id, in: conversationID) { message in
+            message.endReason = reason
+        }
+    }
+
+    private func finishGeneration(conversationID: UUID, messageID: UUID,
+                                  state: MessageState) {
+        updateMessage(messageID, in: conversationID) { message in
+            message.state = state
+        }
+        persistMessage(messageID, in: conversationID)
+        if let index = conversations.firstIndex(where: { $0.id == conversationID }),
+           let repository {
+            do {
+                try repository.touchConversation(id: conversationID,
+                                                 at: conversations[index].updatedAt)
+            } catch {
+                debugLogPersistenceFailure(error, conversationID: conversationID)
+                reportPersistenceFailure("更新对话时间失败")
+            }
+        }
+        clearGeneration(conversationID)
+    }
+
+    private func cancelGeneration(in conversationID: UUID, markCancelled: Bool) {
+        guard generatingConversationIDs.contains(conversationID) else { return }
+        generationTasks[conversationID]?.cancel()
+        if markCancelled, let messageID = streamingMessageIDs[conversationID] {
+            updateMessage(messageID, in: conversationID) { $0.state = .cancelled }
+            persistMessage(messageID, in: conversationID)
+        }
+        clearGeneration(conversationID)
+    }
+
+    private func clearGeneration(_ conversationID: UUID) {
+        generationIDs[conversationID] = nil
+        generationTasks[conversationID] = nil
+        streamingMessageIDs[conversationID] = nil
+        lastPersistAt[conversationID] = nil
+        injectedPayloads[conversationID] = nil
+        generatingConversationIDs.remove(conversationID)
+    }
+
+    private func updateMessage(_ id: UUID, in conversationID: UUID,
+                               _ body: (inout Message) -> Void) {
+        guard let ci = conversations.firstIndex(where: { $0.id == conversationID }),
+              let mi = conversations[ci].messages.firstIndex(where: { $0.id == id }) else { return }
+        body(&conversations[ci].messages[mi])
+        conversations[ci].updatedAt = Date()
+    }
+
+    private func appendSystemMessage(_ text: String, to conversationID: UUID) {
+        guard let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+        let message = Message(role: .system, content: text)
+        conversations[index].messages.append(message)
+        conversations[index].updatedAt = Date()
+        persistNewMessages([message], conversationID: conversationID)
+    }
+
+    // MARK: 内部：持久化
+
+    /// 新消息落库：首次写入对话 + 消息（事务），之后追加消息并刷新活动时间
+    private func persistNewMessages(_ messages: [Message], conversationID: UUID) {
+        guard let repository,
+              let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+        let conversation = conversations[index]
+        do {
+            if persistedConversationIDs.contains(conversationID) {
+                try repository.appendMessages(messages, conversationID: conversationID)
+                try repository.touchConversation(id: conversationID,
+                                                 at: conversation.updatedAt)
+            } else {
+                try repository.insertConversation(conversation, messages: messages)
+                persistedConversationIDs.insert(conversationID)
+            }
+        } catch {
+            debugLogPersistenceFailure(error, conversationID: conversationID)
+            reportPersistenceFailure("本地历史保存失败")
+        }
+    }
+
+    /// 节流写入：始终写完整当前内容，不会造成内容回退
+    private func flushStreamingContent(conversationID: UUID, force: Bool) {
+        guard let messageID = streamingMessageIDs[conversationID] else { return }
+        if !force {
+            let now = Date()
+            if let last = lastPersistAt[conversationID],
+               now.timeIntervalSince(last) < Self.persistThrottle {
+                return
+            }
+        }
+        lastPersistAt[conversationID] = Date()
+        persistMessage(messageID, in: conversationID)
+    }
+
+    private func persistMessage(_ messageID: UUID, in conversationID: UUID) {
+        guard let repository, persistedConversationIDs.contains(conversationID),
+              let ci = conversations.firstIndex(where: { $0.id == conversationID }),
+              let message = conversations[ci].messages.first(where: { $0.id == messageID })
+        else { return }
+        do {
+            try repository.updateMessage(message)
+        } catch {
+            debugLogPersistenceFailure(error, conversationID: conversationID)
+            reportPersistenceFailure("本地历史保存失败")
+        }
+    }
+
+    /// 向用户明确提示持久化失败（不静默丢失）；重复失败只保留首条提示
+    private func reportPersistenceFailure(_ action: String) {
+        guard persistenceFailureMessage == nil else { return }
+        persistenceFailureMessage = "\(action)。当前内容仍保留在内存中；请检查磁盘空间或数据库文件。"
+    }
+
+    private func debugLogPersistenceFailure(_ error: Error,
+                                            conversationID: UUID) {
+#if DEBUG
+        // 只输出对话 ID 与错误类型，不输出聊天内容
+        NSLog("AI_CHAT_DB 写入失败 conversation=%@ error=%@",
+              conversationID.uuidString, String(describing: error))
+#else
+        _ = error
+        _ = conversationID
+#endif
+    }
+
+#if DEBUG
+    /// 截图/联调用：填充一条用户消息与系统提示
+    func seedDemoIfRequested() {
+        guard ProcessInfo.processInfo.environment["TERMFLOW_AI_DEMO"] == "1" else { return }
+        draft = "帮我看看当前服务器的磁盘和 CPU 情况"
+        sendDraft()
+        draft = "先给出只读分析，不要执行命令"
+    }
+#endif
+}

@@ -1,0 +1,310 @@
+{
+  "vendor": "cisco",
+  "commands": [
+    {
+      "name": "enable",
+      "summary": "从用户 EXEC 模式进入特权 EXEC 模式",
+      "summary_en": "Enter privileged EXEC mode",
+      "vendor": "cisco",
+      "platform": "IOS / IOS XE",
+      "allowedModes": ["userView"],
+      "mode_transition": { "type": "enter", "targetMode": "privilegedView" },
+      "verified": false,
+      "knowledge_source": "Cisco IOS 官方配置指南整理（未实机核实）",
+      "risk": "low"
+    },
+    {
+      "name": "disable",
+      "summary": "从特权 EXEC 模式退回用户 EXEC 模式",
+      "summary_en": "Exit to user EXEC mode",
+      "vendor": "cisco",
+      "platform": "IOS / IOS XE",
+      "allowedModes": ["privilegedView"],
+      "mode_transition": { "type": "enter", "targetMode": "userView" },
+      "verified": false,
+      "knowledge_source": "Cisco IOS 官方配置指南整理（未实机核实）",
+      "risk": "low"
+    },
+    {
+      "name": "show",
+      "summary": "查看设备运行状态与配置（只读命令族）",
+      "summary_en": "Show running status and configuration",
+      "vendor": "cisco",
+      "platform": "IOS / IOS XE",
+      "allowedModes": [],
+      "mode_transition": null,
+      "verified": false,
+      "knowledge_source": "Cisco IOS 官方配置指南整理（未实机核实）",
+      "risk": "readOnly",
+      "children": [
+        {
+          "name": "version",
+          "summary": "查看系统版本与硬件信息",
+          "vendor": "cisco",
+          "allowedModes": [],
+          "mode_transition": null,
+          "verified": false,
+          "knowledge_source": "Cisco IOS 官方配置指南整理（未实机核实）",
+          "risk": "readOnly"
+        },
+        {
+          "name": "running-config",
+          "summary": "查看当前运行配置",
+          "vendor": "cisco",
+          "allowedModes": ["userView", "privilegedView", "globalConfig", "interfaceConfig"],
+          "mode_transition": null,
+          "verified": false,
+          "knowledge_source": "Cisco IOS 官方配置指南整理（未实机核实）",
+          "risk": "readOnly"
+        },
+        {
+          "name": "startup-config",
+          "summary": "查看启动配置",
+          "vendor": "cisco",
+          "allowedModes": ["userView", "privilegedView", "globalConfig", "interfaceConfig"],
+          "mode_transition": null,
+          "verified": false,
+          "knowledge_source": "Cisco IOS 官方配置指南整理（未实机核实）",
+          "risk": "readOnly"
+        },
+        {
+          "name": "interfaces",
+          "summary": "查看全部接口状态",
+          "vendor": "cisco",
+          "allowedModes": [],
+          "mode_transition": null,
+          "verified": false,
+          "knowledge_source": "Cisco IOS 官方配置指南整理（未实机核实）",
+          "risk": "readOnly"
+        },
+        {
+          "name": "ip",
+          "summary": "查看 IP 相关信息",
+          "vendor": "cisco",
+          "allowedModes": [],
+          "mode_transition": null,
+          "verified": false,
+          "knowledge_source": "Cisco IOS 官方配置指南整理（未实机核实）",
+          "risk": "readOnly",
+          "children": [
+            {
+              "name": "interface",
+              "summary": "查看接口 IP 配置",
+              "vendor": "cisco",
+              "allowedModes": [],
+              "mode_transition": null,
+              "verified": false,
+              "knowledge_source": "Cisco IOS 官方配置指南整理（未实机核实）",
+              "risk": "readOnly",
+              "children": [
+                {
+                  "name": "brief",
+                  "summary": "接口 IP 摘要（一行一接口）",
+                  "vendor": "cisco",
+                  "allowedModes": [],
+                  "mode_transition": null,
+                  "verified": false,
+                  "knowledge_source": "Cisco IOS 官方配置指南整理（未实机核实）",
+                  "risk": "readOnly"
+                }
+              ]
+            },
+            {
+              "name": "route",
+              "summary": "查看 IP 路由表",
+              "vendor": "cisco",
+              "allowedModes": [],
+              "mode_transition": null,
+              "verified": false,
+              "knowledge_source": "Cisco IOS 官方配置指南整理（未实机核实）",
+              "risk": "readOnly"
+            }
+          ]
+        },
+        {
+          "name": "arp",
+          "summary": "查看 ARP 表",
+          "vendor": "cisco",
+          "allowedModes": [],
+          "mode_transition": null,
+          "verified": false,
+          "knowledge_source": "Cisco IOS 官方配置指南整理（未实机核实）",
+          "risk": "readOnly"
+        },
+        {
+          "name": "clock",
+          "summary": "查看系统时钟",
+          "vendor": "cisco",
+          "allowedModes": [],
+          "mode_transition": null,
+          "verified": false,
+          "knowledge_source": "Cisco IOS 官方配置指南整理（未实机核实）",
+          "risk": "readOnly"
+        },
+        {
+          "name": "inventory",
+          "summary": "查看硬件清单与序列号",
+          "vendor": "cisco",
+          "allowedModes": ["userView", "privilegedView", "globalConfig", "interfaceConfig"],
+          "mode_transition": null,
+          "verified": false,
+          "knowledge_source": "Cisco IOS 官方配置指南整理（未实机核实）",
+          "risk": "readOnly"
+        },
+        {
+          "name": "users",
+          "summary": "查看登录用户与线路信息",
+          "vendor": "cisco",
+          "allowedModes": [],
+          "mode_transition": null,
+          "verified": false,
+          "knowledge_source": "Cisco IOS 官方配置指南整理（未实机核实）",
+          "risk": "readOnly"
+        },
+        {
+          "name": "cdp",
+          "summary": "查看 CDP 邻居发现信息（Cisco 私有协议）",
+          "vendor": "cisco",
+          "allowedModes": [],
+          "mode_transition": null,
+          "verified": false,
+          "knowledge_source": "Cisco IOS 官方配置指南整理（未实机核实）",
+          "risk": "readOnly",
+          "children": [
+            {
+              "name": "neighbors",
+              "summary": "查看 CDP 邻居设备列表",
+              "vendor": "cisco",
+              "allowedModes": [],
+              "mode_transition": null,
+              "verified": false,
+              "knowledge_source": "Cisco IOS 官方配置指南整理（未实机核实）",
+              "risk": "readOnly"
+            }
+          ]
+        },
+        {
+          "name": "mac",
+          "summary": "查看 MAC 地址表",
+          "vendor": "cisco",
+          "allowedModes": [],
+          "mode_transition": null,
+          "verified": false,
+          "knowledge_source": "Cisco IOS 官方配置指南整理（未实机核实）",
+          "risk": "readOnly",
+          "children": [
+            {
+              "name": "address-table",
+              "summary": "查看 MAC 地址转发表",
+              "vendor": "cisco",
+              "allowedModes": [],
+              "mode_transition": null,
+              "verified": false,
+              "knowledge_source": "Cisco IOS 官方配置指南整理（未实机核实）",
+              "risk": "readOnly"
+            }
+          ]
+        },
+        {
+          "name": "logging",
+          "summary": "查看日志缓冲与日志配置",
+          "vendor": "cisco",
+          "allowedModes": [],
+          "mode_transition": null,
+          "verified": false,
+          "knowledge_source": "Cisco IOS 官方配置指南整理（未实机核实）",
+          "risk": "readOnly"
+        },
+        {
+          "name": "vlan",
+          "summary": "查看 VLAN 信息",
+          "vendor": "cisco",
+          "allowedModes": [],
+          "mode_transition": null,
+          "verified": false,
+          "knowledge_source": "Cisco IOS 官方配置指南整理（未实机核实）",
+          "risk": "readOnly",
+          "children": [
+            {
+              "name": "brief",
+              "summary": "VLAN 摘要",
+              "vendor": "cisco",
+              "allowedModes": [],
+              "mode_transition": null,
+              "verified": false,
+              "knowledge_source": "Cisco IOS 官方配置指南整理（未实机核实）",
+              "risk": "readOnly"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "configure",
+      "summary": "进入配置模式（特权 EXEC 下）",
+      "summary_en": "Enter configuration mode",
+      "vendor": "cisco",
+      "platform": "IOS / IOS XE",
+      "allowedModes": ["privilegedView"],
+      "mode_transition": null,
+      "verified": false,
+      "knowledge_source": "Cisco IOS 官方配置指南整理（未实机核实）",
+      "risk": "low",
+      "children": [
+        {
+          "name": "terminal",
+          "summary": "进入全局配置模式",
+          "vendor": "cisco",
+          "allowedModes": ["privilegedView"],
+          "mode_transition": { "type": "enter", "targetMode": "globalConfig" },
+          "verified": false,
+          "knowledge_source": "Cisco IOS 官方配置指南整理（未实机核实）",
+          "risk": "low",
+          "children": [
+            {
+              "name": "interface",
+              "summary": "进入指定接口的接口配置模式",
+              "vendor": "cisco",
+              "allowedModes": ["globalConfig"],
+              "mode_transition": { "type": "enter", "targetMode": "interfaceConfig" },
+              "parameters": [
+                {
+                  "name": "interface",
+                  "type": "interface",
+                  "summary": "接口名称，如 GigabitEthernet0/1",
+                  "required": true,
+                  "enumValues": null,
+                  "format": "interface-name",
+                  "remoteEnumeration": "reserved"
+                }
+              ],
+              "verified": false,
+              "knowledge_source": "Cisco IOS 官方配置指南整理（未实机核实）",
+              "risk": "low"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "exit",
+      "summary": "退回上一级模式 / 退出当前视图",
+      "vendor": "cisco",
+      "allowedModes": [],
+      "mode_transition": { "type": "exit", "targetMode": null },
+      "verified": false,
+      "knowledge_source": "Cisco IOS 官方配置指南整理（未实机核实）",
+      "risk": "low"
+    },
+    {
+      "name": "end",
+      "summary": "从任意配置模式直接返回特权 EXEC 模式",
+      "vendor": "cisco",
+      "allowedModes": ["globalConfig", "interfaceConfig"],
+      "mode_transition": { "type": "exit", "targetMode": "privilegedView" },
+      "verified": false,
+      "knowledge_source": "Cisco IOS 官方配置指南整理（未实机核实）",
+      "risk": "low"
+    }
+  ]
+}

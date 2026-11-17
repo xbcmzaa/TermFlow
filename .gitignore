@@ -4,3 +4,8 @@ build/
 *.app
 .DS_Store
 Vendor/FreeRDP/
+
+# 本地工具产物（不进入版本库）
+.swiftpm/
+.trae/
+.trae-html-share-packages/

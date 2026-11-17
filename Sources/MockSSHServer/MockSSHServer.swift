@@ -7,7 +7,7 @@ import NIOSSH
 
 /// 本地 Mock SSH 服务器（开发调试用）：
 /// 真实监听 127.0.0.1:2222，密码认证 test/test，shell 代理到真实 /bin/zsh。
-/// 用途：让 XTerm 走完整真实的跨进程 SSH 链路，复现/诊断 UI 层问题。
+/// 用途：让 TermFlow 走完整真实的跨进程 SSH 链路，复现/诊断 UI 层问题。
 
 @main
 enum MockSSHServerMain {
@@ -121,10 +121,15 @@ final class ProcessExec: ExecDelegate {
         process.standardInput = outputHandler.stdinPipe
         process.standardOutput = outputHandler.stdoutPipe
         process.standardError = outputHandler.stderrPipe
-        // 命令结束后必须通知协议栈，否则客户端永远等不到 EOF
+        // 命令结束后必须通知协议栈，否则客户端永远等不到 EOF。
+        // 注意：子进程退出时 stdout 管道里可能还有未读完的数据，
+        // 立刻 succeed 会关闭通道并丢掉末尾（表现为客户端只拿到半截输出），因此先等待管道排空。
         nonisolated(unsafe) let handler = outputHandler
         process.terminationHandler = { p in
-            handler.succeed(exitCode: Int(p.terminationStatus))
+            let code = Int(p.terminationStatus)
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.25) {
+                handler.succeed(exitCode: code)
+            }
         }
         try process.run()
         return Context(process: process)
@@ -136,7 +141,7 @@ final class ProcessExec: ExecDelegate {
 // MARK: - direct-tcpip 转发（隧道调试）
 
 /// 自研转发委托（Citadel 自带 ForwardingDelegate 的回程路径有缺陷 + 会重复添加服务器侧 codec，
-/// 详见 XTerm 工程 TunnelSession 注释）；遵循"激活后交互"语义
+/// 详见 TermFlow 工程 TunnelSession 注释）；遵循"激活后交互"语义
 struct MockForwardDelegate: DirectTCPIPDelegate {
     func initializeDirectTCPIPChannel(
         _ channel: Channel, request: SSHChannelType.DirectTCPIP, context: SSHContext

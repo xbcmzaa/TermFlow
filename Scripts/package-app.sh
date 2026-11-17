@@ -1,5 +1,5 @@
 #!/bin/bash
-# XTerm 打包：swift build → 组 .app → ad-hoc 签名
+# TermFlow 打包：swift build → 组 .app → ad-hoc 签名
 # 用法: Scripts/package-app.sh [release|debug]
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -11,14 +11,16 @@ if [ -f "$ROOT/.temp/git-mirror.gitconfig" ] && ! git config --global --get url.
     export GIT_CONFIG_GLOBAL="$ROOT/.temp/git-mirror.gitconfig"
 fi
 
-swift build -c "$CONFIG" --product XTerm
-BIN="$(swift build -c "$CONFIG" --show-bin-path)/XTerm"
-LIBDIR="$(swift build -c "$CONFIG" --show-bin-path)"
+# 当前环境 SwiftPM 的 manifest 沙盒无法嵌套启动（sandbox-exec: Operation not
+# permitted），显式关闭 SwiftPM 自身沙盒；代码签名/ad-hoc 仍由下方 codesign 完成。
+swift build --disable-sandbox -c "$CONFIG" --product TermFlow
+BIN="$(swift build --disable-sandbox -c "$CONFIG" --show-bin-path)/TermFlow"
+LIBDIR="$(swift build --disable-sandbox -c "$CONFIG" --show-bin-path)"
 
 APP="$ROOT/build/TermFlow.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-# v0.11.0：可执行文件统一名 TermFlow（Swift 模块/产品名仍为 XTerm，仅打包层改名）
+# v0.11.0：可执行文件统一名 TermFlow（v0.28.90 起 Swift 模块/产品名同步为 TermFlow）
 cp "$BIN" "$APP/Contents/MacOS/TermFlow"
 chmod +x "$APP/Contents/MacOS/TermFlow"
 
@@ -50,7 +52,7 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 	<key>CFBundleDisplayName</key>
 	<string>TermFlow</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.xterm.mac</string>
+	<string>com.termflow.mac</string>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>zh_CN</string>
 	<key>CFBundleLocalizations</key>
@@ -67,9 +69,9 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleVersion</key>
-	<string>87</string>
+	<string>209</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.28.40</string>
+	<string>0.37.0</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>15.0</string>
 	<key>NSHighResolutionCapable</key>
@@ -82,13 +84,32 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 	<array>
 		<dict>
 			<key>UTTypeIdentifier</key>
-			<string>com.xterm.remote-entry</string>
+			<string>com.termflow.remote-entry</string>
 			<key>UTTypeDescription</key>
 			<string>TermFlow Remote Entry</string>
 			<key>UTTypeConformsTo</key>
 			<array>
 				<string>public.data</string>
 			</array>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.termflow.theme</string>
+			<key>UTTypeDescription</key>
+			<string>TermFlow Theme</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.json</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>termflowtheme</string>
+				</array>
+				<key>public.mime-type</key>
+				<string>application/vnd.termflow.theme+json</string>
+			</dict>
 		</dict>
 	</array>
 	<key>LSApplicationCategoryType</key>
@@ -146,9 +167,9 @@ codesign --force --deep -s - "$APP" >/dev/null 2>&1
 # 两种构建后端的 bundle 内部结构不同：Xcode 后端扁平（Contents/Resources/core.json），
 # SPM 原生后端带子目录（Contents/Resources/CommandSpecs/core.json）；Repository 的
 # url(forResource:) 不带子目录，两者皆可定位，校验同样兼容。
-PKG_RESOURCES="$APP/Contents/Resources/XTerm_XTerm.bundle/Contents/Resources"
+PKG_RESOURCES="$APP/Contents/Resources/TermFlow_TermFlow.bundle/Contents/Resources"
 if [ ! -f "$PKG_RESOURCES/CommandSpecs/core.json" ] && [ ! -f "$PKG_RESOURCES/core.json" ]; then
-    echo "❌ 校验失败：缺少 SPM 资源 bundle（XTerm_XTerm.bundle），禁止分发"
+    echo "❌ 校验失败：缺少 SPM 资源 bundle（TermFlow_TermFlow.bundle），禁止分发"
     exit 1
 fi
 echo "✅ 打包完成: $APP"

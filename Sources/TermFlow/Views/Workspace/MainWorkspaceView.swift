@@ -1,0 +1,837 @@
+import SwiftUI
+import AppKit
+
+// MARK: - TermFlow 主工作台（V2.0 §2 三栏布局）
+// 结构：GlobalNavigationRail（左）+ 面板行 + RightSidebarRail（右）
+// v0.28.93：顶部浮层工具条（面板折叠/搜索按钮）已移除，面板直接贴窗口上沿
+// 布局状态：WorkspaceContextModel（宽度/可见性持久化）；红绿灯融合沿用 v0.7.1 titleBarReserve
+// Phase 2：连接/片段面板接真实 SQLite 库
+// Phase 3（v0.10.0）：真实终端会话接入中央区/监控/底栏/文件栏（OSC 7）；
+//         appState（v0.7 会话编排层）经依赖注入进入工作台
+// v0.28.9：底部全局状态条与快捷命令栏移除（用户反馈不需要）；传输入口改左
+//         导航栏「传输」按钮 → 传输中心浮层；右栏拖拽方向修正（向右拖=缩小）
+
+struct MainWorkspaceView: View {
+    @ObservedObject var appState: AppState
+    @ObservedObject var sessionStore: SessionStore
+    @ObservedObject var snippetStore: SnippetStore
+    var onNewSession: () -> Void
+    var onEditSession: (SessionConfig) -> Void
+
+    @StateObject private var context = WorkspaceContextModel()
+    @StateObject private var settings = TerminalSettings.shared
+    // v0.28.0：概览已移除；会话成为主入口（左栏分组树 + 中央服务器列表）
+    @State private var railSelection: RailItem = .connections
+    /// 完整命令面板（⌘⇧P）
+    @State private var showCommandPalette = false
+    /// ⌘K 全局快捷命令面板：所有工作区共用同一状态与语义
+    @State private var showQuickCommandPanel = false
+    /// 命令管理弹窗（底栏入口与面板「管理命令」共用）
+    @State private var showCommandManager = false
+    /// v0.28.9：传输中心浮层（左导航栏「传输」按钮触发；v0.28.132 改为系统 Popover）
+    @State private var showTransferCenter = false
+    /// v0.28.58：广播文件向导（左下角功能菜单触发）
+    @State private var showFileBroadcast = false
+    /// 最近一次窗口内容宽度（空间保护重算用）
+    @State private var lastWorkspaceWidth: CGFloat = 0
+    /// 右侧面板因窗口过窄无法展开时的浮层提示
+    @State private var sidebarBlockedHint: String?
+    @State private var sidebarHintDismissTask: Task<Void, Never>?
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        // v0.28.93：撤掉顶部浮层工具条（面板折叠按钮 + 搜索按钮），面板直接顶到窗口上沿，
+        // 不再让出 34pt 空白带——折叠改由导航栏点击切换，搜索移到右栏导航栏「监控」上方。
+        HStack(spacing: 0) {
+            GlobalNavigationRail(selection: $railSelection, context: context,
+                                 leftPanelVisible: context.layout.leftPanelVisible,
+                                 onToggleLeftPanel: { context.toggleLeftPanel() },
+                                 showsTransfers: $showTransferCenter,
+                                 transfersContent: {
+                                     AnyView(TransferCenterView(appState: appState,
+                                                                onClose: { showTransferCenter = false }))
+                                 },
+                                 activeTransferCount: activeTransferCount,
+                                 filesEnabled: !isRemoteDesktopActive,
+                                 broadcastEnabled: appState.broadcastEnabled,
+                                 onToggleBroadcast: { appState.toggleBroadcastInput() },
+                                 isDarkAppearance: isDarkAppearance,
+                                 onToggleAppearance: {
+                                     settings.appearance = isDarkAppearance ? "light" : "dark"
+                                 },
+                                 onOpenFileBroadcast: {
+                                     // 等功能菜单 popover 收拢后再弹 sheet，避免同帧冲突
+                                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                         showFileBroadcast = true
+                                     }
+                                 })
+
+            panesRow
+        }
+        .frame(maxHeight: .infinity)
+        .background(
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear { updateSpaceProtection(windowWidth: geo.size.width) }
+                    .onChange(of: geo.size.width) { _, width in
+                        updateSpaceProtection(windowWidth: width)
+                    }
+            }
+        )
+        // v0.28.132：传输中心改由导航栏「传输」按钮上的系统 Popover 承载
+        // （与功能菜单同一机制：向右弹出、带指向箭头与系统展开动画），此处不再自绘 overlay
+        // 裸 ignoresSafeArea（v0.8.1 修正：带 .container 参数时布局不扩展进标题栏，
+        // 顶部会留 28pt 系统底色带；裸调用 + 顺序前置让工具栏真正从 y=0 铺满）
+        .ignoresSafeArea()
+        .background(TermFlowPalette.windowBackground)
+        .preferredColorScheme(settings.colorScheme)
+        // 右侧面板放不下时给出明确提示（此前是静默失败：点了没反应）
+        .overlay(alignment: .bottom) {
+            if let hint = sidebarBlockedHint {
+                HStack(spacing: 7) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.system(size: 11))
+                    Text(hint)
+                        .font(.system(size: 11))
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Capsule().fill(Color.black.opacity(0.78)))
+                .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 24)
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
+                .allowsHitTesting(false)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .termFlowRightSidebarBlocked)) { _ in
+            presentSidebarBlockedHint()
+        }
+        .sheet(isPresented: $showFileBroadcast) {
+            FileBroadcastView(appState: appState, store: sessionStore)
+        }
+        .alert("广播输入", isPresented: Binding(
+            get: { appState.broadcastNotice != nil },
+            set: { if !$0 { appState.broadcastNotice = nil } }
+        )) {
+            Button("好", role: .cancel) { appState.broadcastNotice = nil }
+        } message: {
+            Text(appState.broadcastNotice ?? "")
+        }
+        // 启动不恢复上次标签：直接进入服务器列表（连接页），避免带出未连接的旧会话
+        .onAppear {
+#if DEBUG
+            if ProcessInfo.processInfo.environment["TERMFLOW_OPEN_SETTINGS_AI"] == "1" {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                    openWindow(id: TermFlowAppDelegate.settingsWindowID)
+                }
+            }
+#endif
+#if DEBUG
+            applySidebarVerificationLaunchOverrides()
+            startSidebarSequenceIfRequested()
+#endif
+        }
+        // 文件页面向 SSH 设计：切到 RDP 时若正停留在文件页，自动回到连接列表
+        .onChange(of: isRemoteDesktopActive) { _, active in
+            if active, railSelection == .files { railSelection = .connections }
+        }
+        // 左栏宽度/显隐、右侧内容宽度变化时重算空间保护
+        .onChange(of: context.layout.leftPanelVisible) { _, _ in
+            updateSpaceProtection(windowWidth: lastWorkspaceWidth)
+        }
+        .onChange(of: context.layout.leftPanelWidth) { _, _ in
+            updateSpaceProtection(windowWidth: lastWorkspaceWidth)
+        }
+        .onChange(of: context.layout.rightPanelWidth) { _, _ in
+            updateSpaceProtection(windowWidth: lastWorkspaceWidth)
+        }
+        // 展开/收起内容区后重算一次，避免刚展开就被压在 520 以下
+        .onChange(of: appState.rightSidebar.contentVisible) { _, _ in
+            updateSpaceProtection(windowWidth: lastWorkspaceWidth)
+        }
+        .overlay {
+            if showCommandPalette {
+                TermFlowCommandPalette(
+                    context: context,
+                    sessionStore: sessionStore, snippetStore: snippetStore,
+                    appState: appState,
+                    onNewSession: onNewSession, onEditSession: onEditSession,
+                    fillSnippet: fillActiveTerminal,
+                    onOpenSFTP: openSFTPForActiveSession,
+                    railSelection: $railSelection, isPresented: $showCommandPalette
+                )
+            }
+        }
+        .sheet(isPresented: $showCommandManager) {
+            CommandManagerView(store: snippetStore)
+        }
+        // v0.37.0：⌘K 全局唯一入口 — 所有工作区统一打开快捷命令面板
+        .overlay {
+            if showQuickCommandPanel {
+                QuickCommandPanel(
+                    store: snippetStore,
+                    stateStore: .shared,
+                    presetStateStore: .shared,
+                    context: activeCommandContext,
+                    appState: appState,
+                    fillCommand: fillQuickCommand,
+                    canFill: quickCommandCanFill,
+                    focusSessionID: quickCommandFocusID,
+                    currentInputLine: quickCommandInputLine,
+                    clearInputLine: clearQuickCommandInput,
+                    onManage: {
+                        showQuickCommandPanel = false
+                        showCommandManager = true
+                    },
+                    isPresented: $showQuickCommandPanel
+                )
+            }
+        }
+        // v0.28.1：连接过程浮层（非 sheet，避免与凭据/TOFU 弹窗冲突）
+        .overlay {
+            if let flow = appState.activeConnect {
+                ConnectProgressOverlay(
+                    flow: flow,
+                    onAbort: { appState.endConnectFlow(abort: true) },
+                    onDismiss: { appState.endConnectFlow(abort: false) },
+                    onRetry: { appState.retryConnectFlow() },
+                    onReenterCredentials: { appState.reenterCredentialsForFailedConnect() }
+                )
+                .transition(.opacity)
+            }
+        }
+        // v0.37.0：⌘K（注册的 quickCommandPanel）在所有工作区打开同一个快捷命令面板，
+        // 不判断 activeTab、不做任何工作区分流；⌘⇧P 才打开原完整命令面板。
+        .onReceive(NotificationCenter.default.publisher(for: .termFlowToggleQuickCommandPanel)) { _ in
+            showCommandManager = false
+            showQuickCommandPanel.toggle()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .termFlowToggleLegacyCommandPalette)) { _ in
+            showQuickCommandPanel = false
+            showCommandPalette.toggle()
+        }
+        // 菜单 ⌘, / 可录制快捷键：macOS 26 只能用 openWindow 打开设置窗口
+        .onReceive(NotificationCenter.default.publisher(for: .termFlowOpenSettings)) { _ in
+            openWindow(id: TermFlowAppDelegate.settingsWindowID)
+        }
+        // v0.37.0：命令管理弹窗单一归属（本视图）——SSH 底栏「管理」经通知上浮，
+        // 避免同一管理界面出现两个互相独立的 sheet 实例
+        .onReceive(NotificationCenter.default.publisher(for: .termFlowOpenCommandManager)) { _ in
+            showQuickCommandPanel = false
+            showCommandManager = true
+        }
+        // v0.11.2：面板控制桥接菜单栏「视图」菜单（工具栏已撤常驻折叠按钮）
+        .focusedSceneValue(\.workspacePanels, WorkspacePanelController(
+            leftVisible: context.layout.leftPanelVisible,
+            rightVisible: appState.rightSidebar.contentVisible,
+            rightExpandAllowed: true,
+            toggleLeft: { context.toggleLeftPanel() },
+            toggleRight: { appState.rightSidebar.toggleContent() },
+            resetLayout: { context.resetLayout() }
+        ))
+    }
+
+    // MARK: 浮层卡片行（会话 / 服务器 / 监控）
+
+    /// v0.28.87：面板四周 10pt 留白；可拖拽分隔条自身就是面板间的间隙，
+    /// 默认完全透明，悬停时才浮出强调色细线提示"这里可调整"。
+    private var panesRow: some View {
+        HStack(spacing: 0) {
+            if context.layout.leftPanelVisible {
+                leftColumn
+                TermFlowResizeDivider { delta in
+                    context.setLeftPanelWidth(context.layout.leftPanelWidth + Double(delta))
+                }
+            }
+
+            // 中央终端工作区：窗口宽度不足时优先保证此区域（V2.0 §2.2）
+            TerminalWorkspaceView(context: context, sessionStore: sessionStore,
+                                  snippetStore: snippetStore,
+                                  appState: appState,
+                                  onEditSession: onEditSession,
+                                  onConnect: { config in appState.connect(config) },
+                                  fillActiveTerminal: fillActiveTerminal)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                // v0.28.93：不再让出顶部工具条，面板直接贴窗口上沿
+                .background(TermFlowPalette.terminalBackground)
+                .termFlowPanelCard()
+
+            if appState.rightSidebar.contentVisible {
+                TermFlowResizeDivider { delta in
+                    context.setRightPanelWidth(context.layout.rightPanelWidth - Double(delta))
+                }
+            }
+
+            rightSidebarColumn
+        }
+        // 上/下与窗口边缘同距（10pt），左右同理
+        .padding(.vertical, 10)
+        .padding(.horizontal, 10)
+    }
+
+    // MARK: 左栏（导航项决定内容：会话分组 / 文件 / 片段；v0.28.0 概览已移除）
+
+    private var leftColumn: some View {
+        Group {
+            switch railSelection {
+            case .connections:
+                ConnectionsPane(context: context, sessionStore: sessionStore,
+                                reachability: appState.reachability,
+                                appState: appState,
+                                onlineConfigIDs: onlineConfigIDs,
+                                onNewSession: onNewSession, onEditSession: onEditSession,
+                                onConnect: { config in
+                                    // 「连接」：已有该配置的终端标签则直接切过去，避免重复标签
+                                    if let existing = appState.openTabs.first(where: { tab in
+                                        tab.configID == config.id && isTerminalTab(tab)
+                                    }) {
+                                        appState.activeTabID = existing.id
+                                        railSelection = .connections
+                                    } else {
+                                        appState.connect(config)
+                                    }
+                                },
+                                onOpenNewTerminal: { config in appState.connect(config) })
+                case .files:
+                    FileWorkspaceView(context: context, appState: appState, onOpenSFTP: openSFTPForActiveSession)
+            case .snippets:
+                SnippetsPane(snippetStore: snippetStore,
+                             context: activeCommandContext,
+                             fillSnippet: fillActiveTerminal)
+            }
+        }
+        .frame(width: CGFloat(context.layout.leftPanelWidth))
+        .background(TermFlowPalette.panelBackground)
+        .termFlowPanelCard()
+    }
+
+    // MARK: 右侧固定功能导航 + 内容区
+
+    private var rightSidebarColumn: some View {
+        RightSidebarView(context: context, appState: appState, monitor: appState.monitor,
+                         sidebar: appState.rightSidebar,
+                         contentWidth: CGFloat(context.layout.rightPanelWidth),
+                         onOpenPalette: { showCommandPalette = true })
+    }
+
+    /// 空间保护：内容区展开时中央可用宽度 = 窗口 − 左右导航 − 左面板 − 分隔条 − 内容宽度
+    private func updateSpaceProtection(windowWidth: CGFloat) {
+        guard windowWidth > 0 else { return }
+        lastWorkspaceWidth = windowWidth
+        let leftWidth = context.layout.leftPanelVisible ? context.layout.leftPanelWidth : 0
+        let available = windowWidth
+            - CGFloat(TermFlowPalette.railWidth)
+            - CGFloat(TermFlowPalette.rightRailWidth)
+            - CGFloat(leftWidth)
+            - 6
+            - CGFloat(context.layout.rightPanelWidth)
+        // 左面板收起时的最大可达宽度：决定动态恢复阈值
+        let maximum = windowWidth
+            - CGFloat(TermFlowPalette.railWidth)
+            - CGFloat(TermFlowPalette.rightRailWidth)
+            - 6
+            - CGFloat(context.layout.rightPanelWidth)
+        appState.rightSidebar.updateAvailableCenter(available, maximum: maximum)
+    }
+
+    /// 右侧面板被空间保护拦下时的短暂提示（2.6s 后自动消失，重复点击会重置计时）
+    private func presentSidebarBlockedHint() {
+        let leftVisible = context.layout.leftPanelVisible
+        let text = leftVisible
+            ? "窗口太窄，右侧面板无法展开。请把窗口拉宽，或先收起左侧会话面板。"
+            : "窗口太窄，右侧面板无法展开。请把窗口拉宽后重试。"
+        withAnimation(.easeOut(duration: 0.18)) {
+            sidebarBlockedHint = text
+        }
+        sidebarHintDismissTask?.cancel()
+        sidebarHintDismissTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2.6))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeIn(duration: 0.2)) {
+                sidebarBlockedHint = nil
+            }
+        }
+    }
+
+#if DEBUG
+    // MARK: - 补测脚本（仅 DEBUG；正常配置，不关闭空间保护）
+
+    /// 启动即执行的场景前置：收起左面板 / 打开 AI / 用户收起
+    private func applySidebarVerificationLaunchOverrides() {
+        let env = ProcessInfo.processInfo.environment
+        if env["TERMFLOW_VERIFY_COLLAPSE_LEFT"] == "1", context.layout.leftPanelVisible {
+            context.toggleLeftPanel()
+        }
+        // 截图核对通道：强制展开左侧会话面板（对比左右标题行对齐）
+        if env["TERMFLOW_VERIFY_EXPAND_LEFT"] == "1", !context.layout.leftPanelVisible {
+            context.toggleLeftPanel()
+        }
+        if env["TERMFLOW_VERIFY_OPEN_AI"] == "1" {
+            appState.rightSidebar.userShow(.assistant)
+        }
+        if env["TERMFLOW_VERIFY_USER_COLLAPSE"] == "1" {
+            appState.rightSidebar.userCollapse()
+        }
+        if env["TERMFLOW_VERIFY_OPEN_OPS"] == "1" {
+            appState.rightSidebar.userShow(.ops)
+        }
+        // 命令面板外观核对（无遮罩后背景应保持原亮度）
+        if env["TERMFLOW_VERIFY_OPEN_PALETTE"] == "1" {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { showCommandPalette = true }
+        }
+    }
+
+    /// TERMFLOW_SIDEBAR_SEQUENCE=<prefix>：1024pt 连续操作截图（步骤 1–4）
+    private func startSidebarSequenceIfRequested() {
+        guard let prefix = ProcessInfo.processInfo.environment["TERMFLOW_SIDEBAR_SEQUENCE"] else { return }
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2.2))
+            // 补测要求：固定 1024pt 窗口（正常空间保护，不关闭开关）
+            if let width = ProcessInfo.processInfo.environment["TERMFLOW_VERIFY_WINDOW_WIDTH"]
+                .flatMap(Double.init),
+               let window = NSApp.windows
+                .filter({ $0.isVisible && $0.frame.width > 600 })
+                .max(by: { $0.frame.width < $1.frame.width }) {
+                let height = window.contentView?.bounds.height ?? 800
+                // 产品最小宽度为 1080；补测需要 1024 时仅在 DEBUG 进程内临时放宽
+                window.contentMinSize = NSSize(width: 800, height: 600)
+                window.minSize = NSSize(width: 800, height: 600)
+                window.setFrame(NSRect(x: window.frame.minX, y: window.frame.minY,
+                                       width: width, height: height), display: true)
+                try? await Task.sleep(for: .seconds(0.8))
+                NSLog("SIDEBAR_SEQ window width=%.1f content=%.1f",
+                      window.frame.width, window.contentView?.bounds.width ?? 0)
+            }
+            let originalLeftVisible = context.layout.leftPanelVisible
+            let originalWidth = context.layout.rightPanelWidth
+
+            if !context.layout.leftPanelVisible { context.toggleLeftPanel() }
+            try? await Task.sleep(for: .seconds(0.5))
+            appState.rightSidebar.userShow(.monitor)
+            try? await Task.sleep(for: .seconds(0.6))
+            logSidebarSequence("step1 left-open", prefix: prefix)
+            TermFlowAppDelegate.captureMainWindow(toPath: "\(prefix)-1-left-open-blocked.png")
+
+            if context.layout.leftPanelVisible { context.toggleLeftPanel() }
+            try? await Task.sleep(for: .seconds(0.6))
+            appState.rightSidebar.userShow(.monitor)
+            try? await Task.sleep(for: .seconds(0.6))
+            logSidebarSequence("step2 left-collapsed", prefix: prefix)
+            TermFlowAppDelegate.captureMainWindow(toPath: "\(prefix)-2-left-collapsed-expanded.png")
+
+            context.toggleLeftPanel()
+            try? await Task.sleep(for: .seconds(0.8))
+            logSidebarSequence("step3 left-open-again", prefix: prefix)
+            TermFlowAppDelegate.captureMainWindow(toPath: "\(prefix)-3-left-open-hidden.png")
+
+            context.toggleLeftPanel()
+            try? await Task.sleep(for: .seconds(0.9))
+            logSidebarSequence("step4 left-collapsed-restored", prefix: prefix)
+            TermFlowAppDelegate.captureMainWindow(toPath: "\(prefix)-4-left-restored.png")
+
+            // 连续拖动窗口宽度：验证不闪烁、不丢状态
+            if ProcessInfo.processInfo.environment["TERMFLOW_VERIFY_DRAG"] == "1",
+               let window = NSApp.windows
+                .filter({ $0.isVisible && $0.frame.width > 600 })
+                .max(by: { $0.frame.width < $1.frame.width }) {
+                let height = window.contentView?.bounds.height ?? 800
+                var widths = Array(stride(from: 1024.0, through: 1120.0, by: 8.0))
+                widths += widths.reversed()
+                for width in widths {
+                    window.setContentSize(NSSize(width: width, height: height))
+                    try? await Task.sleep(for: .seconds(0.25))
+                    let state = appState.rightSidebar
+                    NSLog("SIDEBAR_DRAG width=%.0f available=%.1f collapsed=%@ rendered=%@ intent=%@ activePage=%@",
+                          width, state.debugAvailableCenter,
+                          state.debugSpaceCollapsed ? "yes" : "no",
+                          state.renderedPage?.rawValue ?? "hidden",
+                          state.debugIntent, state.activePage.rawValue)
+                }
+            }
+
+            NSLog("SIDEBAR_SEQ CHECK widthBefore=%.1f widthAfter=%.1f leftBefore=%@ leftAfter=%@ activePage=%@",
+                  originalWidth, context.layout.rightPanelWidth,
+                  originalLeftVisible ? "visible" : "hidden",
+                  context.layout.leftPanelVisible ? "visible" : "hidden",
+                  appState.rightSidebar.activePage.rawValue)
+
+            // 恢复用户原始左栏状态
+            if context.layout.leftPanelVisible != originalLeftVisible {
+                context.toggleLeftPanel()
+                try? await Task.sleep(for: .seconds(0.4))
+            }
+            NSApp.terminate(nil)
+        }
+    }
+
+    private func logSidebarSequence(_ step: String, prefix: String) {
+        let state = appState.rightSidebar
+        NSLog("SIDEBAR_SEQ %@ intent=%@ available=%.1f rendered=%@ activePage=%@ width=%.1f leftVisible=%@",
+              step, state.debugIntent, state.debugAvailableCenter,
+              state.renderedPage?.rawValue ?? "hidden",
+              state.activePage.rawValue,
+              context.layout.rightPanelWidth,
+              context.layout.leftPanelVisible ? "yes" : "no")
+    }
+#endif
+
+    /// v0.28.9：进行中的传输任务数（主窗口 tabs + SFTP 独立窗口会话去重聚合；
+    /// 导航栏「传输」按钮角标）
+    private var activeTransferCount: Int {
+        let fromTabs = appState.openTabs.compactMap {
+            if case .files(let s) = $0 { return s } else { return nil }
+        }
+        let fromWindows = Array(appState.sidebarFileSessions.values)
+        var seen = Set<UUID>()
+        var sessions: [SFTPSession] = []
+        for session in fromTabs + fromWindows where !seen.contains(session.id) {
+            seen.insert(session.id)
+            sessions.append(session)
+        }
+        return sessions.flatMap(\.transfers).filter { $0.state == .running }.count
+    }
+
+    /// V2.0 阶段 3：右栏展开权限——有任意标签（SSH / RDP / 文件）即可展开。
+    /// 非 SSH 标签展示协议能力说明，因此不再要求「必须有已连接终端」。
+
+    /// 右栏监控模式（与 MonitorWorkspaceView 使用完全相同的活动标签解析顺序）
+    private var monitorPanelMode: MonitorPanelMode {
+        MonitorPanelMode.resolve(activeID: context.activeServerID ?? appState.activeTabID,
+                                 tabs: appState.openTabs)
+    }
+
+    /// RDP/VNC 远程桌面标签：仅用于左侧文件页入口判断；右侧功能导航始终保留
+    private var isRemoteDesktopActive: Bool { monitorPanelMode.hidesMonitorPanel }
+
+    /// 当前已连通的会话配置（会话列表在线状态点数据源）
+    /// v0.28.61：与中央表格同口径——已连接（终端/SFTP/RDP）或 TCP 端口可达。
+    /// 探活结果经 AppState 转发刷新（reachabilityCancellable），两侧状态保持一致
+    private var onlineConfigIDs: Set<UUID> {
+        Set(sessionStore.sessions.compactMap { config in
+            appState.isConfigOnline(config.id) || appState.reachability.results[config.id] == true
+                ? config.id : nil
+        })
+    }
+
+    private func isTerminalTab(_ tab: OpenTab) -> Bool {
+        if case .terminal = tab { return true }
+        return false
+    }
+
+    /// 当前生效的外观是否为深色（跟随系统时取系统实际外观）
+    private var isDarkAppearance: Bool {
+        switch settings.appearance {
+        case "dark": return true
+        case "light": return false
+        default:
+            return NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        }
+    }
+
+    // MARK: 顶部上下文（当前活动会话）
+
+    // MARK: 统一填入调度（§7.5：真实终端且不带换行，回车才执行）
+    // v0.10.1：中央区已移除 Mock 演示终端，无真实会话时如实返回 false（快捷命令/片段静默不动作）
+
+    private func fillActiveTerminal(_ name: String, _ command: String) -> Bool {
+        guard let session = activeRealSessionForFill, session.phase == .connected else { return false }
+        let target = activeRealPane(in: session) ?? session
+        target.send(Array(command.utf8))   // 不带换行：填入不执行
+        return true
+    }
+
+    // MARK: - v0.37.0 全局快捷命令填入调度（SSH / Telnet / 串口）
+    // 只有终端型工作区具备填入能力；VNC / RDP / 运维中心 / 连接页返回 nil，
+    // 由面板给出明确提示，绝不静默无动作。
+    //
+    // v0.37.0 验收修复：目标会话必须与中央区**实际渲染**的会话一致。
+    // 一级标签单击（onSelect）只更新 context.activeServerID，不更新
+    // appState.activeTabID——若以 activeTab 为准，多会话时会把命令填进
+    // 未显示的另一个会话。因此以 activeServerID 为第一优先来源，
+    // 仅在尚未选中任何会话时才回退到 App 激活标签。
+
+    /// 快捷命令填入目标：SSH（含分屏 pane）或 Telnet / 串口
+    private enum QuickCommandTarget {
+        case ssh(session: TerminalSession, pane: TerminalSession?)
+        case raw(id: UUID, session: any RawTerminalSession)
+
+        /// 关闭面板后回焦的会话 / pane 标识
+        var focusID: UUID {
+            switch self {
+            case .ssh(let session, let pane): return pane?.id ?? session.id
+            case .raw(let id, _): return id
+            }
+        }
+    }
+
+    /// Telnet / 串口标签（与 TerminalWorkspaceView.rawTabs 同一口径）
+    private var quickRawTabs: [OpenTab] {
+        appState.openTabs.filter {
+            if case .telnet = $0 { return true }
+            if case .serial = $0 { return true }
+            return false
+        }
+    }
+
+    /// 目标会话选择（纯判定，见 QuickCommandTargetPicker）
+    private var quickCommandTargetSelection: QuickCommandTargetSelection? {
+        // ① 工作区当前显示的会话（与中央区渲染完全一致）
+        var displayedID: UUID?
+        var displayedKind: QuickCommandTargetPicker.SessionKind?
+        var displayedConnected = false
+        if let sid = context.activeServerID {
+            displayedID = sid
+            if let real = realSessions.first(where: { $0.id == sid }) {
+                displayedKind = .ssh
+                displayedConnected = real.phase == .connected
+            } else if let raw = quickRawTabs.first(where: { $0.id == sid }) {
+                displayedKind = .raw
+                switch raw {
+                case .telnet(let s): displayedConnected = s.connectionPhase == .connected
+                case .serial(let s): displayedConnected = s.connectionPhase == .connected
+                default: displayedConnected = false
+                }
+            } else {
+                // 文件 / RDP / VNC：没有终端目标
+                displayedKind = .other
+            }
+        }
+        // ② 兜底：App 激活标签（仅在工作区尚未选中任何会话时使用）
+        var fallbackID: UUID?
+        var fallbackKind: QuickCommandTargetPicker.SessionKind?
+        var fallbackConnected = false
+        switch appState.activeTab {
+        case .terminal(let s):
+            fallbackID = s.id
+            fallbackKind = .ssh
+            fallbackConnected = s.phase == .connected
+        case .telnet(let s):
+            fallbackID = s.id
+            fallbackKind = .raw
+            fallbackConnected = s.connectionPhase == .connected
+        case .serial(let s):
+            fallbackID = s.id
+            fallbackKind = .raw
+            fallbackConnected = s.connectionPhase == .connected
+        case .rdp, .vnc, .files:
+            break
+        case .none:
+            break
+        }
+        return QuickCommandTargetPicker.select(
+            displayedSessionID: displayedID,
+            displayedKind: displayedKind,
+            displayedConnected: displayedConnected,
+            fallbackSessionID: fallbackID,
+            fallbackKind: fallbackKind,
+            fallbackConnected: fallbackConnected)
+    }
+
+    private var quickCommandTarget: QuickCommandTarget? {
+        guard let selection = quickCommandTargetSelection else { return nil }
+        if selection.isSSH {
+            guard let real = realSessions.first(where: { $0.id == selection.sessionID }) else { return nil }
+            return .ssh(session: real, pane: activeRealPane(in: real))
+        }
+        guard let raw = quickRawTabs.first(where: { $0.id == selection.sessionID }) else { return nil }
+        switch raw {
+        case .telnet(let s): return .raw(id: s.id, session: s)
+        case .serial(let s): return .raw(id: s.id, session: s)
+        default: return nil
+        }
+    }
+
+    private var quickCommandCanFill: Bool { quickCommandTarget != nil }
+
+    /// SSH 当前 pane 优先（分屏隔离），Telnet/Serial 用会话本身
+    private var quickCommandFocusID: UUID? { quickCommandTarget?.focusID }
+
+    private func fillQuickCommand(_ name: String, _ command: String) -> Bool {
+        guard !command.isEmpty, let target = quickCommandTarget else { return false }
+        switch target {
+        case .ssh(let session, let pane):
+            (pane ?? session).send(Array(command.utf8))   // 只填入，不追加换行
+        case .raw(_, let session):
+            session.send(Array(command.utf8))
+        }
+        return true
+    }
+
+    private func quickCommandInputLine() -> String {
+        guard let target = quickCommandTarget else { return "" }
+        switch target {
+        case .ssh(let session, let pane):
+            let id = pane?.id ?? session.id
+            return TerminalSurfaceRegistry.shared.surfaceViews(for: id)
+                .first?.termFlowInputContext()?.commandLine ?? ""
+        case .raw(let id, _):
+            return Self.rawInputLine(id: id)
+        }
+    }
+
+    private func clearQuickCommandInput() {
+        guard let target = quickCommandTarget else { return }
+        switch target {
+        case .ssh(let session, let pane):
+            (pane ?? session).send([0x15])   // Ctrl+U
+        case .raw(_, let session):
+            session.send([0x15])
+        }
+    }
+
+
+    private static func rawInputLine(id: UUID) -> String {
+        guard let view = RawSurfaceRegistry.shared.surfaceViews(for: id).first,
+              let snapshot = view.termFlowCursorLineSnapshot(),
+              let context = PromptModeDetector.networkInputContext(
+                  lineText: snapshot.lineText, cursorColumn: snapshot.cursorColumn) else { return "" }
+        return context.fullLine
+    }
+
+    // MARK: SFTP 入口（Phase 4：文件栏按钮/命令面板共用；活跃终端配置 → SFTP 标签）
+
+    /// 返回 false = 无可打开的会话（调用方提示）
+    /// v0.13.0：改为打开独立 SFTP 双栏窗口（每服务器一窗）
+    private func openSFTPForActiveSession() -> Bool {
+        guard let real = activeRealSessionForFill ?? realSessions.first(where: { $0.phase == .connected }) else {
+            return false
+        }
+        openWindow(id: "sftp-dual", value: real.config.id)
+        return true
+    }
+
+    /// 左栏「命令」页的上下文：取当前激活标签的真实会话配置
+    private var activeCommandContext: CommandCenterContext? {
+        guard let tab = appState.openTabs.first(where: { $0.id == appState.activeTabID }) else {
+            return nil
+        }
+        switch tab {
+        case .terminal(let session):
+            return CommandCenterContext.resolve(for: session.config,
+                                                isConnected: session.phase == .connected)
+        case .vnc(let model):
+            return CommandCenterContext.resolve(for: model.config,
+                                                isConnected: model.phase == .connected)
+        case .telnet(let session):
+            return CommandCenterContext.resolve(for: session.config,
+                                                isConnected: session.phase == .connected)
+        case .serial(let session):
+            return CommandCenterContext.resolve(for: session.config,
+                                                isConnected: session.phase == .connected)
+        case .rdp, .files:
+            return nil
+        }
+    }
+
+    private var realSessions: [TerminalSession] {
+        appState.openTabs.compactMap {
+            if case .terminal(let s) = $0 { return s }
+            return nil
+        }
+    }
+
+    /// 填入目标会话：面包屑选中者 → appState 激活标签
+    private var activeRealSessionForFill: TerminalSession? {
+        realSessions.first { $0.id == context.activeServerID }
+            ?? realSessions.first { $0.id == appState.activeTabID }
+    }
+
+    private func activeRealPane(in session: TerminalSession) -> TerminalSession? {
+        if let id = context.activeTerminalID,
+           let pane = ([session] + session.panes).first(where: { $0.id == id }) {
+            return pane
+        }
+        return nil
+    }
+}
+
+// MARK: - 全局导航栏项
+
+enum RailItem: String, CaseIterable, Identifiable {
+    case connections
+    case files
+    case snippets
+    // v0.28.0：overview 移除（会话成为主入口：左栏分组树 + 中央服务器列表）；
+    // v0.11.2：settings 不再是导航项（改独立设置窗口）
+
+    var id: String { rawValue }
+
+    var icon: String {
+        switch self {
+        case .connections: return "network"
+         case .files: return "folder"
+         case .snippets: return "terminal"
+          }
+    }
+
+    var label: String {
+        switch self {
+        case .connections: return "会话"
+        case .files: return "文件"
+        case .snippets: return "命令"
+        }
+    }
+}
+
+// MARK: - 可拖宽分隔条（与旧 UI ResizeDivider 同交互模式；三栏布局/分屏网格共用）
+// vertical = true 时为行分隔条（上下拖拽），否则为列分隔条（左右拖拽）
+struct TermFlowResizeDivider: View {
+    /// 纵向（上下拖）还是横向（左右拖）；声明在前以支持尾随闭包初始化
+    var vertical = false
+    let onDelta: (CGFloat) -> Void
+    @State private var lastTranslation: CGFloat? = nil
+    @State private var hovering = false
+    @State private var isDragging = false
+
+    /// 默认不画线：只在悬停或拖拽时浮出提示（v0.28.87）
+    private var showsIndicator: Bool { hovering || isDragging }
+
+    var body: some View {
+        Color.clear
+            // 分隔条宽度即面板间隙宽度，自身透明，不占视觉重量
+            .frame(width: vertical ? nil : 10, height: vertical ? 10 : nil)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 1)
+                    .onChanged { value in
+                        isDragging = true
+                        let t = vertical ? value.translation.height : value.translation.width
+                        if let last = lastTranslation {
+                            onDelta(t - last)
+                        }
+                        lastTranslation = t
+                    }
+                    .onEnded { _ in
+                        lastTranslation = nil
+                        isDragging = false
+                    }
+            )
+            .onHover { inside in
+                hovering = inside
+            }
+            // macOS 15+：悬停即出现系统调整光标（比手动 push NSCursor 可靠）
+            .pointerStyle(vertical ? .rowResize : .columnResize)
+            .overlay {
+                if showsIndicator {
+                    // 悬停指示：强调色细线，两端渐隐，与面板高度齐平
+                    LinearGradient(
+                        stops: [
+                            .init(color: .clear, location: 0),
+                            .init(color: TermFlowPalette.accent.opacity(0.9), location: 0.08),
+                            .init(color: TermFlowPalette.accent.opacity(0.9), location: 0.92),
+                            .init(color: .clear, location: 1)
+                        ],
+                        startPoint: vertical ? .leading : .top,
+                        endPoint: vertical ? .trailing : .bottom
+                    )
+                    .frame(width: vertical ? nil : 2, height: vertical ? 2 : nil)
+                    .allowsHitTesting(false)
+                }
+            }
+            .animation(.easeOut(duration: 0.12), value: showsIndicator)
+    }
+}

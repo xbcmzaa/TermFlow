@@ -1,5 +1,5 @@
 #!/bin/bash
-# XTerm 依赖解析（GitHub 直连不通时走镜像）
+# TermFlow 依赖解析（GitHub 直连不通时走镜像）
 # 用法: Scripts/bootstrap-deps.sh
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

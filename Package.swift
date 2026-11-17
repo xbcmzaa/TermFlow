@@ -9,12 +9,12 @@ let packageRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
 let freerdpVendorLib = packageRoot.appendingPathComponent("Vendor/FreeRDP/lib")
 
 let package = Package(
-    name: "XTerm",
+    name: "TermFlow",
     platforms: [
         .macOS(.v15)
     ],
     products: [
-        .executable(name: "XTerm", targets: ["XTerm"])
+        .executable(name: "TermFlow", targets: ["TermFlow"])
     ],
     dependencies: [
         // 终端模拟：vendored SwiftTerm 1.99.2（a183c15）+ 语义高亮渲染扩展（Vendor/SwiftTerm）
@@ -24,21 +24,23 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-crypto.git", from: "3.12.3"),
         .package(url: "https://github.com/apple/swift-nio.git", from: "2.81.0"),
         .package(url: "https://github.com/Wellz26/swift-nio-ssh.git", "0.3.4" ..< "0.4.0"),
-        // VNC/RFB 协议实现（MIT）：连接、认证、帧缓冲解码与 macOS 视图
-        .package(url: "https://github.com/royalapplications/royalvnc", branch: "main"),
+        // VNC/RFB 协议实现（MIT）：连接、认证、帧缓冲解码与 macOS 视图。
+        // 本地 Vendor：在保留上游全部实现的前提下，增量补充 SetDesktopSize(251)、
+        // 能力推断与 ExtendedDesktopSize 结果回传（上游 main 分支无这些能力）。
+        .package(path: "Vendor/royalvnc"),
     ],
     targets: [
         // vendored OpenBSD bcrypt_pbkdf（OpenSSH 加密私钥 KDF；符号加 xt_ 前缀避免与 Citadel 内置副本冲突）
         .target(
-            name: "XTermCBcrypt",
-            path: "Sources/XTermCBcrypt"
+            name: "TermFlowCBcrypt",
+            path: "Sources/TermFlowCBcrypt"
         ),
         // Phase 2：FreeRDP 3.33.0 进程内客户端 C shim——vendored 头（Apache-2.0，与
         // Vendor/FreeRDP dylib 同版本；含 bottle 生成的 config/buildflags/settings_keys）
         // + 精简公开接口 TermFlowFreeRDP.h
         .target(
-            name: "XTermFreeRDP",
-            path: "Sources/XTermFreeRDP",
+            name: "TermFlowFreeRDP",
+            path: "Sources/TermFlowFreeRDP",
             cSettings: [
                 .headerSearchPath("vendor"),
             ],
@@ -73,18 +75,24 @@ let package = Package(
             ]
         ),
         .executableTarget(
-            name: "XTerm",
+            name: "TermFlow",
             dependencies: [
                 .product(name: "RoyalVNCKit", package: "royalvnc"),
                 "SwiftTerm",
                 .product(name: "Citadel", package: "Citadel"),
-                .target(name: "XTermCBcrypt"),
-                .target(name: "XTermFreeRDP"),
+                .target(name: "TermFlowCBcrypt"),
+                .target(name: "TermFlowFreeRDP"),
             ],
-            path: "Sources/XTerm",
+            path: "Sources/TermFlow",
             resources: [
                 // 命令补全知识库（任务书 §七 Resources/CommandSpecs）
-                .process("Resources/CommandSpecs")
+                .process("Resources/CommandSpecs"),
+                // 网络设备补全知识库（v0.32.0：四厂商独立维护，不与 Shell 命令库合并）
+                .process("Resources/NetworkCommandSpecs"),
+                // 服务商官方 Logo（128pt PNG，仅用于「模型管理」的服务商宫格）
+                .process("Resources/ProviderLogos"),
+                // Phase 9：页签栏液态玻璃透镜的折射着色器（编译为 default.metallib）
+                .process("Resources/Shaders.metal")
             ]
         ),
         // 开发调试用：本地真 SSH 服务器（127.0.0.1:2222，test/test，代理真实 zsh）
@@ -100,17 +108,19 @@ let package = Package(
             path: "Sources/MockSSHServer"
         ),
         .testTarget(
-            name: "XTermTests",
+            name: "TermFlowTests",
             dependencies: [
-                "XTerm",
+                "TermFlow",
                 "SwiftTerm",
+                // 协议编解码测试（SetDesktopSize / ExtendedDesktopSize）
+                .product(name: "RoyalVNCKit", package: "royalvnc"),
                 .product(name: "Citadel", package: "Citadel"),
                 .product(name: "NIOSSH", package: "swift-nio-ssh"),
                 .product(name: "NIO", package: "swift-nio"),
                 .product(name: "NIOFoundationCompat", package: "swift-nio"),
                 .product(name: "Crypto", package: "swift-crypto"),
             ],
-            path: "Tests/XTermTests"
+            path: "Tests/TermFlowTests"
         )
     ]
 )

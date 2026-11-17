@@ -1,5 +1,5 @@
 {
-  "originHash" : "97c1b556729c7ad35b9810fea4ed99d90a15bdfb0779d90c060a857b86a5f5ad",
+  "originHash" : "92bcaa72c3be9fa5f85b591932b64efe48c7bd490faac3edc656dd511a60bd5b",
   "pins" : [
     {
       "identity" : "bigint",
@@ -35,15 +35,6 @@
       "state" : {
         "revision" : "a47f4ecf3a139ac2f53ed27a984853c9f98097f1",
         "version" : "1.0.6"
-      }
-    },
-    {
-      "identity" : "royalvnc",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/royalapplications/royalvnc",
-      "state" : {
-        "branch" : "main",
-        "revision" : "090b96eddeee183e9fec293c5cd881d302a4349d"
       }
     },
     {

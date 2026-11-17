@@ -20,18 +20,41 @@ public struct TerminalSemanticSpan: Sendable, Equatable {
     public let blue: UInt8
     /// Draw an underline under this range (used for URLs).
     public let underline: Bool
+    /// Optional background fill (TermFlow Phase 13: highlight rule background).
+    /// Applied only when the cell's own background is the terminal default.
+    public let backgroundRed: UInt8?
+    public let backgroundGreen: UInt8?
+    public let backgroundBlue: UInt8?
+    /// Optional font emphasis for highlight rules.
+    public let bold: Bool
+    public let italic: Bool
 
-    public init(range: NSRange, red: UInt8, green: UInt8, blue: UInt8, underline: Bool = false) {
+    public init(range: NSRange, red: UInt8, green: UInt8, blue: UInt8, underline: Bool = false,
+                backgroundRed: UInt8? = nil, backgroundGreen: UInt8? = nil, backgroundBlue: UInt8? = nil,
+                bold: Bool = false, italic: Bool = false) {
         self.range = range
         self.red = red
         self.green = green
         self.blue = blue
         self.underline = underline
+        self.backgroundRed = backgroundRed
+        self.backgroundGreen = backgroundGreen
+        self.backgroundBlue = backgroundBlue
+        self.bold = bold
+        self.italic = italic
     }
 
     var plainColor: UInt32 {
         // PlainColor.rgb packs red in the low byte, then green, then blue.
         UInt32(red) | UInt32(green) << 8 | UInt32(blue) << 16
+    }
+
+    /// nil when the span carries no background color.
+    var plainBackgroundColor: UInt32? {
+        guard let r = backgroundRed, let g = backgroundGreen, let b = backgroundBlue else {
+            return nil
+        }
+        return UInt32(r) | UInt32(g) << 8 | UInt32(b) << 16
     }
 }
 

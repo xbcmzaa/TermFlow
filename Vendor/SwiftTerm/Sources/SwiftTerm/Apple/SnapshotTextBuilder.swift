@@ -546,6 +546,19 @@ final class SnapshotTextBuilder {
                                      blue: CGFloat(span.blue) / 255,
                                      alpha: 1)
                 values[.foregroundColor] = color
+                // TermFlow Phase 13: 规则背景色（仅覆盖终端默认背景）
+                if let bg = span.plainBackgroundColor {
+                    values[.backgroundColor] = TTColor(red: CGFloat((bg >> 0) & 0xFF) / 255,
+                                                      green: CGFloat((bg >> 8) & 0xFF) / 255,
+                                                      blue: CGFloat((bg >> 16) & 0xFF) / 255,
+                                                      alpha: 1)
+                    values[SwiftTermExplicitBackgroundKey] = true
+                }
+                if span.bold || span.italic {
+                    values[.font] = span.bold
+                        ? (span.italic ? context.fonts.boldItalic : context.fonts.bold)
+                        : context.fonts.italic
+                }
                 if span.underline {
                     values[.underlineStyle] = NSUnderlineStyle.single.rawValue
                     values[SwiftTermUnderlineStyleKey] = Int(UnderlineStyle.single.rawValue)
@@ -931,6 +944,19 @@ final class SnapshotTextBuilder {
                     style.underline = PlainUnderline(color: .rgb(semanticSpan.plainColor),
                                                      nsStyle: NSUnderlineStyle.single.rawValue,
                                                      style: .single)
+                }
+            }
+            // TermFlow Phase 13: 规则背景色 / 粗体 / 斜体
+            if let semanticSpan, attribute.bg == .defaultColor,
+               !attribute.style.contains(.inverse) {
+                if let bg = semanticSpan.plainBackgroundColor {
+                    style.background = .rgb(bg)
+                    style.explicitBackground = true
+                }
+                if semanticSpan.bold || semanticSpan.italic {
+                    style.fontIndex = semanticSpan.bold
+                        ? (semanticSpan.italic ? 3 : 1)
+                        : 2
                 }
             }
             if let last = runs.indices.last, sameAttributes(runs[last].style, style, context: context),

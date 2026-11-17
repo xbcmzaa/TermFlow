@@ -2068,6 +2068,86 @@ struct SnapshotRenderTests {
         }
     }
 
+    // MARK: - B3 知识界面（快捷命令面板已确认模式条 + 候选弹窗知识详情条）
+
+    /// B3 新增的两处读侧界面，各出浅深两版：
+    ///   1. `QuickCommandPanel`：Huawei 已确认「系统视图」→ 模式条 + 网络知识条目 + 厂商徽标；
+    ///   2. `CommandKnowledgeHintStrip`：Shell 候选 `docker` 的插入模板与参数摘要。
+    /// 两张图同时用于人工目检与「不遮挡 / 不重叠」回归。
+    @Test("B3 知识界面离屏渲染（面板模式条 + 候选知识详情条，浅色/深色）")
+    func renderB3KnowledgeSurfaces() throws {
+        let temp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("termflow-b3-snap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        let db = try #require(try? AppDatabase.openDatabase(
+            at: temp.appendingPathComponent("snap.sqlite").path), "测试库打开失败")
+        let store = SnippetStore(database: db)
+        let appState = AppState(store: SessionStore(database: db))
+
+        for (name, content, note) in [
+            ("磁盘使用", "df -h", "查看各分区占用"),
+            ("端口监听", "ss -lntp", "查看本地监听端口"),
+        ] {
+            var snippet = Snippet(name: name, content: content, note: note)
+            snippet.category = "系统状态"
+            store.upsert(snippet)
+        }
+
+        // 已确认模式：Huawei + systemView（`cliModeObserved == true` 是唯一判据，ADR-023）
+        let context = CommandCenterContext(
+            sessionProtocol: .ssh, environment: .huaweiVRP, vendor: .huawei,
+            sessionID: UUID(), isConnected: true, detectionSource: .automatic,
+            currentCLIMode: .systemView, cliModeObserved: true)
+
+        let defaults = UserDefaults(suiteName: "B3Snap.\(UUID().uuidString)")!
+        func makePanel() -> QuickCommandPanel {
+            QuickCommandPanel(store: store, stateStore: QuickCommandStateStore(defaults: defaults),
+                              presetStateStore: CommandPresetStateStore(database: db),
+                              context: context, appState: appState,
+                              model: QuickCommandPanelModel(),
+                              fillCommand: { _, _ in true },
+                              canFill: true, focusSessionID: nil,
+                              currentInputLine: { "" }, clearInputLine: {},
+                              onManage: {}, isPresented: .constant(true))
+        }
+
+        let panelSize = CGSize(width: 1000, height: 640)
+        let panelLight = try #require(renderViewPNG(makePanel(), size: panelSize, scheme: .light),
+                                      "浅色面板渲染失败")
+        let panelDark = try #require(renderViewPNG(makePanel(), size: panelSize, scheme: .dark),
+                                     "深色面板渲染失败")
+        #expect(panelLight.count > 40_000, "面板应有实际内容（当前 \(panelLight.count) 字节）")
+        #expect(panelDark.count > 40_000, "面板应有实际内容（当前 \(panelDark.count) 字节）")
+        #expect(panelLight != panelDark, "深浅两版面板渲染应不同")
+
+        // 知识详情条：真实知识库条目（docker），不构造假数据
+        let docker = try #require(ShellKnowledgeHintProvider.shared.hint(named: "docker"),
+                                  "Shell 知识库应包含 docker")
+        #expect(docker.source == .shellKnowledge)
+        let stripSize = CGSize(width: 460, height: 52)
+        let stripLight = try #require(
+            renderViewPNG(CommandKnowledgeHintStrip(command: docker)
+                            .frame(width: stripSize.width, height: stripSize.height)
+                            .background(TermFlowPalette.panelBackground),
+                          size: stripSize, scheme: .light),
+            "浅色详情条渲染失败")
+        let stripDark = try #require(
+            renderViewPNG(CommandKnowledgeHintStrip(command: docker)
+                            .frame(width: stripSize.width, height: stripSize.height)
+                            .background(TermFlowPalette.panelBackground),
+                          size: stripSize, scheme: .dark),
+            "深色详情条渲染失败")
+        #expect(stripLight.count > 3_000, "详情条应有实际内容（当前 \(stripLight.count) 字节）")
+        #expect(stripLight != stripDark, "深浅两版详情条渲染应不同")
+
+        if let archive = Self.archiveDir() {
+            try panelLight.write(to: archive.appendingPathComponent("b3-quick-panel-huawei-light.png"))
+            try panelDark.write(to: archive.appendingPathComponent("b3-quick-panel-huawei-dark.png"))
+            try stripLight.write(to: archive.appendingPathComponent("b3-knowledge-hint-light.png"))
+            try stripDark.write(to: archive.appendingPathComponent("b3-knowledge-hint-dark.png"))
+        }
+    }
+
     private static func archiveDir() -> URL? {
         let testsDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         let projectRoot = testsDir.deletingLastPathComponent().deletingLastPathComponent()

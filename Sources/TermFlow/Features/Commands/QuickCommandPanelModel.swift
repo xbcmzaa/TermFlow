@@ -108,7 +108,9 @@ final class QuickCommandPanelModel: ObservableObject {
         if service == nil || current != snapshot {
             let network: (vendor: DeviceVendor, commands: [NetworkCommandNode])? =
                 networkVendor.map { ($0, networkTree(for: $0)) }
-            if shellSpecs == nil { shellSpecs = CommandSpecRepository.loadBuiltins() }
+            // B3-B：知识库快照取自统一查询服务入口（`ShellCandidateCatalog`），
+            // 与补全引擎、详情条**同一份**解析结果 —— JSON 全进程只读一次盘。
+            if shellSpecs == nil { shellSpecs = ShellCandidateCatalog.shared.specs() }
             service = CommandCenterQueryService(snippets: snippets,
                                                 presets: PresetCommandLibrary.all,
                                                 disabledPresetIDs: disabledPresetIDs,

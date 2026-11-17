@@ -23,9 +23,14 @@ struct CommandSuggestionEngine {
         self.maxCandidates = max(1, maxCandidates)
     }
 
-    /// 便捷构造：加载内置知识库
+    /// 便捷构造：命令库来自**统一查询服务**（B3-B / ADR-028）
+    ///
+    /// 迁移前后 `catalog` 的内容逐项相同（同一份 106 条 JSON），但取数路径变了：
+    /// 不再是 `CommandSpecRepository.loadBuiltins()`，而是
+    /// `ShellCandidateCatalog`（JSON → Shell Adapter → 索引 → 统一查询 → 反向映射）。
+    /// 引擎**不再直接引用** `CommandSpecRepository`。
     static func builtins(maxCandidates: Int = 10) -> CommandSuggestionEngine {
-        CommandSuggestionEngine(specs: CommandSpecRepository.loadBuiltins(),
+        CommandSuggestionEngine(specs: ShellCandidateCatalog.shared.specs(),
                                 maxCandidates: maxCandidates)
     }
 

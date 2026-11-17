@@ -76,11 +76,18 @@ final class CommandCompletionStore: ObservableObject {
 
     private var cachedCatalog: [CommandSpec]?
 
+    /// - Parameter builtins: 内置知识库快照。
+    ///   `nil`（生产路径）→ 取 `ShellCandidateCatalog`（统一查询服务）；
+    ///   显式传入仅用于测试隔离。
+    ///
+    ///   B3-B 之前这里是默认参数 `CommandSpecRepository.loadBuiltins()` ——
+    ///   即「补全候选数据绕过统一命令中心」的那条路径。现在生产路径**不再直接读 JSON**。
     init(defaults: UserDefaults = .standard,
-         builtins: [CommandSpec] = CommandSpecRepository.loadBuiltins()) {
+         builtins: [CommandSpec]? = nil) {
         self.defaults = defaults
-        self.builtins = builtins
-        self.builtinNames = Set(builtins.map(\.name))
+        let loaded = builtins ?? ShellCandidateCatalog.shared.specs()
+        self.builtins = loaded
+        self.builtinNames = Set(loaded.map(\.name))
 
         if let data = defaults.data(forKey: Keys.entries),
            let decoded = try? JSONDecoder().decode([String: Entry].self, from: data) {

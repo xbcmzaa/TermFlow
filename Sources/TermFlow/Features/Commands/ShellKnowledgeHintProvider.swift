@@ -41,14 +41,10 @@ final class ShellKnowledgeHintProvider {
     /// 见 `ShellKnowledgeAdapter` 注释），因此这里的上下文对结果**没有任何影响**，
     /// 只是 `CommandCenterQueryService` 的入参要求。
     /// 取值选「Linux + bash + 已连接」，是最不可能触发任何来源级过滤的组合。
-    static let probeContext = CommandCenterContext(
-        sessionProtocol: .ssh,
-        environment: .linuxPosix,
-        vendor: .linux,
-        shell: .bash,
-        isConnected: true,
-        detectionSource: .manual
-    )
+    ///
+    /// B3-B：直接复用 `ShellCandidateCatalog.context` —— 两者同为「无关上下文的 Shell 查询」，
+    /// 共用同一签名才能命中**同一份**索引（不重复建索引）。
+    static let probeContext = ShellCandidateCatalog.context
 
     private var service: CommandCenterQueryService?
     private var hits: [String: UnifiedCommand] = [:]
@@ -110,9 +106,8 @@ final class ShellKnowledgeHintProvider {
 
     private func ensureService() -> CommandCenterQueryService {
         if let service { return service }
-        let built = CommandCenterQueryService(
-            adapters: [ShellKnowledgeAdapter(specs: CommandSpecRepository.loadBuiltins())]
-        )
+        // B3-B：与补全引擎共用**同一份**索引（同一 Shell Adapter、同一快照、同一签名）
+        let built = ShellCandidateCatalog.shared.service()
         service = built
         return built
     }

@@ -146,6 +146,13 @@ struct ShellAttributes: Hashable, Sendable {
     let keywords: [String]
     /// 默认插入文本（nil = 插入 name）
     let insertText: String?
+    /// 英文说明（**B3-B 新增**）
+    ///
+    /// 为什么必须留在来源专属属性里：`UnifiedCommand.summary` 只承载中文说明，
+    /// 而补全弹窗对英文界面显示 `spec.summaryEN`。B3-B 把补全候选的数据入口
+    /// 迁到统一层后，若这里不保留，反向映射会**静默丢掉一个用户可见字段**。
+    /// 106 条知识库均提供 `summary_en`，故恒非空（缺失时为 `""`，不编造）。
+    let summaryEN: String
 }
 
 // MARK: - 来源参数的显式归一（三个映射函数，逐条对应 §8.3）

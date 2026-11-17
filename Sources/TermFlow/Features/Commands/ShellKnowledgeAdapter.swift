@@ -4,9 +4,11 @@ import Foundation
 //
 // 架构依据：`docs/COMMAND_CENTER_ARCHITECTURE.md` §4.2.3 / §8.3 / §8.4。
 //
-// 数据来源：`CommandSpecRepository.loadBuiltins()`（5 个 JSON：core / linux / network / devops / security）。
-// **只读快照**：JSON 解析由调用方完成（或直接传 `CommandSpecRepository.loadBuiltins()` 的结果），
-// Adapter 不触碰 Repository、不加缓存 —— 消除重复解析属 Q-9，须单独评审。
+// 数据来源：**调用方传入快照**。生产路径的唯一来源是 `ShellCandidateCatalog`
+// （5 个 JSON：core / linux / network / devops / security，全进程只解析一次）。
+// **只读快照**：Adapter 不触碰 Repository、不加缓存、**不留默认参数**
+// —— 曾经的 `init(specs: = CommandSpecRepository.loadBuiltins())` 已删除（B3-B / ADR-028）：
+// 那个默认值等价于「任何调用方都能绕过统一命令中心」，属任务书 §6.4 禁止的隐蔽旧路径。
 //
 // 红线：
 //   - 不修改 `CommandSpecRepository` / `CommandSpec` / 任何知识库 JSON；
@@ -21,7 +23,8 @@ struct ShellKnowledgeAdapter: CommandSourceAdapter {
     /// 知识库条目快照
     let specs: [CommandSpec]
 
-    init(specs: [CommandSpec] = CommandSpecRepository.loadBuiltins()) {
+    /// 显式传入条目快照（**无默认值**：生产路径必须经 `ShellCandidateCatalog`）
+    init(specs: [CommandSpec]) {
         self.specs = specs
     }
 
@@ -55,7 +58,8 @@ struct ShellKnowledgeAdapter: CommandSourceAdapter {
                                              subcommands: spec.subcommands ?? [],
                                              aliases: spec.aliases,
                                              keywords: spec.keywords,
-                                             insertText: spec.insertText)
+                                             insertText: spec.insertText,
+                                             summaryEN: spec.summaryEN)
         // 别名与关键词进入标签：让「搜别名也能搜到」在统一层成立
         let tags = Self.searchTags(for: spec)
 
@@ -135,5 +139,60 @@ struct ShellKnowledgeAdapter: CommandSourceAdapter {
     private static func deduplicated(_ values: [String]) -> [String] {
         var seen = Set<String>()
         return values.filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+}
+
+// MARK: - 反向映射（B3-B / ADR-028）
+
+/// `UnifiedCommand` → `CommandSpec`
+///
+/// ## 为什么需要它
+///
+/// B3-B 要求「补全候选的数据入口是统一查询服务」，而**匹配 / 评分 / 排序算法必须保持原样**
+/// （任务书 3.2、5.3）。两者同时成立的方式只有一种：统一层供数 → 还原成引擎原有的输入类型。
+/// 因此本映射是**迁移的接缝**，不是第二套模型。
+///
+/// ## 无损性（逐字段对照 `ShellKnowledgeAdapter.makeCommand(from:)`）
+///
+/// | `CommandSpec` 字段 | 反向来源 | 是否无损 |
+/// |---|---|---|
+/// | `name` | `sourceReferences[shell].originalID`（正向 `title` 同源同值） | ✅ |
+/// | `summary` | `summary ?? ""`（正向空串 → nil） | ✅ |
+/// | `summaryEN` | `shellAttributes.summaryEN`（正向不落 `UnifiedCommand` 主字段，专属属性保留） | ✅ |
+/// | `category` | `sourceReferences[shell].rawCategory`（**原始字符串**，不经统一分类枚举） | ✅ |
+/// | `aliases` / `keywords` / `insertText` | `shellAttributes` 原样 | ✅ |
+/// | `requiresRemoteValidation` | `UnifiedCommand.requiresRemoteValidation` | ✅ |
+/// | `options` / `subcommands` | `shellAttributes` 原样 | ✅ 结构等价（见下） |
+/// | `origin` | **不还原**（`nil`） | 说明：`origin` 是补全层内存标注，不进 JSON、不属于知识数据；`CommandCompletionStore` 组装目录时统一标 `.builtin`，与迁移前一致 |
+///
+/// **唯一的归一化**：`options` / `subcommands` 为空数组时还原为 `nil`。
+/// 正向映射把 `nil` 与 `[]` 都存成 `[]`（`spec.options ?? []`），二者在补全语义上
+/// **完全等价** —— `CommandMatcher` 与引擎一律写 `spec.options ?? []`，
+/// 全仓库没有任何 `options == nil` 判定（已 grep 核实）。故该差异不可观测。
+///
+/// 返回 `nil` = 不是 Shell 知识库条目（缺 `shellAttributes` 或来源引用），
+/// **不做兜底猜测**（不构造半条命令）。
+extension CommandSpec {
+
+    /// 从统一模型还原知识库条目（`nil` = 该条目不是 Shell 知识库来源）
+    static func shellKnowledge(from command: UnifiedCommand) -> CommandSpec? {
+        guard command.source == .shellKnowledge,
+              let attributes = command.shellAttributes,
+              let reference = command.sourceReferences.first(where: { $0.source == .shellKnowledge })
+        else { return nil }
+
+        return CommandSpec(
+            name: reference.originalID,
+            summary: command.summary ?? "",
+            summaryEN: attributes.summaryEN,
+            // 分类走**来源原始字符串**：统一分类是投影值，反向解码会引入语义差
+            category: CommandCategory(rawValue: reference.rawCategory ?? "") ?? .basic,
+            aliases: attributes.aliases,
+            keywords: attributes.keywords,
+            insertText: attributes.insertText,
+            requiresRemoteValidation: command.requiresRemoteValidation,
+            subcommands: attributes.subcommands.isEmpty ? nil : attributes.subcommands,
+            options: attributes.options.isEmpty ? nil : attributes.options
+        )
     }
 }

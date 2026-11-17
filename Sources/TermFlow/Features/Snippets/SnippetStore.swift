@@ -59,6 +59,17 @@ final class SnippetStore: ObservableObject {
     private let db: SQLiteDatabase
     private var nextSortKey: Int64 = 0
 
+    /// 全局共享实例（B4）
+    ///
+    /// 为什么需要单例：命令中心是**独立窗口场景**，与主工作台不是同一个视图树，
+    /// 靠参数注入拿不到同一个 Store。两个实例各自订阅同一张 SQLite 表，
+    /// 一边新增、一边看不到 —— 用户会以为「保存了但列表没变」。
+    /// 单例保证全进程只有一份内存态、一份通知源。
+    ///
+    /// **不改变存储**：`AppDatabase.shared()` 与既有写法完全一致（同一张 `snippet` 表）。
+    /// 测试仍可用 `SnippetStore(database:)` 造独立的内存库实例。
+    static let shared = SnippetStore()
+
     init(database: SQLiteDatabase? = nil) {
         if let database {
             self.db = database

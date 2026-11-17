@@ -605,7 +605,8 @@ struct TermFlowApp: App {
     /// Swift 按声明顺序求值属性默认值，故置于下方 @StateObject/@ObservedObject 之前。
     private let legacyNamingMigrated = LegacyRenameMigration.migrateUserDefaultsIfNeeded()
     @StateObject private var appState = AppState(aiAssistant: .shared)
-    @StateObject private var snippetStore = SnippetStore()
+    /// B4：改用全局共享实例 —— 命令中心是独立窗口场景，需要与主工作台看到**同一份**命令库
+    @StateObject private var snippetStore = SnippetStore.shared
     /// v0.28.14：强调色设置（通用 › 强调色）——非「跟随系统」时给三个场景内容挂
     /// .tint，原生控件（按钮/开关/选中态）与 TermFlow 自绘元素统一取色
     @ObservedObject private var settings = TerminalSettings.shared
@@ -658,6 +659,12 @@ struct TermFlowApp: App {
                 }
 #if DEBUG
                 .onAppear {
+                    // 调试：TERMFLOW_MAIN_SNAPSHOT_DARK=1 / =light 主窗口深浅色截图
+                    //      （B4：深浅色一致性核对通道；只改运行时外观，不落盘到设置）
+                    if let mode = ProcessInfo.processInfo.environment["TERMFLOW_MAIN_SNAPSHOT_DARK"] {
+                        NSApp.appearance = NSAppearance(named: mode == "1" ? .darkAqua : .aqua)
+                        TerminalSettings.debugAppearanceOverride = (mode == "1") ? "dark" : "light"
+                    }
                     // 调试：TERMFLOW_MAIN_SNAPSHOT=/path.png 上屏稳定后截主窗口 PNG 并退出
                     //      （右侧导航/页面切换的视觉核对通道，与设置窗截图共用 dlsym 取图）
                     if let pngPath = ProcessInfo.processInfo.environment["TERMFLOW_MAIN_SNAPSHOT"] {
@@ -783,13 +790,28 @@ struct TermFlowApp: App {
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 900, height: 680)
 
-        // v0.28.67：命令管理（命令补全的置顶/频次/加锁/删除 + 自定义命令）
-        Window("命令管理", id: CommandCompletionManagerView.windowID) {
+        // v0.28.67：命令补全管理（命令补全的置顶/频次/加锁/删除 + 自定义命令）
+        // B4：窗口标题由「命令管理」改为「命令补全管理」——旧「命令管理」弹窗已删除，
+        //     再用同名会让用户把两个不同语义的东西当成同一个入口。
+        Window("命令补全管理", id: CommandCompletionManagerView.windowID) {
             CommandCompletionManagerView()
                 .tint(settings.accentTintColor)
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 780, height: 600)
+
+        // B4：命令中心 —— 主页面唯一的命令入口。
+        // 内含两个明确的功能：快捷命令（查找 / 管理 / 使用）与命令补全（输入时的智能辅助）。
+        // 旧的「命令管理」弹窗已被它吸收并删除；命令补全的内容管理从设置页迁移到
+        // 命令中心的「命令补全」区（设置页只保留行为配置）。
+        Window(CommandCenterWindow.title, id: CommandCenterWindow.windowID) {
+            CommandCenterView()
+                .environmentObject(appState)
+                .frame(minWidth: 900, minHeight: 560)
+                .tint(settings.accentTintColor)
+        }
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 1120, height: 720)
 
         // v0.13.0：SFTP 浏览器窗口（本地 ↔ 远程；双向拖拽 / 智能上传 / 断点续传 / 预览 / Chmod）
         // v0.19.2：改名「SFTP 浏览器」；红绿灯融合（同主窗口）；外观跟随设置的字体/颜色外观项

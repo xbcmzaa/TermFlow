@@ -7,6 +7,14 @@ import SwiftUI
 final class TerminalSettings: ObservableObject {
     static let shared = TerminalSettings()
 
+#if DEBUG
+    /// B4 视觉核对：强制应用外观（"dark" / "light"）——**不落盘**，仅快照通道使用
+    ///
+    /// 设置页带 `.preferredColorScheme(settings.colorScheme)`，跟随系统时无法用
+    /// 窗口外观覆盖；快照通道需要深/浅两版对比，故提供这个进程内覆盖点。
+    nonisolated(unsafe) static var debugAppearanceOverride: String?
+#endif
+
     private let defaults: UserDefaults
 
     @Published var fontName: String {
@@ -253,7 +261,8 @@ final class TerminalSettings: ObservableObject {
         didSet { defaults.set(suggestionShowsKnowledgeDetail, forKey: "terminal.suggest.knowledgeDetail") }
     }
     var colorScheme: ColorScheme? {
-        switch appearance {
+        let raw = Self.debugAppearanceOverride ?? appearance
+        switch raw {
         case "dark": return .dark
         case "light": return .light
         default: return nil

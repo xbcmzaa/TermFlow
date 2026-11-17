@@ -259,3 +259,29 @@ extension Snippet {
         return true
     }
 }
+
+// MARK: - 复制为自定义命令（B4 收敛）
+
+extension PresetCommand {
+    /// 复制为用户自定义命令（**只构造**，不写库 —— 写库由调用方 `SnippetStore.upsert` 完成）
+    ///
+    /// 三个消费点（命令中心 / 快捷命令面板 / Telnet·串口快捷栏）共用这一份实现 ——
+    /// B4 之前是三份逐字相同的拷贝，改一处漏两处是必然的。
+    ///
+    /// 字段映射与旧实现逐字一致（**一个字段都没改**）：
+    /// 适用范围按 rawValue 排序后逗号拼接；风险与敏感度按枚举原值写入。
+    func makeCustomSnippet() -> Snippet {
+        Snippet(
+            name: name,
+            content: commandTemplate,
+            note: description,
+            category: category,
+            showInQuickBar: true,
+            protocolsRaw: protocols.map(\.rawValue).sorted().joined(separator: ","),
+            environmentsRaw: environments.map(\.rawValue).sorted().joined(separator: ","),
+            vendorsRaw: vendors.map(\.rawValue).sorted().joined(separator: ","),
+            riskRaw: risk.rawValue,
+            outputSensitivityRaw: outputSensitivity.rawValue
+        )
+    }
+}

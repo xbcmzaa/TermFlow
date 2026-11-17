@@ -23,6 +23,20 @@ struct SettingsView: View {
     /// App 菜单「关于 TermFlow」打开设置窗口时的目标分类（窗口尚未创建时先记录）
     static var pendingSection: SettingsSection?
 
+#if DEBUG
+    /// B4 视觉核对：离屏截图通道直接指定初始分区
+    ///
+    /// `.onAppear` 里的环境变量分支在**离屏渲染**时不保证触发（视图未真正入窗），
+    /// 因此离屏通道改用这个显式注入口，保证截到的就是目标分区。
+    static var debugInitialSection: SettingsSection?
+
+    init() {
+        if let target = SettingsView.debugInitialSection {
+            _section = State(initialValue: target)
+        }
+    }
+#endif
+
     /// AI 助手分组下的设置页（折叠/展开用）
     static func isAISection(_ section: SettingsSection) -> Bool {
         switch section {
@@ -124,6 +138,13 @@ struct SettingsView: View {
         .onAppear {
             loadFonts()
 #if DEBUG
+            // 截图核对：直接定位到指定分区（B4：命令补全设置迁移后的核对用）
+            // 放在 AI 分区之前 —— 两者都可能给出，分区定位优先
+            if let raw = ProcessInfo.processInfo.environment["TERMFLOW_SETTINGS_SECTION"],
+               let target = SettingsSection(rawValue: raw) {
+                section = target
+                return
+            }
             if ProcessInfo.processInfo.environment["TERMFLOW_SETTINGS_AI"] == "1" {
                 section = .aiService
                 return
@@ -573,20 +594,13 @@ struct SettingsView: View {
             }
 
             SettingsGroup("命令补全") {
+                // B4：设置页只保留**行为配置**。
+                // 「命令管理」（补全提示的置顶 / 频次 / 加锁 / 删除 / 自定义补全命令）
+                // 属于**命令内容管理**，已迁移到命令中心的「命令补全」区 ——
+                // 设置页不再承担命令内容管理职责，也不与命令中心形成两套入口。
                 SettingsRow("命令提示", subtitle: "输入时弹出历史和常见命令建议",
                             showsDivider: true) {
-                    HStack(spacing: 10) {
-                        Button {
-                            openWindow(id: CommandCompletionManagerView.windowID)
-                        } label: {
-                            Label("命令管理", systemImage: "book")
-                        }
-                        .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
-                        .controlSize(.regular)
-                        .clickableCursor()
-                        .help("管理补全命令：置顶、加锁、删除与自定义命令")
-                        toggle($settings.suggestionEnabled)
-                    }
+                    toggle($settings.suggestionEnabled)
                 }
                 if settings.suggestionEnabled {
                     SettingsRow("候选数量上限") {
@@ -619,8 +633,26 @@ struct SettingsView: View {
                 SettingsRow("↑↓ 键优先切换历史命令", subtitle: "↑ / ↓ 在命令历史中切换") {
                     toggle($settings.arrowKeysNavigateHistory)
                 }
-                SettingsRow("远程路径补全", subtitle: "补全远端文件与目录路径", showsDivider: false) {
+                SettingsRow("远程路径补全", subtitle: "补全远端文件与目录路径", showsDivider: true) {
                     toggle($settings.remotePathCompletionEnabled)
+                }
+                // B4：设置页 → 命令中心的入口（了解与管理命令内容）
+                SettingsRow("命令中心",
+                            subtitle: "查看与管理系统预置、Shell 与网络设备知识库命令，管理补全提示",
+                            showsDivider: false) {
+                    Button {
+                        openWindow(id: CommandCenterWindow.windowID)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("前往命令中心")
+                            Image(systemName: "arrow.right")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                    }
+                    .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
+                    .controlSize(.small)
+                    .clickableCursor()
+                    .help("打开命令中心：快捷命令与命令补全")
                 }
             }
 

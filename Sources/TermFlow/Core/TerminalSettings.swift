@@ -246,6 +246,12 @@ final class TerminalSettings: ObservableObject {
     @Published var suggestionShowIcons: Bool {
         didSet { defaults.set(suggestionShowIcons, forKey: "terminal.suggest.showIcons") }
     }
+    /// 候选下方显示命令知识详情条（B3-B：说明 / 参数 / 别名 / 插入模板）
+    ///
+    /// 纯展示开关：关闭后弹窗高度与 B3 之前**逐像素一致**（不占位、不留白）。
+    @Published var suggestionShowsKnowledgeDetail: Bool {
+        didSet { defaults.set(suggestionShowsKnowledgeDetail, forKey: "terminal.suggest.knowledgeDetail") }
+    }
     var colorScheme: ColorScheme? {
         switch appearance {
         case "dark": return .dark
@@ -432,6 +438,7 @@ final class TerminalSettings: ObservableObject {
         remotePathCompletionEnabled = defaults.object(forKey: "terminal.suggest.remotePath") as? Bool ?? true
         suggestionChineseDescriptions = defaults.object(forKey: "terminal.suggest.chineseDesc") as? Bool ?? true
         suggestionShowIcons = defaults.object(forKey: "terminal.suggest.showIcons") as? Bool ?? true
+        suggestionShowsKnowledgeDetail = defaults.object(forKey: "terminal.suggest.knowledgeDetail") as? Bool ?? true
 
         // v0.28.65：SFTP
         let download = defaults.string(forKey: "sftp.downloadDirectory") ?? ""

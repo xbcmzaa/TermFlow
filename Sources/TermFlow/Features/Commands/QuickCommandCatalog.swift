@@ -75,6 +75,17 @@ struct QuickCommandItem: Identifiable, Hashable, Sendable {
         guard isVendorKnowledge else { return nil }
         return CommandID.localID(of: id)
     }
+
+    /// 是否为 Shell 知识库条目（B3-B）。同样**只看 ID 前缀**，不看文本内容。
+    var isShellKnowledge: Bool {
+        id.hasPrefix(CommandID.shellKnowledgePrefix)
+    }
+
+    /// 是否为知识库条目（厂商 / Shell 任一）。
+    ///
+    /// 两类知识库在面板里共享**同一条**「只插入、可看详情、不直接执行」的待遇，
+    /// 但来源标签与详情内容仍然分开（不得合并展示）。
+    var isKnowledgeEntry: Bool { isVendorKnowledge || isShellKnowledge }
 }
 
 enum QuickCommandCatalog {

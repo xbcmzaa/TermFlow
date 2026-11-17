@@ -608,8 +608,11 @@ struct SettingsView: View {
                         }
                     }
                     SettingsRow("候选显示中文说明") { toggle($settings.suggestionChineseDescriptions) }
-                    SettingsRow("候选显示分类图标", showsDivider: true) {
+                    SettingsRow("候选显示分类图标") {
                         toggle($settings.suggestionShowIcons)
+                    }
+                    SettingsRow("显示命令知识详情", subtitle: "候选下方展示参数、别名与插入模板（仅展示，不影响按键）", showsDivider: true) {
+                        toggle($settings.suggestionShowsKnowledgeDetail)
                     }
                 }
                 // 这两项由「终端行为」迁入：无论命令提示是否开启都保留唯一入口

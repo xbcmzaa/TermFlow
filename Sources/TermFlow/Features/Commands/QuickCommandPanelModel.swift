@@ -50,6 +50,13 @@ final class QuickCommandPanelModel: ObservableObject {
     private var snapshot: SourceSnapshot?
     /// 进程内网络知识树缓存：**每厂商最多读一次盘**，绝不合并
     private var networkTrees: [DeviceVendor: [NetworkCommandNode]] = [:]
+    /// Shell 知识库快照（B3-B；进程内只解析一次，5 份 JSON / 106 条）
+    ///
+    /// 为什么**始终挂载**而不是「搜索时才挂」：挂载与否会改变索引内容 → 每次开合搜索
+    /// 都要重建整个索引（预置 83 + 知识库）。这里改为「索引恒定包含 Shell 条目、
+    /// 由 `sourceKinds` 决定是否进入结果」—— 与 B2 对网络知识库的做法一致，
+    /// 查询条件负责筛选，索引不因 UI 状态抖动而重建。
+    private var shellSpecs: [CommandSpec]?
     /// 最近一次查询结果（ID → 统一命令），供面板详情按 ID 精确取回**本视图**的那一条
     ///
     /// 为什么要自持而不是走 `service.byID`：去重关闭时，同一条命令的预置与知识库条目
@@ -70,6 +77,9 @@ final class QuickCommandPanelModel: ObservableObject {
     /// 已加载的网络厂商（诊断 / 测试用；懒加载边界由此可验）
     var loadedNetworkVendors: Set<DeviceVendor> { Set(networkTrees.keys) }
 
+    /// 是否已解析 Shell 知识库（诊断 / 测试用；证明「只读一次」）
+    var loadedShellKnowledgeCount: Int { shellSpecs?.count ?? 0 }
+
     init() {}
 
     // MARK: 取数
@@ -81,11 +91,15 @@ final class QuickCommandPanelModel: ObservableObject {
     ///   - disabledPresetIDs: 被停用的预置 ID
     ///   - context: **必须是可用上下文**（调用方负责 `context != nil && isConnected`，
     ///     `nil` / 未连接一律走旧路径，见 D1）
-    /// - Returns: 顺序与旧面板一致（`preservesSourceOrder`）、条目数与旧面板一致
+    ///   - includeShellKnowledge: 是否把 Shell 知识库（106 条）并入结果。
+    ///     面板只在**用户输入了搜索词**时传 `true`（B3-B / ADR-022）：
+    ///     默认列表条目数与 B2 **逐项相同**，避免 106 条知识把用户自己的命令挤出首屏。
+    /// - Returns: 顺序与旧面板一致（`preservesSourceOrder`）、默认条目数与旧面板一致
     ///   （`deduplicatesResults == false`，D7）
     func items(snippets: [Snippet],
                disabledPresetIDs: Set<String>,
-               context: CommandCenterContext) -> [QuickCommandItem] {
+               context: CommandCenterContext,
+               includeShellKnowledge: Bool = false) -> [QuickCommandItem] {
         let networkVendor = networkVendor(for: context)
         let current = SourceSnapshot(snippets: snippets,
                                      disabledPresetIDs: disabledPresetIDs,
@@ -94,9 +108,11 @@ final class QuickCommandPanelModel: ObservableObject {
         if service == nil || current != snapshot {
             let network: (vendor: DeviceVendor, commands: [NetworkCommandNode])? =
                 networkVendor.map { ($0, networkTree(for: $0)) }
+            if shellSpecs == nil { shellSpecs = CommandSpecRepository.loadBuiltins() }
             service = CommandCenterQueryService(snippets: snippets,
                                                 presets: PresetCommandLibrary.all,
                                                 disabledPresetIDs: disabledPresetIDs,
+                                                shellSpecs: shellSpecs,
                                                 network: network)
             snapshot = current
             serviceBuildCount += 1
@@ -105,10 +121,12 @@ final class QuickCommandPanelModel: ObservableObject {
         guard let service else { return [] }
 
         var query = CommandQuery()
-        // 来源集合：B2 起在设备会话中追加厂商知识库（其余会话**一字不变**）
-        query.sourceKinds = networkVendor == nil
-            ? [.userSnippet, .systemPreset]
-            : [.userSnippet, .systemPreset, .vendorKnowledge]
+        // 来源集合：B2 起在设备会话中追加厂商知识库；B3 起在**搜索时**追加 Shell 知识库。
+        // 两者互不影响：Linux 会话永远拿不到网络条目，默认列表也永远看不到知识库条目。
+        var sources: Set<CommandSourceKind> = [.userSnippet, .systemPreset]
+        if networkVendor != nil { sources.insert(.vendorKnowledge) }
+        if includeShellKnowledge { sources.insert(.shellKnowledge) }
+        query.sourceKinds = sources
         // D7：面板保留「自定义命令与其源预置各占一条」的既有展示语义
         query.deduplicatesResults = false
         // D2：默认列表顺序沿用现状（自定义在前、预置其后、知识库最后，不因收藏/最近重排）

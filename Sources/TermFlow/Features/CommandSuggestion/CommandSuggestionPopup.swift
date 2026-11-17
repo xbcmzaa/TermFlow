@@ -13,11 +13,17 @@ struct CommandSuggestionPopup: View {
 
     private let rowHeight: CGFloat = 26
     private let footerHeight: CGFloat = 22
+    /// 知识详情条高度（B3-B；与 `CommandKnowledgeHintStrip` 内容高度一致，用于翻转定位）
+    private let hintStripHeight: CGFloat = 52
     private let width: CGFloat = 360
 
     var body: some View {
         VStack(spacing: 0) {
             rows
+            // B3-B：选中项的知识详情（只展示、不接管任何按键；没有知识条目时不占高度）
+            if let hint = selectedHint {
+                CommandKnowledgeHintStrip(command: hint)
+            }
             footer
         }
         .frame(width: width, alignment: .leading)
@@ -34,7 +40,37 @@ struct CommandSuggestionPopup: View {
     }
 
     private var popupHeight: CGFloat {
-        CGFloat(controller.candidates.count) * rowHeight + footerHeight
+        CGFloat(controller.candidates.count) * rowHeight
+            + footerHeight
+            + (selectedHint == nil ? 0 : hintStripHeight)
+    }
+
+    // MARK: - 选中项的知识详情（B3-B）
+
+    /// 当前选中候选（越界返回 nil，不崩）
+    private var selectedCandidate: SuggestionCandidate? {
+        guard controller.candidates.indices.contains(controller.selectedIndex) else { return nil }
+        return controller.candidates[controller.selectedIndex]
+    }
+
+    /// 选中候选对应的 Shell 知识条目。
+    ///
+    /// **只对「命令位置的 Shell 知识库候选」取**：
+    /// - 子命令 / 参数候选：详情其实是父命令的一部分，现有行内说明已足够；
+    /// - 远程候选（路径 / 进程 / 主机）：不在知识库里；
+    /// - 网络候选：有自己的厂商知识库与「未验证」徽标，详情在面板里看；
+    ///   这里重复展示会造成两套事实源。
+    ///
+    /// 取数走 `ShellKnowledgeHintProvider`（统一查询层），**不是**第二套知识库；
+    /// 命中缓存后为字典读取，不影响上下移动候选的响应。
+    private var selectedHint: UnifiedCommand? {
+        guard settings.suggestionShowsKnowledgeDetail else { return nil }
+        guard let candidate = selectedCandidate,
+              candidate.subcommand == nil,
+              candidate.option == nil,
+              candidate.remote == nil,
+              candidate.network == nil else { return nil }
+        return ShellKnowledgeHintProvider.shared.hint(named: candidate.spec.name)
     }
 
     // MARK: - 候选行

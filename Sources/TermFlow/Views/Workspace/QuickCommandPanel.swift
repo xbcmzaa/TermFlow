@@ -59,21 +59,37 @@ struct QuickCommandPanel: View {
     ///   （B1-C 已删除其中的预置组装：该分支自 B1-B1 起输入恒为空）。
     ///
     /// 未连接时回退通路的预置恒为空，因此这里不是「收紧」，而是保持旧语义。
-    var allItems: [QuickCommandItem] {
+    ///
+    /// B3-B：本属性是**默认列表**（不含 Shell 知识库）—— 条目数与 B2 逐项相同。
+    /// 搜索态请用 `allItems(includeShellKnowledge:)`。
+    var allItems: [QuickCommandItem] { allItems(includeShellKnowledge: false) }
+
+    /// 面板条目（可显式并入 Shell 知识库）。
+    ///
+    /// - Parameter includeShellKnowledge: 仅当用户**正在搜索**时传 `true`（`filteredItems` 负责判断）。
+    ///   语义：知识库是「按需检索的资料」，不是「默认清单的一部分」——
+    ///   否则 106 条知识会排到用户自己的命令前面（D7 展示语义回归）。
+    func allItems(includeShellKnowledge: Bool) -> [QuickCommandItem] {
         let snippets = store.snippets.filter(\.showInQuickBar)
 
         if let context, context.isConnected {
             return model.items(snippets: snippets,
                                disabledPresetIDs: presetStateStore.disabledIDs,
-                               context: context)
+                               context: context,
+                               includeShellKnowledge: includeShellKnowledge)
         }
 
         // 回退通路（Phase A 之前的面板取数；预置组装已移交统一查询）
+        // 未连接时没有可用上下文 → 不展示知识库（与 B2 对网络知识库的处理一致）
         return QuickCommandCatalog.makeSnippetItems(snippets: snippets, context: context)
     }
 
+    private var isSearching: Bool {
+        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     private var filteredItems: [QuickCommandItem] {
-        QuickCommandCatalog.filter(items: allItems,
+        QuickCommandCatalog.filter(items: allItems(includeShellKnowledge: isSearching),
                                    category: selectedCategory,
                                    searchText: searchText,
                                    favoriteIDs: stateStore.favorites,
@@ -411,7 +427,8 @@ struct QuickCommandPanel: View {
             }
             // B2：网络知识库条目只提供「详情」，**不提供「直接执行」**
             // （任务书 §七：知识库命令默认只是知识 / 插入建议，不得自动执行）
-            if item.isVendorKnowledge, let command = model.command(id: item.id) {
+            // B3-B：Shell 知识库条目同一待遇（知识 = 插入建议，不是执行授权）
+            if item.isKnowledgeEntry, let command = model.command(id: item.id) {
                 Button("查看详情…") { detailCommand = command }
             }
             Divider()
@@ -603,7 +620,8 @@ struct QuickCommandPanel: View {
         if let preset = presetFor(item) { return preset.render(arguments: [:]) }
         // B2：厂商知识库条目按**命令路径**插入（知识库不含 {PARAM} 占位符，参数由用户在终端补全）。
         // 仍走同一道控制字符校验：知识库来自 bundle，但"只插入不执行"的路径不因来源而放松。
-        if item.isVendorKnowledge, !item.content.isEmpty,
+        // B3-B：Shell 知识库同法（插入 `insert_text`，不带换行、不执行）。
+        if item.isKnowledgeEntry, !item.content.isEmpty,
            CommandSanitizer.isSafeToSend(item.content) {
             return item.content
         }

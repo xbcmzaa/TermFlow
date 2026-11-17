@@ -612,7 +612,7 @@ struct VendorKnowledgePanelTests {
                 "直接执行仍必须受「预置 + 无参 + 模式允许」三重门约束")
         #expect(menu.contains("Button(\"直接执行\")"))
 
-        let vendorStart = try #require(menu.range(of: "if item.isVendorKnowledge"),
+        let vendorStart = try #require(menu.range(of: "if item.isKnowledgeEntry"),
                                        "知识库分支不存在，守卫前提已失效")
         let vendorBlock = String(menu[vendorStart.lowerBound...])
         let untilDivider = String(vendorBlock.prefix(upTo: vendorBlock.range(of: "Divider()")!.lowerBound))

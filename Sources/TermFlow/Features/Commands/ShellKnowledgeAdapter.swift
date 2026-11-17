@@ -57,7 +57,7 @@ struct ShellKnowledgeAdapter: CommandSourceAdapter {
                                              keywords: spec.keywords,
                                              insertText: spec.insertText)
         // 别名与关键词进入标签：让「搜别名也能搜到」在统一层成立
-        let tags = Self.deduplicated(spec.aliases + spec.keywords)
+        let tags = Self.searchTags(for: spec)
 
         let reference = CommandSourceReference(
             source: .shellKnowledge,
@@ -101,6 +101,34 @@ struct ShellKnowledgeAdapter: CommandSourceAdapter {
             shellAttributes: shellAttributes,
             networkAttributes: nil
         )
+    }
+
+    /// 检索标签（B3-B）：别名 + 关键词 + **参数投影**。
+    ///
+    /// 为什么需要参数投影：面板搜索读 `QuickCommandItem.searchableText`
+    /// （`name + detail + content + category + tags`），读不到 `shellAttributes.options`。
+    /// 用户会按「怎么列出隐藏文件」「-p 端口」找命令，这些字只在参数表里。
+    /// 这里只补**检索投影**，`shellAttributes.options` 仍是唯一事实源。
+    ///
+    /// 三条约束（与 B2 网络 `searchTags` 同法）：
+    /// 1. 参数项一律带「参数：」前缀 —— 与 `QuickCommandCategory.map(category:tags:)`
+    ///    判定的标签键（`docker` / `容器` / `日志` / `用户` / `包管理` …）**绝不相等**；
+    /// 2. 不参与展示、不参与去重（去重键 = 归一命令 + 厂商分量）；
+    /// 3. 开关型选项（`requiresValue == false`）同样投影 —— 它们不在 `parameters` 里，
+    ///    但恰恰是用户最常搜的（`-l` / `-a` / `--help`）。
+    private static func searchTags(for spec: CommandSpec) -> [String] {
+        var tags = spec.aliases + spec.keywords
+        for option in spec.options ?? [] {
+            let summary = option.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            tags.append(summary.isEmpty ? "参数：" + option.name
+                                        : "参数：" + option.name + " " + summary)
+        }
+        for subcommand in spec.subcommands ?? [] {
+            let summary = subcommand.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            tags.append(summary.isEmpty ? "子命令：" + subcommand.name
+                                        : "子命令：" + subcommand.name + " " + summary)
+        }
+        return deduplicated(tags)
     }
 
     /// 去重但保留首次出现顺序（别名与关键词可能重叠）

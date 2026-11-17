@@ -751,10 +751,6 @@ struct B3AcceptanceRegressionTests {
         return view
     }
 
-    private static func tick() {
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-    }
-
     /// 等待检测器的「输出空闲 150 ms」守卫通过（生命周期用例需要真实等待，否则采样被拒）
     private static func settle() {
         RunLoop.main.run(until: Date().addingTimeInterval(0.2))

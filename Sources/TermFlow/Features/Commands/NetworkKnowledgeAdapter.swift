@@ -12,7 +12,9 @@ import Foundation
 //   - **懒加载**：Shell / VNC / RDP / 运维中心会话永不加载网络 JSON —— 由调用方保证；
 //   - **不重写** `NetworkCommandNode.isVisible(in:)` 的模式门；
 //   - 不修改 `NetworkCommandRepository` / 任何知识库 JSON / 厂商自校验逻辑；
-//   - 厂商文件缺失或解析失败 → 该厂商返回空数组，**不回退到其它厂商**（防串库）。
+//   - 厂商文件缺失或解析失败 → 该厂商返回空数组，**不回退到其它厂商**（防串库）；
+//   - `tags` 仅承载「CLI 模式 + 参数」检索投影（B2 新增，见 `searchTags(from:)`），
+//     不参与展示、不参与分类判定、不参与去重。
 
 /// 网络设备知识库来源适配器（单厂商）
 struct NetworkKnowledgeAdapter: CommandSourceAdapter {
@@ -111,7 +113,7 @@ struct NetworkKnowledgeAdapter: CommandSourceAdapter {
             command: fullPath,
             summary: node.summary.isEmpty ? nil : node.summary,
             category: category,
-            tags: [],
+            tags: searchTags(from: node),
             platformScope: nil,
             vendorScope: vendorScope,
             parameters: parameters,
@@ -125,5 +127,47 @@ struct NetworkKnowledgeAdapter: CommandSourceAdapter {
             shellAttributes: nil,
             networkAttributes: networkAttributes
         )
+    }
+
+    // MARK: 搜索标签（B2）
+
+    /// 把「CLI 模式」与「参数名称 / 说明」投影成**可搜索文本**（`tags` 是面板搜索唯一能看到的通道）。
+    ///
+    /// 背景：网络命令的检索维度里有两维是面板看不到的 —— CLI 模式（用户会按「系统视图」
+    /// 「接口配置模式」找命令）与参数（用户会按 `interface` / 「接口地址」找命令）。
+    /// 面板搜索读 `QuickCommandItem.searchableText = name + detail + content + category + tags`，
+    /// 读不到 `networkAttributes` 与 `parameters`。类型化存储仍是那两处
+    /// （**不复制、不替换**），这里只补检索投影。
+    ///
+    /// 三条约束：
+    /// 1. 一律带「模式：」/「切换到：」前缀 —— 与 `QuickCommandCategory.map(category:tags:)`
+    ///    的标签键（`docker` / `cpu` / `日志` / `用户` / `权限` / `包管理`）**绝不相等**，
+    ///    因此不参与、也不可能改变分类判定；
+    /// 2. 不参与展示（面板不渲染 `tags`）、不参与去重（去重键 = 归一命令 + 厂商分量）；
+    /// 3. 只表达「允许出现在哪些模式」；模式切换目标单独标注，
+    ///    **不得**让「切换后的模式」被误读成「当前模式」。
+    private func searchTags(from node: NetworkCommandNode) -> [String] {
+        // 厂商：面板条的 `vendorLabel` 不参与搜索（`searchableText` 不含它），
+        // 而任务书 §六-4 要求「搜索覆盖厂商」——同样只补检索投影，`vendorScope` 仍是唯一事实源。
+        var tags: [String] = ["厂商：" + node.vendor.label]
+        if node.allowedModes.isEmpty {
+            // 空集合 = 模式无关（与 `NetworkCommandNode.isVisible(in:)` 的既有语义一致）
+            tags.append("模式无关")
+        } else {
+            for mode in node.allowedModes where mode != .unknown {
+                tags.append("模式：" + mode.label)
+            }
+        }
+        if let target = node.modeTransition?.targetMode {
+            tags.append("切换到：" + target.label)
+        }
+        // 参数名称与说明：面板搜索要求覆盖「参数名称和说明」（任务书 §六-4）。
+        // 统一层的类型化存储仍是 `parameters`（`UnifiedCommandParameter`），此处只补检索投影。
+        for parameter in node.parameters {
+            let summary = parameter.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            tags.append(summary.isEmpty ? "参数：" + parameter.name
+                                        : "参数：" + parameter.name + " " + summary)
+        }
+        return tags
     }
 }

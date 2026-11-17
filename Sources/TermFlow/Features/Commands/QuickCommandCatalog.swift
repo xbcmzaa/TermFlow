@@ -12,13 +12,15 @@ import Foundation
 enum QuickCommandSource: String, Sendable {
     case system      // 系统内置预置命令（PresetCommand）
     case custom      // 用户自定义命令（Snippet）
-    case vendor      // 厂商知识库（预留，当前未接入面板）
+    case vendor      // 厂商知识库（网络设备，B2 起接入面板）
+    case shellKnowledge  // Shell 命令知识库（CommandSpec；**尚未接入面板**，D4）
 
     var label: String {
         switch self {
         case .system: return "内置"
         case .custom: return "自定义"
         case .vendor: return "厂商知识库"
+        case .shellKnowledge: return "命令知识库"
         }
     }
 }
@@ -61,6 +63,17 @@ struct QuickCommandItem: Identifiable, Hashable, Sendable {
     var snippetID: String? {
         guard id.hasPrefix("snippet:") else { return nil }
         return String(id.dropFirst("snippet:".count))
+    }
+
+    /// 是否为厂商知识库条目（B2）。**只看 ID 前缀**，与 `CommandID` 同一来源，不看文本内容。
+    var isVendorKnowledge: Bool {
+        id.hasPrefix(CommandID.vendorKnowledgePrefix)
+    }
+
+    /// 厂商知识库条目的命令路径（如 `show ip interface brief`；nil = 非厂商知识库项）
+    var vendorKnowledgePath: String? {
+        guard isVendorKnowledge else { return nil }
+        return CommandID.localID(of: id)
     }
 }
 
@@ -209,7 +222,9 @@ extension QuickCommandCatalog {
             return mapped
         }
         // 兜底与 `makeSnippetItems` 一致：自定义 → .custom，预置 → .systemInfo。
-        // 知识库两类在 B1 不使用；这里给出保守值，B2 接入前须复核（计划 §3.4-①）。
+        // B2 已核实：网络知识库 `rawCategory` 恒 "network" → 走上面的映射表得到 `.network`（D5），
+        // 下方 `.vendorKnowledge` 分支只是防御性兜底（同样给 `.network`）。
+        // Shell 知识库仍未接入（D4），其兜底值在接入前须复核（计划 §3.4-①）。
         switch command.source {
         case .userSnippet: return .custom
         case .systemPreset: return .systemInfo
@@ -248,14 +263,16 @@ extension QuickCommandCatalog {
 
     /// 来源枚举映射。
     ///
-    /// - Note: `QuickCommandSource` 目前**没有** Shell 知识库 case（计划 §3.4-①）。
-    ///   B1 的查询固定 `[.userSnippet, .systemPreset]`，不会遇到 `.shellKnowledge`；
-    ///   B2 接入前必须新增 `.shellKnowledge` case，**不得**用 `.vendor` 长期代替。
+    /// B2 起 `QuickCommandSource` 已按来源拆开：`.vendorKnowledge` → `.vendor`（厂商知识库），
+    /// `.shellKnowledge` → `.shellKnowledge`（命令知识库）。两者**不得合并展示** ——
+    /// 合并会让用户无法判断命令来自网络设备知识库还是 Shell 知识库。
+    /// Shell 知识库仍未接入面板（D4），该 case 当前无生产数据。
     private static func panelSource(for source: CommandSourceKind) -> QuickCommandSource {
         switch source {
         case .userSnippet: return .custom
         case .systemPreset: return .system
-        case .vendorKnowledge, .shellKnowledge: return .vendor
+        case .vendorKnowledge: return .vendor
+        case .shellKnowledge: return .shellKnowledge
         }
     }
 

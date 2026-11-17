@@ -561,6 +561,12 @@ struct QuickCommandPanel: View {
             return snippet.content
         }
         if let preset = presetFor(item) { return preset.render(arguments: [:]) }
+        // B2：厂商知识库条目按**命令路径**插入（知识库不含 {PARAM} 占位符，参数由用户在终端补全）。
+        // 仍走同一道控制字符校验：知识库来自 bundle，但"只插入不执行"的路径不因来源而放松。
+        if item.isVendorKnowledge, !item.content.isEmpty,
+           CommandSanitizer.isSafeToSend(item.content) {
+            return item.content
+        }
         return nil
     }
 

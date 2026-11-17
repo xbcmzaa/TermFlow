@@ -81,9 +81,27 @@ final class SnippetStore: ObservableObject {
         // B3-F（ADR-026）：风险字段写入白名单 —— 非法值不落库，并记录诊断。
         // 不改任何既有合法值的语义，也不修改历史数据（只在写入这一刻把关）。
         let risk = SnippetRiskPolicy.sanitizeForWrite(normalized.riskRaw)
-        normalized.riskRaw = risk.value
         if let rejected = risk.rejected {
-            writeIssues.append(WriteIssue(snippetID: normalized.id, rejectedRiskRaw: rejected))
+            // ⚠️ 回写保护：非法值**原样回写**时必须保留，不能清空。
+            //
+            // 编辑器的保存流程是「读出 Snippet → 改字段 → 整体 upsert」，`riskRaw`
+            // 会原样带回。如果这里一律写成 `nil`，那么「打开编辑器 → 什么都不改 → 确定」
+            // 就会把「标注无效（执行侧按 high 从严）」静默降级成「未标注（执行不弹确认）」
+            // —— 一个只在保存动作上触发的安全回归（B3 验收发现的缺陷）。
+            //
+            // 判据：库里同一条目的当前值与本次非法值**完全相同** → 视为回写，保留原值；
+            // 其余情况（新条目 / 值被改成另一个非法值）→ 拒绝写入并记录诊断。
+            let stored = snippets.first(where: { $0.id == normalized.id })?.riskRaw
+            if stored == rejected {
+                normalized.riskRaw = rejected
+                retainedRiskWrites.append(WriteIssue(snippetID: normalized.id,
+                                                     rejectedRiskRaw: rejected))
+            } else {
+                normalized.riskRaw = nil
+                writeIssues.append(WriteIssue(snippetID: normalized.id, rejectedRiskRaw: rejected))
+            }
+        } else {
+            normalized.riskRaw = risk.value
         }
         if let idx = snippets.firstIndex(where: { $0.id == snippet.id }) {
             snippets[idx] = normalized
@@ -105,6 +123,12 @@ final class SnippetStore: ObservableObject {
 
     /// 本次进程内发生的写入拒绝（只增不减；仅供诊断，不落库、不进 UserDefaults）
     private(set) var writeIssues: [WriteIssue] = []
+
+    /// 被拒绝但**原样保留**的非法值写入（回写保护命中；只增不减，仅诊断用）
+    ///
+    /// 与 `writeIssues` 分开记：一个是「这次写入被丢弃了什么」，一个是
+    /// 「这次写入本会被丢弃、但因为库里本来就是同一个值所以保留了」。
+    private(set) var retainedRiskWrites: [WriteIssue] = []
 
     func delete(id: UUID) {
         snippets.removeAll { $0.id == id }

@@ -1143,13 +1143,21 @@ struct SnapshotRenderTests {
             store.upsert(snippet)
         }
 
-        let manager = try #require(
-            renderViewPNG(CommandManagerView(store: store), size: CGSize(width: 880, height: 620)),
-            "命令管理离屏渲染失败"
+        // B4：旧的「命令管理」弹窗已删除，改渲染命令中心（快捷命令区）
+        let catalogModel = CommandCenterCatalogModel(snippetStore: store)
+        let center = try #require(
+            renderViewPNG(
+                CommandCenterLayout(section: .constant(.quickCommands),
+                                    model: catalogModel,
+                                    context: nil,
+                                    fillTarget: nil),
+                size: CGSize(width: 1120, height: 720)
+            ),
+            "命令中心离屏渲染失败"
         )
-        #expect(manager.count > 20_000, "命令管理应有实际内容")
+        #expect(center.count > 20_000, "命令中心应有实际内容")
         if let dir = Self.archiveDir() {
-            try manager.write(to: dir.appendingPathComponent("command-manager.png"))
+            try center.write(to: dir.appendingPathComponent("command-center.png"))
         }
 
         // v0.36.0：横向 chips 已改为「快捷命令」单一入口（面板另行渲染）

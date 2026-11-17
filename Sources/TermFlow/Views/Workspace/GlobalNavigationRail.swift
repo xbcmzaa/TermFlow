@@ -157,6 +157,10 @@ struct GlobalNavigationRail: View {
             }
             .padding(.vertical, 6)
             .frame(width: 200, alignment: .leading)
+            // 与传输中心等其他 Popover 统一底色：系统 popover 默认是 vibrancy 材质（浅色下 ≈ #EBEDEE，
+            // 比页面底 #F3F4F6 更暗），不铺底会与全站面板色（#FFFFFF）不一致。
+            // 边框/圆角/阴影仍由系统 popover 提供，这里只铺内容底色，不自绘描边（避免双线）。
+            .background(TermFlowPalette.panelBackground)
         }
     }
 

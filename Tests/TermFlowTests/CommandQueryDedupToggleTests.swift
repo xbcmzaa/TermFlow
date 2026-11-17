@@ -83,11 +83,13 @@ struct CommandQueryDedupToggleTests {
                       keyword: String = "",
                       sourceKinds: Set<CommandSourceKind> = [.userSnippet, .systemPreset],
                       favoritesOnly: Bool = false,
+                      recentOnly: Bool = false,
                       limit: Int? = nil) -> CommandQuery {
         var query = CommandQuery()
         query.keyword = keyword
         query.sourceKinds = sourceKinds
         query.favoritesOnly = favoritesOnly
+        query.recentOnly = recentOnly
         query.limit = limit
         query.deduplicatesResults = deduplicates
         return query
@@ -191,9 +193,9 @@ struct CommandQueryDedupToggleTests {
         #expect(foldedRefs.map(\.originalCommand) == originalRefs.map(\.originalCommand))
     }
 
-    // MARK: - D7-T-06 收藏语义（含已发现缺口，只固定事实）
+    // MARK: - D7-T-06 收藏语义（B3-E 修复后：来源级解析）
 
-    @Test("D7-T-06 收藏「被折叠来源」的 ID：去重视图下不可见（既有缺口，不修）")
+    @Test("D7-T-06 收藏「被折叠来源」的 ID：去重视图下同样可见（B3-E 修复）")
     func favoriteOnFoldedSource() {
         let (snippets, presets) = Self.duplicatePair()
         let service = Self.service(snippets: snippets, presets: presets)
@@ -205,9 +207,26 @@ struct CommandQueryDedupToggleTests {
         let original = service.query(Self.query(deduplicates: false, favoritesOnly: true),
                                      context: context, state: state)
 
-        #expect(folded.isEmpty, "折叠视图用主导来源 ID 判定 → 收藏被折叠来源时不可见")
+        // 折叠视图的唯一结果 ID 是主导来源（自定义），但**仍应命中** ——
+        // 收藏语义是来源级，展示投影不能把用户的收藏吞掉。
+        #expect(folded.count == 1, "收藏被折叠来源时，折叠视图也必须可见（ADR-025）")
+        #expect(folded[0].sourceReferences.contains { $0.originalID == "linux.posix.df" })
         #expect(original.count == 1)
         #expect(original[0].id == "preset:linux.posix.df")
+    }
+
+    @Test("D7-T-06c 最近使用「被折叠来源」：折叠视图按最小排名命中（B3-E）")
+    func recentOnFoldedSource() {
+        let (snippets, presets) = Self.duplicatePair()
+        let service = Self.service(snippets: snippets, presets: presets)
+        let context = Self.linuxContext()
+        // 0 = 最近；被折叠来源（预置）排在队首
+        let state = DynamicCommandState(recents: ["preset:linux.posix.df"])
+
+        let folded = service.query(Self.query(deduplicates: true, recentOnly: true),
+                                   context: context, state: state)
+        #expect(folded.count == 1, "最近使用也必须按来源级命中")
+        #expect(folded[0].sourceReferences.contains { $0.originalID == "linux.posix.df" })
     }
 
     @Test("D7-T-06b 收藏主导来源：两种视图都可见")

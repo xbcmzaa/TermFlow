@@ -136,11 +136,13 @@ final class CommandCenterQueryService: CommandQueryService, @unchecked Sendable 
 
         let favoritesOnly = query.favoritesOnly || virtualCategories.contains(.favorites)
         let recentOnly = query.recentOnly || virtualCategories.contains(.recent)
+        // 来源级判定（B3-E / ADR-025）：折叠视图的 `id` 只是主导来源的 ID，
+        // 收藏 / 最近命中必须遍历该命令的全部来源引用，否则「收藏被折叠来源」会消失。
         if favoritesOnly {
-            results = results.filter { state.isFavorite($0.id) }
+            results = results.filter { state.matchesFavorite($0) }
         }
         if recentOnly {
-            results = results.filter { state.recentRank(of: $0.id) != nil }
+            results = results.filter { state.recentRank(of: $0) != nil }
         }
 
         // ── 标签过滤（交集非空即命中）──
@@ -308,8 +310,8 @@ final class CommandCenterQueryService: CommandQueryService, @unchecked Sendable 
         }
 
         let keyed = commands.map { command -> (Key, UnifiedCommand) in
-            let isFavorite = state.isFavorite(command.id)
-            let recentRank = state.recentRank(of: command.id)
+            let isFavorite = state.matchesFavorite(command)
+            let recentRank = state.recentRank(of: command)
             let group: Int
             if isFavorite {
                 group = 0

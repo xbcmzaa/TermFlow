@@ -36,6 +36,41 @@ struct DynamicCommandState: Sendable, Equatable {
     func recentRank(of id: String) -> Int? {
         recents.firstIndex(of: id)
     }
+
+    // MARK: 来源级解析（B3-E / ADR-025）
+
+    /// 收藏命中判定：**命令 ID 或任一来源引用的统一 ID**。
+    ///
+    /// 语义：收藏的是「一条具体命令来源」，不是「某次查询的投影」。
+    /// 去重视图里 `command.id` 只是主导来源的 ID —— 若用户收藏的是被折叠来源
+    /// （例如预置与 Shell 知识库同名，主导来源是预置），旧实现会判定为「未收藏」，
+    /// 表现为收藏后该条从「收藏」分类里消失。
+    ///
+    /// 单来源命令走快路径（`hasMultipleSources == false`），不构造任何额外数组。
+    func matchesFavorite(_ command: UnifiedCommand) -> Bool {
+        if favorites.isEmpty { return false }
+        if favorites.contains(command.id) { return true }
+        guard command.hasMultipleSources else { return false }
+        return command.sourceReferences.contains { reference in
+            favorites.contains(CommandCenterQueryService.unifiedID(for: reference))
+        }
+    }
+
+    /// 最近使用排名（来源级）：取**所有命中来源中的最小排名**（0 = 最近）。
+    ///
+    /// 为什么取最小：用户刚用过「同一命令的某个来源」，这条命令就应该被排到最近；
+    /// 取最大会把刚用过的命令压到后面，与「最近」直觉相反。
+    func recentRank(of command: UnifiedCommand) -> Int? {
+        var best = recentRank(of: command.id)
+        guard command.hasMultipleSources else { return best }
+        for reference in command.sourceReferences {
+            let id = CommandCenterQueryService.unifiedID(for: reference)
+            if let rank = recentRank(of: id) {
+                best = min(best ?? Int.max, rank)
+            }
+        }
+        return best
+    }
 }
 
 // MARK: - 静态索引

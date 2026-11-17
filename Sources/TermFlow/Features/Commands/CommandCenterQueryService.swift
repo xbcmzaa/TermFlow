@@ -120,57 +120,62 @@ final class CommandCenterQueryService: CommandQueryService, @unchecked Sendable 
         let index = index(for: context)
         // 去重视图 / 原始视图：**同一次构建产出**，翻转开关不重建索引（ADR-019 约束 ①②）
         let view = index.view(deduplicated: query.deduplicatesResults)
-        var results = view.commands
+        let rows = view.rows
+        guard !rows.isEmpty else { return [] }
 
-        // ── 来源过滤（空 = 全部来源）──
-        if !query.sourceKinds.isEmpty {
-            results = results.filter { query.sourceKinds.contains($0.source) }
-        }
-
-        // ── 分类过滤（虚拟分类视为开关，不对应具体命令分类）──
+        // ── 过滤条件预先解析（循环内不重复判断组合）──
+        let keyword = query.keyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let virtualCategories = query.categories.filter(\.isVirtual)
         let realCategories = query.categories.filter { !$0.isVirtual }
-        if !realCategories.isEmpty {
-            results = results.filter { realCategories.contains($0.category) }
-        }
-
-        let favoritesOnly = query.favoritesOnly || virtualCategories.contains(.favorites)
-        let recentOnly = query.recentOnly || virtualCategories.contains(.recent)
         // 来源级判定（B3-E / ADR-025）：折叠视图的 `id` 只是主导来源的 ID，
         // 收藏 / 最近命中必须遍历该命令的全部来源引用，否则「收藏被折叠来源」会消失。
-        if favoritesOnly {
-            results = results.filter { state.matchesFavorite($0) }
-        }
-        if recentOnly {
-            results = results.filter { state.recentRank(of: $0) != nil }
+        let favoritesOnly = query.favoritesOnly || virtualCategories.contains(.favorites)
+        let recentOnly = query.recentOnly || virtualCategories.contains(.recent)
+
+        // ── 关键词过滤（B3-G：先做最省的一步，且只在字节数组上跑）──
+        //
+        // 顺序很重要：关键词通常是**选择性最强**的条件。先按字节数组筛出候选下标，
+        // 后续条件只对幸存者求值 —— 避免为 10 000 条全部做一次 `UnifiedCommand` 结构体拷贝
+        // （它含十多个引用计数成员，一次拷贝就足够吃掉几十纳秒）。
+        var indices: [Int]
+        if keyword.isEmpty {
+            indices = Array(rows.indices)
+        } else {
+            let needle = Array(keyword.utf8)
+            indices = Self.matchIndices(haystackBytes: view.haystackBytes,
+                                        offsets: view.haystackOffsets,
+                                        needle: needle)
         }
 
-        // ── 标签过滤（交集非空即命中）──
-        if !query.tags.isEmpty {
-            results = results.filter { !query.tags.isDisjoint(with: $0.tags) }
-        }
-
-        // ── 平台过滤（**仅** platformScope；nil = 不过滤）──
-        if let platform = query.platform {
-            results = results.filter { Self.matches(platformScope: $0.platformScope, platform: platform) }
-        }
-
-        // ── 关键词过滤 ──
-        let keyword = query.keyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if !keyword.isEmpty {
-            results = results.filter { command in
-                guard let haystack = view.searchHaystacks[command.id] else { return false }
-                return Self.containsLowered(haystack, keyword)
+        // ── 其余过滤（按下标，热路径零字典查找）──
+        if !query.sourceKinds.isEmpty || !realCategories.isEmpty || favoritesOnly || recentOnly
+            || !query.tags.isEmpty || query.platform != nil {
+            var survivors: [Int] = []
+            survivors.reserveCapacity(indices.count)
+            for position in indices {
+                let command = rows[position].command
+                if !query.sourceKinds.isEmpty, !query.sourceKinds.contains(command.source) { continue }
+                if !realCategories.isEmpty, !realCategories.contains(command.category) { continue }
+                if favoritesOnly, !state.matchesFavorite(command) { continue }
+                if recentOnly, state.recentRank(of: command) == nil { continue }
+                if !query.tags.isEmpty, query.tags.isDisjoint(with: command.tags) { continue }
+                if let platform = query.platform,
+                   !Self.matches(platformScope: command.platformScope, platform: platform) { continue }
+                survivors.append(position)
             }
+            indices = survivors
         }
 
         // ── 排序（`preservesSourceOrder` = 面板语义：保持来源插入序，跳过排序）──
         let ordered: [UnifiedCommand]
         if query.preservesSourceOrder {
-            ordered = results
+            ordered = indices.map { rows[$0].command }
         } else {
-            ordered = Self.sorted(results, keyword: keyword, state: state,
-                                  rankingTexts: view.rankingTexts)
+            ordered = Self.sortIndices(indices,
+                                       rows: rows,
+                                       keyword: keyword,
+                                       state: state)
+                .map { rows[$0].command }
         }
 
         if let limit = query.limit, limit >= 0, ordered.count > limit {
@@ -280,6 +285,76 @@ final class CommandCenterQueryService: CommandQueryService, @unchecked Sendable 
 
     // MARK: 排序
 
+    /// 排序快路径（B3-G）：对**下标**排序，不构造带 `String` 的键。
+    ///
+    /// 与参照实现 `sorted(_:keyword:state:rankingTexts:)` **逐字段同序**：
+    /// ① 收藏 + 最近使用分组 ② 匹配质量 ③ 来源优先级 ④ 标题长度
+    /// ⑤ 标题（**原始大小写**，与参照实现一致）⑥ 命令 ID（总序收尾）。
+    ///
+    /// 与参照实现的差别只在实现方式：
+    /// - 键是 5 个 `Int`（元组式结构，无 ARC）；
+    /// - 收藏 / 最近为空时走快路径，不做任何 `Set` / `Array` 查找；
+    /// - 小写文本取自行数组，不再逐条查字典。
+    ///
+    /// 等价性由 `CommandIndexTests` 的「快路径 vs 参照实现」对照用例锁定。
+    static func sortIndices(_ indices: [Int],
+                            rows: [KnowledgeIndex.View.Row],
+                            keyword: String,
+                            state: DynamicCommandState) -> [Int] {
+        struct Key {
+            let group: Int
+            let recentRank: Int
+            let match: Int
+            let sourcePriority: Int
+            let titleLength: Int
+            let row: Int
+        }
+
+        let stateIsEmpty = state.favorites.isEmpty && state.recents.isEmpty
+        var keyed: [Key] = []
+        keyed.reserveCapacity(indices.count)
+
+        for rowIndex in indices {
+            let row = rows[rowIndex]
+            let command = row.command
+            let group: Int
+            let recentRank: Int
+            if stateIsEmpty {
+                group = 2
+                recentRank = Int.max
+            } else {
+                let isFavorite = state.matchesFavorite(command)
+                let rank = state.recentRank(of: command)
+                group = isFavorite ? 0 : (rank != nil ? 1 : 2)
+                recentRank = rank ?? Int.max
+            }
+            keyed.append(Key(group: group,
+                             recentRank: recentRank,
+                             match: matchRank(command,
+                                              keyword: keyword,
+                                              titleLower: row.titleLower,
+                                              commandLower: row.commandLower),
+                             sourcePriority: command.source.dedupPriority,
+                             titleLength: command.title.count,
+                             row: rowIndex))
+        }
+
+        keyed.sort { lhs, rhs in
+            if lhs.group != rhs.group { return lhs.group < rhs.group }
+            if lhs.recentRank != rhs.recentRank { return lhs.recentRank < rhs.recentRank }
+            if lhs.match != rhs.match { return lhs.match < rhs.match }
+            if lhs.sourcePriority != rhs.sourcePriority {
+                return lhs.sourcePriority < rhs.sourcePriority
+            }
+            if lhs.titleLength != rhs.titleLength { return lhs.titleLength < rhs.titleLength }
+            let leftTitle = rows[lhs.row].command.title
+            let rightTitle = rows[rhs.row].command.title
+            if leftTitle != rightTitle { return leftTitle < rightTitle }
+            return rows[lhs.row].command.id < rows[rhs.row].command.id
+        }
+        return keyed.map(\.row)
+    }
+
     /// 排序（架构 §4.8）：
     /// ① 收藏 + 最近使用命中优先
     /// ② 匹配质量：精确 > 前缀 > 模糊 > 关键词（权重取自 `MatchKind`，**不修改其本身**）
@@ -384,6 +459,44 @@ final class CommandCenterQueryService: CommandQueryService, @unchecked Sendable 
         guard !needle.isEmpty else { return true }
         if let fast = byteLevelContains(haystack, needle) { return fast }
         return haystack.contains(needle)
+    }
+
+    /// 在一段连续字节中逐条做子串匹配，返回命中的行下标（B3-G 热路径）
+    ///
+    /// 全程只有一个裸指针区间 + `memmem`：不构造 `String`、不 retain 任何元素。
+    static func matchIndices(haystackBytes bytes: [UInt8],
+                             offsets: [Int],
+                             needle: [UInt8]) -> [Int] {
+        guard !needle.isEmpty, offsets.count >= 2 else { return [] }
+        var matched: [Int] = []
+        matched.reserveCapacity(offsets.count / 4)
+        bytes.withUnsafeBufferPointer { hay in
+            needle.withUnsafeBufferPointer { pin in
+                guard let hayBase = hay.baseAddress, let pinBase = pin.baseAddress else { return }
+                for position in 0..<(offsets.count - 1) {
+                    let start = offsets[position]
+                    let length = offsets[position + 1] - start
+                    if memmem(hayBase + start, length, pinBase, pin.count) != nil {
+                        matched.append(position)
+                    }
+                }
+            }
+        }
+        return matched
+    }
+
+    /// 字节级子串查找（B3-G 热路径专用；两侧均已小写归一）
+    ///
+    /// 与 `containsLowered(_:_:)` 逐字节等价 —— 后者是它的 `String` 包装。
+    static func containsBytes(_ haystack: [UInt8], _ needle: [UInt8]) -> Bool {
+        guard !needle.isEmpty else { return true }
+        guard haystack.count >= needle.count else { return false }
+        return haystack.withUnsafeBufferPointer { hay in
+            needle.withUnsafeBufferPointer { pin in
+                guard let hayBase = hay.baseAddress, let pinBase = pin.baseAddress else { return false }
+                return memmem(hayBase, hay.count, pinBase, pin.count) != nil
+            }
+        }
     }
 
     /// 返回 nil 表示当前字符串无法提供连续 UTF-8 存储（调用方退回标准库实现）

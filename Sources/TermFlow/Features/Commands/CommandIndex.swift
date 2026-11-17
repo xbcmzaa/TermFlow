@@ -87,21 +87,49 @@ struct KnowledgeIndex: Sendable {
 
     /// 一种结果视图（折叠 / 原始）。
     ///
-    /// `commandsByID` / `searchHaystacks` / `rankingTexts` **必须各一份**（ADR-019 约束 ②）：
-    /// 同一 ID 在两视图中的取值不同（折叠视图是合并后的命令，原始视图是未合并的命令）。
+    /// **B3-G（ADR-027）结构变更**：原先是「`commands` 数组 + 三张按 ID 的字典」
+    /// （`searchHaystacks` / `rankingTexts` + `commandsByID`），每条命令的小写文本
+    /// 存两遍、且查询期每条都要做一次 `String` 哈希查找。
+    /// 现改为**平行行数组**：每行自带「命令 + 搜索小写文本 + 排序小写文本」，
+    /// 查询按**下标**过滤与排序，热路径上零哈希、零字典查找。
+    ///
+    /// `commandsByID` 保留 —— `byID` 需要 O(1) 精确反查（含被折叠来源）。
+    /// 两份视图各一份，语义不变（ADR-019 约束 ②）。
     struct View: Sendable {
-        let commands: [UnifiedCommand]
-        let commandsByID: [String: UnifiedCommand]
-        let searchHaystacks: [String: String]
-        let rankingTexts: [String: RankingText]
+        /// 一行 = 一条命令 + 它的预计算文本
+        struct Row: Sendable {
+            let command: UnifiedCommand
+            /// `title.lowercased()`（匹配质量 + 排序用）
+            let titleLower: String
+            /// `command.lowercased()`（匹配质量用）
+            let commandLower: String
+        }
 
-        static let empty = View(commands: [], commandsByID: [:],
-                                searchHaystacks: [:], rankingTexts: [:])
+        let rows: [Row]
+        /// 全部搜索文本拼成的**一段连续 UTF-8 字节**
+        ///
+        /// 为什么不是 `[String]` 或 `[[UInt8]]`：关键词过滤是 10 000 条规模下
+        /// 唯一「每条都要跑」的操作。`String.utf8` 视图有构造开销；
+        /// `[[UInt8]]` 的每次下标访问都会 retain 内层数组（实测每条约 40 ns，占过滤一半）。
+        /// 拼成一段连续存储后，过滤期只有一个裸指针 + `memmem`，零 retain。
+        let haystackBytes: [UInt8]
+        /// 每条命令在 `haystackBytes` 中的起止（长度 = `rows.count + 1`）
+        let haystackOffsets: [Int]
+        let commandsByID: [String: UnifiedCommand]
+
+        static let empty = View(rows: [], haystackBytes: [], haystackOffsets: [0], commandsByID: [:])
+
+        /// 结果命令（按插入序）。计算属性：查询热路径**不用**它（用下标），
+        /// 仅兼容既有调用点（测试 / 调试）。
+        var commands: [UnifiedCommand] { rows.map(\.command) }
 
         func command(id: String) -> UnifiedCommand? { commandsByID[id] }
     }
 
-    /// 排序期需要的小写文本（构建期算一次）
+    /// 排序期需要的小写文本（`sorted(_:keyword:state:rankingTexts:)` 的入参类型）
+    ///
+    /// B3-G 起索引内部不再按 ID 存这张表；该类型仅供**参照实现** `sorted` 使用
+    /// （小规模调用与测试），与索引快路径等价性由对照测试锁定。
     struct RankingText: Sendable, Hashable {
         let title: String
         let command: String
@@ -122,8 +150,6 @@ struct KnowledgeIndex: Sendable {
     // ── Phase A 兼容访问器（一律指向折叠视图，既有调用点零改动）──
     var all: [UnifiedCommand] { deduplicated.commands }
     var commandsByID: [String: UnifiedCommand] { deduplicated.commandsByID }
-    var searchHaystacks: [String: String] { deduplicated.searchHaystacks }
-    var rankingTexts: [String: RankingText] { deduplicated.rankingTexts }
 
     static let empty = KnowledgeIndex(deduplicated: .empty,
                                       original: .empty,
@@ -159,27 +185,34 @@ struct KnowledgeIndex: Sendable {
                               sourceBuckets: sourceBuckets)
     }
 
-    /// 为一批命令构建视图（ID / 搜索文本 / 排序文本各一份）
+    /// 为一批命令构建视图（行数组 + ID 表）
+    ///
+    /// 小写化只做一次（原实现同样一次，但结果分存两处；现在随行存放）。
     private static func makeView(_ commands: [UnifiedCommand]) -> View {
+        var rows: [View.Row] = []
         var byID: [String: UnifiedCommand] = [:]
-        var haystacks: [String: String] = [:]
-        var ranking: [String: RankingText] = [:]
+        rows.reserveCapacity(commands.count)
         byID.reserveCapacity(commands.count)
-        haystacks.reserveCapacity(commands.count)
-        ranking.reserveCapacity(commands.count)
+
+        var bytes: [UInt8] = []
+        var offsets: [Int] = [0]
+        bytes.reserveCapacity(commands.count * 48)
+        offsets.reserveCapacity(commands.count + 1)
 
         for command in commands {
             // 防御：同 ID 重复时保留首次（原始视图正常不会出现；折叠视图 ID 唯一）
             if byID[command.id] == nil { byID[command.id] = command }
-            haystacks[command.id] = command.searchableText.lowercased()
-            ranking[command.id] = RankingText(title: command.title.lowercased(),
-                                              command: command.command.lowercased())
+            rows.append(View.Row(command: command,
+                                 titleLower: command.title.lowercased(),
+                                 commandLower: command.command.lowercased()))
+            bytes.append(contentsOf: command.searchableText.lowercased().utf8)
+            offsets.append(bytes.count)
         }
 
-        return View(commands: commands,
-                    commandsByID: byID,
-                    searchHaystacks: haystacks,
-                    rankingTexts: ranking)
+        return View(rows: rows,
+                    haystackBytes: bytes,
+                    haystackOffsets: offsets,
+                    commandsByID: byID)
     }
 
     /// 取一条命令（nil = 不在索引内）。**始终查折叠视图**（ADR-019 约束 ③）

@@ -43,6 +43,16 @@ struct PresetCommandAdapter: CommandSourceAdapter {
             .map { makeCommand(from: $0) }
     }
 
+    /// 目录条目（B4）：跳过 `matches(context:)` 五道门与停用过滤，字段映射与 `entries(context:)` 完全一致。
+    ///
+    /// 为什么**包含已停用的预置**：命令中心要承担「管理」职责，用户必须能看见被自己停用的命令
+    /// 并重新启用 —— 旧管理页正是这么做的（置灰展示 + 开关）。
+    /// **停用状态由 UI 层用 `CommandPresetStateStore` 标注**（本 Adapter 不携带该状态，
+    /// 与既有「预置内容在代码、启停在表」的分离原则一致）。
+    func catalogEntries() -> [UnifiedCommand] {
+        presets.map { makeCommand(from: $0) }
+    }
+
     // MARK: 字段映射
 
     private func makeCommand(from preset: PresetCommand) -> UnifiedCommand {

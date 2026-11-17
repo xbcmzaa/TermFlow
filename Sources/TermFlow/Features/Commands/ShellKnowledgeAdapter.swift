@@ -40,6 +40,11 @@ struct ShellKnowledgeAdapter: CommandSourceAdapter {
         specs.map { makeCommand(from: $0) }
     }
 
+    /// 目录条目（B4）：Shell 知识库本就不做上下文过滤，与 `entries(context:)` 结果一致。
+    func catalogEntries() -> [UnifiedCommand] {
+        specs.map { makeCommand(from: $0) }
+    }
+
     // MARK: 字段映射
 
     private func makeCommand(from spec: CommandSpec) -> UnifiedCommand {

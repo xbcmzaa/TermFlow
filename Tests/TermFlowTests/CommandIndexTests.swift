@@ -431,5 +431,6 @@ struct CommandIndexTests {
         let kind: CommandSourceKind = .shellKnowledge
         let commands: [UnifiedCommand]
         func entries(context: CommandCenterContext) -> [UnifiedCommand] { commands }
+        func catalogEntries() -> [UnifiedCommand] { commands }
     }
 }

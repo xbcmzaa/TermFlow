@@ -87,6 +87,9 @@ final class CommandCenterQueryService: CommandQueryService, @unchecked Sendable 
     func invalidateCache() {
         lock.lock()
         cache.removeAll(keepingCapacity: true)
+        // 目录索引同样来自这批 Adapter —— 来源数据变了它也过期
+        catalogSnapshot = nil
+        catalogCacheKey = nil
         lock.unlock()
     }
 
@@ -106,6 +109,23 @@ final class CommandCenterQueryService: CommandQueryService, @unchecked Sendable 
         return buildCount
     }
 
+    /// 目录索引缓存（**与上下文索引彼此独立**）
+    ///
+    /// 目录索引的来源是 `adapter.catalogEntries()`（不做会话上下文过滤），
+    /// 与 `cache`（按上下文签名分桶）**不是同一份数据**，因此单独缓存。
+    /// Key = 调用方给的「来源快照签名」—— 数据变了就该重建。
+    private var catalogCacheKey: String?
+    private var catalogSnapshot: KnowledgeIndex?
+    /// 目录索引的构建次数（诊断 / 测试用）
+    private var catalogBuildCount = 0
+
+    /// 目录索引的构建次数（诊断 / 测试用）
+    var catalogIndexBuildCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return catalogBuildCount
+    }
+
     // MARK: 查询
 
     func query(_ query: CommandQuery, context: CommandCenterContext) -> [UnifiedCommand] {
@@ -119,7 +139,81 @@ final class CommandCenterQueryService: CommandQueryService, @unchecked Sendable 
                state: DynamicCommandState) -> [UnifiedCommand] {
         let index = index(for: context)
         // 去重视图 / 原始视图：**同一次构建产出**，翻转开关不重建索引（ADR-019 约束 ①②）
-        let view = index.view(deduplicated: query.deduplicatesResults)
+        return Self.project(index.view(deduplicated: query.deduplicatesResults),
+                            query: query,
+                            state: state)
+    }
+
+    // MARK: 目录查询（B4）
+
+    /// 目录查询（**不做会话上下文过滤**）
+    ///
+    /// 用于命令中心的「全量命令目录」：用户在**没有绑定任何会话**时浏览四类来源的全部命令。
+    ///
+    /// 与 `query(_:context:state:)` 的唯一差别是**数据来源**：
+    /// - `query` → `index(for: context)` → `adapter.entries(context:)`（**会话过滤后**）
+    /// - `catalog` → `catalogIndex(snapshotKey:)` → `adapter.catalogEntries()`（**未过滤**）
+    ///
+    /// **过滤 / 排序逻辑完全共用**（`Self.project`）—— 两者的结果集合语义一致，
+    /// 只有「进入集合之前」的那一步不同。
+    ///
+    /// - Parameter snapshotKey: 来源快照签名（数据变了就换 key，触发重建）
+    func catalog(_ query: CommandQuery,
+                 snapshotKey: String,
+                 state: DynamicCommandState) -> [UnifiedCommand] {
+        let index = catalogIndex(snapshotKey: snapshotKey)
+        return Self.project(index.view(deduplicated: query.deduplicatesResults),
+                            query: query,
+                            state: state)
+    }
+
+    /// 取（或构建）目录索引快照
+    func catalogIndex(snapshotKey: String) -> KnowledgeIndex {
+        lock.lock()
+        if let cached = catalogSnapshot, catalogCacheKey == snapshotKey {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        // 构建在锁外进行（只读不可变快照，幂等）
+        var entries: [UnifiedCommand] = []
+        entries.reserveCapacity(512)
+        for adapter in adapters {
+            entries.append(contentsOf: adapter.catalogEntries())
+        }
+        let built = KnowledgeIndex.build(entries)
+
+        lock.lock()
+        if let existing = catalogSnapshot, catalogCacheKey == snapshotKey {
+            lock.unlock()
+            return existing
+        }
+        catalogSnapshot = built
+        catalogCacheKey = snapshotKey
+        catalogBuildCount += 1
+        lock.unlock()
+        return built
+    }
+
+    /// 失效目录索引（来源数据变化时调用）
+    func invalidateCatalogCache() {
+        lock.lock()
+        catalogSnapshot = nil
+        catalogCacheKey = nil
+        lock.unlock()
+    }
+
+    // MARK: 共用投影层（过滤 + 排序）
+
+    /// 从一个结果视图投影出最终结果（过滤 + 排序 + 截断）
+    ///
+    /// **B4 抽出**：会话查询与目录查询共用同一份投影逻辑 ——
+    /// 两者的差别只在「进入集合前的数据来源」，**不在**「集合内怎么筛、怎么排」。
+    /// 抽出来是为了杜绝「面板按一套规则排、目录按另一套规则排」的语义漂移。
+    private static func project(_ view: KnowledgeIndex.View,
+                                query: CommandQuery,
+                                state: DynamicCommandState) -> [UnifiedCommand] {
         let rows = view.rows
         guard !rows.isEmpty else { return [] }
 

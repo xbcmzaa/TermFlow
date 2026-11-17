@@ -36,6 +36,14 @@ struct UserSnippetAdapter: CommandSourceAdapter {
             .map { makeCommand(from: $0) }
     }
 
+    /// 目录条目（B4）：跳过 `isVisible(in:)` 会话过滤，字段映射与 `entries(context:)` 完全一致。
+    ///
+    /// 「这条自定义命令能不能用于当前会话」仍由 `entries(context:)` 判定 ——
+    /// 目录里能看见 ≠ 能在当前会话里用。
+    func catalogEntries() -> [UnifiedCommand] {
+        snippets.map { makeCommand(from: $0) }
+    }
+
     // MARK: 字段映射
 
     private func makeCommand(from snippet: Snippet) -> UnifiedCommand {

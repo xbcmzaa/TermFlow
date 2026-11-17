@@ -41,7 +41,24 @@ struct NetworkKnowledgeAdapter: CommandSourceAdapter {
         guard context.vendor == vendor else { return [] }
 
         var result: [UnifiedCommand] = []
-        append(commands, path: [], context: context, into: &result)
+        append(commands, path: [], isVisible: { $0.isVisible(in: context.currentCLIMode) },
+               into: &result)
+        return result
+    }
+
+    /// 目录条目（B4）：跳过厂商门与模式门。
+    ///
+    /// 为什么可以跳过厂商门：**本 Adapter 持有的树本身就是本厂商的** ——
+    /// 厂商隔离由**数据来源**保证（`NetworkCommandRepository.loadCommands(for:)` 只读本厂商那一份 JSON），
+    /// 与 `entries(context:)` 里那道门互为冗余，而不是绕过隔离。
+    /// 命令中心展示四家厂商的命令时，每家各建一个本 Adapter，条目天然按来源分开。
+    ///
+    /// 模式门（`allowedModes`）在目录里**不隐藏条目**，而是**如实展示在详情里**
+    /// （`CommandKnowledgeDetailView` 的「模式要求」区块）—— 目录回答「有哪些命令」，
+    /// 「当前能不能用」交给 `entries(context:)`。
+    func catalogEntries() -> [UnifiedCommand] {
+        var result: [UnifiedCommand] = []
+        append(commands, path: [], isVisible: { _ in true }, into: &result)
         return result
     }
 
@@ -49,19 +66,19 @@ struct NetworkKnowledgeAdapter: CommandSourceAdapter {
 
     private func append(_ nodes: [NetworkCommandNode],
                         path: [String],
-                        context: CommandCenterContext,
+                        isVisible: (NetworkCommandNode) -> Bool,
                         into result: inout [UnifiedCommand]) {
         for node in nodes {
             // 防串库：条目自校验（与 `NetworkCommandRepository` 的校验同源，不替代它）
             guard node.vendor == vendor else { continue }
             let fullPath = (path + [node.name]).joined(separator: " ")
-            if node.isVisible(in: context.currentCLIMode) {
+            if isVisible(node) {
                 result.append(makeCommand(from: node, fullPath: fullPath))
             }
             // 子节点独立判断可见性：父命令不可见不代表子命令都不可见
             // （例如父节点 allowedModes 受限而子节点模式无关）。
             if !node.children.isEmpty {
-                append(node.children, path: path + [node.name], context: context, into: &result)
+                append(node.children, path: path + [node.name], isVisible: isVisible, into: &result)
             }
         }
     }

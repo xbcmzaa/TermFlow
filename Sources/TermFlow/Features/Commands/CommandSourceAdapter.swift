@@ -115,6 +115,25 @@ protocol CommandSourceAdapter: Sendable {
     var kind: CommandSourceKind { get }
     /// 读取条目（可按上下文过滤）
     func entries(context: CommandCenterContext) -> [UnifiedCommand]
+
+    // MARK: 目录条目（B4）
+
+    /// 目录条目（**不做会话上下文过滤**）
+    ///
+    /// B4 新增，用途只有一个：**命令中心的「全量命令目录」**——
+    /// 让用户在没有绑定任何会话的情况下浏览四类来源的全部命令。
+    ///
+    /// 与 `entries(context:)` 的关系（**语义边界，不可混淆**）：
+    /// - `entries(context:)` = **会话上下文过滤**（面板 / 快捷栏 / 补全 / 快捷命令栏全用它，语义一字未改）；
+    /// - `catalogEntries()` = **同一份字段映射**，只**跳过过滤**。
+    ///
+    /// 三条约束：
+    /// 1. 只允许**跳过过滤**，**不得**改写字段映射 —— 目录条目与上下文条目必须字段级一致，
+    ///    否则「在目录里看到的详情」与「在面板里看到的详情」会说法不一；
+    /// 2. 不得产出 `.autoExecuteAllowed`（同既有约束，仍由守卫脚本把关）；
+    /// 3. 「这条命令能否用于当前会话」仍由 `entries(context:)` 判定 ——
+    ///    **不得**因为目录里能看见就允许直接使用（任务书 §6.4 各协议独立性）。
+    func catalogEntries() -> [UnifiedCommand]
 }
 
 // MARK: - 查询条件

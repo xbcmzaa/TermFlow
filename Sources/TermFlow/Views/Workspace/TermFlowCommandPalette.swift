@@ -153,7 +153,7 @@ struct TermFlowCommandPalette: View {
         ))
         list.append(PaletteEntry(
             group: "工作区", icon: "terminal",
-            title: "命令中心", subtitle: "快捷命令与命令补全的统一入口",
+            title: "快捷命令设置", subtitle: "在设置中管理命令库与命令补全行为",
             shortcut: nil, disabledNote: nil,
             action: {
                 isPresented = false

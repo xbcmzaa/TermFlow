@@ -23,56 +23,43 @@ enum CommandUISnapshotRunner {
 
         let store = SnippetStore()
 
-        // 1. B4 命令中心 · 快捷命令区（侧栏 + 来源筛选 + 命令列表 + 详情）
-        let catalogModel = CommandCenterCatalogModel(snippetStore: store)
-        // 预选一条系统预置命令：详情区（命令说明 / 参数 / 适用范围 / 操作条）才有实际内容，
-        // 与运行时的交互形态一致（空详情区在报告里没有核对价值）。
-        catalogModel.selectionID = catalogModel.commands.first(where: { $0.source == .systemPreset })?.id
-        for appearance in [Appearance.light, .dark] {
-            captureRoot(CommandCenterLayout(section: .constant(.quickCommands),
-                                            model: catalogModel,
-                                            context: nil,
-                                            fillTarget: nil),
-                        title: "命令中心 · 快捷命令（\(appearance.rawValue)）",
-                        size: NSSize(width: 1120, height: 720),
-                        appearance: appearance,
-                        to: outDir.appendingPathComponent("b4-command-center-quick-\(appearance.rawValue).png"))
+        // 命令管理 / 配置已收敛到「设置 › 终端与命令」两个独立分区。
+        // 设置页内容比窗口高，统一用离屏渲染取完整分区（真实窗口会被屏幕高度钳制）。
+        // 每个分区深浅两色；另出默认页与较小 / 较大窗口尺寸核对。
+        func captureSettings(_ section: SettingsView.SettingsSection,
+                             title: String, file: String,
+                             size: NSSize, appearances: [Appearance] = [.light, .dark]) {
+            for appearance in appearances {
+                SettingsView.debugInitialSection = section
+                captureOffscreen(SettingsView(),
+                                 size: size,
+                                 appearance: appearance,
+                                 to: outDir.appendingPathComponent(
+                                    file.replacingOccurrences(of: ".png", with: "-\(appearance.rawValue).png")))
+            }
+            SettingsView.debugInitialSection = nil
+            NSLog("CommandUISnapshot: %@ 完成", title)
         }
 
-        // 2. B4 命令中心 · 命令补全区
-        for appearance in [Appearance.light, .dark] {
-            captureRoot(CommandCenterLayout(section: .constant(.completion),
-                                            model: catalogModel,
-                                            context: nil,
-                                            fillTarget: nil),
-                        title: "命令中心 · 命令补全（\(appearance.rawValue)）",
-                        size: NSSize(width: 1120, height: 720),
-                        appearance: appearance,
-                        to: outDir.appendingPathComponent("b4-command-center-completion-\(appearance.rawValue).png"))
-        }
-
-        // 3. B4 命令中心 · 窄窗口（900×560）
-        captureRoot(CommandCenterLayout(section: .constant(.quickCommands),
-                                        model: catalogModel,
-                                        context: nil,
-                                        fillTarget: nil),
-                    title: "命令中心 · 窄窗口",
-                    size: NSSize(width: 900, height: 560),
-                    appearance: .light,
-                    to: outDir.appendingPathComponent("b4-command-center-narrow.png"))
-
-        // 4. B4 设置页 · 终端增强（命令补全分组 + 「前往命令中心」入口）
-        //
-        // 设置页内容比窗口更高，离屏渲染才能完整取到「命令补全」分组（含迁移后的
-        // 「前往命令中心」行），真实窗口会被屏幕高度钳制。
-        for appearance in [Appearance.light, .dark] {
-            SettingsView.debugInitialSection = .enhancements
-            captureOffscreen(SettingsView(),
-                             size: NSSize(width: 900, height: 1200),
-                             appearance: appearance,
-                             to: outDir.appendingPathComponent("b4-settings-enhancements-\(appearance.rawValue).png"))
-        }
-        SettingsView.debugInitialSection = nil
+        // 1. 设置 · 终端与命令 › 快捷命令（默认 / 深浅色）
+        captureSettings(.quickCommands, title: "设置 · 快捷命令",
+                        file: "settings-quick-commands.png",
+                        size: NSSize(width: 900, height: 1200))
+        // 2. 设置 · 终端与命令 › 命令补全（深浅色）
+        captureSettings(.commandCompletion, title: "设置 · 命令补全",
+                        file: "settings-command-completion.png",
+                        size: NSSize(width: 900, height: 1200))
+        // 3. 设置默认页（深浅色，核对侧栏分组与标题体系）
+        captureSettings(.general, title: "设置 · 默认页",
+                        file: "settings-default.png",
+                        size: NSSize(width: 900, height: 900))
+        // 4. 快捷命令页 · 较小窗口（800×720）与较大窗口（1200×900）
+        captureSettings(.quickCommands, title: "设置 · 快捷命令 · 较小窗口",
+                        file: "settings-quick-commands-small.png",
+                        size: NSSize(width: 800, height: 720), appearances: [.light])
+        captureSettings(.quickCommands, title: "设置 · 快捷命令 · 较大窗口",
+                        file: "settings-quick-commands-large.png",
+                        size: NSSize(width: 1200, height: 900), appearances: [.light])
 
         // 4. 预置详情
         if let preset = PresetCommandLibrary.byID("cisco.ios.show-running-config") {

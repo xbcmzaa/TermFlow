@@ -1143,21 +1143,30 @@ struct SnapshotRenderTests {
             store.upsert(snippet)
         }
 
-        // B4：旧的「命令管理」弹窗已删除，改渲染命令中心（快捷命令区）
-        let catalogModel = CommandCenterCatalogModel(snippetStore: store)
+        // 命令管理已收敛到「设置 › 终端与命令 › 快捷命令」；渲染该设置页分区
         let center = try #require(
             renderViewPNG(
-                CommandCenterLayout(section: .constant(.quickCommands),
-                                    model: catalogModel,
-                                    context: nil,
-                                    fillTarget: nil),
-                size: CGSize(width: 1120, height: 720)
+                QuickCommandsSettingsPane(),
+                size: CGSize(width: 900, height: 1200)
             ),
-            "命令中心离屏渲染失败"
+            "快捷命令设置页离屏渲染失败"
         )
-        #expect(center.count > 20_000, "命令中心应有实际内容")
+        #expect(center.count > 20_000, "快捷命令设置页应有实际内容")
         if let dir = Self.archiveDir() {
-            try center.write(to: dir.appendingPathComponent("command-center.png"))
+            try center.write(to: dir.appendingPathComponent("settings-quick-commands.png"))
+        }
+
+        // 命令补全设置页（纯行为配置）
+        let completionPane = try #require(
+            renderViewPNG(
+                CommandCompletionSettingsPane(),
+                size: CGSize(width: 900, height: 1000)
+            ),
+            "命令补全设置页离屏渲染失败"
+        )
+        #expect(completionPane.count > 15_000, "命令补全设置页应有实际内容")
+        if let dir = Self.archiveDir() {
+            try completionPane.write(to: dir.appendingPathComponent("settings-command-completion.png"))
         }
 
         // v0.36.0：横向 chips 已改为「快捷命令」单一入口（面板另行渲染）

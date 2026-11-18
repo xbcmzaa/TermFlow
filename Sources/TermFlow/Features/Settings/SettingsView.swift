@@ -12,7 +12,6 @@ import AppKit
 
 struct SettingsView: View {
     @ObservedObject private var settings = TerminalSettings.shared
-    @Environment(\.openWindow) private var openWindow
     @State private var monoFamilies: [String] = []
     @State private var section: SettingsSection = .general
     /// 侧栏「AI 助手」分组展开状态（v0.28.98：默认收起，点击标题展开）
@@ -54,6 +53,10 @@ struct SettingsView: View {
         /// 终端内容区域外观（主题、ANSI、光标、选区）
         case appearanceTheme = "外观与主题"
         case enhancements = "终端增强"
+        /// 快捷命令管理（查看/搜索/增删改/分类/参数/描述/收藏）—— 从命令中心迁回设置
+        case quickCommands = "快捷命令"
+        /// 命令补全行为配置（字段沿用原有实现，不新增配置项）
+        case commandCompletion = "命令补全"
         /// 终端文本识别与着色规则
         case highlight = "高亮规则"
         case connections = "连接"
@@ -72,6 +75,8 @@ struct SettingsView: View {
         static let navGroups: [(title: String, items: [SettingsSection])] = [
             ("通用", [.general, .appearance]),
             ("终端", [.terminal, .appearanceTheme, .highlight, .enhancements]),
+            // 设置负责「管理」：快捷命令内容 + 命令补全行为（终端只负责「使用」）
+            ("终端与命令", [.quickCommands, .commandCompletion]),
             ("连接", [.connections, .sftp, .monitor]),
             ("效率", [.shortcuts]),
             ("其他", [.about]),
@@ -85,6 +90,8 @@ struct SettingsView: View {
             case .terminal: return "terminal"
             case .appearanceTheme: return "paintpalette"
             case .enhancements: return "wand.and.stars"
+            case .quickCommands: return "bolt"
+            case .commandCompletion: return "chevron.left.forwardslash.chevron.right"
             case .highlight: return "highlighter"
             case .connections: return "server.rack"
             case .shortcuts: return "command"
@@ -106,6 +113,8 @@ struct SettingsView: View {
             case .terminal: return "terminal"
             case .appearanceTheme: return "appearance-theme"
             case .enhancements: return "enhancements"
+            case .quickCommands: return "quick-commands"
+            case .commandCompletion: return "command-completion"
             case .highlight: return "highlight"
             case .connections: return "connections"
             case .shortcuts: return "shortcuts"
@@ -162,6 +171,12 @@ struct SettingsView: View {
             if Self.isAISection(section) {
                 aiGroupExpanded = true
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .termFlowNavigateSettings)) { note in
+            // 已打开的设置窗直接切到目标分区（命令管理 / 配置入口从工作区跳转过来）
+            guard let key = note.object as? String,
+                  let target = SettingsSection.allCases.first(where: { $0.key == key }) else { return }
+            section = target
         }
         .onReceive(NotificationCenter.default.publisher(for: .termFlowShowAbout)) { _ in
             section = .about
@@ -275,8 +290,8 @@ struct SettingsView: View {
                     .foregroundStyle(TermFlowPalette.textPrimary)
             }
             .padding(.leading, 20)
-            .padding(.top, 46)
-            .padding(.bottom, 20)
+            .padding(.top, 38)
+            .padding(.bottom, 14)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
@@ -300,13 +315,13 @@ struct SettingsView: View {
             .scrollIndicators(.hidden)
             .padding(.horizontal, 10)
 
-            Spacer(minLength: 16)
+            Spacer(minLength: 4)
 
             Text("版本 \(appVersion)")
                 .font(.system(size: 10))
                 .foregroundStyle(TermFlowPalette.textTertiary)
                 .padding(.horizontal, 20)
-                .padding(.bottom, 18)
+                .padding(.bottom, 12)
         }
         .frame(width: 216)
         .frame(maxHeight: .infinity, alignment: .top)
@@ -320,8 +335,8 @@ struct SettingsView: View {
             .foregroundStyle(TermFlowPalette.textTertiary)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 10)
-            .padding(.top, 14)
-            .padding(.bottom, 4)
+            .padding(.top, 10)
+            .padding(.bottom, 2)
     }
 
     /// AI 助手分组标题：点击折叠/展开两个子项（v0.28.80：此前只能展开、无法收起）
@@ -344,8 +359,8 @@ struct SettingsView: View {
             }
             .foregroundStyle(TermFlowPalette.textSecondary)
             .padding(.horizontal, 10)
-            .frame(height: 33)
-            .padding(.top, 4)
+            .frame(height: 30)
+            .padding(.top, 2)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -371,7 +386,7 @@ struct SettingsView: View {
             }
             .padding(.horizontal, 10)
             .padding(.leading, indented ? 18 : 0)
-            .frame(height: 33)
+            .frame(height: 30)
             .background(
                 RoundedRectangle(cornerRadius: 8)
                     .fill(selected ? TermFlowPalette.panelBackground : Color.clear)
@@ -417,6 +432,8 @@ struct SettingsView: View {
         case .terminal: terminalPane
         case .appearanceTheme: TerminalAppearancePane()
         case .enhancements: enhancementsPane
+        case .quickCommands: QuickCommandsSettingsPane()
+        case .commandCompletion: CommandCompletionSettingsPane()
         case .highlight: HighlightRulesSettingsPane()
         case .connections: connectionsPane
         case .shortcuts: shortcutsPane
@@ -593,68 +610,8 @@ struct SettingsView: View {
                     .padding(.vertical, 10)
             }
 
-            SettingsGroup("命令补全") {
-                // B4：设置页只保留**行为配置**。
-                // 「命令管理」（补全提示的置顶 / 频次 / 加锁 / 删除 / 自定义补全命令）
-                // 属于**命令内容管理**，已迁移到命令中心的「命令补全」区 ——
-                // 设置页不再承担命令内容管理职责，也不与命令中心形成两套入口。
-                SettingsRow("命令提示", subtitle: "输入时弹出历史和常见命令建议",
-                            showsDivider: true) {
-                    toggle($settings.suggestionEnabled)
-                }
-                if settings.suggestionEnabled {
-                    SettingsRow("候选数量上限") {
-                        HStack(spacing: 10) {
-                            Text("\(settings.maxSuggestions) 条")
-                                .font(.system(size: 12, design: .monospaced))
-                                .foregroundStyle(TermFlowPalette.textSecondary)
-                            Stepper("", value: $settings.maxSuggestions, in: 3...15)
-                                .labelsHidden()
-                        }
-                    }
-                    SettingsRow("最少触发字符") {
-                        HStack(spacing: 10) {
-                            Text("\(settings.suggestionMinChars) 字符")
-                                .font(.system(size: 12, design: .monospaced))
-                                .foregroundStyle(TermFlowPalette.textSecondary)
-                            Stepper("", value: $settings.suggestionMinChars, in: 1...3)
-                                .labelsHidden()
-                        }
-                    }
-                    SettingsRow("候选显示中文说明") { toggle($settings.suggestionChineseDescriptions) }
-                    SettingsRow("候选显示分类图标") {
-                        toggle($settings.suggestionShowIcons)
-                    }
-                    SettingsRow("显示命令知识详情", subtitle: "候选下方展示参数、别名与插入模板（仅展示，不影响按键）", showsDivider: true) {
-                        toggle($settings.suggestionShowsKnowledgeDetail)
-                    }
-                }
-                // 这两项由「终端行为」迁入：无论命令提示是否开启都保留唯一入口
-                SettingsRow("↑↓ 键优先切换历史命令", subtitle: "↑ / ↓ 在命令历史中切换") {
-                    toggle($settings.arrowKeysNavigateHistory)
-                }
-                SettingsRow("远程路径补全", subtitle: "补全远端文件与目录路径", showsDivider: true) {
-                    toggle($settings.remotePathCompletionEnabled)
-                }
-                // B4：设置页 → 命令中心的入口（了解与管理命令内容）
-                SettingsRow("命令中心",
-                            subtitle: "查看与管理系统预置、Shell 与网络设备知识库命令，管理补全提示",
-                            showsDivider: false) {
-                    Button {
-                        openWindow(id: CommandCenterWindow.windowID)
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text("前往命令中心")
-                            Image(systemName: "arrow.right")
-                                .font(.system(size: 10, weight: .semibold))
-                        }
-                    }
-                    .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
-                    .controlSize(.small)
-                    .clickableCursor()
-                    .help("打开命令中心：快捷命令与命令补全")
-                }
-            }
+            // 命令补全配置已迁至独立分区「终端与命令 → 命令补全」（见 CommandCompletionSettingsPane）。
+            // 命令内容管理已迁至独立分区「终端与命令 → 快捷命令」（见 QuickCommandsSettingsPane）。
 
             SettingsGroup("Shell 集成") {
                 SettingsRow("目标 Shell",

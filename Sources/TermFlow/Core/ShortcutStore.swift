@@ -374,8 +374,10 @@ extension Notification.Name {
     static let termFlowToggleLegacyCommandPalette = Notification.Name("termFlowToggleLegacyCommandPalette")
     /// 打开设置窗口（菜单 ⌘, / 可录制快捷键的统一分发通道）
     static let termFlowOpenSettings = Notification.Name("termFlowOpenSettings")
-    /// 打开命令管理弹窗（单一归属：MainWorkspaceView）
+    /// 打开命令管理（现统一为：打开设置并定位到命令分区；object = SettingsSection.key）
     static let termFlowOpenCommandManager = Notification.Name("termFlowOpenCommandManager")
+    /// 导航到设置的指定分区（object = SettingsSection.key；设置窗已开时直接切页）
+    static let termFlowNavigateSettings = Notification.Name("termFlowNavigateSettings")
     /// 右侧面板因窗口过窄无法展开（由 MainWorkspaceView 弹出提示，不再静默失败）
     static let termFlowRightSidebarBlocked = Notification.Name("termFlowRightSidebarBlocked")
 }

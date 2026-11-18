@@ -65,8 +65,7 @@ struct MainWorkspaceView: View {
                                      DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                                          showFileBroadcast = true
                                      }
-                                 },
-                                 onOpenCommandCenter: { openCommandCenter() })
+                                 })
 
             panesRow
         }
@@ -230,8 +229,8 @@ struct MainWorkspaceView: View {
         .onReceive(NotificationCenter.default.publisher(for: .termFlowOpenSettings)) { _ in
             openWindow(id: TermFlowAppDelegate.settingsWindowID)
         }
-        // B4：命令中心窗口单一归属（本视图）——SSH 底栏 / Telnet·串口底栏「管理」
-        // 经通知上浮，避免多处各自持有一份管理界面状态
+        // 命令管理入口单一归属（本视图）——SSH 底栏 / Telnet·串口底栏「管理」
+        // 经通知上浮到「设置 › 终端与命令 › 快捷命令」，终端工作区不各自持有一份管理界面
         .onReceive(NotificationCenter.default.publisher(for: .termFlowOpenCommandManager)) { _ in
             showQuickCommandPanel = false
             openCommandCenter()
@@ -317,9 +316,14 @@ struct MainWorkspaceView: View {
         .termFlowPanelCard()
     }
 
-    /// B4：打开命令中心（统一命令入口：快捷命令 + 命令补全）
+    /// 打开设置并定位到「终端与命令 → 快捷命令」——命令管理入口收敛到设置。
+    /// 设置窗未开时由 pendingSection 在创建时定位；已开时由通知直接切页。
     private func openCommandCenter() {
-        openWindow(id: CommandCenterWindow.windowID)
+        SettingsView.pendingSection = .quickCommands
+        NotificationCenter.default.post(
+            name: .termFlowNavigateSettings,
+            object: SettingsView.SettingsSection.quickCommands.key)
+        openWindow(id: TermFlowAppDelegate.settingsWindowID)
     }
 
     // MARK: 右侧固定功能导航 + 内容区

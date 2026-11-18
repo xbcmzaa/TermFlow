@@ -29,8 +29,6 @@ struct GlobalNavigationRail: View {
     var onToggleAppearance: () -> Void = {}
     /// 广播文件向导入口
     var onOpenFileBroadcast: () -> Void = {}
-    /// B4：打开命令中心（**不是**导航项 —— 不切换左栏内容，无选中态）
-    var onOpenCommandCenter: () -> Void = {}
     private let primaryItems: [RailItem] = [.connections, .files]
     @State private var showsFilesUnavailable = false
     @State private var showsFunctionMenu = false
@@ -42,7 +40,6 @@ struct GlobalNavigationRail: View {
             ForEach(primaryItems) { item in
                 railButton(item)
             }
-            commandCenterButton
             Spacer()
             transfersButton
             functionMenuButton
@@ -86,29 +83,6 @@ struct GlobalNavigationRail: View {
         .padding(.bottom, 10)
         .help("TermFlow")
         .accessibilityLabel("TermFlow")
-    }
-
-    /// B4：命令中心入口（打开独立窗口；不是导航项，永不选中）
-    ///
-    /// 与「设置」按钮同一形态（底部/顶部的窗口入口），但位置放在**主导航项之后** ——
-    /// 它是「命令」的一级入口，不是一个左栏视图。
-    private var commandCenterButton: some View {
-        Button(action: onOpenCommandCenter) {
-            VStack(spacing: 3) {
-                Image(systemName: "terminal")
-                    .font(.system(size: 16, weight: .regular))
-                Text("命令")
-                    .font(.system(size: 9))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-            }
-            .foregroundStyle(TermFlowPalette.textSecondary)
-            .frame(width: TermFlowPalette.railSelectionSize,
-                   height: TermFlowPalette.railSelectionSize)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain).clickableCursor()
-        .help("命令中心（快捷命令与命令补全）")
     }
 
     /// 左下角传输：打开传输中心 Popover（非导航项，永不选中）

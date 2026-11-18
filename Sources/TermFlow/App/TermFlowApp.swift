@@ -605,7 +605,7 @@ struct TermFlowApp: App {
     /// Swift 按声明顺序求值属性默认值，故置于下方 @StateObject/@ObservedObject 之前。
     private let legacyNamingMigrated = LegacyRenameMigration.migrateUserDefaultsIfNeeded()
     @StateObject private var appState = AppState(aiAssistant: .shared)
-    /// B4：改用全局共享实例 —— 命令中心是独立窗口场景，需要与主工作台看到**同一份**命令库
+    /// 全局共享实例 —— 主工作台与 Telnet/串口独立窗口的快捷命令栏看到**同一份**命令库
     @StateObject private var snippetStore = SnippetStore.shared
     /// v0.28.14：强调色设置（通用 › 强调色）——非「跟随系统」时给三个场景内容挂
     /// .tint，原生控件（按钮/开关/选中态）与 TermFlow 自绘元素统一取色
@@ -800,18 +800,8 @@ struct TermFlowApp: App {
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 780, height: 600)
 
-        // B4：命令中心 —— 主页面唯一的命令入口。
-        // 内含两个明确的功能：快捷命令（查找 / 管理 / 使用）与命令补全（输入时的智能辅助）。
-        // 旧的「命令管理」弹窗已被它吸收并删除；命令补全的内容管理从设置页迁移到
-        // 命令中心的「命令补全」区（设置页只保留行为配置）。
-        Window(CommandCenterWindow.title, id: CommandCenterWindow.windowID) {
-            CommandCenterView()
-                .environmentObject(appState)
-                .frame(minWidth: 900, minHeight: 560)
-                .tint(settings.accentTintColor)
-        }
-        .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 1120, height: 720)
+        // 命令管理 / 配置统一在「设置 › 终端与命令」（快捷命令 / 命令补全两个独立分区）。
+        // 不再提供独立的命令中心窗口：设置负责管理，终端负责使用。
 
         // v0.13.0：SFTP 浏览器窗口（本地 ↔ 远程；双向拖拽 / 智能上传 / 断点续传 / 预览 / Chmod）
         // v0.19.2：改名「SFTP 浏览器」；红绿灯融合（同主窗口）；外观跟随设置的字体/颜色外观项

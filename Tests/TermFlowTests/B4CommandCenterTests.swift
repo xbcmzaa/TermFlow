@@ -489,44 +489,51 @@ struct B4LegacyCleanupTests {
         }
     }
 
-    @Test("导航里不再有第二个「命令」项")
+    @Test("导航里不再有第二个「命令」项，主页面无命令管理入口")
     func railHasSingleCommandEntry() throws {
-        let source = try B4SourceScan.strippedSource("Sources/TermFlow/Views/Workspace/MainWorkspaceView.swift")
-        #expect(!source.contains("case snippets"), "RailItem 不应再有 snippets 分区")
-        #expect(source.contains("onOpenCommandCenter"), "主工作台应接入命令中心入口")
+        let rail = try B4SourceScan.strippedSource("Sources/TermFlow/Views/Workspace/GlobalNavigationRail.swift")
+        #expect(!rail.contains("commandCenterButton"), "左栏不应再有命令中心一级入口")
+        #expect(!rail.contains("命令中心"), "左栏不应出现命令中心文案")
+        let workspace = try B4SourceScan.strippedSource("Sources/TermFlow/Views/Workspace/MainWorkspaceView.swift")
+        #expect(!workspace.contains("case snippets"), "RailItem 不应再有 snippets 分区")
     }
 
-    @Test("设置页不再承担命令内容管理（补全命令管理迁到命令中心）")
-    func settingsNoLongerManagesCommandContent() throws {
-        let source = try B4SourceScan.strippedSource("Sources/TermFlow/Features/Settings/SettingsView.swift")
-        #expect(!source.contains("CommandCompletionManagerView.windowID"),
-                "设置页不应再直接打开补全命令管理窗口")
-        #expect(source.contains("CommandCenterWindow.windowID"),
-                "设置页应提供前往命令中心的入口")
-        // 行为配置项全部保留
+    @Test("命令中心独立窗口已删除；命令管理 / 配置收敛到设置两个独立分区")
+    func settingsOwnsCommandManagement() throws {
+        let app = try B4SourceScan.strippedSource("Sources/TermFlow/App/TermFlowApp.swift")
+        #expect(!app.contains("CommandCenterWindow.windowID"), "不应再注册命令中心独立窗口场景")
+        let files = try B4SourceScan.allSourceFiles()
+        for path in files {
+            let source = try B4SourceScan.strippedSource(path)
+            #expect(!source.contains("CommandCenterWindow"), "\(path) 仍引用命令中心窗口")
+        }
+        // 设置里两个独立分区
+        let settings = try B4SourceScan.strippedSource("Sources/TermFlow/Features/Settings/SettingsView.swift")
+        #expect(settings.contains("case quickCommands = \"快捷命令\""))
+        #expect(settings.contains("case commandCompletion = \"命令补全\""))
+        #expect(settings.contains("终端与命令"), "应有「终端与命令」分类")
+
+        // 命令补全行为配置项原样保留（在独立 pane 内，一项不增不减）
+        let completion = try B4SourceScan.strippedSource("Sources/TermFlow/Features/Settings/CommandCompletionSettingsPane.swift")
         for key in ["suggestionEnabled", "maxSuggestions", "suggestionMinChars",
                     "suggestionChineseDescriptions", "suggestionShowIcons",
                     "suggestionShowsKnowledgeDetail", "arrowKeysNavigateHistory",
                     "remotePathCompletionEnabled"] {
-            #expect(source.contains(key), "设置页丢失行为配置项 \(key)")
+            #expect(completion.contains(key), "命令补全设置丢失行为配置项 \(key)")
         }
     }
 
-    @Test("命令中心窗口与两个功能区都已存在")
-    func commandCenterExists() throws {
-        let center = try B4SourceScan.strippedSource("Sources/TermFlow/Views/Commands/CommandCenterView.swift")
-        #expect(center.contains("struct CommandCenterView"))
-        #expect(center.contains("enum CommandCenterSection"))
-        let quick = try B4SourceScan.strippedSource("Sources/TermFlow/Views/Commands/QuickCommandCenterPane.swift")
-        #expect(quick.contains("struct QuickCommandCenterPane"))
-        let completion = try B4SourceScan.strippedSource("Sources/TermFlow/Views/Commands/CommandCompletionCenterPane.swift")
-        #expect(completion.contains("struct CommandCompletionCenterPane"))
-        // 两个功能各自说清楚用途（侧栏摘要 + 各区正文）
-        #expect(center.contains("查找、管理和使用常用命令"))
-        #expect(center.contains("在终端输入命令时提供智能候选"))
-        #expect(quick.contains("主动查找、管理和使用命令"))
-        #expect(completion.contains("命令补全是什么"))
-        #expect(completion.contains("与快捷命令的区别"))
+    @Test("快捷命令管理页复用既有数据层，两个功能说明清晰且独立")
+    func settingsPanesExist() throws {
+        let quick = try B4SourceScan.strippedSource("Sources/TermFlow/Features/Settings/QuickCommandsSettingsPane.swift")
+        #expect(quick.contains("struct QuickCommandsSettingsPane"))
+        #expect(quick.contains("CommandCenterCatalogModel"), "快捷命令页必须复用统一数据层")
+        #expect(quick.contains("SnippetStore"), "快捷命令页必须复用既有 SnippetStore")
+        #expect(quick.contains("保存和管理常用命令"), "快捷命令说明要让用户理解用途")
+        let completion = try B4SourceScan.strippedSource("Sources/TermFlow/Features/Settings/CommandCompletionSettingsPane.swift")
+        #expect(completion.contains("struct CommandCompletionSettingsPane"))
+        #expect(completion.contains("在终端输入命令时提供智能提示和补全"),
+                "命令补全说明要让用户理解用途")
     }
 
     @Test("补全引擎与终端键盘行为未被 B4 改动")

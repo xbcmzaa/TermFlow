@@ -12,3 +12,13 @@ Vendor/FreeRDP/
 
 # 开发文档与截图：仅本地保留，不进入 GitHub 源码仓库
 docs/
+
+# agent 本地工作日志：纯本地数据，不上源码仓库
+.workbuddy/
+
+# 上游 vendored 包里与本 Swift/macOS 项目无关的内容
+# （设计稿、Android/.NET 绑定、Android 构建脚本；Sources 编译源码保留）
+Vendor/royalvnc/Design/
+Vendor/royalvnc/Bindings/
+Vendor/royalvnc/android_build.sh
+Vendor/royalvnc/android_dependencies.sh

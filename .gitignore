@@ -9,3 +9,6 @@ Vendor/FreeRDP/
 .swiftpm/
 .trae/
 .trae-html-share-packages/
+
+# 开发文档与截图：仅本地保留，不进入 GitHub 源码仓库
+docs/

@@ -261,7 +261,13 @@ final class TerminalSettings: ObservableObject {
         didSet { defaults.set(suggestionShowsKnowledgeDetail, forKey: "terminal.suggest.knowledgeDetail") }
     }
     var colorScheme: ColorScheme? {
+        // B4：DEBUG 构建下允许进程内覆盖外观（视觉核对通道）；
+        // Release 无覆盖点，必须直接走用户设置，否则编译期找不到成员。
+        #if DEBUG
         let raw = Self.debugAppearanceOverride ?? appearance
+        #else
+        let raw = appearance
+        #endif
         switch raw {
         case "dark": return .dark
         case "light": return .light

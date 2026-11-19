@@ -42,6 +42,37 @@ struct FileWorkspaceLayoutTests {
         #expect(icons.allSatisfy { !$0.isEmpty })
     }
 
+    // MARK: 每栏独立选源（P8-A 修订）
+
+    @Test func 两栏端点类型推导四种组合() {
+        #expect(WorkspacePaneLayout(leftKind: .local, rightKind: .remote) == .localRemote)
+        #expect(WorkspacePaneLayout(leftKind: .remote, rightKind: .local) == .remoteLocal)
+        #expect(WorkspacePaneLayout(leftKind: .remote, rightKind: .remote) == .remoteRemote)
+        #expect(WorkspacePaneLayout(leftKind: .local, rightKind: .local) == .localLocal)
+    }
+
+    @Test func 来源携带端点类型与远程标识() {
+        let id = UUID()
+        #expect(WorkspacePaneSource.local.kind == .local)
+        #expect(WorkspacePaneSource.local.remoteID == nil)
+
+        #expect(WorkspacePaneSource.remote(id).kind == .remote)
+        #expect(WorkspacePaneSource.remote(id).remoteID == id)
+        #expect(WorkspacePaneSource.remote(id) != WorkspacePaneSource.remote(UUID()))
+    }
+
+    @Test func 四种来源组合穷举推导与反向一致() {
+        let id = UUID()
+        let sources: [WorkspacePaneSource] = [.local, .remote(id)]
+        for left in sources {
+            for right in sources {
+                let layout = WorkspacePaneLayout(leftKind: left.kind, rightKind: right.kind)
+                #expect(layout.left == left.kind, "左栏推导不一致：\(left) / \(right)")
+                #expect(layout.right == right.kind, "右栏推导不一致：\(left) / \(right)")
+            }
+        }
+    }
+
     // MARK: 搜索与排序
 
     struct Item {

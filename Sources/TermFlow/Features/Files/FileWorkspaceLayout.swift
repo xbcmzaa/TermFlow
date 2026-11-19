@@ -11,6 +11,28 @@ enum WorkspacePaneKind: String, Hashable, Sendable {
     case remote
 }
 
+/// 单栏的具体来源：本机，或某一台已配置服务器。
+///
+/// 与 `WorkspacePaneLayout` 的区别：布局枚举描述「四种固定组合」，
+/// 本类型描述「这一栏此刻指向谁」。两栏各持一份，组合由两者推导
+/// （`WorkspacePaneLayout(leftKind:rightKind:)`），不再需要顶部整体切换器。
+enum WorkspacePaneSource: Hashable, Sendable {
+    case local
+    case remote(UUID)
+
+    var kind: WorkspacePaneKind {
+        switch self {
+        case .local: return .local
+        case .remote: return .remote
+        }
+    }
+
+    var remoteID: UUID? {
+        if case .remote(let id) = self { return id }
+        return nil
+    }
+}
+
 /// 双栏组合（P8-A §4.3）
 ///
 /// | 左侧 | 右侧 | 场景 |
@@ -56,6 +78,16 @@ enum WorkspacePaneLayout: String, CaseIterable, Hashable, Sendable {
         case .localRemote, .remoteLocal: return "laptopcomputer.and.arrow.down"
         case .remoteRemote: return "arrow.left.arrow.right"
         case .localLocal: return "folder"
+        }
+    }
+
+    /// 由两栏各自的端点类型反推组合（每栏独立选源后的唯一映射入口）。
+    init(leftKind: WorkspacePaneKind, rightKind: WorkspacePaneKind) {
+        switch (leftKind, rightKind) {
+        case (.local, .remote): self = .localRemote
+        case (.remote, .local): self = .remoteLocal
+        case (.remote, .remote): self = .remoteRemote
+        case (.local, .local): self = .localLocal
         }
     }
 }

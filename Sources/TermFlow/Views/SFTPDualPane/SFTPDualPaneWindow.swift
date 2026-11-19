@@ -17,11 +17,13 @@ struct SFTPDualPaneWindow: View {
     let configID: UUID?
     @State private var session: SFTPSession?
     @State private var loadError: String?
+    /// 服务器下拉候选（跟随连接库变化，避免窗口开着时列表陈旧）
+    @State private var availableServers: [SessionConfig] = []
 
     var body: some View {
         Group {
             if let session {
-                DualPaneContent(session: session)
+                DualPaneContent(session: session, servers: availableServers)
             } else if let loadError {
                 VStack(spacing: 10) {
                     Image(systemName: "externaldrive.badge.exclamationmark")
@@ -44,6 +46,10 @@ struct SFTPDualPaneWindow: View {
         .background(TermFlowPalette.windowBackground)
         .preferredColorScheme(settings.colorScheme)
         .task { await load() }
+        // 连接库变化时同步下拉候选（新增/改名/删除服务器都能即时反映）
+        .onReceive(appState.store.$sessions) { list in
+            availableServers = list.filter { $0.proto == .ssh }
+        }
         // D-5：窗口只持有引用，会话生死由 AppState 统一裁决。
         // 关闭窗口时若仍有未结束的传输任务，会话会被保留（用户要的后台继续）。
         .onAppear {
@@ -82,17 +88,25 @@ struct DualPaneContent: View {
 
     @EnvironmentObject private var appState: AppState
     @ObservedObject var session: SFTPSession
+    /// 下拉候选的服务器列表（由窗口注入；离屏渲染不应依赖 AppState 环境）
+    var servers: [SessionConfig] = []
     @StateObject private var local = LocalBrowser()
     /// 本地↔本地模式的右栏（独立浏览位置与选择，不与左栏共享）
     @StateObject private var localPeer = LocalBrowser()
 
-    @State private var layout: PaneLayout = .localRemote
+    /// 每栏来源（P8-A：两栏各一个下拉，各自决定这一栏展示本机还是某台服务器）
+    @State private var leftSource: WorkspacePaneSource?
+    @State private var rightSource: WorkspacePaneSource?
+    /// 非主会话的远程实例缓存（key = configID）。主会话直接复用 `session`。
+    @State private var remoteSessions: [UUID: SFTPSession] = [:]
+    /// 每栏当前持有哪些非主会话的引用（切换来源 / 关窗时必须对称释放）
+    @State private var leftRemoteRef: UUID?
+    @State private var rightRemoteRef: UUID?
+    /// 栏级建链错误（按侧显示，不干扰另一栏）
+    @State private var leftError: String?
+    @State private var rightError: String?
     /// 底部传输区：高度与收起状态（跨栏共用一份，窗口内唯一）
     @State private var transferPanel = TransferPanelLayout()
-    /// 双远程模式的左栏会话（第二台服务器）。与主会话各自独立，互不复用状态。
-    @State private var secondarySession: SFTPSession?
-    @State private var secondaryPickerPresented = false
-    @State private var secondaryError: String?
 
     @State private var newFolderPresented = false
     @State private var newFolderName = ""
@@ -116,7 +130,7 @@ struct DualPaneContent: View {
             // 上方：双栏（各栏独立导航 / 选择 / 搜索 / 排序）
             HSplitView {
                 leftPane
-                    .frame(minWidth: 300, idealWidth: layout == .localLocal ? 470 : 340)
+                    .frame(minWidth: 300, idealWidth: derivedLayout == .localLocal ? 470 : 340)
                 rightPane
                     .frame(minWidth: 340, idealWidth: 560)
             }
@@ -185,18 +199,6 @@ struct DualPaneContent: View {
                 }
             )
         }
-        // 双远程：选择左栏服务器
-        .sheet(isPresented: $secondaryPickerPresented) {
-            RemoteRelaySheet(
-                entries: [],
-                candidates: relayTargets,
-                onCancel: { secondaryPickerPresented = false },
-                onPick: { config in
-                    secondaryPickerPresented = false
-                    loadSecondary(configID: config.id)
-                }
-            )
-        }
         .alert("跨主机传输失败", isPresented: Binding(
             get: { relayError != nil },
             set: { if !$0 { relayError = nil } }
@@ -211,92 +213,216 @@ struct DualPaneContent: View {
                 session.setPermissions(entry, mode: mode)
             }
         }
-        // D-5：双远程左栏会话的引用随窗口一起归还（否则关窗后它会成为无主会话）
+        // D-5：两栏各自持有的非主会话引用随窗口一起归还（否则关窗后会成为无主会话）
         .onDisappear {
-            if let id = secondarySession?.config.id {
-                appState.releaseFileWindow(id)
-            }
+            if let id = leftRemoteRef { appState.releaseFileWindow(id) }
+            if let id = rightRemoteRef { appState.releaseFileWindow(id) }
         }
     }
 
-    // MARK: 双栏组合（P8-A）
+    // MARK: 双栏来源（P8-A：每栏独立选源）
 
-    /// 左栏：本地↔远程 / 本地↔本地 → 本地；远程↔本地 / 远程 A↔B → 远程
+    /// 栏位标识（左/右），用于「这一栏的来源」与「对侧」的推导
+    enum PaneSide {
+        case left
+        case right
+
+        var opposite: PaneSide { self == .left ? .right : .left }
+    }
+
+    /// 来源名称（下拉已选定但会话可能仍在建立）
+    private func sourceTitle(_ source: WorkspacePaneSource) -> String {
+        guard let id = source.remoteID else { return "本机" }
+        if id == session.config.id { return session.config.displayName }
+        if let cached = remoteSessions[id] { return cached.config.displayName }
+        return servers.first { $0.id == id }?.displayName ?? "未连接"
+    }
+
+    /// 刷新两栏当前的远程目录（本机栏不需要刷新动作）
+    private func refreshAll() {
+        session.refresh()
+        for value in allRemoteSessions where value !== session {
+            value.refresh()
+        }
+    }
+
+    /// 每栏的默认来源：左本机、右主服务器（首次渲染前的兜底）
+    private var resolvedLeft: WorkspacePaneSource { leftSource ?? .local }
+    private var resolvedRight: WorkspacePaneSource { rightSource ?? .remote(session.config.id) }
+
+    /// 两栏端点类型反推的组合（布局细节用；不再由顶部切换器手动指定）
+    private var derivedLayout: PaneLayout {
+        PaneLayout(leftKind: resolvedLeft.kind, rightKind: resolvedRight.kind)
+    }
+
+    private func source(on side: PaneSide) -> WorkspacePaneSource {
+        side == .left ? resolvedLeft : resolvedRight
+    }
+
+    private func peerSource(of side: PaneSide) -> WorkspacePaneSource {
+        side == .left ? resolvedRight : resolvedLeft
+    }
+
+    /// 取远程会话：主会话直接复用，其余走本窗口缓存
+    private func remoteSession(_ source: WorkspacePaneSource) -> SFTPSession? {
+        guard case .remote(let id) = source else { return nil }
+        if id == session.config.id { return session }
+        return remoteSessions[id]
+    }
+
+    /// 本窗口可辨识的全部远程会话（拖入解析、对侧判定都基于它）
+    private var allRemoteSessions: [SFTPSession] {
+        var result = [session]
+        for (id, value) in remoteSessions where id != session.config.id {
+            result.append(value)
+        }
+        return result
+    }
+
+    /// 栏下拉的候选：本机 + 所有 SSH 配置（当前会话始终在列，即使列表尚未刷新）
+    private var sourceCandidates: [(source: WorkspacePaneSource, title: String)] {
+        var items: [(WorkspacePaneSource, String)] = [(.local, "本机")]
+        var seen: Set<UUID> = []
+        for config in servers where config.proto == .ssh {
+            guard seen.insert(config.id).inserted else { continue }
+            items.append((.remote(config.id), config.displayName))
+        }
+        if seen.insert(session.config.id).inserted {
+            items.append((.remote(session.config.id), session.config.displayName))
+        }
+        return items
+    }
+
+    /// 本地浏览器按侧固定：左栏恒为 `local`，右栏恒为 `localPeer`（切换来源不重置浏览位置）
+    private func localBrowser(on side: PaneSide) -> LocalBrowser {
+        side == .left ? local : localPeer
+    }
+
+    private func errorText(on side: PaneSide) -> String? {
+        side == .left ? leftError : rightError
+    }
+
     @ViewBuilder
-    private var leftPane: some View {
-        switch layout {
-        case .localRemote:
-            localPane(browser: local, uploadTarget: session)
-        case .remoteLocal, .remoteRemote:
-            if layout == .remoteRemote {
-                secondaryPane
-            } else {
-                remotePane(for: session, label: "远程", peerLabel: nil, onSendToPeer: nil)
-            }
-        case .localLocal:
-            // 双本地：左栏只做浏览/整理，不提供「上传到远程」
-            localPane(browser: local, uploadTarget: nil)
-        }
-    }
+    private var leftPane: some View { paneView(for: .left) }
 
-    /// 右栏与其左栏严格对称：每个分支都使用不同的会话/浏览器实例，状态不共享
     @ViewBuilder
-    private var rightPane: some View {
-        switch layout {
-        case .localRemote:
-            remotePane(for: session, label: "远程", peerLabel: nil, onSendToPeer: nil)
-        case .remoteLocal:
-            // 远程在左，本地在右：本地面板上传仍指向左侧远程会话
-            localPane(browser: local, uploadTarget: session)
-        case .remoteRemote:
-            remotePane(for: session,
-                       label: "远程 B",
-                       peerLabel: secondarySession.map { "远程 A（\($0.config.displayName)）" },
-                       onSendToPeer: { entries in sendToPeer(entries) })
-        case .localLocal:
-            localPane(browser: localPeer, uploadTarget: nil)
+    private var rightPane: some View { paneView(for: .right) }
+
+    /// 单栏渲染：来源决定本机/远程，对侧来源决定上传下载的落点
+    @ViewBuilder
+    private func paneView(for side: PaneSide) -> some View {
+        let current = source(on: side)
+        let peer = peerSource(of: side)
+
+        if current.kind == .local {
+            LocalPane(
+                browser: localBrowser(on: side),
+                source: current,
+                candidates: sourceCandidates,
+                sourceError: errorText(on: side),
+                uploadTarget: remoteSession(peer),
+                onPickSource: { selectSource($0, side: side) },
+                onUploadToRemote: { urls in
+                    guard let target = remoteSession(peer) else { return }
+                    requestUpload(urls, to: target)
+                },
+                onPickUpload: remoteSession(peer) == nil ? nil : {
+                    guard let target = remoteSession(peer) else { return }
+                    pickFilesForUpload(to: target)
+                },
+                onDownloadHere: { payloads in
+                    downloadHere(payloads, to: localBrowser(on: side))
+                }
+            )
+        } else if let target = remoteSession(current) {
+            let peerRemote = remoteSession(peer)
+            let peerIsLocal = peer.kind == .local
+            RemotePane(
+                session: target,
+                source: current,
+                candidates: sourceCandidates,
+                transferTitle: peerIsLocal
+                    ? "下载到本机"
+                    : "发送到 \(peerRemote?.config.displayName ?? "对侧")",
+                onPickSource: { selectSource($0, side: side) },
+                onTransfer: { entries in
+                    if peerIsLocal {
+                        requestDownload(entries, from: target, to: localBrowser(on: side.opposite).currentURL)
+                    } else if let peerRemote {
+                        sendToPeer(entries, from: target, to: peerRemote)
+                    }
+                },
+                onPreview: { previewEntry = $0 },
+                onChmod: { entry in
+                    chmodText = String(entry.permissions.map { $0 & 0o777 } ?? 0o644, radix: 8)
+                    chmodEntry = entry
+                },
+                onRelay: { entries in
+                    guard let first = entries.first else { return }
+                    relayCandidates = entries
+                    relayEntry = first
+                },
+                onUploadPanel: { pickFilesForUpload(to: target) },
+                onNewFolder: {
+                    newFolderName = ""
+                    newFolderTarget = target
+                    newFolderPresented = true
+                }
+            )
+        } else {
+            PaneSourcePlaceholder(
+                source: current,
+                candidates: sourceCandidates,
+                error: errorText(on: side),
+                onPickSource: { selectSource($0, side: side) },
+                onRetry: {
+                    if let id = current.remoteID { loadRemote(id, side: side) }
+                }
+            )
         }
     }
 
-    private func localPane(browser: LocalBrowser, uploadTarget: SFTPSession?) -> some View {
-        LocalPane(
-            browser: browser,
-            allowsUpload: uploadTarget != nil,
-            onUploadToRemote: { urls in
-                guard let target = uploadTarget else { return }
-                requestUpload(urls, to: target)
-            },
-            onDownloadHere: { payloads in downloadHere(payloads) }
-        )
+    /// 切换某栏来源：引用计数先释放旧的、再持有新的，随后按需建链
+    private func selectSource(_ next: WorkspacePaneSource, side: PaneSide) {
+        let previous = source(on: side)
+        guard previous != next else { return }
+
+        let oldID = previous.remoteID
+        let newID = next.remoteID
+        if let oldID, oldID != session.config.id, oldID != newID {
+            appState.releaseFileWindow(oldID)
+        }
+        if let newID, newID != session.config.id, newID != oldID {
+            appState.retainFileWindow(newID)
+        }
+        let held = (newID == session.config.id) ? nil : newID
+
+        switch side {
+        case .left:
+            leftRemoteRef = held
+            leftSource = next
+            leftError = nil
+        case .right:
+            rightRemoteRef = held
+            rightSource = next
+            rightError = nil
+        }
+
+        if let newID, newID != session.config.id, remoteSessions[newID] == nil {
+            loadRemote(newID, side: side)
+        }
     }
 
-    private func remotePane(for target: SFTPSession,
-                            label: String,
-                            peerLabel: String?,
-                            onSendToPeer: (([RemoteEntry]) -> Void)?) -> some View {
-        RemotePane(
-            session: target,
-            label: label,
-            peerLabel: peerLabel,
-            onDownload: { entries in requestDownload(entries, from: target) },
-            onPreview: { previewEntry = $0 },
-            onChmod: { entry in
-                chmodText = String(entry.permissions.map { $0 & 0o777 } ?? 0o644, radix: 8)
-                chmodEntry = entry
-            },
-            onRelay: { entries in
-                guard let first = entries.first else { return }
-                relayCandidates = entries
-                relayEntry = first
-            },
-            onSendToPeer: onSendToPeer,
-            onUploadPanel: { pickFilesForUpload(to: target) },
-            onNewFolder: {
-                newFolderName = ""
-                newFolderTarget = target
-                newFolderPresented = true
+    /// 建立（或复用）非主会话；失败只影响本栏，另一栏照常
+    private func loadRemote(_ configID: UUID, side: PaneSide) {
+        Task {
+            guard let created = await appState.windowFiles(for: configID) else {
+                let message = "无法建立会话：配置不存在或缺少可用凭据"
+                if side == .left { leftError = message } else { rightError = message }
+                return
             }
-        )
+            remoteSessions[configID] = created
+        }
     }
 
     // MARK: 顶栏
@@ -311,39 +437,21 @@ struct DualPaneContent: View {
             Text("文件工作区")
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(TermFlowPalette.textPrimary)
-            Text("\(session.config.displayName) · \(session.config.username)@\(session.config.host)")
+            Text("\(session.config.username)@\(session.config.host)")
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(TermFlowPalette.textSecondary)
                 .lineLimit(1)
 
             Spacer()
 
-            // 栏位布局：本地↔远程 / 远程↔本地 / 远程 A↔B / 本地↔本地（P8-A）
-            TermFlowSegmentedPicker(
-                items: PaneLayout.allCases,
-                selection: $layout,
-                title: { $0.title },
-                icon: { $0.icon },
-                compact: true,
-                glass: false
-            )
-            .fixedSize()
-
-            if layout.needsSecondaryRemote {
-                TermFlowIconButton(systemImage: "server.rack",
-                                   size: .compact,
-                                   help: secondarySession == nil ? "选择左栏服务器" : "更换左栏服务器") {
-                    secondaryPickerPresented = true
-                }
-            }
-
-            Text("智能上传：≥15 文件自动压缩 / 并发择优")
-                .font(.system(size: 9))
+            // 每栏展示什么由栏内下拉决定（P8-A），顶部不再提供整体布局切换
+            Text("左：\(sourceTitle(resolvedLeft))  ·  右：\(sourceTitle(resolvedRight))")
+                .font(.system(size: 9.5))
                 .foregroundStyle(TermFlowPalette.textTertiary)
+                .lineLimit(1)
 
-            TermFlowIconButton(systemImage: "arrow.clockwise", size: .toolbar, help: "刷新远端目录") {
-                session.refresh()
-                secondarySession?.refresh()
+            TermFlowIconButton(systemImage: "arrow.clockwise", size: .toolbar, help: "刷新两栏目录") {
+                refreshAll()
             }
         }
         .padding(.horizontal, 12)
@@ -357,8 +465,9 @@ struct DualPaneContent: View {
     enum ConflictBatch {
         /// 上传冲突：`session` 为目标的远程会话（双远程模式下可能来自任一栏）
         case upload(urls: [URL], names: [String], existing: Set<String>, session: SFTPSession)
-        /// 下载冲突：`session` 为该批条目的来源会话
-        case download(entries: [RemoteEntry], names: [String], existing: Set<String>, session: SFTPSession)
+        /// 下载冲突：`session` 为该批条目的来源会话，`destination` 为对侧本地目录
+        case download(entries: [RemoteEntry], names: [String], existing: Set<String>,
+                      session: SFTPSession, destination: URL)
         /// 跨主机冲突：`peer` 为目标会话，`source` 为来源会话
         case relay(entries: [RemoteEntry], names: [String], existing: Set<String>,
                    source: SFTPSession, peer: SFTPSession)
@@ -366,7 +475,7 @@ struct DualPaneContent: View {
         var names: [String] {
             switch self {
             case .upload(_, let names, _, _): return names
-            case .download(_, let names, _, _): return names
+            case .download(_, let names, _, _, _): return names
             case .relay(_, let names, _, _, _): return names
             }
         }
@@ -374,7 +483,7 @@ struct DualPaneContent: View {
         var existing: Set<String> {
             switch self {
             case .upload(_, _, let existing, _): return existing
-            case .download(_, _, let existing, _): return existing
+            case .download(_, _, let existing, _, _): return existing
             case .relay(_, _, let existing, _, _): return existing
             }
         }
@@ -413,13 +522,13 @@ struct DualPaneContent: View {
                     }
                 }
             }
-        case .download(let entries, _, _, let source):
+        case .download(let entries, _, _, let source, let destination):
             for (entry, action) in zip(entries, plan.actions) {
                 guard case .transfer(let name) = action else { continue }
                 Task {
                     await TransferManager.shared.enqueueDownload(
                         entry: entry,
-                        to: local.currentURL,
+                        to: destination,
                         localName: name == entry.name ? nil : name,
                         session: source
                     )
@@ -445,92 +554,22 @@ struct DualPaneContent: View {
         }
     }
 
-    // MARK: 双远程（Phase 6-A）
+    // MARK: 对侧直发
 
-    /// 左栏：未选服务器时给出空态入口；已选则为第二个独立的远程面板。
-    /// 两栏各自持有 SFTPSession —— 目录、条目、连接相位、传输镜像都不共享。
-    @ViewBuilder
-    private var secondaryPane: some View {
-        if let secondarySession {
-            RemotePane(
-                session: secondarySession,
-                label: "远程 A",
-                peerLabel: "远程 B（\(session.config.displayName)）",
-                onDownload: { entries in requestDownload(entries, from: secondarySession) },
-                onPreview: { previewEntry = $0 },
-                onChmod: { entry in
-                    chmodText = String(entry.permissions.map { $0 & 0o777 } ?? 0o644, radix: 8)
-                    chmodEntry = entry
-                },
-                onRelay: { entries in
-                    guard let first = entries.first else { return }
-                    relayCandidates = entries
-                    relayEntry = first
-                },
-                onSendToPeer: { entries in sendToPeer(entries) },
-                onUploadPanel: { pickFilesForUpload(to: secondarySession) },
-                onNewFolder: {
-                    newFolderName = ""
-                    newFolderTarget = secondarySession
-                    newFolderPresented = true
-                }
-            )
-        } else {
-            VStack(spacing: 10) {
-                Image(systemName: "server.rack")
-                    .font(.system(size: 26, weight: .light))
-                    .foregroundStyle(TermFlowPalette.textTertiary)
-                Text("双远程模式")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(TermFlowPalette.textSecondary)
-                Text("选择第二台服务器，左右两栏可各自浏览并互传文件")
-                    .font(.system(size: 10))
-                    .foregroundStyle(TermFlowPalette.textTertiary)
-                if let secondaryError {
-                    Text(secondaryError)
-                        .font(.system(size: 10))
-                        .foregroundStyle(TermFlowPalette.statusError)
-                        .multilineTextAlignment(.center)
-                }
-                Button("选择服务器…") { secondaryPickerPresented = true }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(TermFlowPalette.panelBackground)
-        }
-    }
-
-    /// 可作跨主机目标 / 左栏会话的服务器：SSH 且不是当前主会话
+    /// 跨主机目标候选：所有 SSH 配置（含主会话，供「发送到其他服务器」使用）
     private var relayTargets: [SessionConfig] {
-        appState.store.sessions.filter {
-            $0.proto == .ssh && $0.id != session.config.id
-        }
+        appState.store.sessions.filter { $0.proto == .ssh }
     }
 
-    /// 建立第二会话：复用 AppState 的会话工厂（凭据解析、跳板计划、主机密钥策略一致）。
-    /// 失败不清空已有会话，只提示，避免误伤正在传输的一侧。
-    private func loadSecondary(configID: UUID) {
-        secondaryError = nil
-        Task {
-            guard let created = await appState.windowFiles(for: configID) else {
-                secondaryError = "无法建立会话：配置不存在或缺少可用凭据"
-                return
-            }
-            // D-5：更换左栏服务器时，旧会话的引用要释放，否则它会一直常驻
-            if let previous = secondarySession?.config.id, previous != configID {
-                appState.releaseFileWindow(previous)
-            }
-            appState.retainFileWindow(configID)
-            secondarySession = created
-        }
-    }
-
-    /// 对侧直发：双远程模式下 A↔B 直接入队，不弹服务器选择。
+    /// 对侧直发：两栏都是远程时直接入队，不弹服务器选择。
     /// 目标同名冲突仍走统一四策略（覆盖/跳过/重命名/取消），不静默覆盖。
-    private func sendToPeer(_ entries: [RemoteEntry]) {
-        guard !entries.isEmpty, let peer = peerSession(for: entries) else { return }
-        let source = sourceSession(for: entries)
+    private func sendToPeer(_ entries: [RemoteEntry], from source: SFTPSession, to peer: SFTPSession) {
+        guard !entries.isEmpty else { return }
+        // 两栏指向同一台服务器时会话被共享，路径也联动，互传没有意义——如实告知而不是静默无反应
+        guard source !== peer else {
+            relayError = "两侧指向同一台服务器，请先在一栏的下拉里切换到其他服务器。"
+            return
+        }
         let names = entries.map(\.name)
         let existing = Set(peer.entries.map(\.name))
         if names.contains(where: { existing.contains($0) }) {
@@ -547,20 +586,12 @@ struct DualPaneContent: View {
         }
     }
 
-    /// 判断条目来自哪一栏：用于「对侧」语义（左栏选中 → 发到右栏，反之亦然）
+    /// 判断条目来自哪一栏：用于「发送到其他服务器」的来源判定
     private func sourceSession(for entries: [RemoteEntry]) -> SFTPSession {
-        if let first = entries.first,
-           let secondarySession,
-           secondarySession.entries.contains(where: { $0.absolutePath == first.absolutePath }) {
-            return secondarySession
-        }
-        return session
-    }
-
-    private func peerSession(for entries: [RemoteEntry]) -> SFTPSession? {
-        let source = sourceSession(for: entries)
-        if source === session { return secondarySession }
-        return session
+        guard let first = entries.first else { return session }
+        return allRemoteSessions.first {
+            $0.entries.contains(where: { $0.absolutePath == first.absolutePath })
+        } ?? session
     }
 
     // MARK: 传输动作
@@ -579,19 +610,19 @@ struct DualPaneContent: View {
     }
 
     /// 下载入口：同名本地文件同样交用户决策（默认不会静默覆盖）。
-    /// `from` 为空表示主远程会话；双远程模式下左栏条目必须带自己的来源会话。
-    private func requestDownload(_ entries: [RemoteEntry], from source: SFTPSession? = nil) {
-        let sourceSession = source ?? session
+    /// `destination` 为对侧本地面板的当前目录（每栏各自决定落点，不再固定写死）。
+    private func requestDownload(_ entries: [RemoteEntry], from source: SFTPSession, to destination: URL) {
         let names = entries.map(\.name)
-        let existing = Set((try? FileManager.default.contentsOfDirectory(atPath: local.currentURL.path)) ?? [])
+        let existing = Set((try? FileManager.default.contentsOfDirectory(atPath: destination.path)) ?? [])
         if names.contains(where: { existing.contains($0) }) {
-            conflictBatch = .download(entries: entries, names: names, existing: existing, session: sourceSession)
+            conflictBatch = .download(entries: entries, names: names, existing: existing,
+                                      session: source, destination: destination)
         } else {
             for entry in entries {
                 Task {
                     await TransferManager.shared.enqueueDownload(entry: entry,
-                                                                 to: local.currentURL,
-                                                                 session: sourceSession)
+                                                                 to: destination,
+                                                                 session: source)
                 }
             }
         }
@@ -610,18 +641,17 @@ struct DualPaneContent: View {
         }
     }
 
-    /// 远程拖入本地：按路径解析为当前目录条目后下载到本地当前目录（两栏条目都能解析）
-    private func downloadHere(_ payloads: [RemoteDragPayload]) {
+    /// 远程拖入本地：按路径解析为条目后下载到**该本地栏**的当前目录
+    private func downloadHere(_ payloads: [RemoteDragPayload], to browser: LocalBrowser) {
         for payload in payloads {
-            let source = [secondarySession, session]
-                .compactMap { $0 }
+            let source = allRemoteSessions
                 .first { $0.entries.contains(where: { $0.absolutePath == payload.absolutePath }) }
             guard let source,
                   let entry = source.entries.first(where: { $0.absolutePath == payload.absolutePath })
             else { continue }
             Task {
                 await TransferManager.shared.enqueueDownload(entry: entry,
-                                                             to: local.currentURL,
+                                                             to: browser.currentURL,
                                                              session: source)
             }
         }
@@ -668,10 +698,19 @@ struct DualPaneContent: View {
 
 private struct LocalPane: View {
     @ObservedObject var browser: LocalBrowser
-    /// 本地↔本地模式下没有远程目标，此栏不提供「上传」
-    var allowsUpload: Bool = true
+    /// 本栏来源（下拉选中项；本地面板在切换来源后仍保留自己的浏览位置）
+    var source: WorkspacePaneSource
+    var candidates: [(source: WorkspacePaneSource, title: String)]
+    var sourceError: String?
+    /// 对侧远程会话：决定这一栏是否提供上传入口（对侧也是本机时为空）
+    var uploadTarget: SFTPSession?
+    var onPickSource: (WorkspacePaneSource) -> Void
     var onUploadToRemote: ([URL]) -> Void
+    /// 打开文件选择器上传到对侧服务器（对侧非远程时为空）
+    var onPickUpload: (() -> Void)?
     var onDownloadHere: ([RemoteDragPayload]) -> Void
+
+    private var allowsUpload: Bool { uploadTarget != nil }
 
     /// 多选（Phase 6-B）：Command 切换、Shift 区间、⌘A 全选、Esc 清空
     @State private var selection = FileListSelection<String>()
@@ -697,6 +736,14 @@ private struct LocalPane: View {
     var body: some View {
         VStack(spacing: 0) {
             pathBar
+            if let sourceError {
+                Text(sourceError)
+                    .font(.system(size: 10))
+                    .foregroundStyle(TermFlowPalette.statusError)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+            }
             if selection.count > 1 { batchBar }
             Divider().overlay(TermFlowPalette.divider)
             entriesList
@@ -729,17 +776,13 @@ private struct LocalPane: View {
 
     private var pathBar: some View {
         HStack(spacing: 6) {
-            Text("本地")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(TermFlowPalette.textSecondary)
+            PaneSourceMenu(source: source, candidates: candidates, onPick: onPickSource)
             TermFlowIconButton(systemImage: "chevron.up", size: .compact, help: "上一级") {
                 browser.goUp()
             }
             TermFlowIconButton(systemImage: "arrow.clockwise", size: .compact, help: "刷新") {
                 browser.refresh()
             }
-
-            FilePaneQueryControls(query: $query)
 
             Menu {
                 ForEach(LocalBrowser.quickLocations, id: \.0) { pair in
@@ -765,6 +808,28 @@ private struct LocalPane: View {
             if browser.listing {
                 ProgressView().controlSize(.small)
             }
+
+            FilePaneQueryControls(query: $query)
+
+            Menu {
+                if let onPickUpload {
+                    Button("上传到对侧服务器…") { onPickUpload() }
+                }
+                Button("在 Finder 中打开") {
+                    NSWorkspace.shared.activateFileViewerSelecting([browser.currentURL])
+                }
+                Button("刷新") { browser.refresh() }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: TermFlowControlTokens.iconInline))
+                    .frame(width: TermFlowControlTokens.hitCompact, height: TermFlowControlTokens.hitCompact)
+                    .contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .menuIndicator(.hidden)
+            .clickableCursor()
+            .help("更多操作")
         }
         .foregroundStyle(TermFlowPalette.textSecondary)
         .padding(.horizontal, 10)
@@ -858,14 +923,16 @@ private struct LocalPane: View {
             return provider
         }
         .contextMenu {
-            if selection.count > 1, isSelected {
-                Button("上传选中 \(selection.count) 项到远程") {
-                    onUploadToRemote(selectedEntries.map(\.url))
+            if allowsUpload {
+                if selection.count > 1, isSelected {
+                    Button("上传选中 \(selection.count) 项到对侧服务器") {
+                        onUploadToRemote(selectedEntries.map(\.url))
+                    }
+                } else {
+                    Button("上传到对侧服务器当前目录") { onUploadToRemote([entry.url]) }
                 }
-            } else {
-                Button("上传到远程当前目录") { onUploadToRemote([entry.url]) }
+                Divider()
             }
-            Divider()
             Button("在 Finder 中显示") {
                 NSWorkspace.shared.activateFileViewerSelecting([entry.url])
             }
@@ -901,21 +968,73 @@ private struct LocalPane: View {
     }
 }
 
+// MARK: - 栏位占位（会话建立中 / 建立失败）
+
+/// 远程来源尚未就绪时占位：仍保留下拉，用户可随时换一台或重试。
+/// 不伪造目录内容，也不显示任何进度百分比。
+private struct PaneSourcePlaceholder: View {
+    let source: WorkspacePaneSource
+    let candidates: [(source: WorkspacePaneSource, title: String)]
+    let error: String?
+    let onPickSource: (WorkspacePaneSource) -> Void
+    let onRetry: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                PaneSourceMenu(source: source, candidates: candidates, onPick: onPickSource)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 36)
+            .background(TermFlowPalette.panelSubBackground)
+
+            Divider().overlay(TermFlowPalette.divider)
+
+            VStack(spacing: 10) {
+                Spacer()
+                if let error {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.system(size: 24, weight: .light))
+                        .foregroundStyle(TermFlowPalette.statusError)
+                    Text(error)
+                        .font(.system(size: 11))
+                        .foregroundStyle(TermFlowPalette.textSecondary)
+                        .multilineTextAlignment(.center)
+                    Button("重试") { onRetry() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                } else {
+                    ProgressView().controlSize(.small)
+                    Text("正在建立文件会话…")
+                        .font(.system(size: 11))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                }
+                Spacer()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(TermFlowPalette.panelBackground)
+    }
+}
+
 // MARK: - 远程面板
 
 private struct RemotePane: View {
     @ObservedObject var session: SFTPSession
-    /// 栏位标签（本地↔远程模式为「远程」；双远程模式为「远程 A / 远程 B」）
-    var label: String
-    /// 对侧服务器名；非双远程模式为 nil（隐藏「发送到对侧」入口）
-    var peerLabel: String?
-    var onDownload: ([RemoteEntry]) -> Void
+    /// 本栏来源（下拉选中项）
+    var source: WorkspacePaneSource
+    /// 下拉候选：本机 + 全部 SSH 配置
+    var candidates: [(source: WorkspacePaneSource, title: String)]
+    /// 主操作文案：对侧是本机 →「下载到本机」；对侧是远程 →「发送到 xxx」
+    var transferTitle: String
+    var onPickSource: (WorkspacePaneSource) -> Void
+    /// 传到对侧（本地目录或另一台服务器，由上层根据对侧来源决定）
+    var onTransfer: ([RemoteEntry]) -> Void
     var onPreview: (RemoteEntry) -> Void
     var onChmod: (RemoteEntry) -> Void
     /// 交给「选择其他服务器」弹窗（跨主机，目标由用户指定）
     var onRelay: ([RemoteEntry]) -> Void
-    /// 直接发到对侧（双远程模式专用）
-    var onSendToPeer: (([RemoteEntry]) -> Void)?
     var onUploadPanel: () -> Void
     var onNewFolder: () -> Void
 
@@ -961,14 +1080,9 @@ private struct RemotePane: View {
                 .font(.system(size: 9.5, design: .monospaced))
                 .foregroundStyle(TermFlowPalette.textSecondary)
             Spacer(minLength: 0)
-            Button("下载") { onDownload(selectedEntries) }
+            Button(transferTitle) { onTransfer(selectedEntries) }
                 .buttonStyle(.borderless)
                 .font(.system(size: 10))
-            if let onSendToPeer, peerLabel != nil {
-                Button("发送到对侧") { onSendToPeer(selectedEntries) }
-                    .buttonStyle(.borderless)
-                    .font(.system(size: 10))
-            }
             Button("删除") { session.requestDeleteConfirmation(selectedEntries) }
                 .buttonStyle(.borderless)
                 .font(.system(size: 10))
@@ -984,9 +1098,7 @@ private struct RemotePane: View {
 
     private var pathBar: some View {
         HStack(spacing: 6) {
-            Text(label)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(TermFlowPalette.textSecondary)
+            PaneSourceMenu(source: source, candidates: candidates, onPick: onPickSource)
             TermFlowIconButton(systemImage: "chevron.up", size: .compact, help: "上一级") {
                 session.goUp()
             }
@@ -997,15 +1109,6 @@ private struct RemotePane: View {
                 session.refresh()
             }
 
-            FilePaneQueryControls(query: $query)
-            TermFlowIconButton(
-                systemImage: "arrow.up.doc",
-                size: .compact,
-                help: "上传文件/目录（目录自动压缩或并发择优）",
-                action: onUploadPanel
-            )
-            TermFlowIconButton(systemImage: "folder.badge.plus", size: .compact, help: "新建文件夹", action: onNewFolder)
-
             Text(session.currentPath)
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(TermFlowPalette.textPrimary)
@@ -1015,6 +1118,25 @@ private struct RemotePane: View {
             if session.listing {
                 ProgressView().controlSize(.small)
             }
+
+            FilePaneQueryControls(query: $query)
+
+            Menu {
+                Button("上传文件/目录…") { onUploadPanel() }
+                Button("新建文件夹…") { onNewFolder() }
+                Divider()
+                Button("刷新") { session.refresh() }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: TermFlowControlTokens.iconInline))
+                    .frame(width: TermFlowControlTokens.hitCompact, height: TermFlowControlTokens.hitCompact)
+                    .contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .menuIndicator(.hidden)
+            .clickableCursor()
+            .help("更多操作")
         }
         .foregroundStyle(TermFlowPalette.textSecondary)
         .padding(.horizontal, 10)
@@ -1137,24 +1259,18 @@ private struct RemotePane: View {
         }
         .contextMenu {
             if selection.count > 1, isSelected {
-                Button("下载选中 \(selection.count) 项") { onDownload(selectedEntries) }
-                if let onSendToPeer, let peerLabel {
-                    Button("发送到 \(peerLabel)") { onSendToPeer(selectedEntries) }
-                }
+                Button("\(transferTitle)（\(selection.count) 项）") { onTransfer(selectedEntries) }
                 Button("发送到其他服务器…") { onRelay(selectedEntries) }
                 Divider()
                 Button("删除选中 \(selection.count) 项…", role: .destructive) {
                     session.requestDeleteConfirmation(selectedEntries)
                 }
             } else {
-                Button("下载到本地当前目录") { onDownload([entry]) }
+                Button(transferTitle) { onTransfer([entry]) }
                 if !entry.isDirectory {
                     Button("预览") { onPreview(entry) }
                 }
                 Divider()
-                if let onSendToPeer, let peerLabel {
-                    Button("发送到 \(peerLabel)") { onSendToPeer([entry]) }
-                }
                 Button("发送到其他服务器…") { onRelay([entry]) }
                 Divider()
                 Button("重命名…") {

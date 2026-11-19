@@ -22,3 +22,44 @@ Vendor/royalvnc/Design/
 Vendor/royalvnc/Bindings/
 Vendor/royalvnc/android_build.sh
 Vendor/royalvnc/android_dependencies.sh
+
+# macOS
+.AppleDouble
+.LSOverride
+
+# Xcode 本地用户状态（非项目共享配置）
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.xccheckout
+
+# 构建产物（.build/、build/、*.app、.temp/ 见文件顶部）
+*.dSYM/
+*.ipa
+*.pkg
+
+# Python 缓存
+__pycache__/
+*.pyc
+
+# 本地日志与临时文件
+*.log
+*.tmp
+*.temp
+
+# 本地数据库
+*.sqlite
+*.sqlite3
+*.db
+
+# 本地凭证（勿提交；示例配置用 ! 例外）
+.env
+.env.*
+*.pem
+*.p12
+*.mobileprovision
+*.key
+!.env.example
+
+# 编辑器本地配置（含 vendored 包内 .vscode）
+.vscode/

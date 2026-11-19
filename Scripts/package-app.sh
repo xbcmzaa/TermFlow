@@ -137,7 +137,7 @@ if [ -f "$ROOT/THIRD_PARTY_NOTICES.md" ]; then
 fi
 
 # v0.26.0：内置 FreeRDP 运行时（sdl-freerdp + 精简 dylib 闭包，Apache-2.0）
-# 由 Scripts/prepare-freerdp.sh 生成，路径已重写为 @loader_path
+# 由 Scripts/prepare-freerdp.py 生成，路径已重写为 @loader_path
 if [ -x "$ROOT/Vendor/FreeRDP/sdl-freerdp" ]; then
     mkdir -p "$APP/Contents/Resources/freerdp"
     cp -R "$ROOT/Vendor/FreeRDP/." "$APP/Contents/Resources/freerdp/"
@@ -158,7 +158,10 @@ if [ -x "$ROOT/Vendor/FreeRDP/sdl-freerdp" ]; then
     codesign --force -s - "$APP/Contents/Resources/freerdp/sdl-freerdp" >/dev/null 2>&1 || true
     cp "$ROOT/Vendor/FreeRDP/LICENSE" "$APP/Contents/Resources/freerdp/LICENSE" 2>/dev/null || true
 else
-    echo "⚠️  未找到 Vendor/FreeRDP，RDP 会话将提示安装 FreeRDP"
+    echo "错误：未找到 Vendor/FreeRDP，无法打包含 RDP 支持的应用。" >&2
+    echo "修复方法：执行 Scripts/bootstrap-deps.sh（会自动准备 FreeRDP），" >&2
+    echo "        或手动执行 python3 Scripts/prepare-freerdp.py（需要 Homebrew）。" >&2
+    exit 1
 fi
 
 codesign --force --deep -s - "$APP" >/dev/null 2>&1

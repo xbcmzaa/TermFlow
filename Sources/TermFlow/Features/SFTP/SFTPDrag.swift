@@ -7,8 +7,10 @@ import UniformTypeIdentifiers
 // UTType 标识符 com.termflow.remote-entry 已在应用 Info.plist 的 UTExportedTypeDeclarations 声明。
 
 extension UTType {
-    /// 远程条目拖拽类型（应用内）
+    /// 远程条目拖拽类型（应用内，单条；保留兼容）
     static let termFlowRemoteEntry = UTType(exportedAs: "com.termflow.remote-entry")
+    /// 远程条目批次拖拽类型（Phase 6-B：多选后整批拖动）
+    static let termFlowRemoteEntries = UTType(exportedAs: "com.termflow.remote-entries")
 }
 
 struct RemoteDragPayload: Codable, Equatable, Sendable {
@@ -23,5 +25,17 @@ struct RemoteDragPayload: Codable, Equatable, Sendable {
     static func decode(_ json: String) -> RemoteDragPayload? {
         guard let data = json.data(using: .utf8) else { return nil }
         return try? JSONDecoder().decode(RemoteDragPayload.self, from: data)
+    }
+
+    /// 批次解码（拖入端统一走这个：兼容旧的单条 JSON 与新的数组 JSON）
+    static func decodeBatch(_ json: String) -> [RemoteDragPayload] {
+        guard let data = json.data(using: .utf8) else { return [] }
+        if let batch = try? JSONDecoder().decode([RemoteDragPayload].self, from: data) {
+            return batch
+        }
+        if let single = try? JSONDecoder().decode(RemoteDragPayload.self, from: data) {
+            return [single]
+        }
+        return []
     }
 }

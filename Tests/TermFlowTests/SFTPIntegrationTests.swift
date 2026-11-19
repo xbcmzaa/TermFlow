@@ -7,14 +7,87 @@ import NIOFoundationCompat
 import NIOSSH
 @testable import TermFlow
 
+// MARK: - 故障注入（Phase 7 D-2：验证替换失败时原文件不被删除）
+
+/// 按「第 n 次调用」注入失败的钩子。真实服务端无法按需失败，
+/// 但失败路径恰恰是数据安全的关键，必须在协议层真实地跑一遍。
+final class SFTPFaults: @unchecked Sendable {
+
+    enum Op: String, Hashable {
+        case rename
+        case remove
+        case chmod
+        case write
+        case list
+    }
+
+    private let lock = NSLock()
+    private var rules: [Op: [Int: SFTPStatusCode]] = [:]
+    private var counters: [Op: Int] = [:]
+    private var writeLimitStorage: Int?
+
+    /// 第 n 次调用某操作时返回失败状态码。
+    /// 注意：**不能靠 throw** —— Citadel 的测试服务端在 delegate 抛错时不会回 status 包，
+    /// 客户端会一直等到超时（实测每次 20s），既慢又不代表真实服务端行为。
+    func fail(_ op: Op, occurrence: Int, status: SFTPStatusCode = .failure) {
+        lock.lock(); defer { lock.unlock() }
+        rules[op, default: [:]][occurrence] = status
+    }
+
+    /// 只接受前 limit 字节的写入（模拟「临时文件上传不完整」）
+    func limitWrites(to limit: Int) {
+        lock.lock(); defer { lock.unlock() }
+        writeLimitStorage = limit
+    }
+
+    var writeLimit: Int? {
+        lock.lock(); defer { lock.unlock() }
+        return writeLimitStorage
+    }
+
+    func reset() {
+        lock.lock(); defer { lock.unlock() }
+        rules = [:]
+        counters = [:]
+        writeLimitStorage = nil
+    }
+
+    /// 计入一次调用；命中规则则返回失败状态码
+    func status(_ op: Op) -> SFTPStatusCode? {
+        lock.lock()
+        let count = (counters[op] ?? 0) + 1
+        counters[op] = count
+        let status = rules[op]?[count]
+        lock.unlock()
+        return status
+    }
+
+    func callCount(_ op: Op) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        return counters[op] ?? 0
+    }
+}
+
 // MARK: - Mock：基于本地临时目录的 SFTPDelegate（走完整 SFTP 协议栈）
 
 final class FileSystemSFTPDelegate: SFTPDelegate {
 
     let root: URL
+    /// 每次 read/write 的人为延迟（测试用：让传输过程可观测、可中途取消）
+    let readDelay: Duration
+    let writeDelay: Duration
+    /// 列目录人为延迟（D-9：让「在途列举」可观测）
+    let listDelay: Duration
+    /// 故障注入（默认不限）
+    let faults: SFTPFaults
 
-    init(root: URL) {
+    init(root: URL, readDelay: Duration = .zero, writeDelay: Duration = .zero,
+         listDelay: Duration = .zero, faults: SFTPFaults = SFTPFaults()) {
         self.root = root
+        self.readDelay = readDelay
+        self.writeDelay = writeDelay
+        self.listDelay = listDelay
+        self.faults = faults
     }
 
     private func resolve(_ path: String) -> URL {
@@ -23,7 +96,14 @@ final class FileSystemSFTPDelegate: SFTPDelegate {
     }
 
     private func attributes(for url: URL) throws -> SFTPFileAttributes {
-        let values = try FileManager.default.attributesOfItem(atPath: url.path)
+        // SFTP 的 STAT 跟随符号链接（/var → /private/var 这类路径必须按目录对待），
+        // 而 FileManager.attributesOfItem 是 lstat 语义，故先解析真实路径。
+        let resolved = url.resolvingSymlinksInPath()
+        // 不存在的路径返回空属性而不是抛错：真实 sftp-server 会回 NoSuchFile 状态码，
+        // 而 Citadel 测试服务端遇到 delegate 抛错会直接断连，让「探测是否存在」变成致命操作。
+        guard let values = try? FileManager.default.attributesOfItem(atPath: resolved.path) else {
+            return SFTPFileAttributes()
+        }
         var attrs = SFTPFileAttributes()
         attrs.size = UInt64((values[.size] as? NSNumber)?.intValue ?? 0)
 
@@ -78,20 +158,30 @@ final class FileSystemSFTPDelegate: SFTPDelegate {
         else {
             throw CocoaError(.fileNoSuchFile)
         }
-        return MockFileHandle(handle: handle, url: url)
+        return MockFileHandle(handle: handle, url: url,
+                              readDelay: readDelay, writeDelay: writeDelay,
+                              faults: faults)
     }
 
     func removeFile(_ filePath: String, context: SSHContext) async throws -> SFTPStatusCode {
+        if let status = faults.status(.remove) { return status }
         try? FileManager.default.removeItem(at: resolve(filePath))
         return .ok
     }
 
     func createDirectory(_ filePath: String, withAttributes: SFTPFileAttributes, context: SSHContext) async throws -> SFTPStatusCode {
-        try FileManager.default.createDirectory(at: resolve(filePath), withIntermediateDirectories: false, attributes: nil)
+        // 幂等：已存在视为成功（对应真实服务端「重复 mkdir 返回失败状态但不影响会话」）
+        var isDir: ObjCBool = false
+        let url = resolve(filePath)
+        if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+            return .ok
+        }
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false, attributes: nil)
         return .ok
     }
 
     func removeDirectory(_ filePath: String, context: SSHContext) async throws -> SFTPStatusCode {
+        if let status = faults.status(.remove) { return status }
         try FileManager.default.removeItem(at: resolve(filePath))
         return .ok
     }
@@ -109,6 +199,8 @@ final class FileSystemSFTPDelegate: SFTPDelegate {
     }
 
     func openDirectory(atPath path: String, context: SSHContext) async throws -> SFTPDirectoryHandle {
+        _ = faults.status(.list)   // 计数（用于「重复刷新是否被合并」的断言）
+        if listDelay > .zero { try? await Task.sleep(for: listDelay) }
         let url = resolve(path)
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw CocoaError(.fileNoSuchFile)
@@ -117,6 +209,7 @@ final class FileSystemSFTPDelegate: SFTPDelegate {
     }
 
     func setFileAttributes(to attributes: SFTPFileAttributes, atPath path: String, context: SSHContext) async throws -> SFTPStatusCode {
+        if let status = faults.status(.chmod) { return status }
         if let perms = attributes.permissions {
             try? FileManager.default.setAttributes(
                 [.posixPermissions: Int16(perms & 0o7777)],
@@ -135,7 +228,18 @@ final class FileSystemSFTPDelegate: SFTPDelegate {
     }
 
     func rename(oldPath: String, newPath: String, flags: UInt32, context: SSHContext) async throws -> SFTPStatusCode {
-        try? FileManager.default.moveItem(at: resolve(oldPath), to: resolve(newPath))
+        if let status = faults.status(.rename) { return status }
+        // 对齐 POSIX/OpenSSH 语义：rename 覆盖已存在的目标文件。
+        // Foundation 的 moveItem 在目标存在时会失败，因此先删后移（与真实 sftp-server 行为一致）。
+        let fm = FileManager.default
+        let source = resolve(oldPath), target = resolve(newPath)
+        if fm.fileExists(atPath: target.path) {
+            try? fm.removeItem(at: target)
+        }
+        guard fm.fileExists(atPath: source.path) else {
+            throw CocoaError(.fileNoSuchFile)
+        }
+        try fm.moveItem(at: source, to: target)
         return .ok
     }
 }
@@ -143,13 +247,21 @@ final class FileSystemSFTPDelegate: SFTPDelegate {
 private final class MockFileHandle: SFTPFileHandle {
     let handle: FileHandle
     let url: URL
+    let readDelay: Duration
+    let writeDelay: Duration
+    let faults: SFTPFaults
 
-    init(handle: FileHandle, url: URL) {
+    init(handle: FileHandle, url: URL, readDelay: Duration = .zero, writeDelay: Duration = .zero,
+         faults: SFTPFaults = SFTPFaults()) {
         self.handle = handle
         self.url = url
+        self.readDelay = readDelay
+        self.writeDelay = writeDelay
+        self.faults = faults
     }
 
     func read(at offset: UInt64, length: UInt32) async throws -> ByteBuffer {
+        if readDelay > .zero { try? await Task.sleep(for: readDelay) }
         try handle.seek(toOffset: offset)
         guard let data = try handle.read(upToCount: Int(length)) else {
             throw CocoaError(.fileNoSuchFile)
@@ -158,8 +270,16 @@ private final class MockFileHandle: SFTPFileHandle {
     }
 
     func write(_ data: ByteBuffer, atOffset offset: UInt64) async throws -> SFTPStatusCode {
+        if writeDelay > .zero { try? await Task.sleep(for: writeDelay) }
+        if let status = faults.status(.write) { return status }
         try handle.seek(toOffset: offset)
-        let bytes = [UInt8](data.readableBytesView)
+        var bytes = [UInt8](data.readableBytesView)
+        // 模拟「上传不完整但客户端没报错」：超过上限的部分静默丢弃
+        if let limit = faults.writeLimit {
+            let written = Int(offset)
+            if written >= limit { return .ok }
+            bytes = Array(bytes.prefix(limit - written))
+        }
         try handle.write(contentsOf: bytes)
         return .ok
     }

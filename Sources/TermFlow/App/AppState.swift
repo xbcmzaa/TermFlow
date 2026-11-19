@@ -118,6 +118,8 @@ final class AppState: ObservableObject {
     private var reachabilityCancellable: AnyCancellable?
     /// 右侧状态变化转发（右侧内容区的独立 ObservableObject 需驱动主工作台重绘）
     private var rightSidebarCancellable: AnyCancellable?
+    /// 传输任务终态 → 重试释放无主文件会话（D-5）
+    private var transferJobCancellable: AnyCancellable?
     private var aiAssistantCancellable: AnyCancellable?
     private var aiProvidersCancellable: AnyCancellable?
     /// 绑定失效时取消仍在使用该上下文的流式生成
@@ -168,6 +170,20 @@ final class AppState: ObservableObject {
         self.aiOps = aiOps ?? AIOpsCoordinator.shared
         self.ops = ops ?? OpsCenterStore(monitor: monitor,
                                          database: try? AppDatabase.shared())
+        // TF-FMTS：传输任务权威初始化（加载历史；上次未收尾任务标记 interrupted）
+        TransferManager.shared.bootstrap(repository: TransferRepository.sharedOrNil())
+        // TF-FMTS：重启后恢复中断任务时按 configID 重建文件会话（等待连接就绪再交给传输层）
+        TransferManager.shared.sessionProvider = { [weak self] configID in
+            guard let self else { return nil }
+            guard let session = await self.windowFiles(for: configID) else { return nil }
+            let deadline = Date().addingTimeInterval(10)
+            while session.phase == .idle || session.phase == .connecting {
+                if Date() > deadline { return nil }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            if case .failed = session.phase { return nil }
+            return session
+        }
         terminationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
         ) { [weak self] _ in
@@ -192,6 +208,13 @@ final class AppState: ObservableObject {
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 self?.objectWillChange.send()
+            }
+        // 任务进入终态后可能不再有「活跃任务」阻止释放，延迟一拍再判断，
+        // 避免与状态迁移本身（还在主线程上）抢同一帧。
+        transferJobCancellable = TransferManager.shared.$jobs
+            .debounce(for: .seconds(1), scheduler: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.pruneIdleFileSessions()
             }
         aiAssistantCancellable = self.aiAssistant.objectWillChange
             .receive(on: RunLoop.main)
@@ -931,6 +954,56 @@ final class AppState: ObservableObject {
     func closeSidebarFiles(configID: UUID) {
         sidebarFileSessions[configID]?.disconnect()
         sidebarFileSessions[configID] = nil
+        fileWindowRefCounts[configID] = nil
+    }
+
+    // MARK: - 文件窗口与会话所有权（TF-FMTS Phase 7-3 / D-5）
+    //
+    // 所有权模型：
+    //  - SFTPSession 是「每配置一份」的共享资源（侧栏文件栏与所有双栏窗口共用）；
+    //  - 窗口只持有**引用计数**，不拥有会话的生死；
+    //  - 关闭窗口绝不取消传输任务：只要还有未结束的任务，会话就保持；
+    //  - 引用归零、无活跃标签、无未结束任务时，才断开并释放会话（不允许无主会话常驻）。
+
+    /// 每个配置当前打开了多少个文件窗口（双栏窗口）
+    private(set) var fileWindowRefCounts: [UUID: Int] = [:]
+
+    func retainFileWindow(_ configID: UUID) {
+        fileWindowRefCounts[configID, default: 0] += 1
+    }
+
+    /// 关闭一个文件窗口：只减引用，是否释放会话交给 `releaseFileSessionIfIdle` 判断
+    func releaseFileWindow(_ configID: UUID) {
+        let count = (fileWindowRefCounts[configID] ?? 1) - 1
+        if count <= 0 {
+            fileWindowRefCounts[configID] = nil
+        } else {
+            fileWindowRefCounts[configID] = count
+        }
+        releaseFileSessionIfIdle(configID)
+    }
+
+    /// 没有引用、没有活跃标签、没有未结束任务 → 释放会话。
+    /// 任何一条不满足都保留：用户可能明确要求传输在后台继续。
+    func releaseFileSessionIfIdle(_ configID: UUID) {
+        guard (fileWindowRefCounts[configID] ?? 0) == 0 else { return }
+        guard !openTabs.contains(where: { $0.configID == configID }) else { return }
+        guard let session = sidebarFileSessions[configID] else { return }
+        guard !TransferManager.shared.hasActiveJobs(sessionID: configID) else { return }
+        session.disconnect()
+        sidebarFileSessions[configID] = nil
+    }
+
+    /// 传输任务终态后重试一次释放（组合订阅里调用）
+    func pruneIdleFileSessions() {
+        for configID in sidebarFileSessions.keys {
+            releaseFileSessionIfIdle(configID)
+        }
+    }
+
+    /// 测试/预览用：登记一个已建立的文件会话（生产由 windowFiles / ensureSidebarFiles 创建）
+    func attachFileSessionForTesting(_ session: SFTPSession, for configID: UUID) {
+        sidebarFileSessions[configID] = session
     }
 
     /// 凭据弹窗确认：保存密码（失败也用刚输入的密码连本次）→ 异步连接流
@@ -1770,6 +1843,11 @@ final class AppState: ObservableObject {
         aiAssistant.flushPendingWrites()
         monitor.shutdown()
         ops.stop()
+        // TF-FMTS D-4：传输管理器的所有者是 AppState（应用级），**只在这里**停机。
+        // 关窗/关标签都不调用它 —— 否则会误停其他窗口正在用的共享管理器。
+        // 语义：停止接收新任务 + 运行中任务落库为 interrupted（下次启动可续），
+        // 隔离记录保持并落盘（退出不能当作「旧请求已终止」的证据）。
+        TransferManager.shared.shutdown()
         // 方案 A / A3：退出前统一释放 Surface 登记与输出订阅（进程结束兜底）
         TerminalSurfaceRegistry.shared.purgeAll()
         for session in rdpDetachedSessions.values {

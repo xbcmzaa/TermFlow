@@ -44,6 +44,14 @@ struct SFTPDualPaneWindow: View {
         .background(TermFlowPalette.windowBackground)
         .preferredColorScheme(settings.colorScheme)
         .task { await load() }
+        // D-5：窗口只持有引用，会话生死由 AppState 统一裁决。
+        // 关闭窗口时若仍有未结束的传输任务，会话会被保留（用户要的后台继续）。
+        .onAppear {
+            if let configID { appState.retainFileWindow(configID) }
+        }
+        .onDisappear {
+            if let configID { appState.releaseFileWindow(configID) }
+        }
     }
 
     private func load() async {
@@ -67,8 +75,22 @@ struct SFTPDualPaneWindow: View {
 // MARK: - 双栏主体
 
 struct DualPaneContent: View {
+
+    /// 栏位布局：本地↔远程（原有）｜远程 A↔远程 B（Phase 6-A）
+    enum PaneLayout: String, Hashable, CaseIterable {
+        case localRemote
+        case remoteRemote
+    }
+
+    @EnvironmentObject private var appState: AppState
     @ObservedObject var session: SFTPSession
     @StateObject private var local = LocalBrowser()
+
+    @State private var layout: PaneLayout = .localRemote
+    /// 双远程模式的左栏会话（第二台服务器）。与主会话各自独立，互不复用状态。
+    @State private var secondarySession: SFTPSession?
+    @State private var secondaryPickerPresented = false
+    @State private var secondaryError: String?
 
     @State private var newFolderPresented = false
     @State private var newFolderName = ""
@@ -76,33 +98,77 @@ struct DualPaneContent: View {
     @State private var previewEntry: RemoteEntry?
     @State private var chmodEntry: RemoteEntry?
     @State private var chmodText = "644"
+    /// 跨主机传输：待发送条目 + 目标选择
+    @State private var relayEntry: RemoteEntry?
+    /// 跨主机批次（右键单项时长度为 1；批量时为用户选中的全部条目）
+    @State private var relayCandidates: [RemoteEntry] = []
+    @State private var relayError: String?
+    /// 目标已存在同名文件时的待决策批次
+    @State private var conflictBatch: ConflictBatch?
 
     var body: some View {
         VStack(spacing: 0) {
             header
             HSplitView {
-                LocalPane(
-                    browser: local,
-                    onUploadToRemote: { urls in upload(urls) },
-                    onDownloadHere: { payloads in downloadHere(payloads) }
-                )
-                .frame(minWidth: 300, idealWidth: 470)
+                if layout == .localRemote {
+                    LocalPane(
+                        browser: local,
+                        onUploadToRemote: { urls in requestUpload(urls) },
+                        onDownloadHere: { payloads in downloadHere(payloads) }
+                    )
+                    .frame(minWidth: 300, idealWidth: 470)
 
-                RemotePane(
-                    session: session,
-                    onDownloadHere: { entries in session.download(entries, to: local.currentURL) },
-                    onPreview: { previewEntry = $0 },
-                    onChmod: { entry in
-                        chmodText = String(entry.permissions.map { $0 & 0o777 } ?? 0o644, radix: 8)
-                        chmodEntry = entry
-                    },
-                    onUploadPanel: { pickFilesForUpload() },
-                    onNewFolder: {
-                        newFolderName = ""
-                        newFolderPresented = true
-                    }
-                )
-                .frame(minWidth: 380, idealWidth: 560)
+                    RemotePane(
+                        session: session,
+                        label: "远程",
+                        peerLabel: nil,
+                        onDownload: { entries in requestDownload(entries) },
+                        onPreview: { previewEntry = $0 },
+                        onChmod: { entry in
+                            chmodText = String(entry.permissions.map { $0 & 0o777 } ?? 0o644, radix: 8)
+                            chmodEntry = entry
+                        },
+                        onRelay: { entries in
+                            guard let first = entries.first else { return }
+                            relayCandidates = entries
+                            relayEntry = first
+                        },
+                        onSendToPeer: nil,
+                        onUploadPanel: { pickFilesForUpload() },
+                        onNewFolder: {
+                            newFolderName = ""
+                            newFolderPresented = true
+                        }
+                    )
+                    .frame(minWidth: 380, idealWidth: 560)
+                } else {
+                    secondaryPane
+                        .frame(minWidth: 340, idealWidth: 480)
+
+                    RemotePane(
+                        session: session,
+                        label: "远程 B",
+                        peerLabel: secondarySession.map { "远程 A（\($0.config.displayName)）" },
+                        onDownload: { entries in requestDownload(entries) },
+                        onPreview: { previewEntry = $0 },
+                        onChmod: { entry in
+                            chmodText = String(entry.permissions.map { $0 & 0o777 } ?? 0o644, radix: 8)
+                            chmodEntry = entry
+                        },
+                        onRelay: { entries in
+                            guard let first = entries.first else { return }
+                            relayCandidates = entries
+                            relayEntry = first
+                        },
+                        onSendToPeer: { entries in sendToPeer(entries) },
+                        onUploadPanel: { pickFilesForUpload() },
+                        onNewFolder: {
+                            newFolderName = ""
+                            newFolderPresented = true
+                        }
+                    )
+                    .frame(minWidth: 380, idealWidth: 560)
+                }
             }
             TransferQueueBar(session: session)
         }
@@ -136,10 +202,65 @@ struct DualPaneContent: View {
         .sheet(item: $previewEntry) { entry in
             PreviewSheet(session: session, entry: entry)
         }
+        // 目标同名文件冲突（覆盖 / 跳过 / 重命名 / 取消）
+        .alert("目标已存在同名文件", isPresented: Binding(
+            get: { conflictBatch != nil },
+            set: { if !$0 { conflictBatch = nil } }
+        ), presenting: conflictBatch) { batch in
+            Button("覆盖") { applyConflict(.overwrite, to: batch) }
+            Button("跳过") { applyConflict(.skip, to: batch) }
+            Button("重命名") { applyConflict(.rename, to: batch) }
+            Button("取消", role: .cancel) { conflictBatch = nil }
+        } message: { batch in
+            Text(conflictMessage(batch))
+        }
+        // 跨主机传输（远端 A → 远端 B，本地中继）
+        .sheet(item: $relayEntry) { _ in
+            RemoteRelaySheet(
+                entries: relayCandidates,
+                candidates: relayTargets,
+                onCancel: {
+                    relayEntry = nil
+                    relayCandidates = []
+                },
+                onPick: { config in
+                    let batch = relayCandidates
+                    relayEntry = nil
+                    relayCandidates = []
+                    Task { await relay(batch, to: config) }
+                }
+            )
+        }
+        // 双远程：选择左栏服务器
+        .sheet(isPresented: $secondaryPickerPresented) {
+            RemoteRelaySheet(
+                entries: [],
+                candidates: relayTargets,
+                onCancel: { secondaryPickerPresented = false },
+                onPick: { config in
+                    secondaryPickerPresented = false
+                    loadSecondary(configID: config.id)
+                }
+            )
+        }
+        .alert("跨主机传输失败", isPresented: Binding(
+            get: { relayError != nil },
+            set: { if !$0 { relayError = nil } }
+        )) {
+            Button("好") { relayError = nil }
+        } message: {
+            Text(relayError ?? "")
+        }
         // Chmod
         .sheet(item: $chmodEntry) { entry in
             ChmodSheet(entry: entry, modeText: $chmodText) { mode in
                 session.setPermissions(entry, mode: mode)
+            }
+        }
+        // D-5：双远程左栏会话的引用随窗口一起归还（否则关窗后它会成为无主会话）
+        .onDisappear {
+            if let id = secondarySession?.config.id {
+                appState.releaseFileWindow(id)
             }
         }
     }
@@ -163,12 +284,32 @@ struct DualPaneContent: View {
 
             Spacer()
 
+            // 栏位布局：本地↔远程（原有）｜远程 A↔远程 B（Phase 6-A）
+            TermFlowSegmentedPicker(
+                items: PaneLayout.allCases,
+                selection: $layout,
+                title: { $0 == .localRemote ? "本地↔远程" : "远程 A↔B" },
+                icon: { $0 == .localRemote ? "laptopcomputer" : "arrow.left.arrow.right" },
+                compact: false,
+                glass: false
+            )
+            .fixedSize()
+
+            if layout == .remoteRemote {
+                TermFlowIconButton(systemImage: "server.rack",
+                                   size: .compact,
+                                   help: secondarySession == nil ? "选择左栏服务器" : "更换左栏服务器") {
+                    secondaryPickerPresented = true
+                }
+            }
+
             Text("智能上传：≥15 文件自动压缩 / 并发择优")
                 .font(.system(size: 9))
                 .foregroundStyle(TermFlowPalette.textTertiary)
 
             TermFlowIconButton(systemImage: "arrow.clockwise", size: .toolbar, help: "刷新远端目录") {
                 session.refresh()
+                secondarySession?.refresh()
             }
         }
         .padding(.horizontal, 12)
@@ -177,30 +318,295 @@ struct DualPaneContent: View {
         .overlay(alignment: .bottom) { Rectangle().fill(TermFlowPalette.divider).frame(height: 1) }
     }
 
-    // MARK: 传输动作
+    // MARK: 冲突策略
 
-    /// 上传：目录走智能模式（压缩/并发自动择优），单文件直传（断点续传生效）
-    private func upload(_ urls: [URL]) {
-        for url in urls {
-            var isDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
-                session.uploadFolderSmart(local: url)
-            } else {
-                session.upload(local: url)
+    enum ConflictBatch {
+        /// 上传冲突：`session` 为目标的远程会话（双远程模式下可能来自任一栏）
+        case upload(urls: [URL], names: [String], existing: Set<String>, session: SFTPSession)
+        /// 下载冲突：`session` 为该批条目的来源会话
+        case download(entries: [RemoteEntry], names: [String], existing: Set<String>, session: SFTPSession)
+        /// 跨主机冲突：`peer` 为目标会话，`source` 为来源会话
+        case relay(entries: [RemoteEntry], names: [String], existing: Set<String>,
+                   source: SFTPSession, peer: SFTPSession)
+
+        var names: [String] {
+            switch self {
+            case .upload(_, let names, _, _): return names
+            case .download(_, let names, _, _): return names
+            case .relay(_, let names, _, _, _): return names
+            }
+        }
+
+        var existing: Set<String> {
+            switch self {
+            case .upload(_, _, let existing, _): return existing
+            case .download(_, _, let existing, _): return existing
+            case .relay(_, _, let existing, _, _): return existing
             }
         }
     }
 
-    /// 远程拖入本地：按路径解析为当前目录条目后下载到本地当前目录
-    private func downloadHere(_ payloads: [RemoteDragPayload]) {
-        let entries = payloads.compactMap { payload in
-            session.entries.first { $0.absolutePath == payload.absolutePath }
-        }
-        guard !entries.isEmpty else { return }
-        session.download(entries, to: local.currentURL)
+    private func conflictMessage(_ batch: ConflictBatch) -> String {
+        let conflicts = batch.names.filter { batch.existing.contains($0) }
+        let list = conflicts.prefix(3).joined(separator: "、")
+        let suffix = conflicts.count > 3 ? " 等 \(conflicts.count) 个" : ""
+        return "目标目录已存在：\(list)\(suffix)。覆盖会替换目标文件（写入走临时文件 + 原子替换，失败不破坏原文件）。"
     }
 
-    private func pickFilesForUpload() {
+    private func applyConflict(_ policy: TransferConflictPolicy, to batch: ConflictBatch) {
+        conflictBatch = nil
+        guard policy != .cancel else { return }
+        let plan = TransferConflictResolver.plan(sourceNames: batch.names,
+                                                 existing: batch.existing,
+                                                 policy: policy)
+        switch batch {
+        case .upload(let urls, _, _, let target):
+            for (url, action) in zip(urls, plan.actions) {
+                guard case .transfer(let name) = action else { continue }
+                var isDir: ObjCBool = false
+                let isDirectory = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
+                    && isDir.boolValue
+                if isDirectory, name == url.lastPathComponent {
+                    // 未重命名的目录：保留智能上传（tar 压缩 / 并发择优）
+                    target.uploadFolderSmart(local: url)
+                } else {
+                    // D-7：重命名对目录与文件一致 —— 目标根目录改名，子项按新根递归
+                    Task {
+                        await TransferManager.shared.enqueueUpload(local: url,
+                                                                  to: target.currentPath,
+                                                                  remoteName: name == url.lastPathComponent ? nil : name,
+                                                                  session: target)
+                    }
+                }
+            }
+        case .download(let entries, _, _, let source):
+            for (entry, action) in zip(entries, plan.actions) {
+                guard case .transfer(let name) = action else { continue }
+                Task {
+                    await TransferManager.shared.enqueueDownload(
+                        entry: entry,
+                        to: local.currentURL,
+                        localName: name == entry.name ? nil : name,
+                        session: source
+                    )
+                }
+            }
+        case .relay(let entries, _, _, let source, let peer):
+            let targetDir = peer.currentPath.isEmpty ? "/" : peer.currentPath
+            // 跳过的条目不会入队：先把 zip 结果按 actions 过滤成「实际入队」的子序列
+            let queued = zip(entries, plan.actions).compactMap { entry, action -> (RemoteEntry, String?)? in
+                guard case .transfer(let name) = action else { return nil }
+                return (entry, name == entry.name ? nil : name)
+            }
+            guard !queued.isEmpty else { return }
+            Task {
+                await TransferManager.shared.enqueueRemoteToRemote(
+                    entries: queued.map(\.0),
+                    from: source,
+                    to: peer,
+                    targetDir: targetDir,
+                    targetNames: queued.map(\.1)
+                )
+            }
+        }
+    }
+
+    // MARK: 双远程（Phase 6-A）
+
+    /// 左栏：未选服务器时给出空态入口；已选则为第二个独立的远程面板。
+    /// 两栏各自持有 SFTPSession —— 目录、条目、连接相位、传输镜像都不共享。
+    @ViewBuilder
+    private var secondaryPane: some View {
+        if let secondarySession {
+            RemotePane(
+                session: secondarySession,
+                label: "远程 A",
+                peerLabel: "远程 B（\(session.config.displayName)）",
+                onDownload: { entries in requestDownload(entries, from: secondarySession) },
+                onPreview: { previewEntry = $0 },
+                onChmod: { entry in
+                    chmodText = String(entry.permissions.map { $0 & 0o777 } ?? 0o644, radix: 8)
+                    chmodEntry = entry
+                },
+                onRelay: { entries in
+                    guard let first = entries.first else { return }
+                    relayCandidates = entries
+                    relayEntry = first
+                },
+                onSendToPeer: { entries in sendToPeer(entries) },
+                onUploadPanel: { pickFilesForUpload(to: secondarySession) },
+                onNewFolder: {
+                    newFolderName = ""
+                    newFolderPresented = true
+                }
+            )
+        } else {
+            VStack(spacing: 10) {
+                Image(systemName: "server.rack")
+                    .font(.system(size: 26, weight: .light))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                Text("双远程模式")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(TermFlowPalette.textSecondary)
+                Text("选择第二台服务器，左右两栏可各自浏览并互传文件")
+                    .font(.system(size: 10))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                if let secondaryError {
+                    Text(secondaryError)
+                        .font(.system(size: 10))
+                        .foregroundStyle(TermFlowPalette.statusError)
+                        .multilineTextAlignment(.center)
+                }
+                Button("选择服务器…") { secondaryPickerPresented = true }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(TermFlowPalette.panelBackground)
+        }
+    }
+
+    /// 可作跨主机目标 / 左栏会话的服务器：SSH 且不是当前主会话
+    private var relayTargets: [SessionConfig] {
+        appState.store.sessions.filter {
+            $0.proto == .ssh && $0.id != session.config.id
+        }
+    }
+
+    /// 建立第二会话：复用 AppState 的会话工厂（凭据解析、跳板计划、主机密钥策略一致）。
+    /// 失败不清空已有会话，只提示，避免误伤正在传输的一侧。
+    private func loadSecondary(configID: UUID) {
+        secondaryError = nil
+        Task {
+            guard let created = await appState.windowFiles(for: configID) else {
+                secondaryError = "无法建立会话：配置不存在或缺少可用凭据"
+                return
+            }
+            // D-5：更换左栏服务器时，旧会话的引用要释放，否则它会一直常驻
+            if let previous = secondarySession?.config.id, previous != configID {
+                appState.releaseFileWindow(previous)
+            }
+            appState.retainFileWindow(configID)
+            secondarySession = created
+        }
+    }
+
+    /// 对侧直发：双远程模式下 A↔B 直接入队，不弹服务器选择。
+    /// 目标同名冲突仍走统一四策略（覆盖/跳过/重命名/取消），不静默覆盖。
+    private func sendToPeer(_ entries: [RemoteEntry]) {
+        guard !entries.isEmpty, let peer = peerSession(for: entries) else { return }
+        let source = sourceSession(for: entries)
+        let names = entries.map(\.name)
+        let existing = Set(peer.entries.map(\.name))
+        if names.contains(where: { existing.contains($0) }) {
+            conflictBatch = .relay(entries: entries, names: names, existing: existing,
+                                   source: source, peer: peer)
+            return
+        }
+        let targetDir = peer.currentPath.isEmpty ? "/" : peer.currentPath
+        Task {
+            await TransferManager.shared.enqueueRemoteToRemote(entries: entries,
+                                                               from: source,
+                                                               to: peer,
+                                                               targetDir: targetDir)
+        }
+    }
+
+    /// 判断条目来自哪一栏：用于「对侧」语义（左栏选中 → 发到右栏，反之亦然）
+    private func sourceSession(for entries: [RemoteEntry]) -> SFTPSession {
+        if let first = entries.first,
+           let secondarySession,
+           secondarySession.entries.contains(where: { $0.absolutePath == first.absolutePath }) {
+            return secondarySession
+        }
+        return session
+    }
+
+    private func peerSession(for entries: [RemoteEntry]) -> SFTPSession? {
+        let source = sourceSession(for: entries)
+        if source === session { return secondarySession }
+        return session
+    }
+
+    // MARK: 传输动作
+
+    /// 上传入口：先检测目标同名文件，有冲突交用户决策。
+    /// `target` 为空表示本栏主远程会话；双远程模式下左栏上传会显式传入自己的会话。
+    private func requestUpload(_ urls: [URL], to target: SFTPSession? = nil) {
+        let targetSession = target ?? session
+        let names = urls.map(\.lastPathComponent)
+        let existing = Set(targetSession.entries.map(\.name))
+        if names.contains(where: { existing.contains($0) }) {
+            conflictBatch = .upload(urls: urls, names: names, existing: existing, session: targetSession)
+        } else {
+            upload(urls, to: targetSession)
+        }
+    }
+
+    /// 下载入口：同名本地文件同样交用户决策（默认不会静默覆盖）。
+    /// `from` 为空表示主远程会话；双远程模式下左栏条目必须带自己的来源会话。
+    private func requestDownload(_ entries: [RemoteEntry], from source: SFTPSession? = nil) {
+        let sourceSession = source ?? session
+        let names = entries.map(\.name)
+        let existing = Set((try? FileManager.default.contentsOfDirectory(atPath: local.currentURL.path)) ?? [])
+        if names.contains(where: { existing.contains($0) }) {
+            conflictBatch = .download(entries: entries, names: names, existing: existing, session: sourceSession)
+        } else {
+            for entry in entries {
+                Task {
+                    await TransferManager.shared.enqueueDownload(entry: entry,
+                                                                 to: local.currentURL,
+                                                                 session: sourceSession)
+                }
+            }
+        }
+    }
+
+    /// 上传：目录走智能模式（压缩/并发自动择优），单文件直传（断点续传生效）
+    private func upload(_ urls: [URL], to target: SFTPSession? = nil) {
+        let targetSession = target ?? session
+        for url in urls {
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+                targetSession.uploadFolderSmart(local: url)
+            } else {
+                targetSession.upload(local: url)
+            }
+        }
+    }
+
+    /// 远程拖入本地：按路径解析为当前目录条目后下载到本地当前目录（两栏条目都能解析）
+    private func downloadHere(_ payloads: [RemoteDragPayload]) {
+        for payload in payloads {
+            let source = [secondarySession, session]
+                .compactMap { $0 }
+                .first { $0.entries.contains(where: { $0.absolutePath == payload.absolutePath }) }
+            guard let source,
+                  let entry = source.entries.first(where: { $0.absolutePath == payload.absolutePath })
+            else { continue }
+            Task {
+                await TransferManager.shared.enqueueDownload(entry: entry,
+                                                             to: local.currentURL,
+                                                             session: source)
+            }
+        }
+    }
+
+    /// 跨主机：源会话已就绪，目标会话经 AppState 的 provider 建立（等待连接就绪）
+    private func relay(_ entries: [RemoteEntry], to config: SessionConfig) async {
+        guard !entries.isEmpty else { return }
+        guard let target = await TransferManager.shared.sessionProvider?(config.id) else {
+            relayError = "无法连接目标服务器：\(config.displayName)"
+            return
+        }
+        let dir = target.currentPath.isEmpty ? "/" : target.currentPath
+        await TransferManager.shared.enqueueRemoteToRemote(entries: entries,
+                                                           from: sourceSession(for: entries),
+                                                           to: target,
+                                                           targetDir: dir)
+    }
+
+    private func pickFilesForUpload(to target: SFTPSession? = nil) {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
@@ -208,7 +614,7 @@ struct DualPaneContent: View {
         panel.message = "选择要上传的文件/目录（目录自动选择压缩或并发模式）"
         panel.prompt = "上传到远程"
         if panel.runModal() == .OK {
-            upload(panel.urls)
+            upload(panel.urls, to: target)
         }
     }
 
@@ -230,13 +636,46 @@ private struct LocalPane: View {
     var onUploadToRemote: ([URL]) -> Void
     var onDownloadHere: ([RemoteDragPayload]) -> Void
 
+    /// 多选（Phase 6-B）：Command 切换、Shift 区间、⌘A 全选、Esc 清空
+    @State private var selection = FileListSelection<String>()
+    @FocusState private var listFocused: Bool
+
+    private var orderedIDs: [String] { browser.entries.map(\.id) }
+    private var selectedEntries: [LocalEntry] {
+        selection.ordered(in: orderedIDs).compactMap { id in
+            browser.entries.first { $0.id == id }
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             pathBar
+            if selection.count > 1 { batchBar }
             Divider().overlay(TermFlowPalette.divider)
             entriesList
         }
         .background(TermFlowPalette.panelBackground)
+        .onChange(of: browser.currentURL) { _, _ in selection.clear() }
+        .onChange(of: orderedIDs) { _, new in selection.prune(to: new) }
+    }
+
+    /// 批量操作条：只在多选时出现，避免单文件场景挤压列表
+    private var batchBar: some View {
+        HStack(spacing: 8) {
+            Text("已选 \(selection.count) 项")
+                .font(.system(size: 9.5, design: .monospaced))
+                .foregroundStyle(TermFlowPalette.textSecondary)
+            Spacer(minLength: 0)
+            Button("上传") { onUploadToRemote(selectedEntries.map(\.url)) }
+                .buttonStyle(.borderless)
+                .font(.system(size: 10))
+            Button("取消选择") { selection.clear() }
+                .buttonStyle(.borderless)
+                .font(.system(size: 10))
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 24)
+        .background(TermFlowPalette.accent.opacity(0.08))
     }
 
     private var pathBar: some View {
@@ -297,7 +736,20 @@ private struct LocalPane: View {
             }
             .padding(.vertical, 4)
         }
-        .onDrop(of: [UTType.termFlowRemoteEntry], isTargeted: nil) { providers in
+        .focusable()
+        .focused($listFocused)
+        .onKeyPress { press in
+            if press.modifiers.contains(.command), press.key == KeyEquivalent("a") {
+                selection.selectAll(orderedIDs)
+                return .handled
+            }
+            if press.key == .escape {
+                selection.clear()
+                return .handled
+            }
+            return .ignored
+        }
+        .onDrop(of: [UTType.termFlowRemoteEntry, UTType.termFlowRemoteEntries], isTargeted: nil) { providers in
             handleRemoteDrop(providers)
         }
         .overlay(alignment: .bottom) {
@@ -311,7 +763,8 @@ private struct LocalPane: View {
     }
 
     private func row(_ entry: LocalEntry) -> some View {
-        HStack(spacing: 6) {
+        let isSelected = selection.contains(entry.id)
+        return HStack(spacing: 6) {
             Image(systemName: entry.isDirectory ? "folder.fill" : "doc")
                 .font(.system(size: 11))
                 .foregroundStyle(entry.isDirectory ? TermFlowPalette.chartBlue : TermFlowPalette.textSecondary)
@@ -330,16 +783,32 @@ private struct LocalPane: View {
         .padding(.horizontal, 10)
         .frame(height: 24)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .background(isSelected ? TermFlowPalette.accent.opacity(0.16) : Color.clear)
         .contentShape(Rectangle())
-        .onTapGesture(count: 2) { browser.enter(entry) }
+        .onTapGesture(count: 2) {
+            selection.clear()
+            browser.enter(entry)
+        }
+        .onTapGesture {
+            listFocused = true
+            selection.click(entry.id, in: orderedIDs, modifiers: currentClickModifiers)
+        }
         .clickableCursor()
         .onDrag {
-            let provider = NSItemProvider(contentsOf: entry.url) ?? NSItemProvider()
+            // 拖动多选中的条目时整批带走（Finder 侧只认文件 URL，故逐条提供）
+            let urls = isSelected && selection.count > 1 ? selectedEntries.map(\.url) : [entry.url]
+            let provider = NSItemProvider(contentsOf: urls.first ?? entry.url) ?? NSItemProvider()
             provider.suggestedName = entry.name
             return provider
         }
         .contextMenu {
-            Button("上传到远程当前目录") { onUploadToRemote([entry.url]) }
+            if selection.count > 1, isSelected {
+                Button("上传选中 \(selection.count) 项到远程") {
+                    onUploadToRemote(selectedEntries.map(\.url))
+                }
+            } else {
+                Button("上传到远程当前目录") { onUploadToRemote([entry.url]) }
+            }
             Divider()
             Button("在 Finder 中显示") {
                 NSWorkspace.shared.activateFileViewerSelecting([entry.url])
@@ -348,16 +817,27 @@ private struct LocalPane: View {
         .help(entry.url.path)
     }
 
-    /// 远程条目拖入 → 下载到本地当前目录（逐条派发，避免跨并发域共享可变数组）
+    /// 远程条目拖入 → 下载到本地当前目录（支持单条与批次两种自定义类型）
     private func handleRemoteDrop(_ providers: [NSItemProvider]) -> Bool {
         var accepted = false
-        let typeID = UTType.termFlowRemoteEntry.identifier
-        for provider in providers where provider.hasItemConformingToTypeIdentifier(typeID) {
+        let singles = UTType.termFlowRemoteEntry.identifier
+        let batches = UTType.termFlowRemoteEntries.identifier
+        for provider in providers {
+            let typeID: String
+            if provider.hasItemConformingToTypeIdentifier(batches) {
+                typeID = batches
+            } else if provider.hasItemConformingToTypeIdentifier(singles) {
+                typeID = singles
+            } else {
+                continue
+            }
             accepted = true
             _ = provider.loadDataRepresentation(forTypeIdentifier: typeID) { data, _ in
-                guard let data, let payload = try? JSONDecoder().decode(RemoteDragPayload.self, from: data) else { return }
+                guard let data, let json = String(data: data, encoding: .utf8) else { return }
+                let payloads = RemoteDragPayload.decodeBatch(json)
+                guard !payloads.isEmpty else { return }
                 DispatchQueue.main.async {
-                    onDownloadHere([payload])
+                    onDownloadHere(payloads)
                 }
             }
         }
@@ -369,24 +849,76 @@ private struct LocalPane: View {
 
 private struct RemotePane: View {
     @ObservedObject var session: SFTPSession
-    var onDownloadHere: ([RemoteEntry]) -> Void
+    /// 栏位标签（本地↔远程模式为「远程」；双远程模式为「远程 A / 远程 B」）
+    var label: String
+    /// 对侧服务器名；非双远程模式为 nil（隐藏「发送到对侧」入口）
+    var peerLabel: String?
+    var onDownload: ([RemoteEntry]) -> Void
     var onPreview: (RemoteEntry) -> Void
     var onChmod: (RemoteEntry) -> Void
+    /// 交给「选择其他服务器」弹窗（跨主机，目标由用户指定）
+    var onRelay: ([RemoteEntry]) -> Void
+    /// 直接发到对侧（双远程模式专用）
+    var onSendToPeer: (([RemoteEntry]) -> Void)?
     var onUploadPanel: () -> Void
     var onNewFolder: () -> Void
+
+    /// 多选（Phase 6-B）
+    @State private var selection = FileListSelection<String>()
+    @FocusState private var listFocused: Bool
+
+    private var orderedIDs: [String] { session.entries.map(\.id) }
+    private var selectedEntries: [RemoteEntry] {
+        selection.ordered(in: orderedIDs).compactMap { id in
+            session.entries.first { $0.id == id }
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             pathBar
+            if selection.count > 1 { batchBar }
             Divider().overlay(TermFlowPalette.divider)
             entriesList
         }
         .background(TermFlowPalette.panelBackground)
+        .onChange(of: session.currentPath) { _, _ in selection.clear() }
+        .onChange(of: orderedIDs) { _, new in selection.prune(to: new) }
+        .onChange(of: session.phase) { _, new in
+            if new == .closed { selection.clear() }
+        }
+    }
+
+    private var batchBar: some View {
+        HStack(spacing: 8) {
+            Text("已选 \(selection.count) 项")
+                .font(.system(size: 9.5, design: .monospaced))
+                .foregroundStyle(TermFlowPalette.textSecondary)
+            Spacer(minLength: 0)
+            Button("下载") { onDownload(selectedEntries) }
+                .buttonStyle(.borderless)
+                .font(.system(size: 10))
+            if let onSendToPeer, peerLabel != nil {
+                Button("发送到对侧") { onSendToPeer(selectedEntries) }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 10))
+            }
+            Button("删除") { session.requestDeleteConfirmation(selectedEntries) }
+                .buttonStyle(.borderless)
+                .font(.system(size: 10))
+                .foregroundStyle(TermFlowPalette.statusError)
+            Button("取消选择") { selection.clear() }
+                .buttonStyle(.borderless)
+                .font(.system(size: 10))
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 24)
+        .background(TermFlowPalette.accent.opacity(0.08))
     }
 
     private var pathBar: some View {
         HStack(spacing: 6) {
-            Text("远程")
+            Text(label)
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(TermFlowPalette.textSecondary)
             TermFlowIconButton(systemImage: "chevron.up", size: .compact, help: "上一级") {
@@ -442,6 +974,26 @@ private struct RemotePane: View {
             }
             .padding(.vertical, 4)
         }
+        .focusable()
+        .focused($listFocused)
+        .onKeyPress { press in
+            if press.modifiers.contains(.command), press.key == KeyEquivalent("a") {
+                selection.selectAll(orderedIDs)
+                return .handled
+            }
+            if press.key == .escape {
+                selection.clear()
+                return .handled
+            }
+            if press.key == .delete {
+                let targets = selectedEntries
+                if !targets.isEmpty {
+                    session.requestDeleteConfirmation(targets)
+                    return .handled
+                }
+            }
+            return .ignored
+        }
         .onDrop(of: [.fileURL], isTargeted: nil) { providers in
             handleLocalDrop(providers)
         }
@@ -466,7 +1018,8 @@ private struct RemotePane: View {
     }
 
     private func row(_ entry: RemoteEntry) -> some View {
-        HStack(spacing: 6) {
+        let isSelected = selection.contains(entry.id)
+        return HStack(spacing: 6) {
             Image(systemName: entry.isDirectory ? "folder.fill" : (entry.isSymlink ? "arrow.turn.up.right" : "doc"))
                 .font(.system(size: 11))
                 .foregroundStyle(entry.isDirectory ? TermFlowPalette.accent : TermFlowPalette.textSecondary)
@@ -489,31 +1042,60 @@ private struct RemotePane: View {
         .padding(.horizontal, 10)
         .frame(height: 24)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .background(isSelected ? TermFlowPalette.accent.opacity(0.16) : Color.clear)
         .contentShape(Rectangle())
         .onTapGesture(count: 2) {
-            if entry.isDirectory { session.enter(entry) } else { onPreview(entry) }
+            if entry.isDirectory {
+                selection.clear()
+                session.enter(entry)
+            } else {
+                onPreview(entry)
+            }
+        }
+        .onTapGesture {
+            listFocused = true
+            selection.click(entry.id, in: orderedIDs, modifiers: currentClickModifiers)
         }
         .clickableCursor()
         .onDrag {
-            RemoteDragPayload(name: entry.name, absolutePath: entry.absolutePath, isDirectory: entry.isDirectory).itemProvider
+            // 多选时优先带走整批（自定义类型，对侧/本地面板可解析）
+            let batch = isSelected && selection.count > 1 ? selectedEntries : [entry]
+            return RemoteDragProvider.make(entries: batch, primary: entry, session: session)
         }
         .contextMenu {
-            Button("下载到本地当前目录") { onDownloadHere([entry]) }
-            if !entry.isDirectory {
-                Button("预览") { onPreview(entry) }
-            }
-            Divider()
-            Button("重命名…") {
-                session.pendingRename = entry
-            }
-            Button("权限…（Chmod）") { onChmod(entry) }
-            Button("复制路径") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(entry.absolutePath, forType: .string)
-            }
-            Divider()
-            Button("删除…", role: .destructive) {
-                session.requestDeleteConfirmation([entry])
+            if selection.count > 1, isSelected {
+                Button("下载选中 \(selection.count) 项") { onDownload(selectedEntries) }
+                if let onSendToPeer, let peerLabel {
+                    Button("发送到 \(peerLabel)") { onSendToPeer(selectedEntries) }
+                }
+                Button("发送到其他服务器…") { onRelay(selectedEntries) }
+                Divider()
+                Button("删除选中 \(selection.count) 项…", role: .destructive) {
+                    session.requestDeleteConfirmation(selectedEntries)
+                }
+            } else {
+                Button("下载到本地当前目录") { onDownload([entry]) }
+                if !entry.isDirectory {
+                    Button("预览") { onPreview(entry) }
+                }
+                Divider()
+                if let onSendToPeer, let peerLabel {
+                    Button("发送到 \(peerLabel)") { onSendToPeer([entry]) }
+                }
+                Button("发送到其他服务器…") { onRelay([entry]) }
+                Divider()
+                Button("重命名…") {
+                    session.pendingRename = entry
+                }
+                Button("权限…（Chmod）") { onChmod(entry) }
+                Button("复制路径") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(entry.absolutePath, forType: .string)
+                }
+                Divider()
+                Button("删除…", role: .destructive) {
+                    session.requestDeleteConfirmation([entry])
+                }
             }
         }
         .help("\(entry.absolutePath)\(entry.isDirectory ? "" : " · \(entry.sizeLabel)")")
@@ -538,6 +1120,16 @@ private struct RemotePane: View {
         }
         return accepted
     }
+}
+
+/// 当前点击的修饰键（SwiftUI 的 onTapGesture 不提供，只能读当前事件）
+@MainActor
+private var currentClickModifiers: FileListClickModifiers {
+    let flags = NSApp.currentEvent?.modifierFlags ?? []
+    var result: FileListClickModifiers = []
+    if flags.contains(.command) { result.insert(.command) }
+    if flags.contains(.shift) { result.insert(.shift) }
+    return result
 }
 
 // MARK: - 可视传输队列（进度 + 速率 + 状态 + 断点续传重试）
@@ -638,75 +1230,201 @@ private struct PreviewSheet: View {
     let entry: RemoteEntry
     @Environment(\.dismiss) private var dismiss
 
-    @State private var text: String?
+    @StateObject private var editor: RemoteEditorSession
     @State private var image: NSImage?
-    @State private var info: String?
     @State private var isLoading = true
+    @State private var isEditing = false
+    @State private var discardConfirm = false
+
+    init(session: SFTPSession, entry: RemoteEntry) {
+        self.session = session
+        self.entry = entry
+        _editor = StateObject(wrappedValue: RemoteEditorSession(session: session,
+                                                                remotePath: entry.absolutePath,
+                                                                fileName: entry.name))
+    }
+
+    private var canEdit: Bool {
+        switch editor.phase {
+        case .editing, .conflict, .saved: return true
+        default: return false
+        }
+    }
+
+    /// 状态栏文案与配色集中在这里，避免把大段条件塞进 ViewBuilder
+    private var statusLine: (text: String, color: Color)? {
+        if let message = editor.statusMessage {
+            return (message, TermFlowPalette.textTertiary)
+        }
+        switch editor.phase {
+        case .readOnly(let reason): return (reason, TermFlowPalette.textTertiary)
+        case .failed(let message): return (message, TermFlowPalette.statusError)
+        case .conflict(let message): return (message, TermFlowPalette.statusWarn)
+        case .saved: return ("已保存", TermFlowPalette.textTertiary)
+        default: return nil
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Image(systemName: image != nil ? "photo" : "doc.text")
-                    .foregroundStyle(TermFlowPalette.accent)
-                Text(entry.name)
-                    .font(.system(size: 12, weight: .semibold))
-                Text(entry.sizeLabel)
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(TermFlowPalette.textTertiary)
-                Spacer()
-                Button("关闭") { dismiss() }
-                    .keyboardShortcut(.escape, modifiers: [])
-            }
-            .padding(.horizontal, 14)
-            .frame(height: 40)
-            .background(TermFlowPalette.panelSubBackground)
-
-            if isLoading {
-                ProgressView("读取中…")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let image {
-                ScrollView([.horizontal, .vertical]) {
-                    Image(nsImage: image)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(maxWidth: 1200)
-                        .padding(10)
-                }
-            } else if let text {
-                ScrollView {
-                    Text(text)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(TermFlowPalette.textPrimary)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(12)
-                }
-            } else {
-                Text(info ?? "无法预览")
-                    .font(.system(size: 11))
-                    .foregroundStyle(TermFlowPalette.textSecondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
+            header
+            Divider().overlay(TermFlowPalette.divider)
+            content
+            Divider().overlay(TermFlowPalette.divider)
+            footer
         }
-        .frame(width: 680, height: 500)
+        .frame(width: 780, height: 560)
         .background(TermFlowPalette.panelBackground)
         .task { await load() }
+        .interactiveDismissDisabled(editor.hasUnsavedChanges)
+        .alert("放弃未保存的修改？", isPresented: $discardConfirm) {
+            Button("放弃并关闭", role: .destructive) { dismiss() }
+            Button("继续编辑", role: .cancel) {}
+        } message: {
+            Text("当前内容尚未保存到远端。")
+        }
+    }
+
+    private var header: some View {
+        HStack(spacing: 8) {
+            Image(systemName: headerIcon)
+                .foregroundStyle(TermFlowPalette.accent)
+            Text(entry.name)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(TermFlowPalette.textPrimary)
+            Text(entry.sizeLabel)
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(TermFlowPalette.textTertiary)
+            if editor.hasUnsavedChanges {
+                Text("未保存")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(TermFlowPalette.statusWarn)
+            }
+            Spacer()
+            if canEdit {
+                Text(editor.encoding.displayName)
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                Text(editor.lineEnding.displayName)
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+            }
+            headerActions
+            Button("关闭") { requestClose() }
+                .keyboardShortcut(.escape, modifiers: [])
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 40)
+        .background(TermFlowPalette.panelSubBackground)
+    }
+
+    private var headerIcon: String {
+        if image != nil { return "photo" }
+        return isEditing ? "square.and.pencil" : "doc.text"
+    }
+
+    @ViewBuilder
+    private var headerActions: some View {
+        if canEdit {
+            if isEditing {
+                Button("只读") {
+                    if editor.hasUnsavedChanges { discardConfirm = true } else { isEditing = false }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            } else {
+                Button("编辑") { isEditing = true }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if isLoading {
+            ProgressView("读取中…")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if let image {
+            ScrollView([.horizontal, .vertical]) {
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: 1200)
+                    .padding(10)
+            }
+        } else if isEditing {
+            TextEditor(text: $editor.text)
+                .font(.system(size: 11, design: .monospaced))
+                .scrollContentBackground(.hidden)
+                .background(TermFlowPalette.panelBackground)
+                .padding(8)
+        } else {
+            ScrollView {
+                Text(editor.text)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(TermFlowPalette.textPrimary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+            }
+        }
+    }
+
+    private var footer: some View {
+        HStack(spacing: 8) {
+            if let statusLine {
+                Text(statusLine.text)
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(statusLine.color)
+                    .lineLimit(2)
+            }
+            Spacer()
+            footerActions
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 40)
+        .background(TermFlowPalette.panelSubBackground)
+    }
+
+    @ViewBuilder
+    private var footerActions: some View {
+        if isEditing {
+            if case .conflict = editor.phase {
+                Button("重新加载远端") { Task { await editor.discardChanges() } }
+                    .controlSize(.small)
+                Button("用我的版本覆盖") { Task { await editor.overwriteResolvingConflict() } }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+            } else {
+                Button("保存") { Task { await editor.save() } }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut("s", modifiers: .command)
+            }
+        }
+    }
+
+    private func requestClose() {
+        if editor.hasUnsavedChanges {
+            discardConfirm = true
+        } else {
+            dismiss()
+        }
     }
 
     private func load() async {
-        guard let data = await session.readFilePreview(entry) else {
-            info = "无法读取该文件"
+        guard isLoading else { return }
+        let ext = entry.name.lowercased().split(separator: ".").last.map(String.init) ?? ""
+        let imageExtensions = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "tiff"]
+        if imageExtensions.contains(ext),
+           let data = await session.readFilePreview(entry, maxBytes: 8 * 1024 * 1024),
+           let img = NSImage(data: data) {
+            image = img
             isLoading = false
             return
         }
-        let ext = entry.name.lowercased().split(separator: ".").last.map(String.init) ?? ""
-        if ["png", "jpg", "jpeg", "gif", "webp", "bmp"].contains(ext), let img = NSImage(data: data) {
-            image = img
-        } else if let string = String(data: data, encoding: .utf8) {
-            text = String(string.prefix(20000))
-        } else {
-            info = "二进制文件（\(entry.sizeLabel)），暂不支持预览"
-        }
+        await editor.loadIfNeeded()
         isLoading = false
     }
 }
@@ -761,7 +1479,7 @@ private struct ChmodSheet: View {
 // MARK: - 拖拽载荷 → NSItemProvider（自定义 UTType）
 
 extension RemoteDragPayload {
-    /// 注册为 com.termflow.remote-entry 自定义类型（拖入本地面板可识别）
+    /// 单条载荷（保留旧行为：注册 com.termflow.remote-entry）
     var itemProvider: NSItemProvider {
         let provider = NSItemProvider()
         let data = jsonString.data(using: .utf8) ?? Data()
@@ -773,5 +1491,121 @@ extension RemoteDragPayload {
             return nil
         }
         return provider
+    }
+
+    /// 批次载荷（Phase 6-B）：多选拖动时整批带走
+    func itemProvider(for batch: [RemoteDragPayload]) -> NSItemProvider {
+        guard batch.count > 1 else { return itemProvider }
+        let provider = NSItemProvider()
+        let data = (try? JSONEncoder().encode(batch)) ?? Data()
+        provider.registerDataRepresentation(
+            forTypeIdentifier: UTType.termFlowRemoteEntries.identifier,
+            visibility: .all
+        ) { completion in
+            completion(data, nil)
+            return nil
+        }
+        return provider
+    }
+}
+// MARK: - 跨主机传输目标选择（TF-FMTS Phase G）
+//
+// 远端 A → 远端 B 走本地中继：源文件按 32KB 分块读入、立即写入目标临时文件，
+// 不把整文件读进内存；目标端完成后原子替换。
+
+private struct RemoteRelaySheet: View {
+    /// 待发送批次（为空表示仅选择服务器：双远程模式的左栏绑定用）
+    let entries: [RemoteEntry]
+    let candidates: [SessionConfig]
+    var onCancel: () -> Void
+    var onPick: (SessionConfig) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+
+    private var filtered: [SessionConfig] {
+        let keyword = query.trimmingCharacters(in: .whitespaces)
+        guard !keyword.isEmpty else { return candidates }
+        return candidates.filter {
+            $0.displayName.localizedCaseInsensitiveContains(keyword)
+                || $0.host.localizedCaseInsensitiveContains(keyword)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.left.arrow.right")
+                    .font(.system(size: 12))
+                    .foregroundStyle(TermFlowPalette.accent)
+                Text(entries.isEmpty ? "选择服务器" : "发送到其他服务器")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(TermFlowPalette.textPrimary)
+                Spacer()
+                TermFlowIconButton(systemImage: "xmark", size: .compact, help: "取消") {
+                    onCancel()
+                    dismiss()
+                }
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 40)
+
+            Text(entries.isEmpty
+                 ? "选择后作为左栏浏览的服务器（两栏会话互相独立）"
+                 : "\(entries.count == 1 ? entries[0].name : "\(entries.count) 个条目") → 目标服务器当前目录（经本地中继，不落盘整文件）")
+                .font(.system(size: 10))
+                .foregroundStyle(TermFlowPalette.textTertiary)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 8)
+
+            TextField("搜索服务器", text: $query)
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 11))
+                .padding(.horizontal, 14)
+                .padding(.bottom, 8)
+
+            Divider().overlay(TermFlowPalette.divider)
+
+            if filtered.isEmpty {
+                Text(candidates.isEmpty ? "没有其他可用的 SSH 服务器" : "无匹配项")
+                    .font(.system(size: 11))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                    .frame(maxWidth: .infinity, minHeight: 120)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(filtered) { config in
+                            Button {
+                                onPick(config)
+                                dismiss()
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "server.rack")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(TermFlowPalette.textSecondary)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(config.displayName)
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(TermFlowPalette.textPrimary)
+                                        Text("\(config.username)@\(config.host):\(config.port)")
+                                            .font(.system(size: 9, design: .monospaced))
+                                            .foregroundStyle(TermFlowPalette.textTertiary)
+                                    }
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 14)
+                                .frame(height: 40)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .clickableCursor()
+                        }
+                    }
+                }
+                .frame(maxHeight: 260)
+            }
+        }
+        .frame(width: 380)
+        .background(TermFlowPalette.panelBackground)
     }
 }

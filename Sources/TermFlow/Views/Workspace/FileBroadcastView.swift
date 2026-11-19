@@ -627,8 +627,17 @@ final class FileBroadcastRunner: ObservableObject {
                     return
                 case .running:
                     states[id] = .uploading(job.progress)
-                case .queued:
+                case .queued, .cancelling, .pausing:
                     break
+                case .cancelled:
+                    states[id] = .failed("上传已取消")
+                    return
+                case .paused:
+                    states[id] = .failed("上传已暂停")
+                    return
+                case .interrupted:
+                    states[id] = .failed("上传已中断")
+                    return
                 }
             }
             if Date() > uploadDeadline {

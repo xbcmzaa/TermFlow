@@ -72,24 +72,35 @@ struct RemoteEntry: Identifiable, Hashable, Sendable {
     }
 }
 
-/// 传输任务（Sendable，跨域传输用）
+/// 传输任务（TF-FMTS：由 TransferManager 统一管理状态；SFTPSession.transfers 为只读镜像）
+///
+/// 迁移说明：旧实现仅 `upload/download` + `queued/running/done/failed`，
+/// 且状态由会话内直接赋值。现在状态机由 `TransferManager` 独占，
+/// 新增 `cancelling/cancelled/paused/interrupted` 与 `remoteToRemote` 方向。
 struct TransferJob: Identifiable, Sendable, Equatable {
     enum Kind: Sendable, Equatable {
         case upload
         case download
+        case remoteToRemote
     }
     enum State: Sendable, Equatable {
         case queued
         case running
         case done
         case failed(String)
+        case cancelling
+        case cancelled
+        case pausing
+        case paused
+        /// 应用退出 / 连接断开导致的中断（可恢复）
+        case interrupted
     }
 
-    nonisolated let id = UUID()
-    let kind: Kind
-    let sourceName: String
-    let destination: String
-    let totalBytes: UInt64?
+    nonisolated let id: UUID
+    var kind: Kind
+    var sourceName: String
+    var destination: String
+    var totalBytes: UInt64?
     var transferredBytes: UInt64 = 0
     var state: State = .queued
     /// 实时速率（字节/秒；完成/失败后归零，排队为 0）
@@ -98,20 +109,79 @@ struct TransferJob: Identifiable, Sendable, Equatable {
     var localPath: String?
     var remotePath: String?
 
+    // MARK: TF-FMTS 扩展字段（全部带默认值，兼容旧构造调用）
+
+    /// 所属 SFTP 会话（用于“本会话任务”过滤与镜像回写；跨主机任务取源会话）
+    var sessionID: UUID?
+    /// 源/目标连接标识（跨主机传输时两者不同）
+    var sourceConnectionID: UUID?
+    var targetConnectionID: UUID?
+    /// 源/目标展示标签（`user@host:path`）
+    var sourceLabel: String = ""
+    var targetLabel: String = ""
+    /// 完整路径（与 localPath/remotePath 相比，语义更明确）
+    var sourcePath: String?
+    var targetPath: String?
+    /// 写入中的临时文件路径（成功后原子替换并清空）
+    var tempPath: String?
+    var isDirectory: Bool = false
+    var retryCount: Int = 0
+    var createdAt = Date()
+    var startedAt: Date?
+    var finishedAt: Date?
+    /// 恢复校验元数据（源大小/源修改时间/已完成偏移）
+    var resumeSourceSize: UInt64?
+    var resumeSourceModified: Date?
+    var resumeOffset: UInt64 = 0
+    /// 是否使用原子替换（远端不支持时降级并如实标记）
+    var atomicReplace: Bool = true
+
+    /// 显式 init：`id` 需要可从持久化记录恢复（否则重启后任务身份变化，无法续传/去重）
+    init(id: UUID = UUID(),
+         kind: Kind,
+         sourceName: String,
+         destination: String,
+         totalBytes: UInt64?) {
+        self.id = id
+        self.kind = kind
+        self.sourceName = sourceName
+        self.destination = destination
+        self.totalBytes = totalBytes
+    }
+
     var progress: Double {
         guard let totalBytes, totalBytes > 0 else { return 0 }
         return min(Double(transferredBytes) / Double(totalBytes), 1)
     }
+
+    /// 预计剩余秒数（速度未知时为 nil，不用假数据填充）
+    var etaSeconds: Double? {
+        guard state == .running, bytesPerSecond > 1,
+              let totalBytes, totalBytes > transferredBytes else { return nil }
+        return Double(totalBytes - transferredBytes) / bytesPerSecond
+    }
+
+    var isTerminal: Bool {
+        switch state {
+        case .done, .failed, .cancelled: return true
+        default: return false
+        }
+    }
 }
 
 extension TransferJob.State {
-    /// 展示文案（底栏传输队列 / SFTP 浏览器共用）
+    /// 展示文案（底栏传输队列 / SFTP 浏览器 / 传输中心共用）
     var label: String {
         switch self {
         case .queued: return "排队中"
         case .running: return "传输中"
         case .done: return "完成"
         case .failed: return "失败"
+        case .cancelling: return "正在取消"
+        case .cancelled: return "已取消"
+        case .pausing: return "正在暂停"
+        case .paused: return "已暂停"
+        case .interrupted: return "已中断"
         }
     }
 
@@ -119,6 +189,28 @@ extension TransferJob.State {
         if case .failed = self { return true }
         return false
     }
+
+    /// 是否可取消（排队/运行/暂停均可取消）
+    var isCancellable: Bool {
+        switch self {
+        case .queued, .running, .pausing, .paused, .interrupted, .failed: return true
+        default: return false
+        }
+    }
+
+    /// 是否可暂停（仅运行中）
+    var isPausable: Bool { self == .running }
+
+    /// 是否可恢复（暂停或中断）
+    var isResumable: Bool {
+        switch self {
+        case .paused, .interrupted: return true
+        default: return false
+        }
+    }
+
+    /// 是否可重试（失败）
+    var isRetryable: Bool { isFailed }
 }
 
 /// 一个 SFTP 文件管理会话（独立 SSH 连接，与终端标签互不干扰）
@@ -158,6 +250,9 @@ final class SFTPSession: ObservableObject, Identifiable {
 
     /// 速率采样（jobId → 上次采样时间与字节数）
     private var speedSamples: [UUID: (Date, UInt64)] = [:]
+    /// 建目录串行闸门（见 SerialGate：并发 mkdir -p 会踩共享父目录并被服务端断连）
+    nonisolated let mkdirGate = SerialGate()
+
     /// 远端能力缓存（tar+gzip 可用性；智能上传决策用；nil = 未检测）
     private(set) var hasTarGzip: Bool?
 
@@ -167,6 +262,16 @@ final class SFTPSession: ObservableObject, Identifiable {
 
     private var operationTask: Task<Void, Never>?
     private var userClosed = false
+    /// 目录列举：最新请求优先（D-9）
+    private var listTask: Task<Void, Never>?
+    private var pendingListPath: String?
+    private var activeListPath: String?
+    private var listingRequestID = 0
+
+    /// 连接代号：每次成功建立连接 +1。
+    /// 用途（D-3）：目标隔离解除必须能证明「旧的传输通道已经不存在」——
+    /// 只有代号前进（旧连接被关闭、新连接已建立）才算证据；单纯的重连动作不算。
+    @Published private(set) var connectionGeneration: Int = 0
 
     /// 终端标签通过 OSC 7 上报的远程目录（优先作为打开时的起始目录）
     var preferredInitialPath: String?
@@ -201,6 +306,7 @@ final class SFTPSession: ObservableObject, Identifiable {
         operationTask = Task {
             do {
                 let home = try await performConnect()
+                connectionGeneration = SessionGenerationRegistry.next(for: config.id)
                 phase = .connected
                 await list(preferredInitialPath ?? home)
             } catch {
@@ -215,6 +321,11 @@ final class SFTPSession: ObservableObject, Identifiable {
         userClosed = true
         operationTask?.cancel()
         operationTask = nil
+        listTask?.cancel()
+        listTask = nil
+        pendingListPath = nil
+        activeListPath = nil
+        listing = false
         Task { await self.performDisconnectClose() }
         phase = .closed
     }
@@ -250,18 +361,40 @@ final class SFTPSession: ObservableObject, Identifiable {
     // MARK: - 远程目录操作（MainActor 入口 → nonisolated 执行域）
 
     func list(_ path: String) {
-        guard !listing else { return }
+        guard !userClosed else { return }
+        // D-9：不再「正在列举就丢弃本次请求」。策略是**最新请求优先**：
+        //  - 同目录重复刷新合并到在途请求里（不产生额外往返）；
+        //  - 跨目录切换排队，旧请求的结果不会覆盖新目录（按请求号判定）。
+        if listing, path == activeListPath { return }
+        pendingListPath = path
+        listingRequestID += 1
+        startListingIfIdle()
+    }
+
+    private func startListingIfIdle() {
+        guard !listing, let path = pendingListPath else { return }
+        pendingListPath = nil
         listing = true
         statusMessage = nil
-        operationTask = Task {
+        activeListPath = path
+        let requestID = listingRequestID
+        listTask = Task { [weak self] in
+            guard let self else { return }
             do {
-                let (resolved, items) = try await performList(path)
-                currentPath = resolved
-                entries = items
+                let (resolved, items) = try await self.performList(path)
+                // 只有最新一次请求可以落到 UI 上：旧请求晚到也不能覆盖新目录
+                if requestID == self.listingRequestID {
+                    self.currentPath = resolved
+                    self.entries = items
+                }
             } catch {
-                statusMessage = "读取目录失败：\(error.localizedDescription)"
+                if requestID == self.listingRequestID {
+                    self.statusMessage = "读取目录失败：\(error.localizedDescription)"
+                }
             }
-            listing = false
+            self.listing = false
+            self.activeListPath = nil
+            self.startListingIfIdle()
         }
     }
 
@@ -325,20 +458,22 @@ final class SFTPSession: ObservableObject, Identifiable {
     // MARK: - 传输
 
     /// 上传本地文件/目录到远程目录
+    ///
+    /// TF-FMTS：统一交给 TransferManager（目录会递归展开为文件任务）；
+    /// 任务所有权、取消/暂停/持久化都在 Manager，会话只提供连接与端点原语。
     func upload(local url: URL, to remoteDir: String? = nil) {
         let targetDir = remoteDir ?? currentPath
-        operationTask = Task {
-            await uploadRecursive(local: url, to: targetDir)
-            await refresh()
-        }
+        // D-6：目录枚举在后台执行，入队本身是异步的
+        Task { await TransferManager.shared.enqueueUpload(local: url, to: targetDir, session: self) }
     }
 
-    /// 下载远程条目到本地目录
+    /// 下载远程条目到本地目录（目录递归展开）
     func download(_ entries: [RemoteEntry], to localDir: URL) {
-        operationTask = Task {
-            for entry in entries {
-                await downloadRecursive(entry: entry, into: localDir)
-            }
+        Task { [weak self] in
+            guard let self else { return }
+            await TransferManager.shared.enqueueDownload(entries: entries,
+                                                         to: localDir,
+                                                         session: self)
         }
     }
 
@@ -442,6 +577,25 @@ final class SFTPSession: ObservableObject, Identifiable {
         mutate(&transfers[idx])
     }
 
+    /// TF-FMTS：TransferManager → 本会话的只读镜像（ADR-008）。
+    /// 旧视图（SFTPBrowserView / TransferQueueBar）继续读 `transfers`，无需同步改造。
+    /// 禁止在此之外直接写 `transfers`。
+    func applyMirror(_ job: TransferJob) {
+        if let idx = transfers.firstIndex(where: { $0.id == job.id }) {
+            transfers[idx] = job
+        } else {
+            transfers.append(job)
+        }
+        // 滚动清理：终态任务最多保留 200 条，避免长会话内存增长
+        if transfers.count > 200 {
+            let terminal = transfers.filter(\.isTerminal)
+            if terminal.count > 150 {
+                let keep = Set(terminal.suffix(150).map(\.id))
+                transfers.removeAll { $0.isTerminal && !keep.contains($0.id) }
+            }
+        }
+    }
+
     /// v0.28.9 传输中心「清空历史」：移除已完成/失败任务（排队/传输中的保留）
     func clearFinishedTransfers() {
         transfers.removeAll { job in
@@ -488,6 +642,8 @@ final class SFTPSession: ObservableObject, Identifiable {
                     try await performUpload(local: URL(fileURLWithPath: localPath), remotePath: remotePath, jobId: jobID)
                 case .download:
                     try await performDownload(remotePath: remotePath, to: URL(fileURLWithPath: localPath), jobId: jobID)
+                case .remoteToRemote:
+                    throw TransferError.unsupportedOperation("跨主机任务请在传输中心重试（需两端会话）")
                 }
                 updateJob(jobID) {
                     $0.state = .done
@@ -828,6 +984,182 @@ final class SFTPSession: ObservableObject, Identifiable {
     }
 }
 
+
+// MARK: - TF-FMTS 传输端点原语（供 TransferWorker 使用）
+//
+// 只新增方法，不修改既有 upload/download 实现。动机：
+//  - 既有 `performUpload/performDownload` 是「一整趟跑完」，无法在块边界响应取消/暂停；
+//  - Worker 需要保持文件句柄打开（每块 open/close 会产生大量往返）。
+//
+// 线程模型：Citadel 的 `SFTPFile` 内部为 NIO channel + promise map，与 `sftpClient`
+// 同属线程安全对象；跨 nonisolated 域传递因此标记 `@unchecked Sendable`。
+
+final class RemoteTransferWriteHandle: @unchecked Sendable {
+    private let file: SFTPFile
+
+    init(file: SFTPFile, offset: UInt64) {
+        self.file = file
+        _ = offset   // 起始偏移由调用方在首块显式传入；句柄本身不维护可变状态
+    }
+
+    /// 按显式偏移写入（幂等：同一 offset 重发不会错位）
+    func write(_ data: Data, at offset: UInt64) async throws {
+        guard !data.isEmpty else { return }
+        try await file.write(ByteBuffer(bytes: data), at: offset)
+    }
+
+    func close() async throws {
+        try await file.close()
+    }
+}
+
+final class RemoteTransferReadHandle: @unchecked Sendable {
+    private let file: SFTPFile
+
+    init(file: SFTPFile) {
+        self.file = file
+    }
+
+    func read(offset: UInt64, length: UInt32) async throws -> Data {
+        let buffer = try await file.read(from: offset, length: length)
+        return Data(buffer.readableBytesView)
+    }
+
+    func close() async throws {
+        try await file.close()
+    }
+}
+
+extension SFTPSession {
+
+    nonisolated func transferEndpointSize(path: String) async throws -> UInt64? {
+        guard let sftpClient else { throw SFTPError.connectionClosed }
+        return try await sftpClient.getAttributes(at: path).size
+    }
+
+    nonisolated func transferEndpointModified(path: String) async throws -> Date? {
+        guard let sftpClient else { throw SFTPError.connectionClosed }
+        let attrs = try await sftpClient.getAttributes(at: path)
+        return attrs.accessModificationTime?.modificationTime
+    }
+
+    nonisolated func transferEndpointExists(path: String) async -> Bool {
+        guard let sftpClient else { return false }
+        return (try? await sftpClient.getAttributes(at: path)) != nil
+    }
+
+    /// 列目录（供下载/跨主机递归展开；不改变会话当前路径）
+    nonisolated func transferEndpointList(path: String) async throws -> [RemoteEntry] {
+        try await performList(path).1
+    }
+
+    nonisolated func transferEndpointOpenRead(path: String) async throws -> RemoteTransferReadHandle {
+        guard let sftpClient else { throw SFTPError.connectionClosed }
+        let file = try await sftpClient.openFile(filePath: path, flags: [.read])
+        return RemoteTransferReadHandle(file: file)
+    }
+
+    /// 打开写入句柄：`offset == 0` 时截断重建；否则从 offset 续写（调用方必须先完成恢复校验）
+    nonisolated func transferEndpointOpenWrite(path: String,
+                                               offset: UInt64) async throws -> RemoteTransferWriteHandle {
+        guard let sftpClient else { throw SFTPError.connectionClosed }
+        let flags: SFTPOpenFileFlags = offset == 0 ? [.write, .create, .truncate] : [.write]
+        let file = try await sftpClient.openFile(filePath: path, flags: flags)
+        return RemoteTransferWriteHandle(file: file, offset: offset)
+    }
+
+    nonisolated func transferEndpointRemove(path: String) async {
+        guard let sftpClient else { return }
+        _ = try? await sftpClient.remove(at: path)
+    }
+
+    nonisolated func transferEndpointMove(from: String, to: String) async throws {
+        guard let sftpClient else { throw SFTPError.connectionClosed }
+        try await sftpClient.rename(at: from, to: to)
+    }
+
+    /// 读取权限位（Phase 6-D：编辑保存后恢复原权限）
+    nonisolated func transferEndpointPermissions(path: String) async -> UInt32? {
+        guard let sftpClient else { return nil }
+        return (try? await sftpClient.getAttributes(at: path))?.permissions
+    }
+
+    /// 设置权限位（失败不致命：编辑内容已保存，权限不一致要提示而不是回滚文件）
+    nonisolated func transferEndpointChmod(path: String, mode: UInt32) async throws {
+        guard let sftpClient else { throw SFTPError.connectionClosed }
+        // Citadel 的 init 只暴露 size / acmodtime，权限位通过属性赋值（flags 由非 nil 自动推导）
+        var attributes = SFTPFileAttributes()
+        attributes.permissions = mode
+        try await sftpClient.setAttributes(at: path, to: attributes)
+    }
+
+    /// 创建目录（幂等 + 逐级）：等价于 `mkdir -p`。
+    /// 只有「已存在且确实是目录」才忽略，权限/网络/其他服务端错误一律上抛。
+    ///
+    /// 为什么要逐级：SFTP 的 mkdir 不带 -p，深层目标（a/b/c）在父级缺失时必然失败；
+    /// 而上传/中继的任务是并发执行的，不能依赖「父目录任务恰好先跑完」。
+    nonisolated func transferEndpointMkdir(path: String) async throws {
+        guard let sftpClient else { throw SFTPError.connectionClosed }
+        // 同一会话的建目录请求必须串行：并发「检查 + 创建」会在共享父目录上冲突，
+        // 服务端判为重复 MKDIR 后可能断连，导致整批目录任务失败。
+        try await mkdirGate.run {
+            try await createDirectoryTree(sftpClient, path: path)
+        }
+    }
+
+    /// 逐级建目录（等价 mkdir -p）。
+    ///
+    /// 双保险顺序：
+    ///  1. 先查（存在则直接返回）——对严格服务端避免一次注定失败的 MKDIR；
+    ///  2. 建失败后再复查一次——覆盖「检查与创建之间被其他任务抢先建好」的竞态。
+    /// 权限/网络/其他错误一律上抛，绝不吞掉后假装成功。
+    nonisolated private func createDirectoryTree(_ sftpClient: SFTPClient, path: String) async throws {
+        if await isRemoteDirectory(sftpClient, path: path) { return }
+
+        let components = path.split(separator: "/")
+            .map(String.init)
+            .filter { $0 != "." && $0 != ".." }
+        var current = path.hasPrefix("/") ? "" : "."
+        var depth = 0
+
+        for name in components {
+            current += "/" + name
+            depth += 1
+            if depth > 64 { throw TransferError.invalidPaths }   // 防御异常深路径
+            if await isRemoteDirectory(sftpClient, path: current) { continue }
+            do {
+                _ = try await sftpClient.createDirectory(atPath: current)
+            } catch {
+                if await isRemoteDirectory(sftpClient, path: current) { continue }
+                throw error
+            }
+        }
+    }
+
+    nonisolated private func isRemoteDirectory(_ client: SFTPClient, path: String) async -> Bool {
+        guard let attrs = try? await client.getAttributes(at: path),
+              let permissions = attrs.permissions else { return false }
+        return permissions & 0o170000 == 0o040000
+    }
+
+    /// 递归删除（既有 `performDelete` 只支持空目录）
+    nonisolated func transferEndpointRemoveRecursive(path: String, isDirectory: Bool) async {
+        guard let sftpClient else { return }
+        if isDirectory {
+            if let names = try? await sftpClient.listDirectory(atPath: path) {
+                for item in names.flatMap(\.components) {
+                    guard item.filename != ".", item.filename != ".." else { continue }
+                    let child = path.hasSuffix("/") ? path + item.filename : path + "/" + item.filename
+                    let childIsDir = (item.attributes.permissions ?? 0) & 0o170000 == 0o040000
+                    await transferEndpointRemoveRecursive(path: child, isDirectory: childIsDir)
+                }
+            }
+            _ = try? await sftpClient.rmdir(at: path)
+        } else {
+            _ = try? await sftpClient.remove(at: path)
+        }
+    }
+}
 
 // MARK: - 会话级错误（v0.13.0 智能上传）
 

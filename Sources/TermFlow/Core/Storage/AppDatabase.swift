@@ -8,7 +8,7 @@ import Foundation
 /// - 测试路径 `openDatabase(at:legacyJSONDir:)` 显式注入，绝不触碰真实用户数据
 enum AppDatabase {
 
-    private static let schemaVersion: Int64 = 21
+    private static let schemaVersion: Int64 = 22
 
     /// 惰性单例（生产路径）
     nonisolated(unsafe) private static var cached: SQLiteDatabase?
@@ -783,6 +783,60 @@ enum AppDatabase {
                 try? db.exec("ROLLBACK")
                 throw error
             }
+        }
+
+        // MARK: v22 — TF-FMTS 传输任务持久化
+        //
+        // 只新增表，不修改既有表结构；不改写任何历史数据。
+        // 用途：任务在应用退出后可识别（interrupted）并支持恢复、传输历史查询。
+        if current < 22 {
+            try db.exec("""
+            CREATE TABLE IF NOT EXISTS transfer_job (
+                id                   TEXT PRIMARY KEY,
+                kind                 TEXT NOT NULL,
+                state                TEXT NOT NULL,
+                session_id           TEXT,
+                source_connection_id TEXT,
+                target_connection_id TEXT,
+                source_label         TEXT NOT NULL DEFAULT '',
+                target_label         TEXT NOT NULL DEFAULT '',
+                source_path          TEXT,
+                target_path          TEXT,
+                file_name            TEXT NOT NULL,
+                is_directory         INTEGER NOT NULL DEFAULT 0,
+                total_bytes          INTEGER,
+                transferred_bytes    INTEGER NOT NULL DEFAULT 0,
+                error_message        TEXT,
+                retry_count          INTEGER NOT NULL DEFAULT 0,
+                created_at           TEXT NOT NULL,
+                started_at           TEXT,
+                finished_at          TEXT,
+                resume_source_size   INTEGER,
+                resume_source_modified TEXT,
+                resume_offset        INTEGER NOT NULL DEFAULT 0,
+                atomic_replace       INTEGER NOT NULL DEFAULT 1,
+                temp_path            TEXT
+            );
+            """)
+            try db.exec("""
+            CREATE INDEX IF NOT EXISTS idx_transfer_job_created
+            ON transfer_job(created_at DESC);
+            """)
+            try db.exec("""
+            CREATE INDEX IF NOT EXISTS idx_transfer_job_state
+            ON transfer_job(state);
+            """)
+        }
+
+        // v22 表结构补齐：针对「transfer_job 已建但缺 temp_path」的半迁移库
+        // （早期 v22 草案没有该列）。新建库的建表语句已包含，这里是幂等的。
+        let transferTables = try db.query(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='transfer_job'",
+            map: { $0.text(0) }
+        )
+        if !transferTables.isEmpty {
+            try addColumnIfMissing(db, table: "transfer_job",
+                                   column: "temp_path", definition: "TEXT")
         }
 
         try db.run("PRAGMA user_version = \(schemaVersion)")

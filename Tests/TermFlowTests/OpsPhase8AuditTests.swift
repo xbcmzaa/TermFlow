@@ -335,7 +335,7 @@ final class OpsPhase8AuditTests: XCTestCase {
             "SELECT name FROM pragma_table_info('automation_task')", map: { $0.text(0) })
         XCTAssertTrue(columns.contains("frozenFingerprint"),
                       "版本提升前必须真正补齐缺列，不能吞掉 ALTER 失败")
-        XCTAssertEqual(try reopened.scalarInt("PRAGMA user_version"), 21)
+        XCTAssertEqual(try reopened.scalarInt("PRAGMA user_version"), 22)
     }
 
     // MARK: - 部署记录纳入保留策略

@@ -78,7 +78,7 @@ private struct WindowCloseWatcher: NSViewRepresentable {
 //   1) 文件标签（OpenTab.files）入一级标签行，中央区切换为 SFTP 浏览器（SFTPBrowserView）；
 //   2) 多层分屏：TF-SSH-MULTIVIEW 起由 SSHWorkspaceLayout 决定（单 / 左右 / 上下 / 1~9 网格），
 //      双视图分隔条可拖拽；网格为均分 + 静态分隔线，空位可放已有 Shell 或新建；
-//   3) 广播输入：appState.broadcastEnabled 控制，输入经 SwiftTerm 委托同步到所有已连接
+//   3) 广播输入：每窗口 BroadcastManager 控制（TF-CODE-QUALITY Phase 1 按 Workspace 隔离），输入经 SwiftTerm 委托同步到已选目标
 //      终端（RealTerminalHostView.send 桥）；二级标签栏的广播图标已移除
 //   4) 激活标签常显关闭钮（inactive 悬停显隐）——Safari/VSCode 惯例，也便于键盘外操作。
 
@@ -89,6 +89,8 @@ struct TerminalWorkspaceView: View {
     /// v0.28.64：命令库（SSH 终端底部快捷命令栏 + 命令管理）
     @ObservedObject var snippetStore: SnippetStore
     @ObservedObject var appState: AppState
+    /// 本窗口的广播状态机（TF-CODE-QUALITY Phase 1：按 Workspace 隔离；MainWorkspaceView 持有传入）
+    @ObservedObject var broadcast: BroadcastManager
     /// 打开指定服务器配置的文件工作区（VNC 备用传输入口）
     @Environment(\.openWindow) private var openWindow
     /// v0.28.0：空态服务器列表的编辑入口（右键菜单）
@@ -106,7 +108,8 @@ struct TerminalWorkspaceView: View {
     // 每个窗口各持一份值类型状态，窗口之间不共享、不互相覆盖。
     // A 层（配置级）：只有模式与比例作为形态模板落盘（SSHWorkspaceLayoutStore），
     // 跨启动恢复形态，但 ViewID / ShellID 都是运行态身份，永不复用旧 ID。
-    @State private var workspaceID = UUID()
+    // workspaceID 由 MainWorkspaceView 持有（广播状态机同生命周期共用），本视图以 let 引用。
+    let workspaceID: UUID
     @State private var layoutRegistry = SSHWorkspaceLayoutRegistry()
 
     // MARK: 选择模型（context.activeServerID 统一承载终端/文件会话 UUID）
@@ -264,7 +267,11 @@ struct TerminalWorkspaceView: View {
         // workspaceCanvas 在 body 里是条件分支（activeRealSession 为 nil 时不存在），
         // 不能用 onDisappear 判窗口关闭——这里监听宿主 NSWindow 的 willClose：
         // 窗口销毁时释放本 Workspace 占用的全部 Shell（独占原则收尾）。
-        .background { WindowCloseWatcher { [workspaceID] in appState.shellRegistry.releaseWorkspace(workspaceID) } }
+        .background { WindowCloseWatcher { [workspaceID] in
+            // 窗口关闭：释放 Shell 占用 + 清理本 Workspace 的广播状态（TF-CODE-QUALITY Phase 1）
+            appState.shellRegistry.releaseWorkspace(workspaceID)
+            appState.unregisterWorkspaceBroadcast(for: workspaceID)
+        } }
     }
 
     /// 聚焦第 N 个 View；空位也算 View（⌘N 语义 = 布局位置，不是 Shell 序号）
@@ -300,7 +307,7 @@ struct TerminalWorkspaceView: View {
                 RealSessionTab(
                     session: session,
                     isActive: session.id == context.activeServerID,
-                    isBroadcasting: appState.broadcastEnabled,
+                    isBroadcasting: broadcast.isEnabled,
                     onSelect: { activateTerminalSession(session) },
                     onActivate: { activateTerminalSession(session) },
                     onClose: {
@@ -310,7 +317,7 @@ struct TerminalWorkspaceView: View {
                     onNewSameLevel: { appState.connect(session.config) },
                     onCloseOthers: { appState.closeOtherTabs(keeping: session.id) },
                     onCloseServer: { appState.closeTerminalTabs(forConfig: session.config.id) },
-                    onToggleBroadcast: { appState.toggleBroadcastInput() }
+                    onToggleBroadcast: { broadcast.toggleBroadcastInput() }
                 )
             }
             ForEach(fileSessions) { session in
@@ -379,6 +386,7 @@ struct TerminalWorkspaceView: View {
         RealPaneTabs(session: session,
                      context: context,
                      appState: appState,
+                     broadcast: broadcast,
                      layoutMode: currentLayout().mode,
                      onSetMode: { setMode($0) },
                      onAddShell: { addShell(to: session.id) },
@@ -631,7 +639,7 @@ struct TerminalWorkspaceView: View {
         if let displaced, displaced != shellID, currentLayout().view(binding: displaced) == nil {
             // 被替换下来的旧 Shell 不再被任何 View 绑定 → 移出工作区语义
             releaseOccupancy(displaced)
-            appState.noteShellsLeftWorkspace([displaced])
+            broadcast.noteShellsLeftWorkspace([displaced])
         }
         focus(viewID: viewID)
     }
@@ -641,7 +649,7 @@ struct TerminalWorkspaceView: View {
         let layout = currentLayout()
         if let shellID = layout.view(byID: viewID)?.shellID {
             releaseOccupancy(shellID)
-            appState.noteShellsLeftWorkspace([shellID])
+            broadcast.noteShellsLeftWorkspace([shellID])
         }
         applyLayout(layout.removing(viewID: viewID))
     }
@@ -707,6 +715,8 @@ private struct RealPaneTabs: View {
     @ObservedObject var session: TerminalSession
     @ObservedObject var context: WorkspaceContextModel
     @ObservedObject var appState: AppState
+    /// 本窗口的广播状态机（TF-CODE-QUALITY Phase 1：按 Workspace 隔离）
+    @ObservedObject var broadcast: BroadcastManager
     /// 当前布局模式（由 Workspace 布局状态驱动，不是本视图自有状态）
     var layoutMode: SSHWorkspacePaneMode = .single
     var onSetMode: (SSHWorkspacePaneMode) -> Void = { _ in }
@@ -748,7 +758,7 @@ private struct RealPaneTabs: View {
             Spacer(minLength: 4)
 
             // 广播输入入口（TF-BROADCAST-MULTISHELL）：开关 + Shell 级目标选择
-            BroadcastTargetButton(appState: appState, focusedShellID: activePaneID)
+            BroadcastTargetButton(broadcast: broadcast, focusedShellID: activePaneID)
 
             // 多视图入口（TF-SSH-MULTIVIEW）：单 / 左右 / 网格 + 完整布局菜单
             HStack(spacing: 1) {
@@ -824,8 +834,8 @@ private struct RealPaneTabs: View {
         }
         Divider()
         // 单独添加 / 移除广播目标（身份 = ShellID，与布局位置无关）
-        Button(appState.isBroadcastTarget(pane.id) ? "从广播目标移除" : "加入广播目标") {
-            appState.toggleBroadcastTarget(pane.id)
+        Button(broadcast.isTarget(pane.id) ? "从广播目标移除" : "加入广播目标") {
+            broadcast.toggleTarget(pane.id)
         }
         Divider()
         Button("关闭", role: .destructive) { close(pane: pane) }
@@ -962,7 +972,9 @@ struct ServerHubView: View {
                 }
             }
         }
-        .background(TermFlowPalette.terminalBackground)
+        // v0.39.1：服务器页底色与会话页/AI 面板统一为纯白（panelBackground），
+        // 不再用 terminalBackground（0xFAFBFC 灰）；终端内容区由 RealTerminalHostView 自绘底色
+        .background(TermFlowPalette.panelBackground)
         .alert("批量连接", isPresented: $showBatchConfirm) {
             Button("取消", role: .cancel) {}
             Button("连接 \(selectedIDs.count) 台") {

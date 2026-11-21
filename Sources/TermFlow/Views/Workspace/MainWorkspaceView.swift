@@ -42,6 +42,11 @@ struct MainWorkspaceView: View {
     /// 右侧面板因窗口过窄无法展开时的浮层提示
     @State private var sidebarBlockedHint: String?
     @State private var sidebarHintDismissTask: Task<Void, Never>?
+    /// 本窗口的 Workspace 身份（TF-WORKSPACE-MULTISESSION Phase 1；窗口生命周期内稳定）
+    @State private var workspaceID = UUID()
+    /// 本窗口的广播状态机（TF-CODE-QUALITY Phase 1：广播按 Workspace 隔离——
+    /// 每窗口一份实例，注册进 AppState 供输入路由；窗口关闭时注销）
+    @StateObject private var broadcast = BroadcastManager()
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -74,9 +79,9 @@ struct MainWorkspaceView: View {
                                  },
                                  activeTransferCount: activeTransferCount,
                                  filesEnabled: !isRemoteDesktopActive,
-                                 broadcastEnabled: appState.broadcastEnabled,
-                                 broadcastTargetCount: appState.broadcastTargetCount,
-                                 onToggleBroadcast: { appState.toggleBroadcastInput() },
+                                 broadcastEnabled: broadcast.isEnabled,
+                                 broadcastTargetCount: broadcast.targetCount,
+                                 onToggleBroadcast: { broadcast.toggleBroadcastInput() },
                                  isDarkAppearance: isDarkAppearance,
                                  onToggleAppearance: {
                                      settings.appearance = isDarkAppearance ? "light" : "dark"
@@ -143,15 +148,17 @@ struct MainWorkspaceView: View {
             FileBroadcastView(appState: appState, store: sessionStore)
         }
         .alert("广播输入", isPresented: Binding(
-            get: { appState.broadcastNotice != nil },
-            set: { if !$0 { appState.broadcastNotice = nil } }
+            get: { broadcast.notice != nil },
+            set: { if !$0 { broadcast.notice = nil } }
         )) {
-            Button("好", role: .cancel) { appState.broadcastNotice = nil }
+            Button("好", role: .cancel) { broadcast.notice = nil }
         } message: {
-            Text(appState.broadcastNotice ?? "")
+            Text(broadcast.notice ?? "")
         }
         // 启动不恢复上次标签：直接进入服务器列表（连接页），避免带出未连接的旧会话
         .onAppear {
+            // TF-CODE-QUALITY Phase 1：注册本窗口的广播状态机（Shell 枚举源限定为本 Workspace 占用）
+            appState.registerWorkspaceBroadcast(broadcast, for: workspaceID)
 #if DEBUG
             if ProcessInfo.processInfo.environment["TERMFLOW_OPEN_SETTINGS_AI"] == "1" {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
@@ -291,12 +298,14 @@ struct MainWorkspaceView: View {
             TerminalWorkspaceView(context: context, sessionStore: sessionStore,
                                   snippetStore: snippetStore,
                                   appState: appState,
+                                  broadcast: broadcast,
                                   onEditSession: onEditSession,
                                   onConnect: { config in appState.connect(config) },
-                                  fillActiveTerminal: fillActiveTerminal)
+                                  fillActiveTerminal: fillActiveTerminal,
+                                  workspaceID: workspaceID)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                // v0.28.93：不再让出顶部工具条，面板直接贴窗口上沿
-                .background(TermFlowPalette.terminalBackground)
+                // v0.39.1：中央面板底色与其他面板统一为纯白；终端区由 RealTerminalHostView 自绘
+                .background(TermFlowPalette.panelBackground)
                 .termFlowPanelCard()
 
             if appState.rightSidebar.contentVisible {

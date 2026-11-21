@@ -92,13 +92,25 @@ struct RealTerminalPane: View {
     private var stateOverlay: some View {
         switch session.phase {
         case .connected:
-            EmptyView()
+            // TF-CODE-QUALITY Phase 2：空闲自动断开预警（任意用户输入即取消）
+            if let warning = session.idleWarningMessage {
+                TermFlowStateCard(icon: "clock.badge.exclamationmark", tint: TermFlowPalette.statusWarn,
+                          title: "空闲即将断开", detail: warning)
+            } else {
+                EmptyView()
+            }
         case .connecting:
             TermFlowStateCard(icon: "hourglass", tint: TermFlowPalette.statusWarn,
                       title: "连接中", detail: "\(session.config.host):\(String(session.config.port))")
         case .reconnecting(let attempt):
-            TermFlowStateCard(icon: "arrow.triangle.2.circlepath", tint: TermFlowPalette.statusWarn,
-                      title: "重连中（第 \(attempt) 次）", detail: "\(session.config.host):\(String(session.config.port))")
+            VStack(spacing: 10) {
+                TermFlowStateCard(icon: "arrow.triangle.2.circlepath", tint: TermFlowPalette.statusWarn,
+                          title: "重连中（第 \(attempt) 次）", detail: "\(session.config.host):\(String(session.config.port))")
+                // TF-CODE-QUALITY Phase 2：用户可主动停止自动重连（之后可手动重连）
+                TermFlowPrimaryButton("停止重连", controlSize: .small) {
+                    session.stopReconnecting()
+                }
+            }
         case .failed(let message):
             VStack(spacing: 10) {
                 TermFlowStateCard(icon: "exclamationmark.triangle", tint: TermFlowPalette.statusError,
@@ -120,8 +132,19 @@ struct RealTerminalPane: View {
                 EmptyView()
             }
         case .closed:
-            TermFlowStateCard(icon: "checkmark.circle", tint: TermFlowPalette.textTertiary,
-                      title: "会话已结束", detail: "远端 shell 已退出")
+            // 空闲超时自动断开：给出明确原因与恢复入口；普通退出保持原样
+            if let idleMessage = session.idleDisconnectedMessage {
+                VStack(spacing: 10) {
+                    TermFlowStateCard(icon: "moon.zzz", tint: TermFlowPalette.textTertiary,
+                              title: "已自动断开", detail: idleMessage)
+                    TermFlowPrimaryButton("重连", controlSize: .small) {
+                        session.restart()
+                    }
+                }
+            } else {
+                TermFlowStateCard(icon: "checkmark.circle", tint: TermFlowPalette.textTertiary,
+                          title: "会话已结束", detail: "远端 shell 已退出")
+            }
         }
     }
 }
@@ -307,9 +330,10 @@ struct RealTerminalSurface: NSViewRepresentable {
             let bytes = Array(data)
             Task { @MainActor in
                 self.session.send(bytes)
-                // 广播：只发到「已选目标 Shell」，排除本次输入来源（不重复写入）
-                if self.appState.broadcastEnabled, !bytes.isEmpty {
-                    self.appState.broadcast(bytes, excluding: self.session.id)
+                // 广播（TF-CODE-QUALITY Phase 1）：来源 Shell → 所属 Workspace →
+                // 该 Workspace 的广播分发（isEnabled / 目标判定在 manager 内部）
+                if !bytes.isEmpty {
+                    self.appState.broadcastInput(bytes, from: self.session.id)
                 }
             }
         }

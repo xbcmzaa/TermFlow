@@ -135,7 +135,7 @@ struct RawSessionQuickBar<Session: RawTerminalSession & ObservableObject>: View 
         }
         .padding(.horizontal, 10)
         .frame(height: 34)
-        .background(TermFlowPalette.panelSubBackground)
+        .background(TermFlowPalette.panelBackground)
         .overlay(alignment: .top) {
             Rectangle().fill(TermFlowPalette.divider).frame(height: 1)
         }

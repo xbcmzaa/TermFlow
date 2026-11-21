@@ -236,6 +236,20 @@ final class LiquidSelectionAnimator: ObservableObject {
     private var lastTick: Date?
     /// 已把「收口」排到下一轮主队列，避免每帧重复调度
     private var isSettleScheduled = false
+    /// 状态世代：每次 snap / glide / drag 都 +1。
+    ///
+    /// 「收口」必须排到下一轮主队列（不能在视图更新里改 @Published），而排队的任务
+    /// 可能在用户下一次切换之后才执行。若不认世代，上一次的收口会把**刚开始**的
+    /// 动画时间线关掉：帧停了、几何停在中途，透镜就永久横跨在两个页签之间。
+    private var epoch = 0
+    /// 兜底守候：时间线因窗口遮挡 / 系统降频 / 掉帧不再出帧时，强制落位。
+    /// 判据是「还有没有帧在推进」而不是「总耗时」——正常的长距离缓动不会被打断；
+    /// 正常收口会把它取消，所以静止时不存在任何常驻计时。
+    private var watchdog: Task<Void, Never>?
+    /// 最近一次真正推进帧的时刻（守候用它判断时间线是否还活着）
+    private var lastFrameAt = Date.distantPast
+    private static var watchdogTick: Duration { .milliseconds(250) }
+    private static var watchdogStall: TimeInterval { 0.5 }
 #if DEBUG
     /// 帧间隔诊断（仅 DEBUG）：环境变量值 = 输出文件路径；未设置该变量时不产生任何开销
     private static let statsPath = ProcessInfo.processInfo.environment["TERMFLOW_GLASS_STATS"]
@@ -249,6 +263,10 @@ final class LiquidSelectionAnimator: ObservableObject {
     }
 
     func snap(to target: LiquidSelectionTarget) {
+        epoch &+= 1
+        let token = epoch
+        watchdog?.cancel()
+        watchdog = nil
         motion.snap(to: target)
         lastTick = Date()
         isSettleScheduled = false
@@ -256,25 +274,55 @@ final class LiquidSelectionAnimator: ObservableObject {
         // 否则首次布局/窗口缩放之后选中玻璃可能整块不显示。
         isAnimating = true
         Task { @MainActor [weak self] in
-            self?.isSettleScheduled = false
-            self?.isAnimating = false
+            guard let self, self.epoch == token else { return }
+            self.isSettleScheduled = false
+            self.isAnimating = false
         }
     }
 
     /// 点击切换：平滑滑入，无回弹
     func glide(to target: LiquidSelectionTarget) {
+        epoch &+= 1
         motion.glide(to: target)
-        lastTick = Date()
+        // 只在从静止启动时重置计时基准：重新瞄准不该让 dt 缩水，否则动画会被拖慢
+        if !isAnimating {
+            lastTick = Date()
+            isAnimating = true
+        }
+        lastFrameAt = Date()
         isSettleScheduled = false
-        if !isAnimating { isAnimating = true }
+        armWatchdog(token: epoch)
     }
 
     /// 拖动中：目标直接跟随指针
     func drag(to target: LiquidSelectionTarget) {
+        epoch &+= 1
         motion.drag(to: target)
-        lastTick = Date()
+        if !isAnimating {
+            lastTick = Date()
+            isAnimating = true
+        }
+        lastFrameAt = Date()
         isSettleScheduled = false
-        if !isAnimating { isAnimating = true }
+        armWatchdog(token: epoch)
+    }
+
+    /// 守候时间线：只要帧在推进就一直续命；连续 `watchdogStall` 没有帧才认定停摆，
+    /// 直接把透镜落到目标并放行一帧。宁可少一段缓动，也不能让它永远卡在两个页签中间。
+    private func armWatchdog(token: Int) {
+        watchdog?.cancel()
+        watchdog = Task { @MainActor [weak self] in
+            guard let self else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: Self.watchdogTick)
+                guard !Task.isCancelled else { return }
+                // 世代变了说明用户又换了目标，交给新的守候，不在旧目标上落位
+                guard self.epoch == token, self.motion.isAnimating else { return }
+                if Date().timeIntervalSince(self.lastFrameAt) < Self.watchdogStall { continue }
+                self.snap(to: self.motion.target)
+                return
+            }
+        }
     }
 
     /// 在当前显示帧推进一次，返回本帧几何。
@@ -283,6 +331,7 @@ final class LiquidSelectionAnimator: ObservableObject {
         if let last = lastTick {
             let raw = max(now.timeIntervalSince(last), 0)
             motion.step(dt: CGFloat(min(raw, 1.0 / 30)))
+            if motion.isAnimating { lastFrameAt = now }
 #if DEBUG
             if Self.statsPath != nil, motion.isAnimating || isAnimating {
                 frameDeltas.append(raw)
@@ -293,6 +342,7 @@ final class LiquidSelectionAnimator: ObservableObject {
         if !motion.isAnimating, isAnimating, !isSettleScheduled {
             // 不在视图更新期间修改 @Published：下一轮主队列再关闭时间线
             isSettleScheduled = true
+            let token = epoch
 #if DEBUG
             if Self.statsPath != nil {
                 printStats()
@@ -301,6 +351,10 @@ final class LiquidSelectionAnimator: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isSettleScheduled = false
+                // 这一跳之间可能已经开始了新的动画：只认自己那一代的状态
+                guard self.epoch == token, !self.motion.isAnimating else { return }
+                self.watchdog?.cancel()
+                self.watchdog = nil
                 self.isAnimating = false
             }
         }

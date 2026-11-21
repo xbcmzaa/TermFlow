@@ -242,6 +242,48 @@ struct LiquidSelectionAnimatorTests {
         #expect(abs(animator.geometry.right - 710) < 0.001)
     }
 
+    /// 缺陷回归：透镜"卡在半路"。
+    /// 收口是排到下一轮主队列的（不能在视图更新里改 @Published）。如果用户在这一跳之间
+    /// 又点了一个页签，上一次排队的收口会把刚开始的动画时间线关掉 —— 帧停、几何停在中途，
+    /// 透镜就永久横跨在两个页签之间，直到下次点击才被重新推走。
+    @Test("收口回调不会掐掉紧随其后的新动画")
+    func settleTaskDoesNotKillNextGlide() async {
+        let animator = LiquidSelectionAnimator(target: target(left: 10, right: 120))
+        animator.glide(to: target(left: 600, right: 710))
+
+        var now = Date()
+        for _ in 0..<600 where animator.motion.isAnimating {
+            now = now.addingTimeInterval(1.0 / 120)
+            _ = animator.advance(now: now)
+        }
+        #expect(animator.motion.isAnimating == false, "第一段动画应已收口")
+
+        // 同一轮里接着切下一页（用户连点）
+        animator.glide(to: target(left: 200, right: 310))
+        #expect(animator.isAnimating == true)
+
+        // 让上一段排队的收口任务执行
+        try? await Task.sleep(for: .milliseconds(60))
+
+        #expect(animator.isAnimating == true,
+                "新动画还在进行，时间线不能被上一段动画的收口任务关掉")
+        #expect(animator.motion.isAnimating == true)
+    }
+
+    /// 缺陷回归：时间线停摆（窗口被遮挡 / 系统降频 / 掉帧到没帧）时不能永远停在半路。
+    @Test("时间线不再出帧时兜底落位")
+    func watchdogSettlesWhenFramesStop() async {
+        let animator = LiquidSelectionAnimator(target: target(left: 10, right: 120))
+        animator.glide(to: target(left: 900, right: 1010))
+        _ = animator.advance(now: Date())      // 只走一帧，之后当作时间线停摆
+
+        try? await Task.sleep(for: .milliseconds(1100))
+
+        #expect(animator.motion.isAnimating == false, "超时后必须强制落位")
+        #expect(abs(animator.geometry.left - 900) < 0.001)
+        #expect(abs(animator.geometry.right - 1010) < 0.001)
+    }
+
     @Test("snap 立即停止运动")
     func animatorSnapStops() async {
         let animator = LiquidSelectionAnimator(target: target(left: 10, right: 120))

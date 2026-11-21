@@ -316,6 +316,10 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
     @State private var isDraggingLens = false
     @State private var dragStartIndex: Int?
     @State private var dragStartCenterX: CGFloat?
+    /// 最后一次拖动事件时刻：手势被打断（mouseUp 被系统吞掉 / 窗口失焦）时 onEnded 不会来，
+    /// 靠它判定拖动已失效，否则 isDraggingLens 永久为真、点页签透镜再也不动
+    @State private var lastDragUpdate = Date.distantPast
+    private static var staleDragInterval: TimeInterval { 1.0 }
     /// 按住不放（仅按住、未拖动）：超时后出现玻璃泡
     @State private var isPressingLens = false
     @State private var holdGlass = false
@@ -399,7 +403,9 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
                 .coordinateSpace(name: Self.glassSpaceName)
                 .onPreferenceChange(TabFramesPreferenceKey.self) { frames in
                     tabFrames = frames
-                    applySelection(animated: false)
+                    // 页签宽度会随选中态字重变化（semibold 更宽）：选中切换的同一轮里
+                    // frame 也会变。运动中被「直接落位」会硬切成瞬移，所以运动中只重新瞄准。
+                    applySelection(animated: liquidSelection.isAnimating)
                 }
                 .onChange(of: selection) { _, _ in applySelection(animated: true) }
                 .onChange(of: reduceMotion) { _, on in
@@ -658,7 +664,12 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
 
     /// 把选中区指向当前页签（位置滑动，尺寸始终一致）
     private func applySelection(animated: Bool) {
-        // 拖动中由指针接管位置，不能被选中项变化拉回某个页签的矩形
+        // 拖动中由指针接管位置，不能被选中项变化拉回某个页签的矩形。
+        // 但手势被打断时 onEnded 不会来：超过 1s 没有任何拖动事件就当拖动已结束，
+        // 否则 isDraggingLens 永久为真 —— 之后点页签选中项变了、透镜却卡住不动。
+        if isDraggingLens, Date().timeIntervalSince(lastDragUpdate) > Self.staleDragInterval {
+            abortStaleDrag()
+        }
         guard !isDraggingLens else { return }
         guard let frame = tabFrames[selectedIndex], frame.width > 1 else { return }
         let inset = lensInset
@@ -715,6 +726,7 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
     /// 拖动：透镜尺寸完全不变，只按指针位移横向平移，并被夹在页签栏轨道内。
     /// 选中项跟随透镜中心所在的页签（拖过哪个页签就选中哪个）。
     private func updateLensDrag(pointerX: CGFloat, startPointerX: CGFloat) {
+        lastDragUpdate = Date()
         guard let startIndex = dragStartIndex ?? Optional(selectedIndex),
               let startFrame = tabFrames[startIndex] else { return }
         let trackRight = (tabFrames.values.map(\.maxX).max() ?? startFrame.maxX) + lensInset
@@ -755,6 +767,17 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
         dragStartIndex = nil
         dragStartCenterX = nil
         applySelection(animated: true)
+    }
+
+    /// 手势被打断后的恢复：清掉整套按压/拖动状态，让下一条路径（点击切页签）重新生效
+    private func abortStaleDrag() {
+        holdTask?.cancel()
+        holdTask = nil
+        isDraggingLens = false
+        dragStartIndex = nil
+        dragStartCenterX = nil
+        isPressingLens = false
+        holdGlass = false
     }
 
     private struct SegmentButton: View {

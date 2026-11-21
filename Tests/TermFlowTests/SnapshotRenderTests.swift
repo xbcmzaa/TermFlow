@@ -1197,7 +1197,7 @@ struct SnapshotRenderTests {
 
     // MARK: - v0.28.67 命令管理（命令补全）
 
-    @Test("命令管理（补全）离屏渲染：频次/加成/置顶/加锁/自定义命令")
+    @Test("补全命令设置页内嵌管理：频次/加成/置顶/加锁/自定义命令")
     func renderCommandCompletionManager() throws {
         let suite = "termflow.completion.snapshot.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
@@ -1216,23 +1216,25 @@ struct SnapshotRenderTests {
         try store.upsertCustom(CustomCompletionCommand(command: "systemctl restart nginx",
                                                        note: "重启 nginx"))
 
-        let size = CGSize(width: 820, height: 620)
+        // B6：补全命令管理已内嵌到「设置 › 终端与命令 › 命令补全」，
+        // 不再存在独立窗口；快照直接渲染该设置分区（含行为配置 + 命令管理）。
+        let size = CGSize(width: 820, height: 900)
         let light = try #require(
-            renderViewPNG(CommandCompletionManagerView(store: store).preferredColorScheme(.light),
+            renderViewPNG(CommandCompletionSettingsPane(store: store).preferredColorScheme(.light),
                           size: size),
-            "命令管理（浅色）离屏渲染失败"
+            "补全命令设置页（浅色）离屏渲染失败"
         )
         let dark = try #require(
-            renderViewPNG(CommandCompletionManagerView(store: store).preferredColorScheme(.dark),
+            renderViewPNG(CommandCompletionSettingsPane(store: store).preferredColorScheme(.dark),
                           size: size),
-            "命令管理（深色）离屏渲染失败"
+            "补全命令设置页（深色）离屏渲染失败"
         )
-        #expect(light.count > 20_000, "命令管理渲染应有实际内容（当前 \(light.count) 字节）")
+        #expect(light.count > 20_000, "补全命令设置页渲染应有实际内容（当前 \(light.count) 字节）")
         #expect(light != dark, "深浅色应产出不同渲染")
 
         if let dir = Self.archiveDir() {
-            try light.write(to: dir.appendingPathComponent("command-completion-manager-light.png"))
-            try dark.write(to: dir.appendingPathComponent("command-completion-manager-dark.png"))
+            try light.write(to: dir.appendingPathComponent("settings-command-completion-managed-light.png"))
+            try dark.write(to: dir.appendingPathComponent("settings-command-completion-managed-dark.png"))
         }
     }
 
@@ -1575,7 +1577,85 @@ struct SnapshotRenderTests {
         try? await s.close()
     }
 
-    // MARK: - 广播文件向导（v0.28.58）
+    /// 图标视图离屏渲染：真机反馈「切到图标模式后本地栏空白 / 滑不动 / 选不中」，
+    /// 这里先把渲染侧的确定性证据固定下来（视图模式按左右栏持久化，故直接注入偏好后渲染）。
+    @Test("SFTP 浏览器图标模式离屏渲染（左右栏均为图标）")
+    func renderSFTPDualPaneIconMode() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("termflow-icon-snap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for name in ["README.md", "app.log", "deploy.sh", "notes.txt"] {
+            try name.data(using: .utf8)!.write(to: root.appendingPathComponent(name))
+        }
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("releases"),
+                                                withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("空目录"),
+                                                withIntermediateDirectories: true)
+
+        // 视图模式是持久化偏好（FilePaneSettings）：注入 icon，测后完整还原
+        let defaults = UserDefaults.standard
+        let leftKey = "tf.workspace.left.display"
+        let rightKey = "tf.workspace.right.display"
+        let savedLeft = defaults.data(forKey: leftKey)
+        let savedRight = defaults.data(forKey: rightKey)
+        defer {
+            if let savedLeft { defaults.set(savedLeft, forKey: leftKey) }
+            else { defaults.removeObject(forKey: leftKey) }
+            if let savedRight { defaults.set(savedRight, forKey: rightKey) }
+            else { defaults.removeObject(forKey: rightKey) }
+        }
+        var icon = FilePaneSettings()
+        icon.viewMode = .icon
+        icon.save(side: "left")
+        icon.save(side: "right")
+
+        let hostKey = Curve25519.Signing.PrivateKey()
+        let port = 29000 + Int.random(in: 0...2000)
+        let server = try await SSHServer.host(
+            host: "127.0.0.1",
+            port: port,
+            hostKeys: [NIOSSHPrivateKey(ed25519Key: hostKey)],
+            authenticationDelegate: MockAuth(username: "tester", password: "s3cret")
+        )
+        server.enableSFTP(withDelegate: FileSystemSFTPDelegate(root: root))
+
+        var config = SessionConfig()
+        config.name = "图标模式渲染机"
+        config.host = "127.0.0.1"
+        config.port = port
+        config.username = "tester"
+        let session = SFTPSession(config: config, credentials: .password("s3cret"), hostKeyDecider: { _ in true })
+        session.connect()
+
+        let start = Date()
+        while Date().timeIntervalSince(start) < 10 {
+            if session.phase == .connected, !session.entries.isEmpty { break }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(session.phase == .connected, "图标模式渲染需先建立真实连接")
+
+        let size = CGSize(width: 1100, height: 660)
+        let iconPNG = try #require(renderViewPNG(DualPaneContent(session: session), size: size),
+                                   "图标模式离屏渲染失败")
+        #expect(iconPNG.count > 15_000, "图标模式渲染应有实际内容（当前 \(iconPNG.count) 字节）")
+
+        icon.viewMode = .list
+        icon.save(side: "left")
+        icon.save(side: "right")
+        let listPNG = try #require(renderViewPNG(DualPaneContent(session: session), size: size),
+                                   "列表模式离屏渲染失败")
+        #expect(iconPNG != listPNG, "图标与列表两种模式应渲染出不同结果（视图模式未生效？）")
+
+        if let dir = Self.archiveDir() {
+            try iconPNG.write(to: dir.appendingPathComponent("render-sftp-dual-icon.png"))
+            try listPNG.write(to: dir.appendingPathComponent("render-sftp-dual-list.png"))
+        }
+
+        session.disconnect()
+        nonisolated(unsafe) let s = server
+        try? await s.close()
+    }
 
     @Test("广播文件向导第一步离屏渲染")
     func renderFileBroadcastPicker() throws {

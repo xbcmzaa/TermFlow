@@ -3,8 +3,13 @@ import AppKit
 
 // MARK: - 设置 › 终端与命令 › 命令补全
 //
-// 职责：**只配置命令补全行为**。字段与迁移前的「终端增强 → 命令补全」逐字一致，
-// 不新增任何未经设计的配置项，不碰命令补全核心算法、匹配规则与终端键盘行为。
+// 职责：
+//  1. **配置**命令补全行为——字段与迁移前逐字一致，不新增任何未经设计的配置项；
+//  2. **管理**参与补全的命令——内嵌 CommandCompletionManagerContent（原独立窗口内容），
+//     不再通过 openWindow 弹出独立窗口（B6：设置负责管理，终端负责使用）。
+//
+// 不碰命令补全核心算法、匹配规则与终端键盘行为；数据仍由 CommandCompletionStore
+// （UserDefaults）与命令知识库提供，没有第二套数据。
 //
 // 与「快捷命令」的关系：两者在设置里是两个独立分区、独立标题、独立说明——
 //   快捷命令 = 保存和管理常用命令；命令补全 = 终端输入时的智能提示与补全。
@@ -12,11 +17,15 @@ import AppKit
 
 struct CommandCompletionSettingsPane: View {
     @ObservedObject private var settings = TerminalSettings.shared
-    @Environment(\.openWindow) private var openWindow
+    @ObservedObject private var store: CommandCompletionStore
+
+    init(store: CommandCompletionStore = .shared) {
+        _store = ObservedObject(wrappedValue: store)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {
-            Text("在终端输入命令时提供智能提示和补全。此处只配置行为；补全命令的内容管理在下方入口。")
+            Text("在终端输入命令时提供智能提示和补全。上方配置补全行为，下方管理参与补全的命令。")
                 .font(.system(size: 12))
                 .foregroundStyle(TermFlowPalette.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -76,30 +85,26 @@ struct CommandCompletionSettingsPane: View {
                         .toggleStyle(.switch)
                         .tint(TermFlowPalette.accent)
                 }
-                SettingsRow("远程路径补全", subtitle: "补全远端文件与目录路径", showsDivider: true) {
+                SettingsRow("远程路径补全", subtitle: "补全远端文件与目录路径", showsDivider: false) {
                     Toggle("", isOn: $settings.remotePathCompletionEnabled)
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .tint(TermFlowPalette.accent)
                 }
-                SettingsRow("补全命令管理",
-                            subtitle: "管理补全提示的置顶、频次、加锁、删除与自定义补全命令",
-                            showsDivider: false) {
-                    Button {
-                        openWindow(id: CommandCompletionManagerView.windowID)
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text("打开管理")
-                            Image(systemName: "arrow.right")
-                                .font(.system(size: 10, weight: .semibold))
-                        }
-                    }
-                    .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
-                    .controlSize(.small)
-                    .clickableCursor()
-                    .help("打开补全命令管理")
-                }
             }
+
+            SettingsGroup("补全命令", content: {
+                CommandCompletionManagerContent(store: store)
+            }, headerTrailing: {
+                Text("\(store.visiblePromptCount) 条提示 · \(store.customCommands.count) 条自定义")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+            })
+
+            Text("补全命令来自命令知识库（系统预置 / Shell / 网络设备）与本机使用记录；自定义命令保存在本机，与终端工作区共享同一份补全数据。")
+                .font(.system(size: 10))
+                .foregroundStyle(TermFlowPalette.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }

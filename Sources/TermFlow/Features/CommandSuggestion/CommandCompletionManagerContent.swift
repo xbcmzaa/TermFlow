@@ -1,24 +1,24 @@
 import SwiftUI
 import AppKit
 
-// MARK: - 命令管理（命令补全，v0.28.67）
+// MARK: - 补全命令管理内容（v0.28.67 引入；设置页内嵌承载）
 //
-// 参考截图结构：
-//  - 顶部：标题「命令管理」+ 副标题「命令 N 条 · 自定义 M 条」；
-//  - 两个页签「命令提示」「自定义命令」，右侧搜索；
+// 历史：原实现是独立窗口 `CommandCompletionManagerView`（自带隐藏标题栏、
+// 红绿灯让位与关闭按钮）。命令补全入口收敛到「设置 › 终端与命令 › 命令补全」
+// 之后，管理能力改为**内嵌**在该设置页中，不再创建独立 Window 场景。
+//
+// 结构：
+//  - 顶部：两个页签「命令提示」「自定义命令」+ 搜索 + 新增；
 //  - 提示行：历史命令与内置命令统一按使用频次排序（置顶/加锁/删除即时生效）+ 清空全部记录；
 //  - 列表：命令（等宽）+ 中文说明 + 使用次数 + 频次加成 + 行尾操作（置顶/加锁/删除）；
 //  - 底部：置顶永远排第一；+ 加成临时提升频次排序。
 //
 // 全部操作写入 CommandCompletionStore（UserDefaults），补全候选即时变化。
+// 本视图**不含**任何内层 ScrollView——外层设置页已提供滚动容器。
 
-struct CommandCompletionManagerView: View {
-
-    static let windowID = "suggestion-command-manager"
+struct CommandCompletionManagerContent: View {
 
     @ObservedObject private var store: CommandCompletionStore
-    @ObservedObject private var settings = TerminalSettings.shared
-    @Environment(\.dismissWindow) private var dismissWindow
 
     init(store: CommandCompletionStore = .shared) {
         _store = ObservedObject(wrappedValue: store)
@@ -39,16 +39,19 @@ struct CommandCompletionManagerView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            header
-            divider
-            content
-            divider
+            toolbar
+            SettingsDivider()
+            if tab == .prompt {
+                promptHintBar
+                SettingsDivider()
+            } else {
+                customHintBar
+                SettingsDivider()
+            }
+            listContent
+            SettingsDivider()
             footer
         }
-        .frame(minWidth: 720, minHeight: 520)
-        .background(TermFlowPalette.windowBackground)
-        .preferredColorScheme(settings.colorScheme)
-        .ignoresSafeArea()
         .sheet(item: $editingCustom) { item in
             CustomCompletionEditor(store: store, item: item)
         }
@@ -72,92 +75,23 @@ struct CommandCompletionManagerView: View {
         }
     }
 
-    // MARK: - 头部
+    // MARK: - 工具条
 
-    private var header: some View {
+    private var toolbar: some View {
         HStack(spacing: 10) {
-            // 红绿灯让位区（隐藏标题栏窗口：系统按钮浮于内容左上角）
-            Color.clear.frame(width: 84)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("命令补全管理")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(TermFlowPalette.textPrimary)
-                Text("补全提示 \(store.visiblePromptCount) 条 · 自定义 \(store.customCommands.count) 条")
-                    .font(.system(size: 10))
-                    .foregroundStyle(TermFlowPalette.textSecondary)
-            }
-            Spacer()
-            TermFlowIconButton(systemImage: "xmark", size: .regular, help: "关闭") {
-                dismissWindow(id: Self.windowID)
-            }
-        }
-        .padding(.horizontal, 12)
-        .frame(height: 52)
-        .background(TermFlowPalette.panelSubBackground)
-    }
-
-    private var divider: some View {
-        Rectangle().fill(TermFlowPalette.divider).frame(height: 1)
-    }
-
-    // MARK: - 主体
-
-    private var content: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                tabButton(.prompt,
-                          title: "命令提示",
-                          count: store.visiblePromptCount,
-                          icon: "terminal")
-                tabButton(.custom,
-                          title: "自定义命令",
-                          count: store.customCommands.count,
-                          icon: "plus")
-                Spacer(minLength: 12)
-                searchField
-                if tab == .custom {
-                    Button {
-                        editingCustom = CustomCompletionCommand(command: "", note: "")
-                    } label: {
-                        Label("新增", systemImage: "plus")
-                    }
-                    .buttonStyle(TermFlowPageButtonStyle(kind: .primary))
-                    .tint(TermFlowPalette.accent)
-                    .controlSize(.regular)
-                    .clickableCursor()
-                }
-            }
-
-            if tab == .prompt {
-                HStack(spacing: 8) {
-                    Text("历史命令与内置命令统一按使用频次排序（置顶/加锁/删除即时生效）")
-                        .font(.system(size: 10))
-                        .foregroundStyle(TermFlowPalette.textTertiary)
-                    Spacer()
-                    Button {
-                        confirmClear = true
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "trash")
-                                .font(.system(size: 9, weight: .semibold))
-                            Text("清空全部记录")
-                                .font(.system(size: 10, weight: .medium))
-                        }
-                        .foregroundStyle(store.hasClearableRecords
-                                         ? TermFlowPalette.statusError
-                                         : TermFlowPalette.textTertiary)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!store.hasClearableRecords)
-                    .clickableCursor()
-                }
-            }
-
-            listCard
+            tabButton(.prompt,
+                      title: "命令提示",
+                      count: store.visiblePromptCount,
+                      icon: "terminal")
+            tabButton(.custom,
+                      title: "自定义命令",
+                      count: store.customCommands.count,
+                      icon: "plus")
+            Spacer(minLength: 10)
+            TermFlowSearchField("搜索命令或注释", text: $query, width: 170, height: 26)
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(height: 46)
     }
 
     private func tabButton(_ target: Tab, title: String, count: Int, icon: String) -> some View {
@@ -187,11 +121,60 @@ struct CommandCompletionManagerView: View {
         .clickableCursor()
     }
 
-    private var searchField: some View {
-        TermFlowSearchField("搜索命令或注释", text: $query, width: 210)
+    // MARK: - 提示行
+
+    private var promptHintBar: some View {
+        HStack(spacing: 8) {
+            Text("历史命令与内置命令统一按使用频次排序（置顶/加锁/删除即时生效）")
+                .font(.system(size: 10))
+                .foregroundStyle(TermFlowPalette.textTertiary)
+            Spacer(minLength: 8)
+            Button {
+                confirmClear = true
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "trash")
+                        .font(.system(size: 9, weight: .semibold))
+                    Text("清空全部记录")
+                        .font(.system(size: 10, weight: .medium))
+                }
+                .foregroundStyle(store.hasClearableRecords
+                                 ? TermFlowPalette.statusError
+                                 : TermFlowPalette.textTertiary)
+            }
+            .buttonStyle(.plain)
+            .disabled(!store.hasClearableRecords)
+            .clickableCursor()
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 32)
     }
 
-    // MARK: - 列表
+    /// 自定义命令页签的操作行：说明 + 「新增」（与「命令提示」的「清空全部记录」位置对称）
+    private var customHintBar: some View {
+        HStack(spacing: 8) {
+            Text("自定义命令按原样参与终端补全，可带参数")
+                .font(.system(size: 10))
+                .foregroundStyle(TermFlowPalette.textTertiary)
+            Spacer(minLength: 8)
+            Button {
+                editingCustom = CustomCompletionCommand(command: "", note: "")
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 9, weight: .semibold))
+                    Text("新增")
+                        .font(.system(size: 10, weight: .medium))
+                }
+                .foregroundStyle(TermFlowPalette.accent)
+            }
+            .buttonStyle(.plain)
+            .clickableCursor()
+            .help("新增自定义补全命令")
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 32)
+    }
 
     private var promptRows: [CommandCompletionStore.PromptItem] {
         store.promptItems(matching: query)
@@ -207,63 +190,34 @@ struct CommandCompletionManagerView: View {
         }
     }
 
-    private var listCard: some View {
-        ScrollView {
-            LazyVStack(spacing: 0) {
-                if tab == .prompt {
-                    promptListContent
-                } else {
-                    customListContent
+    @ViewBuilder
+    private var listContent: some View {
+        if tab == .prompt {
+            let rows = promptRows
+            if rows.isEmpty {
+                emptyState(icon: "magnifyingglass",
+                           title: "没有匹配的命令",
+                           subtitle: "换个关键词试试")
+            } else {
+                ForEach(rows) { item in
+                    promptRow(item)
+                    if item.id != rows.last?.id {
+                        SettingsDivider()
+                    }
                 }
             }
-            .padding(.vertical, 2)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(TermFlowPalette.panelBackground)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(TermFlowPalette.divider)
-        )
-    }
-
-    @ViewBuilder
-    private var promptListContent: some View {
-        let rows = promptRows
-        if rows.isEmpty {
-            emptyState(icon: "magnifyingglass",
-                       title: "没有匹配的命令",
-                       subtitle: "换个关键词试试")
         } else {
-            ForEach(rows) { item in
-                promptRow(item)
-                if item.id != rows.last?.id {
-                    Rectangle()
-                        .fill(TermFlowPalette.divider)
-                        .frame(height: 1)
-                        .padding(.leading, 16)
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var customListContent: some View {
-        let rows = customRows
-        if rows.isEmpty {
-            emptyState(icon: "plus.square.dashed",
-                       title: query.isEmpty ? "还没有自定义命令" : "没有匹配的自定义命令",
-                       subtitle: query.isEmpty ? "点右上「新增」添加常用命令" : "换个关键词试试")
-        } else {
-            ForEach(rows) { item in
-                customRow(item)
-                if item.id != rows.last?.id {
-                    Rectangle()
-                        .fill(TermFlowPalette.divider)
-                        .frame(height: 1)
-                        .padding(.leading, 16)
+            let rows = customRows
+            if rows.isEmpty {
+                emptyState(icon: "plus.square.dashed",
+                           title: query.isEmpty ? "还没有自定义命令" : "没有匹配的自定义命令",
+                           subtitle: query.isEmpty ? "点上方「新增」添加常用命令" : "换个关键词试试")
+            } else {
+                ForEach(rows) { item in
+                    customRow(item)
+                    if item.id != rows.last?.id {
+                        SettingsDivider()
+                    }
                 }
             }
         }
@@ -272,7 +226,7 @@ struct CommandCompletionManagerView: View {
     private func emptyState(icon: String, title: String, subtitle: String) -> some View {
         VStack(spacing: 8) {
             Image(systemName: icon)
-                .font(.system(size: 26, weight: .light))
+                .font(.system(size: 24, weight: .light))
                 .foregroundStyle(TermFlowPalette.textTertiary)
             Text(title)
                 .font(.system(size: 12, weight: .medium))
@@ -282,7 +236,7 @@ struct CommandCompletionManagerView: View {
                 .foregroundStyle(TermFlowPalette.textTertiary)
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 80)
+        .padding(.vertical, 44)
     }
 
     // MARK: 命令提示行
@@ -290,7 +244,7 @@ struct CommandCompletionManagerView: View {
     private func promptRow(_ item: CommandCompletionStore.PromptItem) -> some View {
         let record = store.entry(for: item.name)
         let hovering = hoveredRow == item.name
-        return HStack(spacing: 12) {
+        return HStack(spacing: 10) {
             HStack(spacing: 3) {
                 Text(item.name)
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
@@ -308,7 +262,7 @@ struct CommandCompletionManagerView: View {
                         .foregroundStyle(TermFlowPalette.textTertiary)
                 }
             }
-            .frame(width: 148, alignment: .leading)
+            .frame(width: 132, alignment: .leading)
             .help(item.name)
 
             Text(record.hidden ? "已从补全中删除" : item.summary)
@@ -321,13 +275,13 @@ struct CommandCompletionManagerView: View {
             Text("\(record.usage) 次")
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(TermFlowPalette.textTertiary)
-                .frame(width: 46, alignment: .trailing)
+                .frame(width: 42, alignment: .trailing)
 
             if record.hidden {
-                Color.clear.frame(width: 96)
+                Color.clear.frame(width: 84)
             } else {
                 boostControl(item.name, value: record.boost)
-                    .frame(width: 96, alignment: .leading)
+                    .frame(width: 84, alignment: .leading)
             }
 
             HStack(spacing: 2) {
@@ -355,7 +309,7 @@ struct CommandCompletionManagerView: View {
                     .disabled(record.locked)
                 }
             }
-            .frame(width: 76, alignment: .trailing)
+            .frame(width: 68, alignment: .trailing)
         }
         .padding(.horizontal, 16)
         .frame(height: 38)
@@ -369,7 +323,7 @@ struct CommandCompletionManagerView: View {
     private func customRow(_ item: CustomCompletionCommand) -> some View {
         let record = store.entry(for: item.command)
         let hovering = hoveredRow == item.command
-        return HStack(spacing: 12) {
+        return HStack(spacing: 10) {
             HStack(spacing: 3) {
                 Text(item.command)
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
@@ -382,7 +336,7 @@ struct CommandCompletionManagerView: View {
                         .foregroundStyle(TermFlowPalette.accent)
                 }
             }
-            .frame(width: 200, alignment: .leading)
+            .frame(width: 168, alignment: .leading)
             .help(item.command)
 
             Text(item.note.isEmpty ? "自定义命令" : item.note)
@@ -394,10 +348,10 @@ struct CommandCompletionManagerView: View {
             Text("\(record.usage) 次")
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(TermFlowPalette.textTertiary)
-                .frame(width: 46, alignment: .trailing)
+                .frame(width: 42, alignment: .trailing)
 
             boostControl(item.command, value: record.boost)
-                .frame(width: 96, alignment: .leading)
+                .frame(width: 84, alignment: .leading)
 
             HStack(spacing: 2) {
                 if hovering {
@@ -415,7 +369,7 @@ struct CommandCompletionManagerView: View {
                     }
                 }
             }
-            .frame(width: 76, alignment: .trailing)
+            .frame(width: 68, alignment: .trailing)
         }
         .padding(.horizontal, 16)
         .frame(height: 44)
@@ -435,13 +389,13 @@ struct CommandCompletionManagerView: View {
                 Text("\(value)")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(value > 0 ? TermFlowPalette.accent : TermFlowPalette.textSecondary)
-                    .frame(width: 24)
+                    .frame(width: 22)
                 Stepper("", value: binding(for: name), in: 0...99)
                     .labelsHidden()
                     .controlSize(.mini)
             }
-            .padding(.leading, 6)
-            .padding(.trailing, 3)
+            .padding(.leading, 4)
+            .padding(.trailing, 2)
             .frame(height: 22)
             .background(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -477,7 +431,6 @@ struct CommandCompletionManagerView: View {
         }
         .padding(.horizontal, 16)
         .frame(height: 32)
-        .background(TermFlowPalette.panelSubBackground)
     }
 }
 

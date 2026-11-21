@@ -48,12 +48,6 @@ struct TerminalPaneGridView: View {
     /// 恢复态 Shell 点击「连接」（按 Shell 判定，不再是主会话专属）
     var onConnectRestored: ((UUID) -> Void)?
 
-    /// 网格尾部虚拟空位的稳定 ID（补格只是添加入口，不是真实 View；
-    /// 稳定 ID 避免 ForEach 每帧重建导致 popover 状态丢失）
-    private static func fillerViewID(_ index: Int) -> UUID {
-        UUID(uuidString: String(format: "00000000-0000-0000-0000-%012d", index)) ?? UUID()
-    }
-
     private func shell(byID id: UUID) -> TerminalSession? {
         shells.first { $0.id == id }
     }
@@ -75,19 +69,39 @@ struct TerminalPaneGridView: View {
         layout.normalized(liveShells: Set(shells.map(\.id)))
     }
 
+    // MARK: 渲染（单容器 + 稳定身份）
+
+    /// 所有模式共用**同一棵视图树**：每一格始终以 ViewID 为身份挂载，模式变化只改几何。
+    ///
+    /// 为什么不能按模式切分支（HStack / VStack / 单格）：SwiftUI 会按结构位置判定身份，
+    /// 分支切换 = 旧格拆卸 + 新格挂载。而 `TerminalSurfaceRegistry.acquire` 只能复用
+    /// 「已拆卸（window == nil）」的 Surface —— 新格若在旧格拆卸之前构造，就复用不到，
+    /// 只能新建一块空白 TerminalView：屏幕与回滚历史全部消失（用户实测「切单视图内容没了」）。
+    /// 统一容器后，切模式不再触发任何 Surface 重建，格子内容天然连续。
     var body: some View {
         let safe = safeLayout
-        Group {
-            switch safe.mode {
-            case .single:
-                singleCell(layout: safe)
-            case .splitHorizontal:
-                horizontalSplit(layout: safe)
-            case .splitVertical:
-                verticalSplit(layout: safe)
-            case .grid:
-                grid(layout: safe)
+        GeometryReader { proxy in
+            let plan = makePlan(layout: safe, size: proxy.size)
+            ZStack(alignment: .topLeading) {
+                ForEach(plan.cells) { cell in
+                    viewCell(cell.view, layout: safe)
+                        .frame(width: cell.rect.width, height: cell.rect.height, alignment: .topLeading)
+                        .offset(x: cell.rect.minX, y: cell.rect.minY)
+                        .opacity(cell.visible ? 1 : 0)
+                        .allowsHitTesting(cell.visible)
+                        .accessibilityHidden(!cell.visible)
+                        .zIndex(cell.visible ? 1 : 0)
+                }
+                ForEach(plan.dividers) { divider in
+                    dividerView(divider)
+                }
+                if let rect = plan.fillerRect {
+                    fillerCell(layout: safe)
+                        .frame(width: rect.width, height: rect.height, alignment: .topLeading)
+                        .offset(x: rect.minX, y: rect.minY)
+                }
             }
+            .frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading)
         }
         // 布局被外部数据改脏（Shell 被关、绑定失效）时把收敛结果写回
         .onChange(of: shells.map(\.id)) { _, ids in
@@ -96,107 +110,178 @@ struct TerminalPaneGridView: View {
         }
     }
 
-    // MARK: 单视图
+    // MARK: 几何计算（纯函数：模式 → 每格 rect / 分割线 / 补位）
 
-    private func singleCell(layout: SSHWorkspaceLayout) -> some View {
-        viewCell(layout.resolvedFocusedView ?? WorkspaceView(), layout: layout)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+    /// 一格的位置与可见性
+    private struct PaneCellPlan: Identifiable {
+        let view: WorkspaceView
+        let rect: CGRect
+        let visible: Bool
+        var id: UUID { view.id }
     }
 
-    // MARK: 双视图（可拖分割线）
+    /// 一条分割线：双视图可拖动（axis + 比例），网格为静态线
+    private struct PaneDividerPlan: Identifiable {
+        let id: Int
+        let rect: CGRect
+        let axis: PaneSplitHandle.Axis
+        /// false = 静态线（网格均分，不可拖）
+        let draggable: Bool
+        let usable: CGFloat
+        let ratio: Double
+    }
 
-    private func horizontalSplit(layout: SSHWorkspaceLayout) -> some View {
-        let binding = $layout
-        return GeometryReader { proxy in
-            let ratio = Self.usableRatio(layout.splitRatio)
+    private struct PanePlan {
+        var cells: [PaneCellPlan] = []
+        var dividers: [PaneDividerPlan] = []
+        /// 网格尾部「添加 Shell」占位
+        var fillerRect: CGRect?
+    }
+
+    private func makePlan(layout: SSHWorkspaceLayout, size: CGSize) -> PanePlan {
+        var plan = PanePlan()
+        let full = CGRect(origin: .zero, size: size)
+        switch layout.mode {
+        case .single:
+            let focusedID = layout.resolvedFocusedView?.id
+            plan.cells = layout.views.map {
+                PaneCellPlan(view: $0, rect: full, visible: $0.id == focusedID)
+            }
+
+        case .splitHorizontal:
             let handle: CGFloat = PaneSplitHandle.thickness
-            let usable = max(0, proxy.size.width - handle)
+            let usable = max(0, size.width - handle)
+            let ratio = Self.usableRatio(layout.splitRatio)
             // 最小宽度保护：两侧都不小于 240pt；窗口不够时退化为均分
             let minSide: CGFloat = 240
-            let leftWidth = usable * ratio >= minSide && usable * (1 - ratio) >= minSide
+            let left = usable * ratio >= minSide && usable * (1 - ratio) >= minSide
                 ? usable * ratio
                 : usable / 2
-            HStack(spacing: 0) {
-                viewCell(layout.views[0], layout: layout)
-                    .frame(width: leftWidth)
-                PaneSplitHandle(axis: .horizontal) { delta in
-                    guard usable > 0 else { return }
-                    binding.wrappedValue.splitRatio = SSHWorkspaceLayout.clampRatio(ratio + Double(delta / usable))
+            plan.cells = layout.views.enumerated().map { index, view in
+                switch index {
+                case 0:
+                    return PaneCellPlan(view: view,
+                                        rect: CGRect(x: 0, y: 0, width: left, height: size.height),
+                                        visible: true)
+                case 1:
+                    return PaneCellPlan(view: view,
+                                        rect: CGRect(x: left + handle, y: 0,
+                                                     width: max(0, size.width - left - handle),
+                                                     height: size.height),
+                                        visible: true)
+                default:
+                    // 双视图模式理论上只有 2 格；多出的（脏数据）保持挂载但不可见
+                    return PaneCellPlan(view: view, rect: full, visible: false)
                 }
-                viewCell(layout.views[min(1, layout.views.count - 1)], layout: layout)
-                    .frame(maxWidth: .infinity)
             }
-        }
-    }
+            if layout.views.count >= 2 {
+                plan.dividers = [PaneDividerPlan(id: 0,
+                                                 rect: CGRect(x: left, y: 0, width: handle, height: size.height),
+                                                 axis: .horizontal, draggable: true,
+                                                 usable: usable, ratio: layout.splitRatio)]
+            }
 
-    private func verticalSplit(layout: SSHWorkspaceLayout) -> some View {
-        let binding = $layout
-        return GeometryReader { proxy in
-            let ratio = Self.usableRatio(layout.splitRatio)
+        case .splitVertical:
             let handle: CGFloat = PaneSplitHandle.thickness
-            let usable = max(0, proxy.size.height - handle)
+            let usable = max(0, size.height - handle)
+            let ratio = Self.usableRatio(layout.splitRatio)
             let minSide: CGFloat = 160
-            let topHeight = usable * ratio >= minSide && usable * (1 - ratio) >= minSide
+            let top = usable * ratio >= minSide && usable * (1 - ratio) >= minSide
                 ? usable * ratio
                 : usable / 2
-            VStack(spacing: 0) {
-                viewCell(layout.views[0], layout: layout)
-                    .frame(height: topHeight)
-                PaneSplitHandle(axis: .vertical) { delta in
-                    guard usable > 0 else { return }
-                    binding.wrappedValue.splitRatio = SSHWorkspaceLayout.clampRatio(ratio + Double(delta / usable))
+            plan.cells = layout.views.enumerated().map { index, view in
+                switch index {
+                case 0:
+                    return PaneCellPlan(view: view,
+                                        rect: CGRect(x: 0, y: 0, width: size.width, height: top),
+                                        visible: true)
+                case 1:
+                    return PaneCellPlan(view: view,
+                                        rect: CGRect(x: 0, y: top + handle,
+                                                     width: size.width,
+                                                     height: max(0, size.height - top - handle)),
+                                        visible: true)
+                default:
+                    return PaneCellPlan(view: view, rect: full, visible: false)
                 }
-                viewCell(layout.views[min(1, layout.views.count - 1)], layout: layout)
-                    .frame(maxHeight: .infinity)
             }
+            if layout.views.count >= 2 {
+                plan.dividers = [PaneDividerPlan(id: 0,
+                                                 rect: CGRect(x: 0, y: top, width: size.width, height: handle),
+                                                 axis: .vertical, draggable: true,
+                                                 usable: usable, ratio: layout.splitRatio)]
+            }
+
+        case .grid:
+            // 布局外还有 Shell、但当前矩形恰好被填满时（如 2 格 / 4 格），补一个「添加」占位；
+            // 否则被移除 View 的 Shell 在网格里没有任何回来的入口。
+            let available = layout.availableShells(allShells: shells.map(\.id))
+            let baseColumns = SSHWorkspaceLayout.gridColumns(for: max(layout.views.count, 1))
+            let extra = (!available.isEmpty
+                         && layout.views.count % baseColumns == 0
+                         && layout.views.count < SSHWorkspaceLayout.maxPanes) ? 1 : 0
+            let total = layout.views.count + extra
+            let columns = SSHWorkspaceLayout.gridColumns(for: max(total, 1))
+            let rows = SSHWorkspaceLayout.gridRows(for: total)
+            let line: CGFloat = 1
+            let cellWidth = max(0, (size.width - CGFloat(columns - 1) * line) / CGFloat(columns))
+            let cellHeight = max(0, (size.height - CGFloat(rows - 1) * line) / CGFloat(rows))
+            func rect(at index: Int) -> CGRect {
+                let row = index / columns
+                let column = index % columns
+                return CGRect(x: CGFloat(column) * (cellWidth + line),
+                              y: CGFloat(row) * (cellHeight + line),
+                              width: cellWidth,
+                              height: cellHeight)
+            }
+            plan.cells = layout.views.enumerated().map { index, view in
+                PaneCellPlan(view: view, rect: rect(at: index), visible: true)
+            }
+            if extra > 0 { plan.fillerRect = rect(at: layout.views.count) }
+            // 网格用均分：只画静态分隔线。不做「拖了但不生效」的假交互——
+            // 可拖比例只在双视图提供（那里比例真正参与布局）
+            var dividers: [PaneDividerPlan] = []
+            if columns > 1 {
+                for column in 1..<columns {
+                    dividers.append(PaneDividerPlan(
+                        id: column,
+                        rect: CGRect(x: CGFloat(column) * cellWidth + CGFloat(column - 1) * line,
+                                     y: 0, width: line, height: size.height),
+                        axis: .horizontal, draggable: false, usable: 0, ratio: 0.5))
+                }
+            }
+            if rows > 1 {
+                for row in 1..<rows {
+                    dividers.append(PaneDividerPlan(
+                        id: 100 + row,
+                        rect: CGRect(x: 0,
+                                     y: CGFloat(row) * cellHeight + CGFloat(row - 1) * line,
+                                     width: size.width, height: line),
+                        axis: .vertical, draggable: false, usable: 0, ratio: 0.5))
+                }
+            }
+            plan.dividers = dividers
         }
+        return plan
     }
 
-    // MARK: 网格（1..9 自适应；空 View 渲染为添加占位）
-
-    private func grid(layout: SSHWorkspaceLayout) -> some View {
-        let available = layout.availableShells(allShells: shells.map(\.id))
-        let baseColumns = SSHWorkspaceLayout.gridColumns(for: max(layout.views.count, 1))
-        // 布局外还有 Shell、但当前矩形恰好被填满时（如 2 格 / 4 格），补一个「添加」占位；
-        // 否则被移除 View 的 Shell 在网格里没有任何回来的入口。
-        let extra = (!available.isEmpty
-                     && layout.views.count % baseColumns == 0
-                     && layout.views.count < SSHWorkspaceLayout.maxPanes) ? 1 : 0
-        // 虚拟空位（稳定 ID）：渲染为添加占位，选 Shell 时走 adding 而非 assigning
-        let fillerViews = (0..<extra).map { WorkspaceView(id: Self.fillerViewID($0), shellID: nil) }
-        let cellViews = layout.views + fillerViews
-        let columns = SSHWorkspaceLayout.gridColumns(for: max(cellViews.count, 1))
-        let rows = SSHWorkspaceLayout.gridRows(for: cellViews.count)
-        return GeometryReader { proxy in
-            VStack(spacing: 0) {
-                ForEach(0..<rows, id: \.self) { row in
-                    if row > 0 {
-                        // 网格用均分：只画静态分隔线。不做「拖了但不生效」的假交互——
-                        // 可拖比例只在双视图提供（那里比例真正参与布局）
-                        Rectangle()
-                            .fill(TermFlowPalette.divider)
-                            .frame(height: 1)
-                    }
-                    HStack(spacing: 0) {
-                        let rowViews = rowViews(row, columns: columns, views: cellViews)
-                        ForEach(Array(rowViews.enumerated()), id: \.element.id) { index, view in
-                            if index > 0 {
-                                Rectangle()
-                                    .fill(TermFlowPalette.divider)
-                                    .frame(width: 1)
-                            }
-                            if view.id.uuidString.hasPrefix("00000000-0000-0000-0000") {
-                                fillerCell(layout: layout)
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            } else {
-                                viewCell(view, layout: layout)
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            }
-                        }
-                    }
-                    .frame(maxHeight: .infinity)
-                }
+    @ViewBuilder
+    private func dividerView(_ divider: PaneDividerPlan) -> some View {
+        if divider.draggable {
+            let binding = $layout
+            PaneSplitHandle(axis: divider.axis) { delta in
+                guard divider.usable > 0 else { return }
+                binding.wrappedValue.splitRatio = SSHWorkspaceLayout.clampRatio(
+                    divider.ratio + Double(delta / divider.usable))
             }
+            .frame(width: divider.rect.width, height: divider.rect.height)
+            .offset(x: divider.rect.minX, y: divider.rect.minY)
+        } else {
+            Rectangle()
+                .fill(TermFlowPalette.divider)
+                .frame(width: divider.rect.width, height: divider.rect.height)
+                .offset(x: divider.rect.minX, y: divider.rect.minY)
+                .allowsHitTesting(false)
         }
     }
 
@@ -217,18 +302,16 @@ struct TerminalPaneGridView: View {
         }
     }
 
-    private func rowViews(_ row: Int, columns: Int, views: [WorkspaceView]) -> [WorkspaceView] {
-        let start = row * columns
-        guard start < views.count else { return [] }
-        return Array(views[start..<min(start + columns, views.count)])
-    }
-
     // MARK: 单格（标题栏 + 终端；空 View = 添加占位）
 
     @ViewBuilder
     private func viewCell(_ view: WorkspaceView, layout: SSHWorkspaceLayout) -> some View {
         if let shellID = view.shellID, let shell = shell(byID: shellID) {
             boundCell(view: view, shell: shell, layout: layout)
+                // 绑定换壳时必须重建这一格：NSViewRepresentable 不会自己换 session，
+                // 而布局重排（切单视图把焦点 Shell 挪到首位）会让同一个 ViewID 改绑别的 Shell。
+                // 重建走 Surface 池复用，屏幕内容由 Registry 保留，不会丢历史。
+                .id(shell.id)
         } else {
             emptyCell(view: view, layout: layout)
         }

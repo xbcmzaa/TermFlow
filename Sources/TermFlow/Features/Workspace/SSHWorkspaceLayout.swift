@@ -195,14 +195,24 @@ struct SSHWorkspaceLayout: Codable, Equatable, Sendable {
         case .splitHorizontal, .splitVertical: wanted = 2
         case .grid: wanted = min(Self.maxPanes, max(shells.count, 1))
         }
-        // View 数量调整：多删尾部、少补空位（保留既有 ViewID）
-        while next.views.count > wanted { next.views.removeLast() }
+        // View 数量调整：多删尾部、少补空位（保留既有 ViewID）。
+        // 焦点 View 必须活下来并留在首位——它就是要展示的那一格：删掉再补新 View 会让
+        // 渲染层重建终端 NSView（屏幕与回滚历史出现闪空），且焦点身份也跟着变。
+        if next.views.count > wanted {
+            var kept = next.views
+            if let focusedIndex = kept.firstIndex(where: { $0.id == next.focusedViewID }),
+               focusedIndex >= wanted {
+                let focusedView = kept.remove(at: focusedIndex)
+                kept.insert(focusedView, at: 0)
+            }
+            next.views = Array(kept.prefix(wanted))
+        }
         while next.views.count < wanted { next.views.append(WorkspaceView()) }
         // 绑定重排：焦点 Shell 优先，其余按传入顺序补齐
         var ordered: [UUID] = []
         if let focus = focusShellID, shells.contains(focus) { ordered.append(focus) }
         for shell in shells where !ordered.contains(shell) { ordered.append(shell) }
-        for (index, view) in next.views.enumerated() {
+        for index in next.views.indices {
             next.views[index].shellID = index < ordered.count ? ordered[index] : nil
         }
         next.focusedViewID = next.views.first?.id

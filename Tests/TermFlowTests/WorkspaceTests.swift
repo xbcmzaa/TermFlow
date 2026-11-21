@@ -248,15 +248,17 @@ struct WorkspaceTests {
         }
         #expect(main.panes.count == 1)
 
-        #expect(appState.splitActiveTerminal() == true)
-        #expect(appState.splitActiveTerminal() == true)
-        #expect(main.panes.count == 3)      // 上限：主 + 3 附加 = 4 格
-        #expect(appState.splitActiveTerminal() == false)
-        #expect(main.panes.count == 3)
+        // TF-SSH-MULTIVIEW：上限提升到 8 个附加（主会话 + 8 = 9 格）
+        while main.panes.count < 8 {
+            #expect(appState.splitActiveTerminal() == true)
+        }
+        #expect(main.panes.count == 8)
+        #expect(appState.splitActiveTerminal() == false, "超过 9 格必须拒绝")
+        #expect(main.panes.count == 8)
 
         // 关闭一个 pane
         appState.closePane(of: main, paneID: main.panes[0].id)
-        #expect(main.panes.count == 2)
+        #expect(main.panes.count == 7)
 
         // 关闭整个标签 → 全部 pane 清理
         guard let tab = appState.openTabs.first else { return }
@@ -478,6 +480,45 @@ struct WorkspaceTests {
         #expect(session.panes.allSatisfy { $0.phase == .idle }, "占位 pane 不得自动连接")
 
         appState.close(appState.openTabs[0])
+    }
+
+    @Test("恢复标签：8 视图（7 附加 pane）全量恢复，超限截断到 maxPanes-1")
+    func restorePaneCountEightViewsAndCap() throws {
+        let fixture = try makeFixture()
+        defer { teardown(fixture) }
+        let appState = AppState(store: fixture.store)
+
+        // 7 附加 pane = 8 视图满格：全量恢复
+        let fullConfig = deadConfig(name: "满格恢复机")
+        fixture.store.upsert(fullConfig)
+        try writeSnapshot(WorkspaceSnapshot(
+            tabs: [.init(configID: fullConfig.id, kind: "terminal", paneCount: 7)],
+            activeConfigID: nil
+        ))
+        appState.restoreWorkspaceIfAvailable()
+        guard case .terminal(let full)? = appState.openTabs.first else {
+            Issue.record("前置失败：应有满格恢复标签")
+            return
+        }
+        #expect(full.panes.count == 7, "8 视图快照应恢复 7 个附加 pane")
+        appState.close(appState.openTabs[0])
+
+        // 99 附加 pane（脏数据/未来版本）：截断到 maxPanes-1 = 7，不崩。
+        // restoreWorkspaceIfAvailable 每实例只允许一次（didRestoreWorkspace 守卫）→ 新建实例
+        let dirtyConfig = deadConfig(name: "脏数据恢复机")
+        fixture.store.upsert(dirtyConfig)
+        try writeSnapshot(WorkspaceSnapshot(
+            tabs: [.init(configID: dirtyConfig.id, kind: "terminal", paneCount: 99)],
+            activeConfigID: nil
+        ))
+        let dirtyState = AppState(store: fixture.store)
+        dirtyState.restoreWorkspaceIfAvailable()
+        guard case .terminal(let dirty)? = dirtyState.openTabs.first else {
+            Issue.record("前置失败：应有脏数据恢复标签")
+            return
+        }
+        #expect(dirty.panes.count == SSHWorkspaceLayout.maxPanes - 1, "超限 paneCount 应截断")
+        dirtyState.close(dirtyState.openTabs[0])
     }
 
     @Test("重连恢复标签：分屏 pane 统一重建并共享凭据")

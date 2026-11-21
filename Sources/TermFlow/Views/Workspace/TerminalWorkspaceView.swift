@@ -34,6 +34,41 @@ private struct GeoProbeLogger: ViewModifier {
     }
 }
 
+// MARK: - 窗口关闭钩子（TF-WORKSPACE-MULTISESSION Phase 5）
+// 监听宿主 NSWindow 的 willCloseNotification：窗口销毁时回调一次。
+// 为什么不用 onDisappear：workspaceCanvas 是条件分支（activeRealSession 为 nil 时不存在），
+// 切到文件/RDP 标签会触发 onDisappear，但 Workspace 本身仍存活。
+private final class WindowCloseWatchNSView: NSView {
+    var onClose: (() -> Void)?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        // 经典 selector 观察者：removeObserver(self) 后重挂；对象释放时系统自动清理
+        NotificationCenter.default.removeObserver(self)
+        guard let window else { return }
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(windowWillClose(_:)),
+            name: NSWindow.willCloseNotification, object: window
+        )
+    }
+
+    @objc private func windowWillClose(_ note: Notification) { onClose?() }
+}
+
+private struct WindowCloseWatcher: NSViewRepresentable {
+    let onClose: () -> Void
+
+    func makeNSView(context: Context) -> WindowCloseWatchNSView {
+        let view = WindowCloseWatchNSView()
+        view.onClose = onClose
+        return view
+    }
+
+    func updateNSView(_ view: WindowCloseWatchNSView, context: Context) {
+        view.onClose = onClose
+    }
+}
+
 // MARK: - 中央 Terminal Workspace（V2.0 §4.2）
 // 服务器连接标签（§4.2）→ 终端会话标签（§4.3）→ 分屏容器（§4.4）→ 快捷命令栏（§4.8）
 // Phase 3（v0.10.0）：真实终端会话（AppState.openTabs + SwiftTerm）；
@@ -41,7 +76,8 @@ private struct GeoProbeLogger: ViewModifier {
 // v0.10.1：关闭按钮独立成真按钮；中央区 Mock 演示移除（空态引导）。
 // v0.11.0（Phase 4 / 收尾轮）：
 //   1) 文件标签（OpenTab.files）入一级标签行，中央区切换为 SFTP 浏览器（SFTPBrowserView）；
-//   2) 多层分屏：pane≥3 起自动网格布局（3 格=主格+右列上下分；4 格=2×2），分隔条可拖拽；
+//   2) 多层分屏：TF-SSH-MULTIVIEW 起由 SSHWorkspaceLayout 决定（单 / 左右 / 上下 / 1~9 网格），
+//      双视图分隔条可拖拽；网格为均分 + 静态分隔线，空位可放已有 Shell 或新建；
 //   3) 广播输入：appState.broadcastEnabled 控制，输入经 SwiftTerm 委托同步到所有已连接
 //      终端（RealTerminalHostView.send 桥）；二级标签栏的广播图标已移除
 //   4) 激活标签常显关闭钮（inactive 悬停显隐）——Safari/VSCode 惯例，也便于键盘外操作。
@@ -53,6 +89,8 @@ struct TerminalWorkspaceView: View {
     /// v0.28.64：命令库（SSH 终端底部快捷命令栏 + 命令管理）
     @ObservedObject var snippetStore: SnippetStore
     @ObservedObject var appState: AppState
+    /// 打开指定服务器配置的文件工作区（VNC 备用传输入口）
+    @Environment(\.openWindow) private var openWindow
     /// v0.28.0：空态服务器列表的编辑入口（右键菜单）
     var onEditSession: (SessionConfig) -> Void
     /// v0.28.0：空态服务器列表点击连接（凭据缺失弹输入框，TOFU 首连弹确认）
@@ -60,16 +98,16 @@ struct TerminalWorkspaceView: View {
     /// 填入当前激活终端（真实优先；不带换行，回车才执行 §7.5）。返回 false = 无可用终端
     /// （v0.28.9：快捷命令栏移除后由命令面板 ⌘K 片段填入使用）
     var fillActiveTerminal: (_ name: String, _ command: String) -> Bool
-    // MARK: 分屏布局状态（工作区级；不持久化——跨启动恢复为等分，与 v0.7 口径一致）
-
-    /// 2 格：左右占比
-    @State private var hFraction: CGFloat = 0.5
-    /// 3/4 格：左列（上半行）占比
-    @State private var mainFraction: CGFloat = 0.55
-    /// 3 格：右列上下占比
-    @State private var vFraction: CGFloat = 0.5
-    /// 4 格：行占比
-    @State private var rowFraction: CGFloat = 0.5
+    // MARK: Workspace 多视图布局状态（TF-WORKSPACE-MULTISESSION Phase 1）
+    //
+    // WorkspaceID：每个窗口（每个 TerminalWorkspaceView 实例）一个，窗口生命周期内稳定。
+    // 布局键 = WorkspaceID（不再是主会话 ID）：一份画布承载全部 Session 的 Shell。
+    // B 层（Workspace 运行级）：`layoutRegistry` 存 View 结构、View↔Shell 绑定、焦点、比例，
+    // 每个窗口各持一份值类型状态，窗口之间不共享、不互相覆盖。
+    // A 层（配置级）：只有模式与比例作为形态模板落盘（SSHWorkspaceLayoutStore），
+    // 跨启动恢复形态，但 ViewID / ShellID 都是运行态身份，永不复用旧 ID。
+    @State private var workspaceID = UUID()
+    @State private var layoutRegistry = SSHWorkspaceLayoutRegistry()
 
     // MARK: 选择模型（context.activeServerID 统一承载终端/文件会话 UUID）
 
@@ -143,7 +181,7 @@ struct TerminalWorkspaceView: View {
             }
             if let real = activeRealSession {
                 realPaneTabs(for: real)
-                realPaneArea(for: real)
+                workspaceCanvas
                 CommandQuickBar(
                     appState: appState,
                     // v0.37.0：命令管理弹窗单一归属（MainWorkspaceView），
@@ -180,7 +218,11 @@ struct TerminalWorkspaceView: View {
                 // v0.33.0：VNC 在工作区内承载；v0.33.1 可弹出独立窗口/沉浸式全屏
                 VNCWorkspaceView(model: model,
                                  isDetached: false,
-                                 onToggleDetached: { appState.detachVNCTab(model: model) })
+                                 onToggleDetached: { appState.detachVNCTab(model: model) },
+                                 fallbackSessions: sessionStore.sessions,
+                                 onOpenFallback: { configID in
+                                     openWindow(id: "sftp-dual", value: configID)
+                                 })
             } else {
                 emptyPane
             }
@@ -195,6 +237,13 @@ struct TerminalWorkspaceView: View {
             if appState.openTabs.contains(where: { $0.id == id }) {
                 context.activeServerID = id
                 context.activeTerminalID = id
+                // Workspace 画布（TF-WORKSPACE-MULTISESSION）：新激活的终端 Session
+                // 若没有任何 View 绑定它的 Shell，把主 Shell 放进画布（保持「切标签=看该服务器」直觉）。
+                // 被动联动只补绑不聚焦：焦点已由显式操作（点标签 / 点终端内容区）定好——
+                // 否则跨 Session 点击 pane 时，ensureSessionVisible 会把焦点拉回首个绑定 View（跳格）。
+                if let session = realSessions.first(where: { $0.id == id }) {
+                    ensureSessionInCanvas(session)
+                }
             }
         }
         .onAppear {
@@ -203,9 +252,26 @@ struct TerminalWorkspaceView: View {
                appState.openTabs.contains(where: { $0.id == id }) {
                 context.activeServerID = id
                 context.activeTerminalID = id
+                if let session = realSessions.first(where: { $0.id == id }) {
+                    ensureSessionVisible(session)
+                }
             }
         }
         // v0.37.0：⌘K / ⌘⇧P 统一由 MainWorkspaceView 监听（全局唯一分发点），本视图不再判断工作区
+        // TF-SSH-MULTIVIEW-FINAL-01 §3：⌘1...⌘9 只挂在终端区域（realPaneArea）里，
+        // 不在本视图根节点注册——否则 RDP/VNC/Telnet 标签下也会占住这组键。
+        // TF-WORKSPACE-MULTISESSION Phase 5：窗口级 Workspace 生命周期。
+        // workspaceCanvas 在 body 里是条件分支（activeRealSession 为 nil 时不存在），
+        // 不能用 onDisappear 判窗口关闭——这里监听宿主 NSWindow 的 willClose：
+        // 窗口销毁时释放本 Workspace 占用的全部 Shell（独占原则收尾）。
+        .background { WindowCloseWatcher { [workspaceID] in appState.shellRegistry.releaseWorkspace(workspaceID) } }
+    }
+
+    /// 聚焦第 N 个 View；空位也算 View（⌘N 语义 = 布局位置，不是 Shell 序号）
+    private func focusView(at index: Int) {
+        let layout = currentLayout()
+        guard index >= 0, index < layout.views.count else { return }
+        focus(viewID: layout.views[index].id)
     }
 
     /// 同配置活跃终端的 OSC 7 目录（SFTP「跟随终端」用；跨面板联动）
@@ -235,15 +301,8 @@ struct TerminalWorkspaceView: View {
                     session: session,
                     isActive: session.id == context.activeServerID,
                     isBroadcasting: appState.broadcastEnabled,
-                    onSelect: {
-                        context.activeServerID = session.id
-                        context.activeTerminalID = session.id
-                    },
-                    onActivate: {
-                        appState.activeTabID = session.id
-                        context.activeServerID = session.id
-                        context.activeTerminalID = session.id
-                    },
+                    onSelect: { activateTerminalSession(session) },
+                    onActivate: { activateTerminalSession(session) },
                     onClose: {
                         appState.closeTab(id: session.id)
                         if context.activeServerID == session.id { context.activeServerID = nil }
@@ -317,38 +376,317 @@ struct TerminalWorkspaceView: View {
     }
 
     private func realPaneTabs(for session: TerminalSession) -> some View {
-        RealPaneTabs(session: session, context: context, appState: appState)
+        RealPaneTabs(session: session,
+                     context: context,
+                     appState: appState,
+                     layoutMode: currentLayout().mode,
+                     onSetMode: { setMode($0) },
+                     onAddShell: { addShell(to: session.id) },
+                     onFocusShell: { focusOrAdd(shellID: $0) },
+                     onCloseShell: { closeShell(id: $0) })
     }
 
-    private func activePaneID(of session: TerminalSession) -> UUID {
-        if let id = context.activeTerminalID, allPanes(of: session).contains(where: { $0.id == id }) {
-            return id
+    // MARK: Workspace 画布（TF-WORKSPACE-MULTISESSION：跨 Session 多视图）
+
+    /// Workspace 可见的全部 Shell：主会话在前，按一级标签顺序（跨 Session）
+    private var workspaceShells: [TerminalSession] {
+        realSessions.flatMap { [$0] + $0.panes }
+    }
+
+    private var liveShellIDs: Set<UUID> {
+        Set(workspaceShells.map(\.id))
+    }
+
+    /// Shell 归属的 Session 标签身份（主会话 TerminalSession.id）
+    private func owningSessionID(ofShell shellID: UUID) -> UUID? {
+        realSessions.first { $0.id == shellID || $0.panes.contains(where: { $0.id == shellID }) }?.id
+    }
+
+    private func shell(byID id: UUID) -> TerminalSession? {
+        workspaceShells.first { $0.id == id }
+    }
+
+    /// 被其他 Workspace 占用的 Shell（选择器不可选；独占原则 §2.4）
+    private var occupiedByOtherShells: Set<UUID> {
+        Set(workspaceShells.compactMap { shell in
+            guard let holder = appState.shellRegistry.workspaceID(occupying: shell.id),
+                  holder != workspaceID else { return nil }
+            return shell.id
+        })
+    }
+
+    /// 占用 / 释放 Shell（Workspace 独占；失败静默——单 Workspace 下恒成功）
+    private func acquireOccupancy(_ shellID: UUID) {
+        appState.shellRegistry.acquire(shellID, by: workspaceID)
+    }
+
+    private func releaseOccupancy(_ shellID: UUID) {
+        appState.shellRegistry.release(shellID, from: workspaceID)
+    }
+
+    /// 工作区内容区：按 Workspace 布局并排渲染多个 Shell（可来自不同 SSH Session）。
+    ///
+    /// 关键约束：布局只决定几何，Shell 生命周期不动——移除 View 不等于关闭连接，
+    /// 切单视图只是把其他 Surface 送进 detached 池（继续接收输出）。
+    private var workspaceCanvas: some View {
+        TerminalPaneGridView(
+            shells: workspaceShells,
+            sessions: realSessions,
+            appState: appState,
+            layout: layoutBinding(),
+            activeSessionID: context.activeServerID,
+            occupiedByOtherShells: occupiedByOtherShells,
+            onFocusView: { focus(viewID: $0) },
+            onAddShell: { addShell(to: activeSessionID()) },
+            onCreateShell: { sessionID in addShell(to: sessionID) },
+            onAssignShell: { shellID, viewID in assign(shellID, toView: viewID) },
+            onCloseShell: { closeShell(id: $0) },
+            onRemoveView: { removeView($0) },
+            onShowSingle: { showSingle($0) },
+            onSwapViews: { swapViews($0, $1) },
+            onAddShellToLayout: { focusOrAdd(shellID: $0) },
+            onConnectRestored: { shellID in
+                if let shell = shell(byID: shellID), !shell.isEnded {
+                    appState.startRestoredTerminal(shell)
+                }
+            }
+        )
+        .onAppear { loadLayoutIfNeeded() }
+        // TF-SSH-MULTIVIEW-FINAL-01 §3：⌘1...⌘9 只存在于终端区域。
+        .background { shellFocusShortcuts() }
+    }
+
+    /// ⌘1...⌘9 = 聚焦当前工作区第 N 个视图位置（含空位；N 语义 = 布局位置，不是 Shell 序号）。
+    ///
+    /// 挂在终端分支而不是工作区根节点：RDP / VNC / Telnet / 串口 / 文件标签下
+    /// 这组键根本不存在，语义不会跨连接类型漂移。
+    /// 序号不存在时直接返回，不报错、不新建 Shell。
+    private func shellFocusShortcuts() -> some View {
+        ForEach(1...SSHWorkspaceLayout.maxPanes, id: \.self) { n in
+            Button("") { focusView(at: n - 1) }
+                .keyboardShortcut(KeyEquivalent(Character("\(n)")), modifiers: .command)
+                .opacity(0)
+                .frame(width: 0, height: 0)
+                .accessibilityHidden(true)
         }
-        return session.id
     }
 
-    // MARK: 多层分屏容器（v0.11.0：1 格直铺 / 2 格左右 / 3 格主+右列 / 4 格 2×2；分隔条可拖拽）
+    // MARK: 布局读写（B 层内存 per Workspace；A 层只落盘形态模板）
 
-    @ViewBuilder
-    private func realPaneArea(for session: TerminalSession) -> some View {
-        let panes = allPanes(of: session)
-        let activeID = activePaneID(of: session)
-        let pane = panes.first { $0.id == activeID } ?? session
-        // 每块 pane 独立身份：切换 shell 时必须重建 NSViewRepresentable，
-        // 否则 SwiftUI 会复用同一 TerminalView/Coordinator（显示与输入串到上一个 shell）
-        paneView(pane, mainSession: session)
-            .id(pane.id)
+    private func currentLayout() -> SSHWorkspaceLayout {
+        layoutRegistry.layout(for: workspaceID, liveShells: liveShellIDs)
     }
 
-    /// pane 内容：主会话带恢复连接按钮；分屏 pane 独立会话
-    private func paneView(_ pane: TerminalSession, mainSession: TerminalSession) -> some View {
-        RealTerminalPane(session: pane, appState: appState, onConnectRestored: pane.id == mainSession.id ? {
-            appState.startRestoredTerminal(mainSession)
-        } : nil)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+    /// 形态模板落盘归属：焦点 Shell（或首个绑定 Shell）所属服务器的配置
+    private func templateConfigID(of layout: SSHWorkspaceLayout) -> UUID? {
+        let shellID = layout.focusedShellID ?? layout.views.compactMap(\.shellID).first
+        return shellID.flatMap(shell(byID:))?.config.id
     }
 
-    private static func clamp(_ f: CGFloat) -> CGFloat { min(0.8, max(0.2, f)) }
+    private func applyLayout(_ layout: SSHWorkspaceLayout) {
+        let normalized = layout.normalized(liveShells: liveShellIDs)
+        layoutRegistry.set(normalized, for: workspaceID, liveShells: liveShellIDs)
+        if let configID = templateConfigID(of: normalized) {
+            SSHWorkspaceLayoutStore.saveTemplate(SSHWorkspaceLayoutTemplate(normalized), configID: configID)
+        }
+    }
+
+    private func layoutBinding() -> Binding<SSHWorkspaceLayout> {
+        Binding(
+            get: { layoutRegistry.layout(for: workspaceID, liveShells: liveShellIDs) },
+            set: { newValue in
+                let normalized = newValue.normalized(liveShells: liveShellIDs)
+                layoutRegistry.set(normalized, for: workspaceID, liveShells: liveShellIDs)
+                // 拖分割线只改比例：同步进模板（View 结构/焦点本来就不进模板）
+                if let configID = templateConfigID(of: normalized) {
+                    SSHWorkspaceLayoutStore.saveTemplate(SSHWorkspaceLayoutTemplate(normalized), configID: configID)
+                }
+            }
+        )
+    }
+
+    /// Workspace 首次出现时用配置级模板播种（Shell 集聚合自全部终端 Session）
+    private func loadLayoutIfNeeded() {
+        guard !layoutRegistry.hasLayout(for: workspaceID) else { return }
+        let shells = workspaceShells.map(\.id)
+        let configID = activeRealSession?.config.id ?? realSessions.first?.config.id
+        let template = configID.map { SSHWorkspaceLayoutStore.loadTemplate(configID: $0) }
+            ?? SSHWorkspaceLayoutTemplate()
+        layoutRegistry.seedIfNeeded(for: workspaceID,
+                                    template: template,
+                                    shells: shells,
+                                    focusShellID: context.activeTerminalID)
+        syncFocusContext()
+    }
+
+    // MARK: Workspace 操作（View / Shell / Session 三层语义）
+
+    /// 把焦点上下文同步到当前布局焦点（context.activeTerminalID = 焦点 Shell）
+    private func syncFocusContext() {
+        let layout = currentLayout()
+        guard let shellID = layout.focusedShellID else { return }
+        context.activeTerminalID = shellID
+        if let sessionID = owningSessionID(ofShell: shellID) {
+            context.activeServerID = sessionID
+            appState.activeTabID = sessionID
+        }
+    }
+
+    /// 聚焦某个 View（含空位）；焦点 Shell 的归属 Session 联动一级标签高亮（M08）
+    private func focus(viewID: UUID) {
+        let layout = currentLayout()
+        guard layout.view(byID: viewID) != nil else { return }
+        if layout.focusedViewID != viewID {
+            var updated = layout
+            updated.focusedViewID = viewID
+            layoutRegistry.set(updated, for: workspaceID, liveShells: liveShellIDs)
+        }
+        syncFocusContext()
+    }
+
+    /// 点一级终端标签：激活 Session；其 Shell 已在画布 → 聚焦首个绑定 View，
+    /// 否则把主 Shell 放进画布（保持「切标签 = 看该服务器」直觉，不影响其他 View）
+    private func activateTerminalSession(_ session: TerminalSession) {
+        context.activeServerID = session.id
+        appState.activeTabID = session.id
+        ensureSessionVisible(session)
+    }
+
+    private func ensureSessionVisible(_ session: TerminalSession) {
+        loadLayoutIfNeeded()
+        let layout = currentLayout()
+        let sessionShells = Set(allPanes(of: session).map(\.id))
+        if let bound = layout.views.first(where: { $0.shellID.map(sessionShells.contains) ?? false }) {
+            focus(viewID: bound.id)
+        } else if !session.isEnded && !occupiedByOtherShells.contains(session.id) {
+            applyLayout(layout.adding(shell: session.id))
+            acquireOccupancy(session.id)
+            // 主 Shell 未连接也可见（恢复引导 / 连接中）；焦点即该 Shell
+            context.activeTerminalID = session.id
+        }
+    }
+
+    /// 被动联动（activeTabID onChange）：只保证 Session 在画布可见（无绑定 → 补绑主 Shell），
+    /// 不抢焦点——焦点已由显式操作定好，避免跨 Session 点 pane 时焦点跳回首个绑定 View
+    private func ensureSessionInCanvas(_ session: TerminalSession) {
+        loadLayoutIfNeeded()
+        let layout = currentLayout()
+        let sessionShells = Set(allPanes(of: session).map(\.id))
+        guard !layout.views.contains(where: { $0.shellID.map(sessionShells.contains) ?? false }) else { return }
+        if !session.isEnded && !occupiedByOtherShells.contains(session.id) {
+            applyLayout(layout.adding(shell: session.id))
+            acquireOccupancy(session.id)
+        }
+    }
+
+    /// 点二级 shell 标签：已绑定 → 聚焦；未绑定 → 放进画布并聚焦
+    private func focusOrAdd(shellID: UUID) {
+        loadLayoutIfNeeded()
+        let layout = currentLayout()
+        if let view = layout.view(binding: shellID) {
+            focus(viewID: view.id)
+        } else {
+            applyLayout(layout.adding(shell: shellID))
+            acquireOccupancy(shellID)
+            context.activeTerminalID = shellID
+            if let sessionID = owningSessionID(ofShell: shellID) {
+                context.activeServerID = sessionID
+                appState.activeTabID = sessionID
+            }
+        }
+    }
+
+    private func setMode(_ mode: SSHWorkspacePaneMode) {
+        let layout = currentLayout()
+        applyLayout(layout.switching(to: mode,
+                                     shells: workspaceShells.map(\.id),
+                                     focusShellID: context.activeTerminalID))
+        syncFocusContext()
+    }
+
+    /// 新建 Shell：归属指定 Session（复用 splitTerminal 的连接管理，不新建 PTY 体系）。
+    /// 新 Shell 追加为末位 View 并聚焦；**默认不加入广播目标**（splitTerminal 只订阅相位）。
+    private func addShell(to sessionID: UUID) {
+        guard let session = realSessions.first(where: { $0.id == sessionID }) else { return }
+        guard appState.splitTerminal(session), let pane = session.panes.last else { return }
+        applyLayout(currentLayout().adding(shell: pane.id))
+        acquireOccupancy(pane.id)
+        context.activeTerminalID = pane.id
+        context.activeServerID = sessionID
+    }
+
+    /// 「新建 Shell」默认归属：当前激活 Session（无激活时回落首个终端 Session）
+    private func activeSessionID() -> UUID {
+        context.activeServerID ?? realSessions.first?.id ?? UUID()
+    }
+
+    /// 把 Shell 绑定到指定 View（空位填充 / 替换内容）。
+    /// Shell 已绑在别的 View 时移动语义（旧 View 变空位，不重建 Shell）；
+    /// 被替换下来的旧 Shell 若不再被任何 View 绑定 → 视为移出工作区（退出广播目标）。
+    private func assign(_ shellID: UUID, toView viewID: UUID) {
+        let layout = currentLayout()
+        let displaced = layout.view(byID: viewID)?.shellID
+        applyLayout(layout.assigning(viewID: viewID, shell: shellID))
+        acquireOccupancy(shellID)
+        if let displaced, displaced != shellID, currentLayout().view(binding: displaced) == nil {
+            // 被替换下来的旧 Shell 不再被任何 View 绑定 → 移出工作区语义
+            releaseOccupancy(displaced)
+            appState.noteShellsLeftWorkspace([displaced])
+        }
+        focus(viewID: viewID)
+    }
+
+    /// 移除 View：Shell 保留连接，但不得再静默接收本工作区广播（任务书 §4.2）
+    private func removeView(_ viewID: UUID) {
+        let layout = currentLayout()
+        if let shellID = layout.view(byID: viewID)?.shellID {
+            releaseOccupancy(shellID)
+            appState.noteShellsLeftWorkspace([shellID])
+        }
+        applyLayout(layout.removing(viewID: viewID))
+    }
+
+    /// 只显示这一格：其余 View 解绑（Shell 保留；广播目标按「切换布局不变」原则保留）
+    private func showSingle(_ viewID: UUID) {
+        let layout = currentLayout()
+        let focusShell = layout.view(byID: viewID)?.shellID
+        let updated = layout.switching(to: .single,
+                                       shells: workspaceShells.map(\.id),
+                                       focusShellID: focusShell)
+        applyLayout(updated)
+        if let focused = updated.resolvedFocusedView?.id {
+            focus(viewID: focused)
+        }
+    }
+
+    /// 交换两个 View 的位置：只动位置，不动绑定（任务书 §3.3 交换语义）
+    private func swapViews(_ a: UUID, _ b: UUID) {
+        applyLayout(currentLayout().swapping(a, b))
+    }
+
+    /// 关闭 Shell（真断开）。主会话 Shell = 关闭整个标签（其全部 pane 一并断开）。
+    ///
+    /// ShellID 身份下无需任何下标重映射：关闭 Shell = 从布局删除绑定它的 View，
+    /// 其余 View 的绑定原样保留（v1 模型的 compacting 错位问题在此模型中不存在）。
+    private func closeShell(id shellID: UUID) {
+        guard let owner = realSessions.first(where: {
+            $0.id == shellID || $0.panes.contains(where: { $0.id == shellID })
+        }) else { return }
+        if shellID == owner.id {
+            // 主会话：关闭整个标签（含全部 pane）
+            applyLayout(currentLayout().removingShells(Set([owner.id] + owner.panes.map(\.id))))
+            appState.closeTab(id: shellID)
+            if context.activeServerID == shellID {
+                context.activeServerID = nil
+                context.activeTerminalID = nil
+            }
+        } else {
+            appState.closePane(of: owner, paneID: shellID)
+            applyLayout(currentLayout().removingShells([shellID]))
+        }
+        // 焦点跟随布局收敛结果；无绑定 Shell 时聚焦空位（不报错）
+        syncFocusContext()
+    }
 
     // MARK: 空态（无任何真实会话）：v0.28.0 起为服务器列表（按分组分节；点击连接）
 
@@ -369,6 +707,15 @@ private struct RealPaneTabs: View {
     @ObservedObject var session: TerminalSession
     @ObservedObject var context: WorkspaceContextModel
     @ObservedObject var appState: AppState
+    /// 当前布局模式（由 Workspace 布局状态驱动，不是本视图自有状态）
+    var layoutMode: SSHWorkspacePaneMode = .single
+    var onSetMode: (SSHWorkspacePaneMode) -> Void = { _ in }
+    /// 新增 Shell 必须经工作区（要同步布局绑定），不能在这里直接 splitTerminal
+    var onAddShell: () -> Void = {}
+    /// 点二级标签 = 聚焦该 Shell（未在画布时由工作区放入并聚焦）
+    var onFocusShell: (UUID) -> Void = { _ in }
+    /// 关闭某个 Shell（真断开）——统一走工作区，才能同步删除关联 View
+    var onCloseShell: (UUID) -> Void = { _ in }
 
     private var panes: [TerminalSession] { [session] + session.panes }
 
@@ -379,28 +726,37 @@ private struct RealPaneTabs: View {
 
     var body: some View {
         HStack(spacing: 2) {
-            ForEach(Array(panes.enumerated()), id: \.element.id) { index, pane in
+            ForEach(panes, id: \.id) { pane in
                 TerminalTab(
-                    title: "shell\(index + 1)",
+                    title: "shell\((panes.firstIndex { $0.id == pane.id } ?? 0) + 1)",
                     isActive: activePaneID == pane.id,
-                    onSelect: { context.activeTerminalID = pane.id },
-                    onClose: { close(pane, index: index) },
-                    menu: { menu(for: pane, index: index) }
+                    onSelect: { onFocusShell(pane.id) },
+                    onClose: { onCloseShell(pane.id) },
+                    menu: { menu(for: pane) }
                 )
             }
             TermFlowIconButton(
                 systemImage: "plus",
-                help: session.panes.count >= 3
-                    ? "已达上限（主会话 + 3 个 shell）"
+                help: session.panes.count >= SSHWorkspaceLayout.maxPanes - 1
+                    ? "已达上限（主会话 + \(SSHWorkspaceLayout.maxPanes - 1) 个 shell）"
                     : "新建 shell（同一服务器新开连接）"
             ) {
-                if appState.splitTerminal(session), let newPane = session.panes.last {
-                    context.activeTerminalID = newPane.id
-                }
+                onAddShell()
             }
-            .disabled(session.panes.count >= 3 || session.isEnded)
+            .disabled(session.panes.count >= SSHWorkspaceLayout.maxPanes - 1 || session.isEnded)
 
             Spacer(minLength: 4)
+
+            // 广播输入入口（TF-BROADCAST-MULTISHELL）：开关 + Shell 级目标选择
+            BroadcastTargetButton(appState: appState, focusedShellID: activePaneID)
+
+            // 多视图入口（TF-SSH-MULTIVIEW）：单 / 左右 / 网格 + 完整布局菜单
+            HStack(spacing: 1) {
+                modeButton(.single, help: "单视图（只显示当前 Shell）")
+                modeButton(.splitHorizontal, help: "左右分屏")
+                modeButton(.grid, help: "网格视图（最多 \(SSHWorkspaceLayout.maxPanes) 个 Shell）")
+                layoutMenu
+            }
         }
         .padding(.horizontal, 8)
         .frame(height: 30)
@@ -408,18 +764,48 @@ private struct RealPaneTabs: View {
         .overlay(alignment: .bottom) { Rectangle().fill(TermFlowPalette.divider).frame(height: 1) }
     }
 
-    private func close(_ pane: TerminalSession, index: Int) {
-        if index == 0 {
-            appState.closeTab(id: session.id)
-            context.activeServerID = nil
-        } else {
-            appState.closePane(of: session, paneID: pane.id)
-            if context.activeTerminalID == pane.id { context.activeTerminalID = session.id }
+    /// 模式切换小按钮（选中态用强调色，保持克制）
+    private func modeButton(_ mode: SSHWorkspacePaneMode, help: String) -> some View {
+        Button { onSetMode(mode) } label: {
+            Image(systemName: mode.symbol)
+                .font(.system(size: 11))
+                .frame(width: 22, height: 22)
+                .foregroundStyle(layoutMode == mode ? TermFlowPalette.accent : TermFlowPalette.textSecondary)
+                .background(layoutMode == mode ? TermFlowPalette.accent.opacity(0.14) : Color.clear)
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+                .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .help(help)
+    }
+
+    /// 布局菜单：上下分屏等次要入口（主入口是左侧三个按钮）
+    private var layoutMenu: some View {
+        Menu {
+            ForEach(SSHWorkspacePaneMode.allCases, id: \.self) { mode in
+                Button { onSetMode(mode) } label: {
+                    Label(mode.label, systemImage: mode.symbol)
+                }
+            }
+        } label: {
+            Image(systemName: "chevron.down")
+                .font(.system(size: 9, weight: .semibold))
+                .frame(width: 16, height: 22)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("布局菜单")
+    }
+
+    /// 关闭统一回到工作区：这里直接 closePane 会让布局绑定漏清理
+    private func close(pane: TerminalSession) {
+        onCloseShell(pane.id)
     }
 
     @ViewBuilder
-    private func menu(for pane: TerminalSession, index: Int) -> some View {
+    private func menu(for pane: TerminalSession) -> some View {
         Button("新开同级会话") { appState.connect(session.config) }
         Divider()
         Menu("本会话主题") {
@@ -437,7 +823,12 @@ private struct RealPaneTabs: View {
             }
         }
         Divider()
-        Button("关闭", role: .destructive) { close(pane, index: index) }
+        // 单独添加 / 移除广播目标（身份 = ShellID，与布局位置无关）
+        Button(appState.isBroadcastTarget(pane.id) ? "从广播目标移除" : "加入广播目标") {
+            appState.toggleBroadcastTarget(pane.id)
+        }
+        Divider()
+        Button("关闭", role: .destructive) { close(pane: pane) }
     }
 }
 

@@ -7,7 +7,9 @@ import SwiftTerm
 // - Surface 复用：dismantle 后 NSView 进入 TerminalSurfaceRegistry，切回原会话时原位接管
 //   （保留 VT 网格/滚动历史）；每个 Surface 独立订阅 token，多窗口互不干扰
 // - 输入：TerminalViewDelegate.send → session.send
-// - 广播（v0.11.0）：广播开启时输入同步发到所有已连接终端（appState.broadcast）
+// - 广播（v0.11.0；TF-BROADCAST-MULTISHELL 收敛为 Shell 级目标）：
+//   键盘输入走同一个 `send(source:data:)` 入口 → 先写本 Shell，再按「已选广播目标」分发；
+//   目标身份是 ShellID，不是标签/布局序号；来源 Shell 不会二次接收。
 // - 尺寸：delegate.sizeChanged → session.resize（PTY 侧同步）
 // - OSC 0/2：SwiftTerm 解析 → setTerminalTitle → session.setTitle（标签标题随远端变化）
 // - OSC 7：SwiftTerm 解析 → hostCurrentDirectoryUpdate → session.setCurrentDirectory（SFTP/文件栏跟随）
@@ -21,6 +23,8 @@ struct RealTerminalPane: View {
     @ObservedObject var appState: AppState
     /// 恢复态主会话点击“连接”（startRestoredTerminal 原位重连；pane 不需要）
     var onConnectRestored: (() -> Void)?
+    /// 终端获得键盘焦点时回调（多视图反向聚焦；标签路径不传）
+    var onViewFocusGained: (() -> Void)? = nil
     @ObservedObject private var settings = TerminalSettings.shared
     /// 高亮规则变化时触发 updateNSView（桥内部按 revision 重建快照）
     @ObservedObject private var highlightRules = HighlightRulesStore.shared
@@ -30,10 +34,12 @@ struct RealTerminalPane: View {
     @StateObject private var suggestion: SuggestionController
 
     init(session: TerminalSession, appState: AppState, onConnectRestored: (() -> Void)? = nil,
+         onViewFocusGained: (() -> Void)? = nil,
          suggestion: SuggestionController? = nil) {
         self.session = session
         self.appState = appState
         self.onConnectRestored = onConnectRestored
+        self.onViewFocusGained = onViewFocusGained
         // StateObject wrappedValue 为 autoclosure：首次 body 访问时才建控制器；
         // 测试可注入已呈现候选的实例（v0.27.3 弹窗挂载层级渲染回归测试），生产不传
         _suggestion = StateObject(wrappedValue: suggestion ?? SuggestionController(engine: .shared))
@@ -57,7 +63,8 @@ struct RealTerminalPane: View {
                 appState: appState,
                 settings: settings,
                 theme: effectiveTheme,
-                suggestionController: suggestion
+                suggestionController: suggestion,
+                onViewFocusGained: onViewFocusGained
             )
             .padding(.horizontal, 14)
             .background(Color(nsColor: effectiveTheme.nsBackgroundColor))
@@ -127,6 +134,8 @@ struct RealTerminalSurface: NSViewRepresentable {
     @ObservedObject var settings: TerminalSettings
     let theme: TerminalTheme
     let suggestionController: SuggestionController
+    /// 终端成为 first responder 时回调（多视图反向聚焦；single/标签路径不传）
+    var onViewFocusGained: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(session: session, appState: appState, settings: settings,
@@ -149,6 +158,8 @@ struct RealTerminalSurface: NSViewRepresentable {
         let view = acquired.view
         context.coordinator.view = view
         context.coordinator.surfaceToken = acquired.token
+        // 多视图反向聚焦：重绑统一刷新闭包（Surface 复用时闭包可能指向旧 Workspace）
+        view.onFocusGained = onViewFocusGained
         // 复用/新建统一重绑：旧 Coordinator、Delegate、补全会话可能已随上次拆卸释放
         view.terminalDelegate = context.coordinator
         applyAppearance(to: view, coordinator: context.coordinator)
@@ -176,6 +187,8 @@ struct RealTerminalSurface: NSViewRepresentable {
 
     static func dismantleNSView(_ view: TerminalView, coordinator: Coordinator) {
         coordinator.view = nil
+        // 挂起的 PTY resize 必须撤销：视图已拆卸，迟到的 changeSize 会改错远端尺寸
+        coordinator.cancelPendingResize()
         // 关键（方案 A / A2）：这里不再 detach 输出订阅——Surface 进入 detached 池后
         // 仍持续接收输出以保活屏幕；订阅只在 Registry LRU 淘汰或会话关闭 purge 时移除。
         if let token = coordinator.surfaceToken {
@@ -225,6 +238,9 @@ struct RealTerminalSurface: NSViewRepresentable {
         weak var view: TerminalView?
         /// 本 Surface 的输出订阅 token（makeNSView 分配；dismantle/purge 用）
         var surfaceToken: UUID?
+        /// PTY 尺寸合并状态（见 scheduleResize）
+        var pendingSize: (cols: Int, rows: Int)?
+        var resizeTask: Task<Void, Never>?
         let session: TerminalSession
         let appState: AppState
         /// 补全控制器（rangeChanged → refresh 的桥）
@@ -243,8 +259,36 @@ struct RealTerminalSurface: NSViewRepresentable {
 
         nonisolated func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
             Task { @MainActor in
-                self.session.resize(cols: newCols, rows: newRows)
+                self.scheduleResize(cols: newCols, rows: newRows)
             }
+        }
+
+        /// PTY 尺寸合并窗口（TF-SSH-MULTIVIEW Phase 3）
+        ///
+        /// 多视图下拖动分割线会连续产生几十次 layout 变化；每次都发 changeSize 会让远端
+        /// shell 反复重排（卡顿 + 输出错位）。这里做 120ms 合并，只把最终尺寸推给 PTY。
+        /// 0/负尺寸一律丢弃：某格被压到 0 宽时不能把远端 shell resize 成 0×0（会让
+        /// readline/vi 进入异常状态，且无法自愈）。
+        @MainActor
+        private func scheduleResize(cols: Int, rows: Int) {
+            guard cols > 0, rows > 0 else { return }
+            guard pendingSize != nil || cols != session.columns || rows != session.rows else { return }
+            pendingSize = (cols, rows)
+            resizeTask?.cancel()
+            resizeTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled, let self, let size = self.pendingSize else { return }
+                self.pendingSize = nil
+                self.session.resize(cols: size.cols, rows: size.rows)
+            }
+        }
+
+        /// Surface 拆卸时取消挂起的 resize：避免视图已离开却把尺寸推给 PTY（迟到回调）
+        @MainActor
+        func cancelPendingResize() {
+            resizeTask?.cancel()
+            resizeTask = nil
+            pendingSize = nil
         }
 
         nonisolated func setTerminalTitle(source: TerminalView, title: String) {
@@ -263,7 +307,7 @@ struct RealTerminalSurface: NSViewRepresentable {
             let bytes = Array(data)
             Task { @MainActor in
                 self.session.send(bytes)
-                // 广播模式：输入同步到除本会话外所有已连接终端（含各标签分屏 pane）
+                // 广播：只发到「已选目标 Shell」，排除本次输入来源（不重复写入）
                 if self.appState.broadcastEnabled, !bytes.isEmpty {
                     self.appState.broadcast(bytes, excluding: self.session.id)
                 }

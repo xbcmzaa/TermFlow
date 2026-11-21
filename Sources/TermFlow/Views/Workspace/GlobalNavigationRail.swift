@@ -24,6 +24,8 @@ struct GlobalNavigationRail: View {
     var filesEnabled: Bool = true
     /// 左下角功能菜单：广播输入开关与明暗主题切换
     var broadcastEnabled: Bool = false
+    /// 广播目标数量（开启时在菜单行显示，避免「开着但不知道发给谁」）
+    var broadcastTargetCount: Int = 0
     var onToggleBroadcast: () -> Void = {}
     var isDarkAppearance: Bool = false
     var onToggleAppearance: () -> Void = {}
@@ -145,7 +147,10 @@ struct GlobalNavigationRail: View {
                     onToggleAppearance()
                     showsFunctionMenu = false
                 }
-                functionRow(icon: "keyboard", title: "广播输入",
+                functionRow(icon: "keyboard",
+                            title: broadcastEnabled
+                                ? "广播输入 · \(broadcastTargetCount) 个目标"
+                                : "广播输入",
                             isOn: broadcastEnabled) {
                     onToggleBroadcast()
                     showsFunctionMenu = false

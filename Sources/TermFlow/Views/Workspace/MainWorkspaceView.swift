@@ -30,7 +30,11 @@ struct MainWorkspaceView: View {
     /// ⌘K 全局快捷命令面板：所有工作区共用同一状态与语义
     @State private var showQuickCommandPanel = false
     /// v0.28.9：传输中心浮层（左导航栏「传输」按钮触发；v0.28.132 改为系统 Popover）
+    /// P8-D7：Popover 先展示轻量摘要，点击任务/「打开传输中心」进入完整中心
     @State private var showTransferCenter = false
+    @State private var showTransferSummary = true
+    /// 从摘要点击任务时在完整中心定位的任务
+    @State private var focusedTransferJobID: UUID?
     /// v0.28.58：广播文件向导（左下角功能菜单触发）
     @State private var showFileBroadcast = false
     /// 最近一次窗口内容宽度（空间保护重算用）
@@ -49,12 +53,29 @@ struct MainWorkspaceView: View {
                                  onToggleLeftPanel: { context.toggleLeftPanel() },
                                  showsTransfers: $showTransferCenter,
                                  transfersContent: {
-                                     AnyView(TransferCenterView(appState: appState,
-                                                                onClose: { showTransferCenter = false }))
+                                     // P8-D7：摘要（读 TransferManager.jobs）→ 完整中心，同一 Popover 内切换
+                                     if showTransferSummary {
+                                         AnyView(TransferSummaryView(
+                                             manager: .shared,
+                                             onOpenCenter: {
+                                                 focusedTransferJobID = nil
+                                                 showTransferSummary = false
+                                             },
+                                             onOpenJob: { id in
+                                                 focusedTransferJobID = id
+                                                 showTransferSummary = false
+                                             }))
+                                     } else {
+                                         AnyView(TransferCenterView(
+                                             appState: appState,
+                                             onClose: { showTransferCenter = false },
+                                             focusJobID: focusedTransferJobID))
+                                     }
                                  },
                                  activeTransferCount: activeTransferCount,
                                  filesEnabled: !isRemoteDesktopActive,
                                  broadcastEnabled: appState.broadcastEnabled,
+                                 broadcastTargetCount: appState.broadcastTargetCount,
                                  onToggleBroadcast: { appState.toggleBroadcastInput() },
                                  isDarkAppearance: isDarkAppearance,
                                  onToggleAppearance: {
@@ -84,6 +105,13 @@ struct MainWorkspaceView: View {
         // 裸 ignoresSafeArea（v0.8.1 修正：带 .container 参数时布局不扩展进标题栏，
         // 顶部会留 28pt 系统底色带；裸调用 + 顺序前置让工具栏真正从 y=0 铺满）
         .ignoresSafeArea()
+        // P8-D7：每次打开 Popover 从摘要层开始（关闭时重置上次停留在完整中心的状态）
+        .onChange(of: showTransferCenter) { _, shown in
+            if shown {
+                showTransferSummary = true
+                focusedTransferJobID = nil
+            }
+        }
         .background(TermFlowPalette.windowBackground)
         .preferredColorScheme(settings.colorScheme)
         // 右侧面板放不下时给出明确提示（此前是静默失败：点了没反应）
@@ -496,20 +524,10 @@ struct MainWorkspaceView: View {
     }
 #endif
 
-    /// v0.28.9：进行中的传输任务数（主窗口 tabs + SFTP 独立窗口会话去重聚合；
-    /// 导航栏「传输」按钮角标）
+    /// v0.28.9：进行中的传输任务数（导航栏「传输」按钮角标）。
+    /// P8-D7：数据源收敛为 `TransferManager.jobs`（统一权威），不再从会话镜像聚合。
     private var activeTransferCount: Int {
-        let fromTabs = appState.openTabs.compactMap {
-            if case .files(let s) = $0 { return s } else { return nil }
-        }
-        let fromWindows = Array(appState.sidebarFileSessions.values)
-        var seen = Set<UUID>()
-        var sessions: [SFTPSession] = []
-        for session in fromTabs + fromWindows where !seen.contains(session.id) {
-            seen.insert(session.id)
-            sessions.append(session)
-        }
-        return sessions.flatMap(\.transfers).filter { $0.state == .running }.count
+        TransferManager.shared.jobs.filter { $0.state == .running }.count
     }
 
     /// V2.0 阶段 3：右栏展开权限——有任意标签（SSH / RDP / 文件）即可展开。

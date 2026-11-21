@@ -48,8 +48,13 @@ final class TerminalSurfaceRegistry {
         }
     }
 
-    /// 每会话 detached Surface 保留上限（主窗口 + 独立窗口的常见组合）
-    private let maxDetachedPerSession = 2
+    /// 每会话 detached Surface 保留上限。
+    ///
+    /// 多视图下每个 Shell 是独立的 TerminalSession，各自只挂一块 Surface，理论上 1~2 块就够；
+    /// 但同一会话可能同时出现在主窗口与拖出的独立窗口，布局切换时也会短暂多出一块。
+    /// 放宽到 8（= 布局上限-1）给这些组合留余量——池子被 LRU 淘汰意味着屏幕历史丢失，
+    /// 属于「View 重建不能丢内容」（Task T20）的红线，宁可多留几块。
+    private let maxDetachedPerSession = SSHWorkspaceLayout.maxPanes - 1
 
     private var records: [UUID: Record] = [:]
 

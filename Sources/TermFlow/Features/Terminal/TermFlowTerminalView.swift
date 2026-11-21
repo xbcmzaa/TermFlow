@@ -18,6 +18,17 @@ final class TermFlowTerminalView: TerminalView {
     /// 本格的补全控制器（RealTerminalSurface 挂载时注入）
     var suggestionController: SuggestionController?
 
+    /// 终端获得键盘焦点时回调（TF-WORKSPACE-MULTISESSION：多视图反向聚焦）。
+    /// SwiftTerm 自己处理 mouseDown，祖先 SwiftUI TapGesture 收不到点击——
+    /// 这里在 NSView 层捕获 mouseDown（becomeFirstResponder 在 SwiftTerm 里是
+    /// public 非 open，无法覆写），通知 Workspace 更新 focusedViewID。
+    var onFocusGained: (() -> Void)?
+
+    override func mouseDown(with event: NSEvent) {
+        super.mouseDown(with: event)
+        onFocusGained?()
+    }
+
     /// 补全弹窗激活时先给控制器消费（↑↓/Enter/Tab/Esc），其余全部透传 Shell。
     /// 控制器内部有 IME 合成 / 修饰键 / 光标位置守卫，不可靠场景一律返回 false 放行。
     override func keyDown(with event: NSEvent) {

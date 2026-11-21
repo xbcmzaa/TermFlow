@@ -6,7 +6,7 @@ struct WorkspaceSnapshot: Codable {
     struct Tab: Codable {
         let configID: UUID
         let kind: String   // "terminal" | "files"
-        /// 终端标签的分屏附加 pane 数（0-3；files 恒为 0；旧快照无此字段 → 0）
+        /// 终端标签的分屏附加 pane 数（0-7 = SSHWorkspaceLayout.maxPanes-1，不含主会话；files 恒为 0；旧快照无此字段 → 0）
         let paneCount: Int
 
         init(configID: UUID, kind: String, paneCount: Int = 0) {
@@ -61,7 +61,9 @@ enum WorkspaceService {
                     return WorkspaceSnapshot.Tab(
                         configID: tab.configID,
                         kind: "terminal",
-                        paneCount: min(session.panes.count, 3)
+                        // TF-WORKSPACE-MULTISESSION Phase 6：v0.11.0 起网格上限 3 → 8 视图（1 主 + 7 附加），
+                        // 持久化跟随真实 pane 数并与恢复侧 restore 上限对齐（旧版快照 ≤3 自然兼容）
+                        paneCount: min(session.panes.count, SSHWorkspaceLayout.maxPanes - 1)
                     )
                 case .files:
                     return WorkspaceSnapshot.Tab(configID: tab.configID, kind: "files")

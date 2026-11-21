@@ -248,34 +248,131 @@ struct Phase3ConnectFlowTests {
         a.attachOutputSink(token: UUID()) { bytes in sinkA += String(decoding: bytes, as: UTF8.self) }
         b.attachOutputSink(token: UUID()) { bytes in sinkB += String(decoding: bytes, as: UTF8.self) }
 
+        // TF-BROADCAST-MULTISHELL：开启时默认选中「当前全部已连接 Shell」，
+        // 与 v0.11.0「一开就同步到其他终端」的手感一致；之后新建 Shell 不自动加入。
+        appState.broadcastEnabled = true
+        #expect(appState.broadcastTargetCount == 2, "默认选中两台已连接 Shell")
+
         // 全量广播（源 = nil）：两台都收到
-        appState.broadcast(Array("SOLO".utf8), excluding: nil)
+        let soloDelivered = appState.broadcast(Array("SOLO".utf8), excluding: nil)
+        #expect(soloDelivered == 2, "两个目标都应投递成功")
         let bothSolo = await waitUntil { sinkA.contains("ECHO[SOLO]") && sinkB.contains("ECHO[SOLO]") }
         #expect(bothSolo, "全量广播应两台都收到，a: \(sinkA) b: \(sinkB)")
 
         // 排除源会话的广播：只有 b 收到（真实路径 = 在 a 中输入时 Coordinator 桥：
         // session.send(a) + broadcast(excluding: a)；此处直测 broadcast 的排除语义）
         let input = Array("XCLU".utf8)
-        appState.broadcast(input, excluding: a.id)
+        let excludedDelivered = appState.broadcast(input, excluding: a.id)
+        #expect(excludedDelivered == 1)
         let gotExcl = await waitUntil { sinkB.contains("ECHO[XCLU]") }
         #expect(gotExcl, "广播应同步到 b，b 已收到: \(sinkB)")
         #expect(!sinkA.contains("ECHO[XCLU]"), "源会话 a 不应经广播收到 XCLU，a: \(sinkA)")
 
-        // 分屏 pane 同样是广播目标（主会话已收过 XCLU 的排除验证如上；pane 通道由 broadcast 汇入）
+        // 分屏 pane：新 Shell 不自动加入目标；未加入时收不到广播
         #expect(appState.splitTerminal(a) == true)
         let paneConnected = await waitUntil {
             a.panes.first?.phase == .connected
         }
         #expect(paneConnected, "分屏 pane 应独立连上")
+        guard let pane = a.panes.first else {
+            Issue.record("应有一个分屏 pane")
+            return
+        }
+        #expect(!appState.isBroadcastTarget(pane.id), "新建 Shell 不自动加入广播")
+        #expect(appState.broadcastTargetCount == 2, "目标集合不受新建 Shell 影响")
+
         var sinkPane = ""
-        a.panes.first?.attachOutputSink(token: UUID()) { bytes in sinkPane += String(decoding: bytes, as: UTF8.self) }
-        appState.broadcast(Array("PANE".utf8), excluding: b.id)
+        pane.attachOutputSink(token: UUID()) { bytes in sinkPane += String(decoding: bytes, as: UTF8.self) }
+        appState.broadcast(Array("NOPANE".utf8), excluding: b.id)
+        let mainGotNoPane = await waitUntil { sinkA.contains("ECHO[NOPANE]") }
+        #expect(mainGotNoPane, "主会话在目标里，应收到")
+        try? await Task.sleep(for: .milliseconds(300))
+        #expect(!sinkPane.contains("ECHO[NOPANE]"), "未加入目标的 Shell 不得收到广播，pane: \(sinkPane)")
+
+        // 显式把 pane 加入目标后：pane 与主会话都收到，且各只一次（来源 b 被排除）
+        appState.setBroadcastTarget(pane.id, isOn: true)
+        #expect(appState.broadcastTargetCount == 3)
+        let paneDelivered = appState.broadcast(Array("PANE".utf8), excluding: b.id)
+        #expect(paneDelivered == 2, "a 与 pane 两个目标")
         let paneGot = await waitUntil { sinkPane.contains("ECHO[PANE]") }
-        #expect(paneGot, "广播应覆盖主会话与全部 pane（b 被排除不影响 a 的 pane），pane: \(sinkPane)")
+        #expect(paneGot, "加入目标后 pane 应收到，pane: \(sinkPane)")
+        #expect(countOccurrences(of: "ECHO[PANE]", in: sinkPane) == 1, "同一事件不得向同一 Shell 重复分发")
+        #expect(!sinkB.contains("ECHO[PANE]"), "未选中的 b 不得收到，b: \(sinkB)")
 
         appState.close(appState.openTabs[0])
         appState.close(appState.openTabs[0])
         nonisolated(unsafe) let unsafeServer3 = server
         try? await unsafeServer3.close()
+    }
+
+    private func countOccurrences(of needle: String, in haystack: String) -> Int {
+        guard !needle.isEmpty else { return 0 }
+        return haystack.components(separatedBy: needle).count - 1
+    }
+
+    // MARK: - Workspace 多 Session（TF-WORKSPACE-MULTISESSION M07/M19）
+
+    @Test("多 Session 工作区：关闭一个 Session，其他 Session 的 Shell、占用与广播不受影响")
+    func closingOneSessionKeepsOthersWorking() async throws {
+        let fixture = try makeFixture()
+        defer { teardown(fixture) }
+        let (server, port) = try await startServer(username: "u", password: "pw")
+
+        let appState = AppState(store: fixture.store, knownHosts: fixture.knownHosts)
+        var configA = SessionConfig()
+        configA.name = "将被关闭"
+        configA.host = "127.0.0.1"; configA.port = port; configA.username = "u"; configA.auth = .password
+        var configB = SessionConfig()
+        configB.name = "保持运行"
+        configB.host = "127.0.0.1"; configB.port = port; configB.username = "u"; configB.auth = .password
+        fixture.store.upsert(configA)
+        fixture.store.upsert(configB)
+
+        await appState.connectFlow(configA, intent: .terminal, overridePassword: "pw")
+        await appState.connectFlow(configB, intent: .terminal, overridePassword: "pw")
+        guard case .terminal(let a)? = appState.openTabs.first,
+              case .terminal(let b)? = appState.openTabs.last, a.id != b.id else {
+            Issue.record("两个配置应各开一个终端标签")
+            nonisolated(unsafe) let s = server
+            try? await s.close()
+            return
+        }
+        let aConnected = await awaitConnected(appState, session: a)
+        let bConnected = await awaitConnected(appState, session: b)
+        #expect(aConnected && bConnected)
+
+        // Registry：两个 Session 的 Shell 均入索引；模拟 Workspace 占用 B
+        #expect(appState.shellRegistry.count == 2)
+        let workspace = UUID()
+        #expect(appState.shellRegistry.acquire(b.id, by: workspace))
+
+        // 广播：默认种子含 a、b
+        appState.broadcastEnabled = true
+        #expect(appState.broadcastTargetCount == 2)
+        var sinkB = ""
+        b.attachOutputSink(token: UUID()) { bytes in sinkB += String(decoding: bytes, as: UTF8.self) }
+
+        // 关闭 a 的标签（真实 close 路径）
+        appState.closeTab(id: a.id)
+        #expect(appState.openTabs.count == 1)
+
+        // Registry：a 的索引消失，b 的索引与占用保留
+        #expect(appState.shellRegistry.shell(a.id) == nil)
+        #expect(appState.shellRegistry.shell(b.id) === b)
+        #expect(appState.shellRegistry.workspaceID(occupying: b.id) == workspace)
+        #expect(appState.shellRegistry.count == 1)
+
+        // 广播目标：a 被裁掉，b 保留，仍能收到输入
+        #expect(appState.broadcastEnabled, "还有有效目标，广播不自动退出")
+        #expect(appState.isBroadcastTarget(b.id))
+        #expect(!appState.isBroadcastTarget(a.id))
+        let delivered = appState.broadcast(Array("AFTER-CLOSE".utf8), excluding: nil)
+        #expect(delivered == 1)
+        let gotAfterClose = await waitUntil { sinkB.contains("ECHO[AFTER-CLOSE]") }
+        #expect(gotAfterClose, "关闭一个 Session 后 b 应继续接收广播，b: \(sinkB)")
+
+        appState.closeTab(id: b.id)
+        nonisolated(unsafe) let unsafeServer = server
+        try? await unsafeServer.close()
     }
 }

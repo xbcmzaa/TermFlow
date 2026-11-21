@@ -168,32 +168,33 @@ struct TerminalSurfaceLifecycleTests {
         #expect(b == "WHILE-A-HIDDEN|BACK")
     }
 
-    @Test("Registry：每会话最多保留 2 块 detached Surface，超出按 LRU 淘汰并摘除对应 token")
+    @Test("Registry：detached 池按布局上限保留，超出按 LRU 淘汰并摘除对应 token")
     func registryEvictsLRUAndDetachesToken() {
         let registry = TerminalSurfaceRegistry.shared
         registry.purgeAll()
         let session = makeSession()
         defer { registry.purgeAll() }
 
-        // 同时挂载 3 块（模拟三窗口），再依次拆卸 → detached 池超限触发 LRU
+        // TF-SSH-MULTIVIEW：上限 = SSHWorkspaceLayout.maxPanes - 1 = 8
+        let limit = SSHWorkspaceLayout.maxPanes - 1
         var tokens: [UUID] = []
-        for _ in 0..<3 {
+        for _ in 0..<(limit + 1) {
             let acquired = registry.acquire(session: session) { makeView(session: session) }
             session.attachOutputSink(token: acquired.token) { _ in }
             tokens.append(acquired.token)
         }
-        #expect(Set(tokens).count == 3, "三块 Surface 应各有独立 token")
+        #expect(Set(tokens).count == limit + 1, "每块 Surface 应有独立 token")
         for token in tokens {
             registry.markDetached(token: token)
             pumpRunLoop(0.01)   // 保证 lastUsedAt 单调，LRU 顺序确定
         }
-        #expect(registry.surfaceCount(for: session.id) == 2, "detached 上限应为 2，实际: \(registry.surfaceCount(for: session.id))")
-        #expect(registry.detachedSurfaceCount(for: session.id) == 2)
-        #expect(session.debugOutputSubscriptionCount == 2, "被淘汰 Surface 的 token 必须摘除")
-        // 最早进入 detached 池的那块被淘汰（LRU），其余两块保留
+        #expect(registry.surfaceCount(for: session.id) == limit,
+                "detached 上限应为 \(limit)，实际: \(registry.surfaceCount(for: session.id))")
+        #expect(registry.detachedSurfaceCount(for: session.id) == limit)
+        #expect(session.debugOutputSubscriptionCount == limit, "被淘汰 Surface 的 token 必须摘除")
         #expect(!registry.hasSurface(token: tokens[0]), "最早 detached 的 Surface 应被 LRU 淘汰")
         #expect(registry.hasSurface(token: tokens[1]))
-        #expect(registry.hasSurface(token: tokens[2]))
+        #expect(registry.hasSurface(token: tokens[limit]))
     }
 
     @Test("窗口 A 的 Surface 被淘汰释放，不影响窗口 B 的订阅与收流")
@@ -211,18 +212,20 @@ struct TerminalSurfaceLifecycleTests {
         var a = ""
         session.attachOutputSink(token: windowA.token) { a += String(decoding: $0, as: UTF8.self) }
 
-        // 同时挂载两块额外 Surface（此时 A 仍 attached，不会被复用），再依次拆卸：
-        // A 最先进入 detached 池 → 超限后成为 LRU 淘汰对象
-        let extra1 = registry.acquire(session: session) { makeView(session: session) }
-        let extra2 = registry.acquire(session: session) { makeView(session: session) }
-        #expect(Set([windowA.token, extra1.token, extra2.token]).count == 3)
-        session.attachOutputSink(token: extra1.token) { _ in }
-        session.attachOutputSink(token: extra2.token) { _ in }
+        // 再挂满 detached 池（上限 = maxPanes-1）：A 最先进入 → 超限后成为 LRU 淘汰对象
+        let limit = SSHWorkspaceLayout.maxPanes - 1
+        var extras: [UUID] = []
+        for _ in 0..<limit {
+            let acquired = registry.acquire(session: session) { makeView(session: session) }
+            session.attachOutputSink(token: acquired.token) { _ in }
+            extras.append(acquired.token)
+        }
         registry.markDetached(token: windowA.token)   // A 切走
         pumpRunLoop(0.01)
-        registry.markDetached(token: extra1.token)
-        pumpRunLoop(0.01)
-        registry.markDetached(token: extra2.token)
+        for token in extras {
+            registry.markDetached(token: token)
+            pumpRunLoop(0.01)
+        }
 
         #expect(!registry.hasSurface(token: windowA.token), "窗口 A 的 Surface 应被淘汰释放")
         #expect(registry.hasSurface(token: windowB.token), "窗口 B 的 Surface 不得被误释放")

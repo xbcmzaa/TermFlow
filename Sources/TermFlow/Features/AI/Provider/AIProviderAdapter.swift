@@ -117,6 +117,10 @@ final class OpenAICompatibleAdapter: AIProviderAdapter, @unchecked Sendable {
                             accumulated += delta
                             continuation.yield(.delta(delta))
                         }
+                        // 思考过程增量：单独事件，不混入正文
+                        if let reasoning = chunk.reasoning, !reasoning.isEmpty {
+                            continuation.yield(.reasoningDelta(reasoning))
+                        }
                         // OpenAI SSE 的另一种正常终止信号：finish_reason 非空
                         if chunk.finishReason != nil {
                             sawTerminal = true
@@ -212,7 +216,11 @@ final class OpenAICompatibleAdapter: AIProviderAdapter, @unchecked Sendable {
 
     private struct StreamChunk: Decodable {
         struct Choice: Decodable {
-            struct Delta: Decodable { let content: String? }
+            struct Delta: Decodable {
+                let content: String?
+                /// DeepSeek 等兼容服务的思考过程增量
+                let reasoning_content: String?
+            }
             let delta: Delta?
             /// OpenAI 协议：finish_reason 非空表示本轮生成正常结束
             let finish_reason: String?
@@ -220,19 +228,28 @@ final class OpenAICompatibleAdapter: AIProviderAdapter, @unchecked Sendable {
         let choices: [Choice]?
     }
 
-    /// 解析一个 SSE data 行：增量文本 + 是否出现协议终止信号
-    private static func parseStreamChunk(_ data: Data) -> (delta: String?, finishReason: String?) {
+    /// 解析一个 SSE data 行：增量文本 + 思考增量 + 是否出现协议终止信号
+    private static func parseStreamChunk(_ data: Data) -> (delta: String?,
+                                                            reasoning: String?,
+                                                            finishReason: String?) {
         guard let chunk = try? JSONDecoder().decode(StreamChunk.self, from: data),
-              let choice = chunk.choices?.first else { return (nil, nil) }
+              let choice = chunk.choices?.first else { return (nil, nil, nil) }
         let text = choice.delta?.content
-        return (text?.isEmpty == false ? text : nil, choice.finish_reason)
+        let reasoning = choice.delta?.reasoning_content
+        return (text?.isEmpty == false ? text : nil,
+                reasoning?.isEmpty == false ? reasoning : nil,
+                choice.finish_reason)
     }
 
     // MARK: 响应解析
 
     private struct ResponseBody: Decodable {
         struct Choice: Decodable {
-            struct Message: Decodable { let content: String? }
+            struct Message: Decodable {
+                let content: String?
+                /// 非流式响应的思考过程（DeepSeek 等）
+                let reasoning_content: String?
+            }
             let message: Message?
         }
         struct Usage: Decodable {
@@ -264,7 +281,8 @@ final class OpenAICompatibleAdapter: AIProviderAdapter, @unchecked Sendable {
         return AIChatResponse(text: text,
                               modelID: decoded.model ?? fallbackModel,
                               usage: usage,
-                              requestID: decoded.id)
+                              requestID: decoded.id,
+                              reasoning: decoded.choices?.first?.message?.reasoning_content ?? "")
     }
 
     // MARK: HTTP 错误映射（响应体截断，绝不回显请求头/密钥）

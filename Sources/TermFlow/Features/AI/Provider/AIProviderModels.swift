@@ -285,6 +285,8 @@ struct AIChatResponse: Equatable, Sendable {
     var modelID: String
     var usage: AIUsage?
     var requestID: String?
+    /// 非流式响应的思考过程（reasoning_content）；空 = 该服务未返回
+    var reasoning: String = ""
 }
 
 /// 流式正常结束的来源（诊断用；不同 Provider 协议自行判定）
@@ -300,6 +302,8 @@ enum AIStreamEndReason: String, Equatable, Sendable {
 /// 流式事件（阶段 4）
 enum AIStreamEvent: Equatable, Sendable {
     case delta(String)
+    /// 模型思考过程增量（reasoning_content；DeepSeek / 兼容服务返回）
+    case reasoningDelta(String)
     case completed(AIChatResponse, endReason: AIStreamEndReason)
 }
 

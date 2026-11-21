@@ -436,12 +436,12 @@ struct TransferAttributionMigrationTests {
             .appendingPathComponent("tf-mig23-\(UUID().uuidString).sqlite").path
     }
 
-    @Test func 新建库直接是v23且带归属四列与两个索引() throws {
+    @Test func 新建库直接是v24且带归属四列与两个索引() throws {
         let path = tempDBPath()
         defer { try? FileManager.default.removeItem(atPath: path) }
         let db = try AppDatabase.openDatabase(at: path)
 
-        #expect(try db.scalarInt("PRAGMA user_version") == 23)
+        #expect(try db.scalarInt("PRAGMA user_version") == 24)
         let columns = try db.query("SELECT name FROM pragma_table_info('transfer_job')", map: { $0.text(0) })
         for expected in ["protocol", "workspace_id", "origin_pane", "workspace_label"] {
             #expect(columns.contains(expected), "缺少列 \(expected)")
@@ -476,7 +476,7 @@ struct TransferAttributionMigrationTests {
 
         // 2) 重新打开：补齐列，旧记录 protocol 走 DEFAULT 'sftp'、workspace 为空
         let db = try AppDatabase.openDatabase(at: path)
-        #expect(try db.scalarInt("PRAGMA user_version") == 23)
+        #expect(try db.scalarInt("PRAGMA user_version") == 24)
 
         let repo = TransferRepository(db: db)
         let history = repo.history()
@@ -491,7 +491,7 @@ struct TransferAttributionMigrationTests {
 
         // 3) 幂等：再打开一次不报错、版本不变、旧记录不丢
         let again = try AppDatabase.openDatabase(at: path)
-        #expect(try again.scalarInt("PRAGMA user_version") == 23)
+        #expect(try again.scalarInt("PRAGMA user_version") == 24)
         #expect(TransferRepository(db: again).countAll() == 1)
     }
 

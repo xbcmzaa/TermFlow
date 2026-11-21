@@ -48,7 +48,7 @@ final class AIConversationRepository {
         try db.query(
             """
             SELECT id, conversationID, role, content, createdAt, sortKey,
-                   state, endReason, providerID, providerName, modelID, modelName
+                   state, endReason, providerID, providerName, modelID, modelName, reasoning
             FROM ai_message
             WHERE conversationID = ?
             ORDER BY sortKey
@@ -215,11 +215,12 @@ final class AIConversationRepository {
         try db.run(
             """
             UPDATE ai_message
-            SET content = ?, state = ?, endReason = ?,
+            SET content = ?, reasoning = ?, state = ?, endReason = ?,
                 providerID = ?, providerName = ?, modelID = ?, modelName = ?
             WHERE id = ?
             """,
             [.text(message.content),
+             .text(message.reasoning),
              .text(message.state.rawValue),
              stateValue(message.endReason),
              optionalText(message.providerID?.uuidString),
@@ -285,8 +286,8 @@ final class AIConversationRepository {
             """
             INSERT INTO ai_message(
                 id, conversationID, role, content, createdAt, sortKey,
-                state, endReason, providerID, providerName, modelID, modelName
-            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                state, endReason, providerID, providerName, modelID, modelName, reasoning
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [.text(message.id.uuidString),
              .text(conversationID.uuidString),
@@ -299,7 +300,8 @@ final class AIConversationRepository {
              optionalText(message.providerID?.uuidString),
              .text(message.providerName),
              optionalText(message.modelID),
-             .text(message.modelName)]
+             .text(message.modelName),
+             .text(message.reasoning)]
         )
     }
 
@@ -398,6 +400,7 @@ final class AIConversationRepository {
             id: id,
             role: role,
             content: row.text(3),
+            reasoning: row.text(12),
             createdAt: Date(timeIntervalSince1970: row.double(4)),
             state: state,
             endReason: AIStreamEndReason(rawValue: row.text(7)),

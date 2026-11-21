@@ -33,12 +33,123 @@ struct TermFlowOverlayScrollerAnchor: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
+/// 禁用目标 NSScrollView 的纵向橡皮筋回弹（到顶/到底即停）。
+/// SwiftUI 的 `.scrollBounceBehavior` 在 macOS 上对越界拉动不可靠，需 AppKit 层关闭。
+/// 关键事实（TERMFLOW_SCROLL_DUMP=1 实测）：SwiftUI 把 representable 托管在与
+/// NSScrollView **平级**的 AppKitPlatformViewHost 里，不在 documentView 子树内，
+/// 从探针向上遍历永远找不到滚动视图。因此用窗口级帧匹配：探针作为 ScrollView
+/// 自身的 background 铺满其 frame，取窗口内与探针相交面积最大的 NSScrollView 命中。
+/// updateNSView 反复执行：SwiftUI 重建底层 NSScrollView 后仍保持无回弹。
+struct TermFlowNoBounceAnchor: NSViewRepresentable {
+    /// 具名子类：诊断转储（TERMFLOW_SCROLL_DUMP=1）可确认探针挂载。
+    /// 实测 SwiftUI 会在自身同步周期把手动设置的 elasticity 重置回 auto，
+    /// 因此探针用低频定时器持续再断言（窗口树极小，开销可忽略）。
+    final class ProbeView: NSView {
+        private var pollTask: Task<Void, Never>?
+
+        func startPolling() {
+            guard pollTask == nil else { return }
+            // 轮询再断言：SwiftUI 会在自身同步周期把手动设置重置回 auto。
+            // [weak self]：self 释放后循环自然退出，任务结束，无泄漏。
+            pollTask = Task { [weak self] in
+                while let view = self, !Task.isCancelled {
+                    if let window = view.window, let root = window.contentView {
+                        Self.apply(from: view, root: root)
+                    }
+                    try? await Task.sleep(for: .seconds(0.25))
+                }
+            }
+        }
+
+        static func apply(from view: NSView, root: NSView) {
+            let anchorFrame = view.convert(view.bounds, to: nil)
+            guard anchorFrame.width > 1, anchorFrame.height > 1 else { return }
+            var best: (scroll: NSScrollView, area: CGFloat, exact: Bool)?
+            // 可见性过滤：AI 页与监控页常驻同一 ZStack（只切 opacity），监控页的
+            // NSScrollView 仍在视图树里且 frame 与 AI 面板重叠。不按可见性过滤，
+            // 帧匹配会命中监控页的滚动视图，AI 会话区的橡皮筋永远关不掉（v0.39.1）。
+            func isVisible(_ node: NSView) -> Bool {
+                var current: NSView? = node
+                while let n = current {
+                    if n.isHidden || n.alphaValue < 0.02 { return false }
+                    current = n.superview
+                }
+                return true
+            }
+            func walk(_ node: NSView) {
+                if let scroll = node as? NSScrollView {
+                    let frame = scroll.convert(scroll.bounds, to: nil)
+                    let intersection = anchorFrame.intersection(frame)
+                    if !intersection.isEmpty, isVisible(scroll) {
+                        let area = intersection.width * intersection.height
+                        // 等帧候选优先：探针铺在目标 ScrollView 自身 frame 上，
+                        // 等帧即命中本体；避免把覆盖整个面板的滚动视图误当目标
+                        let exact = abs(frame.width - anchorFrame.width) < 2
+                            && abs(frame.height - anchorFrame.height) < 2
+                        if best == nil || (exact && !best!.exact) || area > best!.area {
+                            best = (scroll, area, exact)
+                        }
+                    }
+                }
+                node.subviews.forEach(walk)
+            }
+            walk(root)
+            guard let hit = best?.scroll else { return }
+            if hit.verticalScrollElasticity != .none {
+                hit.verticalScrollElasticity = .none
+                hit.horizontalScrollElasticity = .none
+            }
+            // 越界偏移自愈：内容高度收缩（章节自动折叠 / 思考块收起）后，SwiftUI
+            // 不一定把滚动偏移夹回文档范围，documentView 底部残留一段滚不回去的
+            // 空白（顶上内容被顶出视口、底部空一大截）。轮询顺带校验，偏移超过
+            // 文档合法范围就夹回（SwiftUI 托管的 documentView 是 flipped 坐标）。
+            if let doc = hit.documentView, doc.isFlipped {
+                let clip = hit.contentView
+                let visible = hit.documentVisibleRect
+                let maxOriginY = max(0, doc.bounds.height - visible.height
+                                       + hit.contentInsets.top)
+                let minOriginY = -hit.contentInsets.top
+                let originY = clip.bounds.origin.y
+                if originY > maxOriginY + 1 {
+                    clip.setBoundsOrigin(NSPoint(x: clip.bounds.origin.x, y: maxOriginY))
+                } else if originY < minOriginY - 1 {
+                    clip.setBoundsOrigin(NSPoint(x: clip.bounds.origin.x, y: minOriginY))
+                }
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = ProbeView()
+        DispatchQueue.main.async {
+            view.startPolling()
+            if let root = view.window?.contentView {
+                ProbeView.apply(from: view, root: root)
+            }
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        (nsView as? ProbeView)?.startPolling()
+    }
+}
+
 extension View {
     func termFlowOverlayScrollers() -> some View {
         background(
             TermFlowOverlayScrollerAnchor()
                 .allowsHitTesting(false)
                 .frame(width: 0, height: 0)
+        )
+    }
+
+    /// 挂在 ScrollView 本体（非内容层）：探针铺满其 frame，
+    /// 通过窗口级帧匹配命中包裹它的 NSScrollView 并关闭纵向橡皮筋
+    func termFlowScrollViewNoBounce() -> some View {
+        background(
+            TermFlowNoBounceAnchor()
+                .allowsHitTesting(false)
         )
     }
 }

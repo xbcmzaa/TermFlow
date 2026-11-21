@@ -8,7 +8,7 @@ import Foundation
 /// - 测试路径 `openDatabase(at:legacyJSONDir:)` 显式注入，绝不触碰真实用户数据
 enum AppDatabase {
 
-    private static let schemaVersion: Int64 = 23
+    private static let schemaVersion: Int64 = 24
 
     /// 惰性单例（生产路径）
     nonisolated(unsafe) private static var cached: SQLiteDatabase?
@@ -854,6 +854,13 @@ enum AppDatabase {
                 try? db.exec("ROLLBACK")
                 throw error
             }
+        }
+
+        // v24：AI 消息思考过程（reasoning_content）落盘
+        if current < 24 {
+            try addColumnIfMissing(db, table: "ai_message",
+                                   column: "reasoning",
+                                   definition: "TEXT NOT NULL DEFAULT ''")
         }
 
         // v22 表结构补齐：针对「transfer_job 已建但缺 temp_path」的半迁移库

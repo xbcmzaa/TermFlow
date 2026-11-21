@@ -22,6 +22,8 @@ struct AIConversationMessage: Identifiable, Equatable, Sendable {
     let id: UUID
     let role: AIChatRole
     var content: String
+    /// 模型的思考过程（reasoning_content）；仅展示，不随历史回传给模型
+    var reasoning: String = ""
     let createdAt: Date
     var state: AIChatMessageState
     /// 正常结束来源（仅诊断用，不影响 UI 文案）
@@ -35,6 +37,7 @@ struct AIConversationMessage: Identifiable, Equatable, Sendable {
     init(id: UUID = UUID(),
          role: AIChatRole,
          content: String,
+         reasoning: String = "",
          createdAt: Date = Date(),
          state: AIChatMessageState = .complete,
          endReason: AIStreamEndReason? = nil,
@@ -45,6 +48,7 @@ struct AIConversationMessage: Identifiable, Equatable, Sendable {
         self.id = id
         self.role = role
         self.content = content
+        self.reasoning = reasoning
         self.createdAt = createdAt
         self.state = state
         self.endReason = endReason

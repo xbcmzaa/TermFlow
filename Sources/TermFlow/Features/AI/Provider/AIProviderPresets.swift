@@ -204,3 +204,14 @@ struct AIProviderPreset: Identifiable, Hashable {
         ),
     ]
 }
+
+extension AIProviderPreset {
+    /// 由已配置的服务商反查预设：与模型管理页 existingProvider 同一匹配约定
+    /// （kind + 归一化 baseURL 优先，仅 baseURL 兜底）。用于复用官方 logo 等品牌资源。
+    static func preset(matching config: AIProviderConfig) -> AIProviderPreset? {
+        let normalized = config.normalizedBaseURL
+        guard !normalized.isEmpty else { return nil }
+        return all.first { $0.id != "custom" && $0.kind == config.kind && $0.baseURL == normalized }
+            ?? all.first { $0.id != "custom" && $0.baseURL == normalized }
+    }
+}

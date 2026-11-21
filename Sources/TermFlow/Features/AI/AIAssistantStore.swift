@@ -311,6 +311,7 @@ final class AIAssistantStore: ObservableObject {
         // 正在生成的对话被删除：只取消该对话任务，且不再回写消息状态
         cancelGeneration(in: id, markCancelled: false)
         onConversationDeleted?(id)
+        pruneServerConversationMap(for: id)
         conversations.removeAll { $0.id == id }
         if activeConversationID == id, let first = conversations.first {
             setActiveConversation(first.id)
@@ -334,6 +335,7 @@ final class AIAssistantStore: ObservableObject {
         for conversation in conversations {
             onConversationDeleted?(conversation.id)
         }
+        serverConversationMap.removeAll()
         persistedConversationIDs.removeAll()
         conversations = [Conversation()]
         setActiveConversation(conversations[0].id)
@@ -386,6 +388,40 @@ final class AIAssistantStore: ObservableObject {
         guard conversations.contains(where: { $0.id == id }) else { return }
         guard id != activeConversationID else { return }
         setActiveConversation(id)
+    }
+
+    // MARK: 会话跟随活动服务器（TF-AI-CONV-PER-SERVER）
+
+    /// 服务器 → 对话映射（内存级；重启后按 targetConfigID 绑定关系重新发现）
+    private var serverConversationMap: [UUID: UUID] = [:]
+
+    /// 切到某服务器的页面时调用：激活与该服务器关联的对话，让会话内容跟随当前操作对象。
+    /// - 映射命中的对话仍存在 → 直接激活；
+    /// - 否则找主目标为该服务器的最近对话 → 激活并记入映射；
+    /// - 都没有 → 新建对话（不默认绑定目标服务器，选择器保持「未选择目标」；空对话只在内存）。
+    func activateConversation(forServer configID: UUID) {
+        if let mapped = serverConversationMap[configID],
+           conversations.contains(where: { $0.id == mapped }) {
+            if mapped != activeConversationID { setActiveConversation(mapped) }
+            return
+        }
+        serverConversationMap[configID] = nil
+        if let match = conversations
+            .filter({ $0.targetConfigIDs.first == configID })
+            .max(by: { $0.updatedAt < $1.updatedAt }) {
+            serverConversationMap[configID] = match.id
+            if match.id != activeConversationID { setActiveConversation(match.id) }
+            return
+        }
+        let conversation = Conversation()
+        conversations.insert(conversation, at: 0)
+        serverConversationMap[configID] = conversation.id
+        setActiveConversation(conversation.id)
+        draft = ""
+    }
+
+    private func pruneServerConversationMap(for deletedID: UUID) {
+        serverConversationMap = serverConversationMap.filter { $0.value != deletedID }
     }
 
     // MARK: 上下文窗口
@@ -638,10 +674,19 @@ final class AIAssistantStore: ObservableObject {
                     case .delta(let delta):
                         self.append(delta, to: assistant.id, in: conversationID)
                         self.flushStreamingContent(conversationID: conversationID, force: false)
+                    case .reasoningDelta(let reasoning):
+                        self.appendReasoning(reasoning, to: assistant.id, in: conversationID)
                     case .completed(let response, let endReason):
                         receivedCompletion = true
                         completedText = response.text
                         completionReason = endReason
+                        if !response.reasoning.isEmpty {
+                            self.updateMessage(assistant.id, in: conversationID) { message in
+                                if message.reasoning.isEmpty {
+                                    message.reasoning = response.reasoning
+                                }
+                            }
+                        }
                     }
                 }
                 guard let self, self.generationIDs[conversationID] == generation else { return }
@@ -770,6 +815,13 @@ final class AIAssistantStore: ObservableObject {
         }
     }
 
+    /// 思考过程增量：只进展示层，不进入发给模型的历史
+    private func appendReasoning(_ delta: String, to id: UUID, in conversationID: UUID) {
+        updateMessage(id, in: conversationID) { message in
+            message.reasoning += delta
+        }
+    }
+
     private func content(of id: UUID, in conversationID: UUID) -> String? {
         guard let ci = conversations.firstIndex(where: { $0.id == conversationID }) else { return nil }
         return conversations[ci].messages.first { $0.id == id }?.content
@@ -840,6 +892,87 @@ final class AIAssistantStore: ObservableObject {
         conversations[index].updatedAt = Date()
         persistNewMessages([message], conversationID: conversationID)
     }
+
+    // MARK: 几何诊断（DEBUG 专用，TERMFLOW_AI_GEOMPROBE=1 触发）
+
+    #if DEBUG
+    /// 注入种子会话：多轮对话 + 长表格 markdown + 思考过程，末条消息为流式态。
+    /// 用于在真实视图环境复现「滚到底后底部残留空白」并转储几何。
+    nonisolated static let geomProbeSeedContent = """
+    已通过 `ss` 读取当前监听状态（读取自服务器实时查询，非快照）。
+
+    ## 对外开放的端口（绑定 0.0.0.0 / [::]，可从网络访问）
+
+    | 端口 | 协议 | 进程 | 说明 |
+    |---|---|---|---|
+    | 22 | TCP | sshd | SSH 远程登录，正常 |
+    | 5901 | TCP | Xtigervnc | VNC 远程桌面（未加密，仅 5 连接队列） |
+    | 5353 | UDP | avahi-daemon | mDNS 服务发现 |
+    | 49585 / 44973 | UDP | avahi-daemon | avahi 随机高位端口 |
+    | 68 | UDP | systemd-networkd | DHCP 客户端，属正常 |
+
+    ## 仅本机回环（未对外暴露）
+
+    | 端口 | 协议 | 进程 | 说明 |
+    |---|---|---|---|
+    | 631 | TCP | cupsd | 打印服务，仅 127.0.0.1 / ::1 |
+    | 53 | TCP+UDP | systemd-resolved | 本地 DNS 存根，仅 127.0.0.53/127.0.0.54 |
+
+    ## 需要留意的两点
+
+    1. **5901 (VNC) 是唯一敏感对外服务。** 它绑定在所有网卡（0.0.0.0 与 IPv6），VNC 协议本身不加密，密码爆破风险较高。若只在需要时使用，建议临时启动而非常驻；至少应在安全组/防火墙层限制来源 IP。这台机器上没看到 Docker 等其他业务端口，因此 5901 基本就是仅有的对外入口（加 SSH）。
+    2. **avahi 5353/UDP** 在云主机上通常无用途，可关闭以减少暴露面，但并非紧急。
+
+    注：以上是主机自身的监听情况；云平台安全组是否放行这些端口，从服务器内部无法确认，需要到控制台核对。当前为只读模式，未做任何变更。需要的话我可以给出限制 VNC 暴露面或关闭 avahi 的具体操作方案。
+    """
+
+    /// 诊断状态：种子会话 ID / 末条流式消息 ID
+    nonisolated(unsafe) static var geomProbeConversationID: UUID?
+    nonisolated(unsafe) static var geomProbeStreamingMessageID: UUID?
+
+    func geomProbeSeed() {
+        let conversation = Conversation()
+        let user = Message(role: .user, content: "查看下哪些端口是开放的")
+        // 复刻真实时序：reasoning 远高于最终正文（净收缩 ~1200pt），
+        // 正文到达瞬间 reasoning 结构移除且 scrollTo 动画在飞
+        let assistant = Message(
+            role: .assistant,
+            content: "",
+            reasoning: String(repeating: "思考过程：先确认监听端口工具的输出格式，再区分对外暴露与本机回环，最后核对安全组是否放行，整理输出结构。", count: 60),
+            state: .streaming)
+        var seeded = conversation
+        seeded.messages = [user, assistant]
+        seeded.title = "GEOMPROBE 端口诊断"
+        conversations.append(seeded)
+        activeConversationID = seeded.id
+        defaults.set(activeConversationID.uuidString, forKey: Self.activeConversationKey)
+        Self.geomProbeConversationID = seeded.id
+        Self.geomProbeStreamingMessageID = assistant.id
+    }
+
+    /// 模拟正文到达：reasoning 自动收起（结构移除，内容骤缩）+ 正文流式展开
+    /// short=true 时灌入比 reasoning 展开更矮的正文（净收缩，复现用户场景）
+    nonisolated(unsafe) static var geomProbeUseShortContent = false
+    func geomProbeFlowContent() {
+        guard let conversationID = Self.geomProbeConversationID,
+              let messageID = Self.geomProbeStreamingMessageID else { return }
+        let text = Self.geomProbeUseShortContent
+            ? "已通过 `ss` 读取当前监听状态（读取自服务器实时查询，非快照）。\n\n当前为只读模式，未做任何变更。"
+            : Self.geomProbeSeedContent
+        updateMessage(messageID, in: conversationID) { message in
+            message.content = text
+        }
+    }
+
+    /// 模拟流式收尾：末条消息 streaming → complete（reportBar 出现 + 非核心章节自动折叠）
+    func geomProbeCollapse() {
+        guard let conversationID = Self.geomProbeConversationID,
+              let messageID = Self.geomProbeStreamingMessageID else { return }
+        updateMessage(messageID, in: conversationID) { message in
+            message.state = .complete
+        }
+    }
+    #endif
 
     // MARK: 内部：持久化
 

@@ -1310,9 +1310,10 @@ private struct CustomModelFormView: View {
     }
 }
 
-/// 服务商官方 Logo（来自各厂商官网 / 品牌资源，打包在 Resources/ProviderLogos）
+/// 服务商官方 Logo（来自各厂商官网 / 品牌资源，打包在 Resources/ProviderLogos）。
+/// internal：AI 面板模型按钮等处共用同一套官方品牌素材。
 @MainActor
-private enum ProviderLogoAssets {
+enum ProviderLogoAssets {
     static var cache: [String: NSImage] = [:]
 
     static func image(for id: String) -> NSImage? {
@@ -1327,7 +1328,7 @@ private enum ProviderLogoAssets {
     }
 }
 
-private struct ProviderMark: View {
+struct ProviderMark: View {
     let preset: AIProviderPreset
     var size: CGFloat = 28
 

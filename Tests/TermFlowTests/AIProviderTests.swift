@@ -450,11 +450,13 @@ final class AIProviderTests: XCTestCase {
         let request = AIChatRequest(provider: provider, model: model,
                                     messages: [AIChatMessage(role: .user, content: "hi")])
         var text = ""
+        var reasoningText = ""
         var completed: AIChatResponse?
         var endReason: AIStreamEndReason?
         for try await event in adapter.streamChat(request, apiKey: "sk-test") {
             switch event {
             case .delta(let delta): text += delta
+            case .reasoningDelta(let reasoning): reasoningText += reasoning
             case .completed(let response, let reason):
                 completed = response
                 endReason = reason
@@ -482,11 +484,13 @@ final class AIProviderTests: XCTestCase {
         let request = AIChatRequest(provider: provider, model: model,
                                     messages: [AIChatMessage(role: .user, content: "hi")])
         var text = ""
+        var reasoningText = ""
         var completed: AIChatResponse?
         var endReason: AIStreamEndReason?
         for try await event in adapter.streamChat(request, apiKey: "sk-test") {
             switch event {
             case .delta(let delta): text += delta
+            case .reasoningDelta(let reasoning): reasoningText += reasoning
             case .completed(let response, let reason):
                 completed = response
                 endReason = reason
@@ -495,6 +499,41 @@ final class AIProviderTests: XCTestCase {
         XCTAssertEqual(text, "完成")
         XCTAssertEqual(completed?.text, "完成")
         XCTAssertEqual(endReason, .finishReason)
+    }
+
+    /// DeepSeek 兼容：reasoning_content 增量走独立事件，不混入正文
+    func testStreamingReasoningContentIsSeparateEvent() async throws {
+        let provider = makeProvider()
+        let model = makeModel(providerID: provider.id)
+        StubURLProtocol.handler = { _ in
+            let sse = """
+            data: {"choices":[{"delta":{"reasoning_content":"先看端口"}}]}
+
+            data: {"choices":[{"delta":{"reasoning_content":"再查进程"}}]}
+
+            data: {"choices":[{"delta":{"content":"结论如下"}}]}
+
+            data: [DONE]
+
+            """
+            return (200, ["Content-Type": "text/event-stream"], Data(sse.utf8))
+        }
+        let adapter = OpenAICompatibleAdapter(kind: .openAI, session: stubSession)
+        let request = AIChatRequest(provider: provider, model: model,
+                                    messages: [AIChatMessage(role: .user, content: "hi")])
+        var text = ""
+        var reasoningText = ""
+        var completed: AIChatResponse?
+        for try await event in adapter.streamChat(request, apiKey: "sk-test") {
+            switch event {
+            case .delta(let delta): text += delta
+            case .reasoningDelta(let reasoning): reasoningText += reasoning
+            case .completed(let response, _): completed = response
+            }
+        }
+        XCTAssertEqual(reasoningText, "先看端口再查进程")
+        XCTAssertEqual(text, "结论如下")
+        XCTAssertEqual(completed?.text, "结论如下")
     }
 
     /// 未收到 [DONE]/finish_reason 即断流：抛出 streamInterrupted，已发增量仍可用

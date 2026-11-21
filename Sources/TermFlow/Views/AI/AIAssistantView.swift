@@ -20,17 +20,19 @@ struct AIAssistantView: View {
 
     @Environment(\.openWindow) private var openWindow
     @State private var showHistory = false
+    @State private var showTaskPopover = false
     @State private var showModeMenu = false
     @State private var showServerPicker = false
-    @State private var showContextInfo = false
-    /// 任务面板收起状态：收起后只保留一行标题，消息区自动回收空间
-    @State private var taskPanelCollapsed = false
+    @State private var showModelMenu = false
+    @State private var showContextManager = false
     @State private var collapsedServerGroups: Set<String> = []
     @State private var showSkills = false
     @State private var attachmentError: String?
     /// 任务卡片复制反馈（token 用于区分不同复制项）
     @State private var taskCopyToken: String?
     @State private var taskCopyReset: Task<Void, Never>?
+    /// 会话滚动内容实测高度：收缩时重新锚定到底部（见 messageList 内注释）
+    @State private var messageContentHeight: CGFloat = 0
     @ObservedObject private var skillStore = AISkillStore.shared
 
     var body: some View {
@@ -42,20 +44,27 @@ struct AIAssistantView: View {
             Divider().overlay(TermFlowPalette.divider)
             messageList
             backgroundTasksBar
-            taskPanel
-            // Phase 11：轻量服务器状态条（目标 / 连接 / 权限），不要求用户确认
-            contextStatusBar
+            // 安全横幅独立保留（远端状态未知阻断）；任务明细改由顶栏「任务」入口查看（TF-AI-TASKS-INLINE：
+            // 常驻任务面板占对话空间，用户要求收进会话记录入口）
+            unresolvedUnknownBanner
             composer
+            // 风险提示（常驻，样式对齐截图：细分割线 + 居中小字）
+            disclaimerFooter
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(TermFlowPalette.panelBackground)
         .termFlowOverlayScrollers()
         .onAppear {
             if store.activePlanningMode { store.setPlanningMode(false) }
+            followActiveServer()
         }
         .onChange(of: store.activeConversationID) { _, _ in
             // 计划模式入口已移除；历史会话若仍为打开状态，切换时复位，避免无法关闭
             if store.activePlanningMode { store.setPlanningMode(false) }
+        }
+        .onChange(of: appState.activeTabID) { _, _ in
+            // TF-AI-CONV-PER-SERVER：切到另一台服务器的页面时，AI 会话内容同步跟随
+            followActiveServer()
         }
         .sheet(isPresented: $showSkills) {
             AISkillsSettingsPane()
@@ -94,13 +103,99 @@ struct AIAssistantView: View {
                 try? await Task.sleep(for: .seconds(0.8))
                 showHistory = true
             }
+            if ProcessInfo.processInfo.environment["TERMFLOW_SCROLL_DUMP"] == "1" {
+                try? await Task.sleep(for: .seconds(3))
+                Self.dumpScrollHierarchy()
+            }
+            if ProcessInfo.processInfo.environment["TERMFLOW_AI_GEOMPROBE"] == "1" {
+                // 几何诊断：强制展开 AI 页 → 注入种子会话（流式态）→ 模拟收尾收缩 →
+                // 转储滚动几何 + 文档子树帧 → 自动退出（实弹复现「底部残留空白」）
+                appState.rightSidebar.userShow(.assistant)
+                try? await Task.sleep(for: .seconds(1.0))
+                store.geomProbeSeed()
+                try? await Task.sleep(for: .seconds(2.0))
+                print("[GEOMPROBE] === 思考中（reasoning 展开）===")
+                Self.dumpScrollHierarchy()
+                AIAssistantStore.geomProbeUseShortContent = true  // 净收缩场景
+                store.geomProbeFlowContent()
+                print("[GEOMPROBE] flow 后 reasoning=\(store.activeConversation?.messages.last?.reasoning.isEmpty ?? true) contentLen=\(store.activeConversation?.messages.last?.content.count ?? 0)")
+                try? await Task.sleep(for: .seconds(1.5))
+                print("[GEOMPROBE] === 正文到达（reasoning 收起，骤缩）===")
+                Self.dumpScrollHierarchy()
+                store.geomProbeCollapse()
+                try? await Task.sleep(for: .seconds(1.5))
+                print("[GEOMPROBE] === complete 收尾 ===")
+                Self.dumpScrollHierarchy()
+                try? await Task.sleep(for: .seconds(0.5))
+                await MainActor.run { NSApp.terminate(nil) }
+            }
 #endif
         }
     }
 
+#if DEBUG
+    /// 诊断钩子（TERMFLOW_SCROLL_DUMP=1）：转储窗口内全部 NSScrollView 的
+    /// 文档视图 / 弹性 / 内容尺寸，定位 AI 会话滚动区的真实宿主结构。
+    static func dumpScrollHierarchy() {
+        guard let window = NSApp.keyWindow ?? NSApp.windows.first,
+              let root = window.contentView else {
+            print("[SCROLLDUMP] no window")
+            return
+        }
+        print("[SCROLLDUMP] window=\(window.frame)")
+        func walk(_ view: NSView, depth: Int) {
+            let cls = String(describing: type(of: view))
+            var line = "[SCROLLDUMP] \(String(repeating: ".", count: depth))\(cls) frame=\(Int(view.frame.minX)),\(Int(view.frame.minY)) \(Int(view.frame.width))x\(Int(view.frame.height))"
+            if let scroll = view as? NSScrollView {
+                let doc = scroll.documentView
+                // 祖先链：确认这个滚动视图属于面板的哪个部位
+                var chain: [String] = []
+                var ancestor = view.superview
+                while let node = ancestor, node !== root {
+                    chain.append(String(describing: type(of: node)).prefix(28).description)
+                    ancestor = node.superview
+                }
+                // 有效可见性：opacity 0 的常驻页面（监控页 vs AI 页同 ZStack）frame 仍会重叠
+                var alpha: CGFloat = 1
+                var node: NSView? = view
+                while let n = node {
+                    alpha *= n.alphaValue
+                    node = n.superview
+                }
+                line += " | DOC=\(String(describing: type(of: doc))) docFrame=\(doc?.frame.size ?? .zero) vElastic=\(scroll.verticalScrollElasticity == .none ? "none" : "auto") visible=\(doc?.visibleRect ?? .zero) alpha=\(String(format: "%.2f", alpha)) ancestors=[\(chain.joined(separator: "<"))]"
+            }
+            print(line)
+            for sub in view.subviews { walk(sub, depth: depth + 1) }
+            // GEOMPROBE：对可滚动的视图额外转储文档子树帧（定位「底部空白」归属）
+            if ProcessInfo.processInfo.environment["TERMFLOW_AI_GEOMPROBE"] == "1",
+               let scroll = view as? NSScrollView,
+               let doc = scroll.documentView,
+               doc.frame.height > scroll.contentSize.height + 4 {
+                print("[GEOMPROBE]   ── doc 子树帧（docH=\(Int(doc.frame.height)) viewport=\(Int(scroll.contentSize.height))）──")
+                func walkDoc(_ node: NSView, depth: Int) {
+                    guard depth <= 7 else { return }
+                    let indent = String(repeating: "  ", count: depth + 2)
+                    print("[GEOMPROBE]   \(indent)\(String(describing: type(of: node)).prefix(40)) frame=\(Int(node.frame.minX)),\(Int(node.frame.minY)) \(Int(node.frame.width))x\(Int(node.frame.height))")
+                    node.subviews.forEach { walkDoc($0, depth: depth + 1) }
+                }
+                walkDoc(doc, depth: 0)
+            }
+        }
+        walk(root, depth: 0)
+    }
+#endif
+
+    /// 活动标签是 SSH 终端时，让 AI 会话跟随该服务器（TF-AI-CONV-PER-SERVER）。
+    /// 非 SSH / 文件 / RDP 标签不干预，保持用户当前会话。
+    private func followActiveServer() {
+        guard let tab = appState.activeTab,
+              case .terminal(let session) = tab,
+              session.config.proto == .ssh else { return }
+        store.activateConversation(forServer: session.config.id)
+    }
+
     /// 持久化失败提示：明确告知用户，不静默丢失
-    private func persistenceBanner(_ message: String) -> some View {
-        HStack(alignment: .top, spacing: 6) {
+    private func persistenceBanner(_ message: String) -> some View {        HStack(alignment: .top, spacing: 6) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 9))
                 .foregroundStyle(TermFlowPalette.statusWarn)
@@ -128,12 +223,6 @@ struct AIAssistantView: View {
 
     // MARK: 头部
 
-    private var isConfigured: Bool {
-        guard let provider = providers.activeProvider else { return false }
-        if provider.requiresAPIKey { return providers.hasAPIKey(for: provider.id) }
-        return true
-    }
-
     private var header: some View {
         HStack(spacing: 6) {
             iconButton("clock.arrow.circlepath", help: "历史会话") {
@@ -143,27 +232,11 @@ struct AIAssistantView: View {
                 AIConversationHistoryPopover(store: store) { showHistory = false }
             }
 
-            statusPill
-
-            if let usage = store.contextUsage(for: store.activeConversationID) {
-                Button {
-                    showContextInfo.toggle()
-                } label: {
-                    Image(systemName: "rectangle.stack")
-                        .font(.system(size: 9))
-                        .foregroundStyle(usage.compressed
-                                         ? TermFlowPalette.textSecondary
-                                         : TermFlowPalette.textTertiary)
-                        .frame(width: 18, height: 18)
-                        .contentShape(Rectangle())
+            // 任务入口（TF-AI-TASKS-INLINE）：任务明细收进这里，不再常驻对话流
+            taskPanelEntry
+                .popover(isPresented: $showTaskPopover, arrowEdge: .top) {
+                    taskListPopover
                 }
-                .buttonStyle(.plain)
-                .clickableCursor()
-                .help("上下文使用情况（压缩风险与任务摘要）")
-                .popover(isPresented: $showContextInfo, arrowEdge: .top) {
-                    contextInfoPopover(usage)
-                }
-            }
 
             Spacer(minLength: 4)
 
@@ -180,30 +253,6 @@ struct AIAssistantView: View {
         .padding(.horizontal, 10)
         .frame(height: 44)
         // v0.28.97：头部不再铺灰底，与面板白色底连成一片
-    }
-
-    private var statusPill: some View {
-        // 会话显式选择的模型失效时优先展示「不可用」，不冒充全局默认模型
-        let stale = isConversationSelectionStale
-        let tint: Color = stale
-            ? TermFlowPalette.statusWarn
-            : (isConfigured ? TermFlowPalette.statusOK : TermFlowPalette.statusError)
-        return HStack(spacing: 4) {
-            Circle()
-                .fill(tint)
-                .frame(width: 5, height: 5)
-            Text(stale ? "会话模型不可用" : (isConfigured ? providers.modelLabel : "未配置"))
-                .font(.system(size: 9.5, weight: .medium))
-                .lineLimit(1)
-                .foregroundStyle(stale || !isConfigured ? tint : TermFlowPalette.textSecondary)
-        }
-        .padding(.horizontal, 8)
-        .frame(height: 20)
-        .background(Capsule().fill(tint.opacity(0.12)))
-        .onTapGesture { openAISettings() }
-        .help(stale
-              ? "原会话模型已不可用，需重新选择；不会自动改用全局默认模型"
-              : (isConfigured ? "当前模型：\(statusText)" : "点击配置 AI 服务"))
     }
 
     private func iconButton(_ systemName: String,
@@ -225,96 +274,61 @@ struct AIAssistantView: View {
         workspace.setRightPanelWidth(target)
     }
 
-    /// Provider / 模型状态（只显示是否存在密钥，绝不显示密钥内容）
-    private var statusText: String {
-        guard let provider = providers.activeProvider else {
-            return "未配置 · 未选择模型"
-        }
-        var parts = [providers.providerLabel, providers.modelLabel]
-        if provider.requiresAPIKey, !providers.hasAPIKey(for: provider.id) {
-            parts.append("未配置密钥")
-        }
-        return parts.joined(separator: " · ")
-    }
-
-    // MARK: 上下文使用情况（Phase 12-C）
-
-    /// 按需查看，不在主界面常驻 Token 统计
-    private func contextInfoPopover(_ usage: AIContextUsage) -> some View {
-        let ratio = usage.budgetTokens > 0
-            ? min(1, Double(usage.usedTokens) / Double(usage.budgetTokens))
-            : 0
-        return VStack(alignment: .leading, spacing: 8) {
-            Text("模型上下文")
-                .font(.system(size: 11.5, weight: .semibold))
-            Text("\(usage.usedTokens) / \(usage.budgetTokens) tokens（估算）")
-                .font(.system(size: 9.5, design: .monospaced))
-                .foregroundStyle(TermFlowPalette.textSecondary)
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(TermFlowPalette.segmentTrack)
-                    Capsule()
-                        .fill(ratio > 0.85 ? TermFlowPalette.statusWarn : TermFlowPalette.accent)
-                        .frame(width: max(2, geo.size.width * ratio))
-                }
-            }
-            .frame(height: 5)
-            contextInfoRow("最近完整消息", "\(usage.recentMessageCount) 条")
-            contextInfoRow("较早内容摘要", usage.compressed
-                           ? "已压缩 \(usage.coveredMessageCount) 条 · \(usage.summaryCharacters) 字"
-                           : "尚未压缩")
-            contextInfoRow("任务摘要", usage.hasTaskDigest
-                           ? "已注入（运行中任务 / 待审批 / 未知状态）"
-                           : "无任务记录")
-            contextInfoRow("更新时间", usage.updatedAt.formatted(date: .omitted, time: .shortened))
-            Text("压缩只影响本次发送给模型的内容；原始消息与任务记录完整保存在本地。")
-                .font(.system(size: 9))
-                .foregroundStyle(TermFlowPalette.textTertiary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(12)
-        .frame(width: 286)
-    }
-
-    private func contextInfoRow(_ title: String, _ value: String) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Text(title)
-                .font(.system(size: 9.5))
-                .foregroundStyle(TermFlowPalette.textTertiary)
-                .frame(width: 78, alignment: .leading)
-            Text(value)
-                .font(.system(size: 9.5))
-                .foregroundStyle(TermFlowPalette.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-        }
-    }
-
     // MARK: 消息区
 
     private var messageList: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
+                // 用 VStack（精确布局）而非 LazyVStack：懒加载容器按估算行高计算滚动
+                // 范围，估算偏大时滚到「估算底部」真实内容提前结束，底部残留一段
+                // 无法消除的空白（用户反复反馈的「拉出空白」即此，非橡皮筋回弹）。
+                VStack(alignment: .leading, spacing: 10) {
                     if isConversationSelectionStale {
                         staleModelBanner
                     }
                     if let conversation = store.activeConversation, conversation.messages.isEmpty {
                         emptyState
                     } else if let conversation = store.activeConversation {
+                        let taskByMessage = taskAssociations(for: conversation)
                         ForEach(conversation.messages) { message in
-                            messageRow(message)
+                            messageRow(message, task: taskByMessage[message.id])
                                 .id(message.id)
                         }
                     }
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 14)
+                .padding(.top, 12)
+                .padding(.bottom, 8)
+                .background(
+                    // 内容高度收缩自愈：章节自动折叠 / 思考块收起会让内容整体变矮，
+                    // SwiftUI 不会把越界的滚动偏移夹回文档范围，底部残留一段滚不回去
+                    // 的空白（用户反复反馈的「拉出空白」第二根源）。高度一收缩就重新
+                    // 锚定到底部，把偏移拉回合法范围。
+                    GeometryReader { geo in
+                        Color.clear
+                            .onAppear { messageContentHeight = geo.size.height }
+                            .onChange(of: geo.size.height) { _, new in
+                                let old = messageContentHeight
+                                messageContentHeight = new
+                                if new < old - 1 {
+                                    scrollToBottom(proxy)
+                                }
+                            }
+                    }
+                )
             }
+            // 到顶/到底即停：锚点挂在 ScrollView 本体（铺满其 frame），
+            // 窗口级帧匹配命中包裹它的 NSScrollView，关闭纵向橡皮筋
+            // （representable 与 NSScrollView 平级，向上遍历不可达，见 TermFlowNoBounceAnchor）
+            .termFlowScrollViewNoBounce()
             .onChange(of: store.activeConversation?.messages.count ?? 0) { _, _ in
                 scrollToBottom(proxy)
             }
             .onChange(of: store.activeConversation?.messages.last?.content) { _, _ in
+                scrollToBottom(proxy)
+            }
+            .onChange(of: store.activeConversation?.messages.last?.reasoning) { _, _ in
+                // 思考过程流式增长时同样跟随到底
                 scrollToBottom(proxy)
             }
         }
@@ -432,8 +446,26 @@ struct AIAssistantView: View {
         }
     }
 
+    /// 任务 ↔ 助手消息关联（把命令执行过程融进「思考过程」块，TF-AI-REASONING-TASKS）：
+    /// 任务归属其创建时间之后的第一条助手消息；多个任务取最近一个；
+    /// 晚于全部消息的任务（执行中、回复未开始）归属最后一条助手消息。
+    private func taskAssociations(for conversation: AIAssistantStore.Conversation) -> [UUID: AITask] {
+        let tasks = ops.taskHistory(conversationID: conversation.id)
+        guard !tasks.isEmpty, !conversation.messages.isEmpty else { return [:] }
+        var result: [UUID: AITask] = [:]
+        for task in tasks.sorted(by: { $0.createdAt < $1.createdAt }) {
+            let target = conversation.messages.first(where: {
+                $0.role == .assistant && $0.createdAt >= task.createdAt
+            }) ?? conversation.messages.last(where: { $0.role == .assistant })
+            guard let target else { continue }
+            if let existing = result[target.id], existing.createdAt >= task.createdAt { continue }
+            result[target.id] = task
+        }
+        return result
+    }
+
     @ViewBuilder
-    private func messageRow(_ message: AIAssistantStore.Message) -> some View {
+    private func messageRow(_ message: AIAssistantStore.Message, task: AITask?) -> some View {
         switch message.role {
         case .user:
             HStack {
@@ -456,7 +488,16 @@ struct AIAssistantView: View {
                     .foregroundStyle(TermFlowPalette.accent)
                     .padding(.top, 2)
                 VStack(alignment: .leading, spacing: 3) {
-                    if message.content.isEmpty, message.state == .streaming {
+                    // 思考与执行过程（reasoning_content + 工具调用步骤）：
+                    // 思考中/执行中自动展开，出正文且任务结束后自动折叠
+                    let thinking = message.state == .streaming && message.content.isEmpty
+                    if !message.reasoning.isEmpty || thinking || task != nil {
+                        AIReasoningBlock(reasoning: message.reasoning,
+                                         thinking: thinking,
+                                         steps: task?.steps ?? [],
+                                         taskRunning: task.map { !$0.state.isTerminal } ?? false)
+                    }
+                    if message.content.isEmpty, message.reasoning.isEmpty, message.state == .streaming {
                         Text("正在生成…")
                             .font(.system(size: 11))
                             .foregroundStyle(TermFlowPalette.textTertiary)
@@ -473,11 +514,8 @@ struct AIAssistantView: View {
                                 conversationID: store.activeConversationID
                             ).isEmpty,
                             onShowEvidence: {
-                                if let newest = ops.taskHistory(
-                                    conversationID: store.activeConversationID
-                                ).first {
-                                    taskExpansion[newest.id] = true
-                                }
+                                // 任务明细已收进顶栏任务入口（TF-AI-TASKS-INLINE）
+                                showTaskPopover = true
                             }
                         )
                     }
@@ -539,44 +577,6 @@ struct AIAssistantView: View {
     /// 在线状态以目标 SSH 的实际连接为准，而不是其他类型的标签
     private var targetIsOnline: Bool {
         targetTerminal != nil
-    }
-
-    /// 上下文准备状态（仅展示，不要求用户确认）
-    private var preparationPhase: AIServerContextCoordinator.Phase {
-        contextCoordinator.phase(for: store.activeConversationID)
-    }
-
-    private var contextState: ServerContextState? {
-        context.state(for: store.activeConversationID)
-    }
-
-    /// 自动解析出的目标（未显式选择时也能展示「AI 正在操作哪台服务器」）
-    private var autoResolvedTarget: AIResolvedTarget? {
-        if let config = targetConfig {
-            return AIResolvedTarget(configID: config.id,
-                                    runtimeSessionID: targetTerminal?.id ?? config.id,
-                                    displayName: config.displayName,
-                                    source: .conversation)
-        }
-        switch appState.resolveAITarget(conversationID: store.activeConversationID) {
-        case .resolved(let target): return target
-        default: return nil
-        }
-    }
-
-    private var requiresTargetChoice: Bool {
-        if case .needsChoice = appState.resolveAITarget(conversationID: store.activeConversationID) {
-            return true
-        }
-        return false
-    }
-
-    /// 已选服务器中有未连接项（多服务器诊断会因缺少连接而无法开始）
-    private var disconnectedSelectedTargetNames: [String] {
-        store.activeTargetConfigIDs.compactMap { id in
-            guard let config = appState.store.sessions.first(where: { $0.id == id }) else { return nil }
-            return appState.aiSSHTerminal(for: id) == nil ? config.displayName : nil
-        }
     }
 
     private var pendingApprovalBinding: Binding<AIApprovalRequest?> {
@@ -729,11 +729,14 @@ struct AIAssistantView: View {
 
     /// 历史任务存在「远端状态未知」时，按服务器逐台提供人工核对入口（含重启后的历史记录）。
     /// 一台服务器的未知状态不会解除另一台的限制。
+    /// 无阻断时不渲染任何占位（此前空态会留下「分割线 + 12pt 空白条」，挤占会话底部空间）。
+    @ViewBuilder
     private var unresolvedUnknownBanner: some View {
-        VStack(spacing: 0) {
-            Divider().overlay(TermFlowPalette.divider)
-            VStack(spacing: 4) {
-                ForEach(unresolvedUnknownBlocks) { block in
+        if !unresolvedUnknownBlocks.isEmpty {
+            VStack(spacing: 0) {
+                Divider().overlay(TermFlowPalette.divider)
+                VStack(spacing: 4) {
+                    ForEach(unresolvedUnknownBlocks) { block in
                     HStack(spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 9))
@@ -755,94 +758,64 @@ struct AIAssistantView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             .background(TermFlowPalette.panelSubBackground)
+            }
         }
     }
 
-    @ViewBuilder
-    private var taskPanel: some View {
-        if !unresolvedUnknownBlocks.isEmpty {
-            unresolvedUnknownBanner
-        }
+    /// 顶栏任务入口：图标 + 任务数徽章 + 运行指示（不占对话流空间）
+    private var taskPanelEntry: some View {
         let history = conversationTasks
-        if !history.isEmpty {
-            VStack(spacing: 0) {
-                Divider().overlay(TermFlowPalette.divider)
-                taskPanelHeader(history)
-                if !taskPanelCollapsed {
-                    ScrollView {
-                        VStack(spacing: 4) {
-                            ForEach(Array(history.enumerated()), id: \.element.id) { index, task in
-                                taskCard(task, isNewest: index == 0)
-                            }
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 6)
-                    }
-                    .frame(maxHeight: 240)
-                    .termFlowOverlayScrollers()
-                }
+        let running = ops.isRunning(conversationID: store.activeConversationID)
+        return ZStack(alignment: .topTrailing) {
+            iconButton("list.bullet.rectangle", help: "本对话的 AI 任务记录") {
+                showTaskPopover.toggle()
             }
-            .background(TermFlowPalette.panelSubBackground)
+            if !history.isEmpty {
+                Text("\(history.count)")
+                    .font(.system(size: 7.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(running ? TermFlowPalette.statusInfo : TermFlowPalette.textSecondary)
+                    .padding(.horizontal, 3)
+                    .padding(.vertical, 0.5)
+                    .background(Capsule().fill(TermFlowPalette.controlBackground))
+                    .offset(x: 6, y: -3)
+            }
         }
+        .help(history.isEmpty ? "尚无任务记录" : "\(history.count) 个任务 · 点击查看明细")
     }
 
-    /// 任务面板标题栏：可收起 / 展开，收起后仍能看到任务数与运行状态
-    private func taskPanelHeader(_ history: [AITask]) -> some View {
-        let running = ops.isRunning(conversationID: store.activeConversationID)
-        let newest = history.first
-        return HStack(spacing: 4) {
-            Button {
-                taskPanelCollapsed.toggle()
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: taskPanelCollapsed ? "chevron.right" : "chevron.down")
-                        .font(.system(size: 8, weight: .semibold))
+    /// 任务明细列表（原对话流常驻面板收进 popover；展开状态沿用 taskExpansion）
+    private var taskListPopover: some View {
+        let history = conversationTasks
+        return Group {
+            if history.isEmpty {
+                VStack(spacing: 6) {
+                    Image(systemName: "list.bullet.rectangle")
+                        .font(.system(size: 14))
                         .foregroundStyle(TermFlowPalette.textTertiary)
-                    Text("AI 任务")
-                        .font(.system(size: 9, weight: .medium))
+                    Text("本次对话还没有 AI 任务")
+                        .font(.system(size: 10))
                         .foregroundStyle(TermFlowPalette.textSecondary)
-                    Text("\(history.count)")
-                        .font(.system(size: 8.5, design: .monospaced))
+                    Text("AI 执行的工具调用与结果会记录在这里")
+                        .font(.system(size: 8.5))
                         .foregroundStyle(TermFlowPalette.textTertiary)
-                    if taskPanelCollapsed, let newest {
-                        Text(newest.state.label)
-                            .font(.system(size: 8.5))
-                            .foregroundStyle(taskStateColor(newest))
-                            .lineLimit(1)
-                        Text(taskTitleText(newest))
-                            .font(.system(size: 8.5))
-                            .foregroundStyle(TermFlowPalette.textTertiary)
-                            .lineLimit(1)
-                    }
                 }
-                .contentShape(Rectangle())
+                .padding(20)
+                .frame(width: 320)
+            } else {
+                ScrollView {
+                    VStack(spacing: 4) {
+                        ForEach(Array(history.enumerated()), id: \.element.id) { index, task in
+                            taskCard(task, isNewest: index == 0)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                }
+                .frame(width: 380, height: 320)
+                .termFlowOverlayScrollers()
             }
-            .buttonStyle(.plain)
-            .clickableCursor()
-            .help(taskPanelCollapsed ? "展开任务列表" : "收起任务列表（任务照常执行）")
-
-            Spacer(minLength: 4)
-            if running {
-                ProgressView()
-                    .controlSize(.mini)
-                    .scaleEffect(0.6)
-                    .frame(width: 12, height: 10)
-            }
-            Button {
-                taskPanelCollapsed.toggle()
-            } label: {
-                Text(taskPanelCollapsed ? "展开" : "收起")
-                    .font(.system(size: 8.5))
-                    .foregroundStyle(TermFlowPalette.textTertiary)
-                    .padding(.horizontal, 4)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .clickableCursor()
-            .help(taskPanelCollapsed ? "展开任务列表" : "收起任务列表（任务照常执行）")
         }
-        .padding(.horizontal, 10)
-        .frame(height: 24)
+        .background(TermFlowPalette.panelBackground)
     }
 
     /// 独立任务卡片：每个任务有独立标题、状态、结果与步骤；历史任务默认折叠
@@ -1243,132 +1216,6 @@ struct AIAssistantView: View {
         }
     }
 
-    /// 轻量服务器状态条：目标、SSH 连接、权限模式；不要求用户确认
-    private var contextStatusBar: some View {
-        Group {
-            if autoResolvedTarget != nil || requiresTargetChoice || contextState != nil {
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(statusColor)
-                        .frame(width: 5, height: 5)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(statusTitle)
-                            .font(.system(size: 9.5, weight: .medium))
-                            .foregroundStyle(TermFlowPalette.textSecondary)
-                        Text(statusDetail)
-                            .font(.system(size: 8.5))
-                            .foregroundStyle(TermFlowPalette.textTertiary)
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer(minLength: 4)
-                    if store.isGenerating {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .scaleEffect(0.7)
-                            .frame(width: 20)
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(TermFlowPalette.panelSubBackground)
-                .overlay(alignment: .top) {
-                    Rectangle().fill(TermFlowPalette.divider).frame(height: 1)
-                }
-            }
-        }
-    }
-
-    private var statusTitle: String {
-        switch preparationPhase {
-        case .preparing:
-            return "正在识别服务器并获取诊断上下文…"
-        case .failed:
-            return "服务器上下文不可用"
-        case .ready, .idle:
-            break
-        }
-        if requiresTargetChoice { return "多台服务器 · 需要选择目标" }
-        if let target = autoResolvedTarget {
-            let online = appState.aiSSHTerminal(for: target.configID) != nil
-            return "AI 操作目标：\(target.displayName)\(online ? "" : "（未连接）")"
-        }
-        if case .identityConflict(let conflict)? = contextState {
-            return "服务器身份异常：\(conflictText(conflict))"
-        }
-        return "未检测到可操作的服务器"
-    }
-
-    private var statusDetail: String {
-        switch preparationPhase {
-        case .preparing:
-            return "自动校验连接与服务器身份；不需要手动附加"
-        case .failed(let message):
-            return message
-        case .ready, .idle:
-            break
-        }
-        if requiresTargetChoice {
-            return "已连接多台服务器，请先在输入框上方选择目标；AI 不会自行选择"
-        }
-        if !disconnectedSelectedTargetNames.isEmpty {
-            let names = disconnectedSelectedTargetNames.prefix(3).joined(separator: "、")
-            return "「\(names)」未连接 · 多服务器诊断需要全部连接；可先在输入框上方取消选择"
-        }
-        if case .identityDegraded(let reasons)? = contextState {
-            return "身份降级：\(degradedText(reasons)) · 权限：\(approvalMode.label)"
-        }
-        if let target = autoResolvedTarget,
-           appState.aiSSHTerminal(for: target.configID) != nil {
-            return "SSH 已连接 · 权限：\(approvalMode.label) · \(capabilitySummary)"
-        }
-        return "权限：\(approvalMode.label) · 连接服务器后 AI 会自动读取必要信息"
-    }
-
-    private var statusColor: Color {
-        switch preparationPhase {
-        case .preparing:
-            return TermFlowPalette.accent
-        case .failed:
-            return TermFlowPalette.statusError
-        case .ready:
-            return TermFlowPalette.statusOK
-        case .idle:
-            break
-        }
-        if requiresTargetChoice { return TermFlowPalette.statusWarn }
-        if !disconnectedSelectedTargetNames.isEmpty { return TermFlowPalette.statusWarn }
-        if case .identityConflict? = contextState { return TermFlowPalette.statusError }
-        if let target = autoResolvedTarget,
-           appState.aiSSHTerminal(for: target.configID) != nil {
-            return TermFlowPalette.statusOK
-        }
-        return TermFlowPalette.textTertiary
-    }
-
-    private func degradedText(_ reasons: Set<ServerIdentityDegradedReason>) -> String {
-        reasons.map { reason in
-            switch reason {
-            case .hostKeyUnavailable: return "Host Key 不可用"
-            case .machineIDUnavailable: return "machine-id 不可用"
-            case .auxiliaryIncomplete: return "辅助身份信息不完整"
-            case .lowConfidence: return "Host Key 与 machine-id 同时缺失"
-            }
-        }.sorted().joined(separator: "、")
-    }
-
-    private func conflictText(_ conflict: ServerIdentityConflict) -> String {
-        switch conflict {
-        case .hostKeyChanged: return "Host Key 与绑定时不一致"
-        case .machineIDChanged: return "machine-id 与绑定时不一致"
-        case .hostnameChanged: return "主机名与绑定时不一致"
-        case .osChanged: return "操作系统信息与绑定时不一致"
-        case .kernelChanged: return "内核版本与绑定时不一致"
-        case .bootTimeChanged: return "启动时间与绑定时不一致"
-        case .untrustedHostKey: return "本次握手指纹与已信任指纹不一致"
-        }
-    }
-
     // MARK: 访问模式与计划模式
 
     private var approvalMode: AIApprovalMode {
@@ -1377,15 +1224,6 @@ struct AIAssistantView: View {
 
     private var planningMode: Bool {
         store.activePlanningMode
-    }
-
-    /// 当前模式下可执行的范围（状态条用，不夸大能力）
-    private var capabilitySummary: String {
-        switch approvalMode {
-        case .readOnly: return "可执行：服务器信息查询与诊断"
-        case .manual: return "可执行：经批准的文件/软件包/服务变更"
-        case .fullAccess: return "可执行：授权范围内自主变更（高风险仍需确认）"
-        }
     }
 
     /// 输入区中的模式胶囊（点击弹出模式菜单）
@@ -1460,12 +1298,28 @@ struct AIAssistantView: View {
         }
         .padding(8)
         .frame(width: 244)
+        .background(TermFlowPalette.panelBackground)
     }
 
     // MARK: 输入区
 
+    /// 风险提示脚注（常驻）：细分割线 + 居中小字，不占过多空间
+    private var disclaimerFooter: some View {
+        VStack(spacing: 0) {
+            Divider().overlay(TermFlowPalette.divider)
+            Text("AI操作存在风险，请核实重要信息及审慎操作")
+                .font(.system(size: 9))
+                .foregroundStyle(TermFlowPalette.textTertiary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 5)
+                .background(TermFlowPalette.panelBackground)
+        }
+    }
+
     private var composer: some View {
         VStack(spacing: 0) {
+            // 会话区与输入区的严格分界：细分割线，上方留白属于会话滚动视口
+            Divider().overlay(TermFlowPalette.divider)
             // 服务器选择（v0.28.75：参照设计稿的紧凑触发器）
             HStack {
                 Button {
@@ -1516,7 +1370,7 @@ struct AIAssistantView: View {
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 10)
-            .padding(.top, 8)
+            .padding(.top, 6)
 
             // 输入卡片
             VStack(spacing: 6) {
@@ -1542,6 +1396,7 @@ struct AIAssistantView: View {
                     attachMenuButton
                     modeButton
                     Spacer(minLength: 4)
+                    contextUsagePill
                     modelMenu
                     sendButton
                 }
@@ -1695,60 +1550,203 @@ struct AIAssistantView: View {
                  })
     }
 
+    /// 模型选择：Button + popover（不用 Menu——macOS borderlessButton Menu 会丢弃
+    /// 复杂 label（离屏渲染实测只剩 chevron，徽标/文字/胶囊背景全被吞掉），
+    /// 与服务器选择器、模式按钮统一走 Button + popover 模式。
     private var modelMenu: some View {
-        Menu {
-            if providers.models.isEmpty {
-                Button("打开 AI 服务…") { openAISettings() }
-            } else {
-                if isConversationSelectionStale {
-                    Text("原会话模型已失效，当前使用全局默认")
-                }
-                ForEach(providers.providers) { provider in
-                    let models = providers.models.filter { $0.providerID == provider.id }
-                    if !models.isEmpty {
-                        Section(provider.name) {
-                            ForEach(models) { model in
-                                Button {
-                                    store.setModelSelection(providerID: provider.id,
-                                                            modelID: model.modelID)
-                                } label: {
-                                    if isCurrentSelection(provider: provider, model: model) {
-                                        Label(model.displayName, systemImage: "checkmark")
-                                    } else {
-                                        Text(model.displayName)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Divider()
-                Button("打开 AI 服务…") { openAISettings() }
-            }
+        Button {
+            showModelMenu.toggle()
         } label: {
-            HStack(spacing: 4) {
-                Text(resolvedModelSelection?.model.displayName ?? "选择模型")
+            HStack(spacing: 5) {
+                modelBadge
+                Text(modelShortName)
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(TermFlowPalette.textSecondary)
                     .lineLimit(1)
-                Image(systemName: "chevron.up.chevron.down")
+                    .layoutPriority(1) // 面板较窄时模型名优先于留白，不得压缩为空
+                Image(systemName: showModelMenu ? "chevron.up" : "chevron.up.chevron.down")
                     .font(.system(size: 7.5, weight: .semibold))
                     .foregroundStyle(TermFlowPalette.textTertiary)
             }
             .padding(.horizontal, 8)
             .frame(height: 24)
-            .frame(maxWidth: 140)
+            .frame(maxWidth: 160)
             .background(
                 Capsule().fill(TermFlowPalette.segmentTrack)
             )
+            .contentShape(Capsule())
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
+        .buttonStyle(.plain)
+        .clickableCursor()
         .disabled(store.isGenerating)
         .help(isConversationSelectionStale
               ? "会话选择的模型已失效，当前使用全局默认"
-              : "选择本会话使用的模型")
+              : "选择本会话使用的模型（完整名称：\(resolvedModelSelection?.model.displayName ?? "未选择")）")
+        .popover(isPresented: $showModelMenu, arrowEdge: .top) {
+            modelPickerPopover
+        }
+    }
+
+    /// 模型选择弹层：按 Provider 分组列出模型，当前选择打勾；底部入口进设置
+    private var modelPickerPopover: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if providers.models.isEmpty {
+                Text("未配置模型")
+                    .font(.system(size: 10))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
+            }
+            if isConversationSelectionStale {
+                Text("原会话模型已失效，当前使用全局默认")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(TermFlowPalette.statusWarn)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+            }
+            if !providers.models.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(providers.providers) { provider in
+                            let models = providers.models.filter { $0.providerID == provider.id }
+                            if !models.isEmpty {
+                                HStack(spacing: 5) {
+                                    if let preset = AIProviderPreset.preset(matching: provider) {
+                                        ProviderMark(preset: preset, size: 13)
+                                    }
+                                    Text(provider.name)
+                                        .font(.system(size: 8.5, weight: .semibold))
+                                        .foregroundStyle(TermFlowPalette.textTertiary)
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.top, 8)
+                                .padding(.bottom, 2)
+                                ForEach(models) { model in
+                                    Button {
+                                        store.setModelSelection(providerID: provider.id,
+                                                                modelID: model.modelID)
+                                        showModelMenu = false
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: isCurrentSelection(provider: provider,
+                                                                                 model: model)
+                                                  ? "checkmark" : "")
+                                                .font(.system(size: 8.5, weight: .semibold))
+                                                .foregroundStyle(TermFlowPalette.accent)
+                                                .frame(width: 10)
+                                            Text(model.displayName)
+                                                .font(.system(size: 10.5))
+                                                .foregroundStyle(TermFlowPalette.textPrimary)
+                                                .lineLimit(1)
+                                            Spacer(minLength: 0)
+                                        }
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .clickableCursor()
+                                }
+                            }
+                        }
+                    }
+                }
+                .frame(maxHeight: 280)
+                .padding(.bottom, 4)
+            }
+            Divider().overlay(TermFlowPalette.divider)
+            Button {
+                showModelMenu = false
+                openAISettings()
+            } label: {
+                Label("打开 AI 服务…", systemImage: "gearshape")
+                    .font(.system(size: 10))
+                    .foregroundStyle(TermFlowPalette.textSecondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .clickableCursor()
+        }
+        .frame(width: 240)
+        .background(TermFlowPalette.panelBackground)
+    }
+
+    // MARK: 模型按钮视觉（厂商徽标 + 模型简称）
+
+    /// 按钮内徽标：优先用模型管理页同款官方厂商 logo（Resources/ProviderLogos），
+    /// 预设未匹配（自定义服务商）时退回字母方块
+    private var modelBadge: some View {
+        Group {
+            if let provider = resolvedModelSelection?.provider,
+               let preset = AIProviderPreset.preset(matching: provider) {
+                ProviderMark(preset: preset, size: 14)
+            } else {
+                letterBadge
+            }
+        }
+    }
+
+    /// 兜底徽标：深色圆角方块 + 白色厂商字母
+    private var letterBadge: some View {
+        let letter = AIModelNaming.providerBadgeLetter(
+            provider: resolvedModelSelection?.provider,
+            modelID: resolvedModelSelection?.model.modelID ?? "")
+        return Text(letter)
+            .font(.system(size: 8, weight: .bold, design: .rounded))
+            .foregroundStyle(.white)
+            .frame(width: 13, height: 13)
+            .background(
+                RoundedRectangle(cornerRadius: 3.5)
+                    .fill(TermFlowPalette.textPrimary.opacity(letter.isEmpty ? 0 : 0.85))
+            )
+    }
+
+    /// 模型简称：剥离日期快照 / 版本后缀（完整名称仍在菜单里展示）
+    private var modelShortName: String {
+        guard let selection = resolvedModelSelection else { return "选择模型" }
+        let raw = selection.model.displayName.isEmpty
+            ? selection.model.modelID
+            : selection.model.displayName
+        let short = AIModelNaming.shortModelName(displayName: raw,
+                                                 modelID: selection.model.modelID)
+        return short.isEmpty ? raw : short
+    }
+
+    // MARK: 上下文用量管理区（模型按钮左侧）
+
+    /// 环形进度图标：环弧填充比例 = 当前上下文用量占比；点击弹「用量详情 + 大小调整」。
+    /// 无会话用量数据时显示空环（不再显示「—」占位文本）。
+    private var contextUsagePill: some View {
+        let usage = store.contextUsage(for: store.activeConversationID)
+        let ratio = usage.map { usage in
+            usage.budgetTokens > 0
+                ? min(1, Double(usage.usedTokens) / Double(usage.budgetTokens))
+                : 0
+        } ?? 0
+        let tint: Color = ratio > 0.85 ? TermFlowPalette.statusWarn : TermFlowPalette.accent
+        return ZStack {
+            Circle()
+                .stroke(TermFlowPalette.segmentTrack, style: StrokeStyle(lineWidth: 2.4))
+            Circle()
+                .trim(from: 0, to: ratio > 0 ? max(ratio, 0.04) : 0)
+                .stroke(tint, style: StrokeStyle(lineWidth: 2.4, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+        }
+        .frame(width: 14, height: 14)
+        .padding(5) // 24pt 命中区，与其他控件对齐
+        .contentShape(Circle())
+        .onTapGesture { showContextManager = true }
+        .clickableCursor()
+        .help(usage != nil
+              ? "上下文用量 \(Int((ratio * 100).rounded()))%——点击查看详情与调整大小"
+              : "上下文用量与大小调整")
+        .popover(isPresented: $showContextManager, arrowEdge: .top) {
+            ContextUsageManagerPopover(usage: usage,
+                                       modelInputLimit: resolvedModelSelection?.model.contextInputTokens)
+        }
     }
 
     private func isCurrentSelection(provider: AIProviderConfig,
@@ -2029,6 +2027,370 @@ struct AIAssistantView: View {
     private var serverTriggerTitle: String {
         if let config = targetConfig { return config.displayName }
         if targetConfigID != nil { return "目标服务器已删除" }
-        return "选择服务器"
+        // TF-AI-STATUS-BAR：状态条正常态已隐藏，未选择语义由选择器自身表达
+        return "未选择目标"
+    }
+}
+
+// MARK: - 思考过程区块（reasoning_content 展示）
+//
+/// 对齐主流 AI 产品交互：思考中自动展开流式文本；正文开始后自动折叠，
+/// 用户可手动展开/收起（手动操作优先于自动行为）。
+/// 思考与执行过程块：思考中/任务执行中自动展开流式文本，结束后自动折叠（可手动展开）。
+/// steps 非空时把命令执行过程（工具调用、退出码、耗时、命令、输出）融进同一块内
+/// （TF-AI-REASONING-TASKS）；internal：供离屏渲染 / 生命周期复现测试直接构造。
+struct AIReasoningBlock: View {
+    let reasoning: String
+    /// true = 正文尚未开始输出（正在思考）
+    let thinking: Bool
+    /// 关联任务的执行步骤（融合展示，空 = 纯思考块）
+    var steps: [AITaskStep] = []
+    /// 关联任务是否仍在执行（执行中保持展开）
+    var taskRunning: Bool = false
+
+    @State private var userToggled = false
+    @State private var userExpanded = false
+
+    private var expanded: Bool { userToggled ? userExpanded : (thinking || taskRunning) }
+
+    private var headerText: String {
+        if thinking { return "思考中…" }
+        return steps.isEmpty ? "思考过程" : "思考与执行过程"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button {
+                userToggled = true
+                userExpanded.toggle()
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 7.5, weight: .semibold))
+                    Text(headerText)
+                        .font(.system(size: 9.5, weight: .medium))
+                    if thinking || taskRunning {
+                        // 轻量动态指示（省略号循环）
+                        Text("···")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(TermFlowPalette.accent)
+                            .opacity(0.7)
+                    }
+                    if !steps.isEmpty {
+                        Text("\(steps.filter { $0.state == .succeeded }.count)/\(steps.count)")
+                            .font(.system(size: 8, design: .monospaced))
+                            .foregroundStyle(TermFlowPalette.textTertiary)
+                    }
+                }
+                .foregroundStyle(TermFlowPalette.textTertiary)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .clickableCursor()
+            .help("模型的思考过程与命令执行记录；思考内容不作为对话历史发给模型")
+
+            if expanded {
+                if !reasoning.isEmpty {
+                    Text(reasoning)
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                        .padding(7)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7)
+                                .fill(TermFlowPalette.panelSubBackground)
+                        )
+                }
+                ForEach(steps) { step in
+                    AIReasoningStepRow(step: step)
+                }
+            }
+        }
+    }
+}
+
+/// 融进思考过程块的执行步骤行：状态 + 标题 + 退出码/耗时 + 命令 + 可折叠输出
+private struct AIReasoningStepRow: View {
+    let step: AITaskStep
+
+    @State private var showOutput = false
+
+    private var hasOutput: Bool { !step.stdout.isEmpty || !step.stderr.isEmpty }
+
+    private var stateIcon: String {
+        switch step.state {
+        case .succeeded: return "checkmark.circle.fill"
+        case .failed, .rejected: return "xmark.circle.fill"
+        case .cancelled: return "stop.circle"
+        case .skipped: return "arrow.uturn.forward.circle"
+        case .unknown: return "exclamationmark.triangle.fill"
+        case .awaitingApproval: return "hand.raised.fill"
+        case .pending: return "circle"
+        case .running: return "circle.dotted"
+        }
+    }
+
+    private var stateColor: Color {
+        switch step.state {
+        case .succeeded: return TermFlowPalette.statusOK
+        case .failed, .rejected, .cancelled: return TermFlowPalette.statusError
+        case .awaitingApproval, .unknown: return TermFlowPalette.statusWarn
+        case .running: return TermFlowPalette.accent
+        case .pending, .skipped: return TermFlowPalette.textTertiary
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 4) {
+                Image(systemName: stateIcon)
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(stateColor)
+                Text(step.title)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(TermFlowPalette.textSecondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if let exit = step.exitCode {
+                    Text("exit \(exit)")
+                        .font(.system(size: 8, design: .monospaced))
+                        .foregroundStyle(exit == 0 ? TermFlowPalette.statusOK
+                                                   : TermFlowPalette.statusError)
+                }
+                if let duration = step.duration {
+                    Text(String(format: "%.1fs", duration))
+                        .font(.system(size: 8, design: .monospaced))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                }
+                if step.state == .running {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.55)
+                        .frame(width: 10, height: 10)
+                }
+            }
+            if !step.commandText.isEmpty {
+                Text(step.commandText)
+                    .font(.system(size: 8.5, design: .monospaced))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                    .lineLimit(4)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if !step.errorMessage.isEmpty {
+                Text(step.errorMessage)
+                    .font(.system(size: 8.5))
+                    .foregroundStyle(TermFlowPalette.statusError)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if showOutput, hasOutput {
+                Text(step.stderr.isEmpty ? step.stdout
+                                            : "\(step.stdout)\n[stderr] \(step.stderr)")
+                    .font(.system(size: 8, design: .monospaced))
+                    .foregroundStyle(TermFlowPalette.textSecondary)
+                    .lineLimit(12)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(TermFlowPalette.panelBackground.opacity(0.6))
+                    )
+            }
+            if hasOutput {
+                Button {
+                    showOutput.toggle()
+                } label: {
+                    HStack(spacing: 2) {
+                        Image(systemName: showOutput ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 6.5, weight: .semibold))
+                        Text(showOutput ? "收起输出" : "输出")
+                            .font(.system(size: 8.5))
+                    }
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .clickableCursor()
+                .help("查看该步骤的命令输出（截断上限与执行记录一致）")
+            }
+        }
+        .padding(6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 7)
+                .fill(TermFlowPalette.panelSubBackground.opacity(0.7))
+        )
+    }
+}
+
+// MARK: - 上下文用量管理弹层（模型按钮左侧胶囊点击）
+//
+/// 用量详情（已用/总量、比例、分层明细）+ 上下文大小调整（分段档位按钮）。
+/// 调整写入 TerminalSettings.aiContextWindowTokens，下次发送即按新预算组织输入；
+/// 原始消息始终完整保存在本地，预算只影响本次发送的历史窗口。
+/// internal：供离屏渲染验证直接构造。
+struct ContextUsageManagerPopover: View {
+    let usage: AIContextUsage?
+    /// 所选模型的输入上限（contextInputTokens）；nil = 未配置，用通用档位
+    var modelInputLimit: Int? = nil
+
+    /// 档位本地镜像：保证点选后实时重渲染（TerminalSettings 不在本视图观察链上）
+    @State private var budgetTokens: Int = TerminalSettings.shared.aiContextWindowTokens
+
+    private var budget: Int { usage?.budgetTokens ?? budgetTokens }
+    private var used: Int { usage?.usedTokens ?? 0 }
+    private var ratio: Double {
+        budget > 0 ? min(1, Double(used) / Double(budget)) : 0
+    }
+    /// 档位随所选模型动态变化：已知上限三档（1/4、1/2、满额），小上限两档
+    private var steps: [Int] { AIModelNaming.contextBudgetTiers(modelInputLimit: modelInputLimit) }
+    private var stepIndex: Int { AIModelNaming.contextBudgetIndex(for: budgetTokens, in: steps) }
+    private var usageTint: Color { ratio > 0.85 ? TermFlowPalette.statusWarn : TermFlowPalette.accent }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            // 头部：标题 + 比例（右侧对齐，比例色随用量升高转警示）
+            HStack(alignment: .firstTextBaseline) {
+                Text("上下文用量")
+                    .font(.system(size: 11.5, weight: .semibold))
+                Spacer(minLength: 0)
+                Text(String(format: "%.0f%%", ratio * 100))
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(usageTint)
+            }
+            // 数值行 + 用量条
+            VStack(alignment: .leading, spacing: 6) {
+                Text("已使用 \(AIModelNaming.formatTokenCount(used)) / \(AIModelNaming.formatTokenCount(budget)) tokens（估算）")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(TermFlowPalette.textSecondary)
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(TermFlowPalette.segmentTrack)
+                        Capsule()
+                            .fill(usageTint)
+                            .frame(width: geo.size.width * ratio)
+                    }
+                }
+                .frame(height: 5)
+            }
+
+            usageRow("最近完整消息", usage.map { "\($0.recentMessageCount) 条" } ?? "尚无记录")
+            usageRow("较早内容摘要",
+                     usage.map { $0.compressed
+                         ? "已压缩 \($0.coveredMessageCount) 条 · \($0.summaryCharacters) 字"
+                         : "尚未压缩" } ?? "尚无记录")
+            usageRow("任务摘要",
+                     usage.map { $0.hasTaskDigest ? "已注入（运行中任务 / 待审批 / 未知状态）"
+                                                  : "无任务记录" } ?? "尚无记录")
+
+            Divider()
+
+            // 大小调整：分段档位按钮（2-3 档，等宽胶囊，选中态强调色填充）
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("上下文大小")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                    Spacer(minLength: 0)
+                    Text(tierCaption)
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(TermFlowPalette.textSecondary)
+                }
+                HStack(spacing: 6) {
+                    ForEach(steps.indices, id: \.self) { index in
+                        tierButton(index)
+                    }
+                }
+            }
+            Text(footerHint)
+                .font(.system(size: 9))
+                .foregroundStyle(TermFlowPalette.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .frame(width: 300)
+        .background(TermFlowPalette.panelBackground)
+        .onAppear {
+            let setting = TerminalSettings.shared.aiContextWindowTokens
+            if let limit = modelInputLimit, setting > limit {
+                // 当前预算超出所选模型上限：钳回上限并落盘，避免下次发送超限
+                budgetTokens = limit
+                TerminalSettings.shared.aiContextWindowTokens = limit
+            } else {
+                // 旧设置值可能不在当前模型的档位序列里（如旧默认 8K vs 档位 250K 起）：
+                // 吸附到最近档位并落盘，保证选中高亮与实际发送预算一致
+                let snapped = steps[AIModelNaming.contextBudgetIndex(for: setting, in: steps)]
+                budgetTokens = snapped
+                if snapped != setting {
+                    TerminalSettings.shared.aiContextWindowTokens = snapped
+                }
+            }
+        }
+    }
+
+    /// 右侧档位说明：默认档标「默认」，顶档且模型有上限时标「最大」
+    private var tierCaption: String {
+        if stepIndex == 0 { return "当前 \(AIModelNaming.formatTokenCount(budgetTokens)) · 默认" }
+        if steps.last == steps[stepIndex], modelInputLimit != nil {
+            return "当前 \(AIModelNaming.formatTokenCount(budgetTokens)) · 最大"
+        }
+        return "当前 \(AIModelNaming.formatTokenCount(budgetTokens))"
+    }
+
+    private func tierButton(_ index: Int) -> some View {
+        let selected = index == stepIndex
+        return Button {
+            let tokens = steps[index]
+            budgetTokens = tokens
+            TerminalSettings.shared.aiContextWindowTokens = tokens
+        } label: {
+            Text(AIModelNaming.formatTokenCount(steps[index]))
+                .font(.system(size: 10.5, weight: selected ? .semibold : .medium))
+                .monospacedDigit()
+                .foregroundStyle(selected ? usageTint : TermFlowPalette.textSecondary)
+                .frame(maxWidth: .infinity)
+                .frame(height: 26)
+                .background(
+                    RoundedRectangle(cornerRadius: 7)
+                        .fill(selected ? usageTint.opacity(0.12) : TermFlowPalette.segmentTrack)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7)
+                        .strokeBorder(selected ? usageTint.opacity(0.45) : .clear, lineWidth: 1)
+                )
+        }
+        .buttonStyle(.plain)
+        .clickableCursor()
+        .help("发送时保留 \(AIModelNaming.formatTokenCount(steps[index])) tokens 的历史窗口")
+    }
+
+    private var footerHint: String {
+        var hint = "上下文越大，发送时保留的完整历史越多；原始消息始终完整保存在本地，预算只影响本次发送给模型的内容。"
+        if let limit = modelInputLimit {
+            hint += "档位已按当前模型上限（\(AIModelNaming.formatTokenCount(limit))）约束。"
+        }
+        return hint
+    }
+
+    private func usageRow(_ title: String, _ value: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Text(title)
+                .font(.system(size: 9.5))
+                .foregroundStyle(TermFlowPalette.textTertiary)
+                .frame(width: 78, alignment: .leading)
+            Text(value)
+                .font(.system(size: 9.5))
+                .foregroundStyle(TermFlowPalette.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
     }
 }

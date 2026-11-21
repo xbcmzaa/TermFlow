@@ -8,7 +8,7 @@ import Foundation
 /// - 测试路径 `openDatabase(at:legacyJSONDir:)` 显式注入，绝不触碰真实用户数据
 enum AppDatabase {
 
-    private static let schemaVersion: Int64 = 22
+    private static let schemaVersion: Int64 = 23
 
     /// 惰性单例（生产路径）
     nonisolated(unsafe) private static var cached: SQLiteDatabase?
@@ -826,6 +826,34 @@ enum AppDatabase {
             CREATE INDEX IF NOT EXISTS idx_transfer_job_state
             ON transfer_job(state);
             """)
+        }
+
+        // MARK: v23 — 传输任务归属（工作区 / 栏位 / 协议）
+        //
+        // 只加列与索引，不重写表、不动历史数据。
+        // 为什么要落库：归属必须是「创建时」的事实，不能靠当前路径或名称推测；
+        // 重启后 `workspace_id` 找不到对应窗口时一律按「未分类」进入历史，
+        // 绝不因为路径相同就归到当时打开的工作区。
+        if current < 23 {
+            try db.exec("BEGIN IMMEDIATE")
+            do {
+                try addColumnIfMissing(db, table: "transfer_job",
+                                       column: "protocol",
+                                       definition: "TEXT NOT NULL DEFAULT 'sftp'")
+                try addColumnIfMissing(db, table: "transfer_job",
+                                       column: "workspace_id", definition: "TEXT")
+                try addColumnIfMissing(db, table: "transfer_job",
+                                       column: "origin_pane", definition: "TEXT")
+                try addColumnIfMissing(db, table: "transfer_job",
+                                       column: "workspace_label",
+                                       definition: "TEXT NOT NULL DEFAULT ''")
+                try db.exec("CREATE INDEX IF NOT EXISTS idx_transfer_job_workspace ON transfer_job(workspace_id, created_at DESC)")
+                try db.exec("CREATE INDEX IF NOT EXISTS idx_transfer_job_protocol ON transfer_job(protocol)")
+                try db.exec("COMMIT")
+            } catch {
+                try? db.exec("ROLLBACK")
+                throw error
+            }
         }
 
         // v22 表结构补齐：针对「transfer_job 已建但缺 temp_path」的半迁移库

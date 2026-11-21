@@ -92,15 +92,40 @@ enum WorkspacePaneLayout: String, CaseIterable, Hashable, Sendable {
     }
 }
 
+/// 单栏文件视图模式（P8-B）：列表 / 图标 / 详细信息
+enum PaneViewMode: String, CaseIterable, Codable, Hashable, Sendable {
+    case list
+    case icon
+    case detail
+
+    var label: String {
+        switch self {
+        case .list: return "列表"
+        case .icon: return "图标"
+        case .detail: return "详细信息"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .list: return "list.bullet"
+        case .icon: return "square.grid.2x2"
+        case .detail: return "list.bullet.rectangle"
+        }
+    }
+}
+
 /// 单栏排序键
-enum FileSortKey: String, CaseIterable, Hashable, Sendable {
+enum FileSortKey: String, CaseIterable, Codable, Hashable, Sendable {
     case name
+    case kind
     case size
     case modified
 
     var label: String {
         switch self {
         case .name: return "名称"
+        case .kind: return "类型"
         case .size: return "大小"
         case .modified: return "修改时间"
         }
@@ -109,17 +134,22 @@ enum FileSortKey: String, CaseIterable, Hashable, Sendable {
     var icon: String {
         switch self {
         case .name: return "textformat"
+        case .kind: return "doc.text.magnifyingglass"
         case .size: return "arrow.up.arrow.down"
         case .modified: return "clock"
         }
     }
 }
 
-/// 单栏的搜索 + 排序状态（左右两栏各自持有，互不影响）
-struct FilePaneQuery: Equatable, Sendable {
+/// 单栏的搜索 + 排序 + 过滤状态（左右两栏各自持有，互不影响）
+struct FilePaneQuery: Codable, Equatable, Sendable {
     var searchText: String = ""
     var sortKey: FileSortKey = .name
     var ascending: Bool = true
+    /// 显示隐藏文件（`.` 开头，本地与远程同规则）。默认关闭，符合 macOS 习惯。
+    var showsHidden: Bool = false
+    /// 按修改时间分组展示（今天 / 昨天 / 过去 7 天 / 本月 / 更早 / 未知时间）
+    var groupByTime: Bool = false
 
     /// 过滤 + 排序。目录恒在前（与 Finder 一致），同一键内再按升降序。
     /// 不改变入参、不缓存，视图每次求值时重算；条目量级由目录本身决定。
@@ -129,9 +159,15 @@ struct FilePaneQuery: Equatable, Sendable {
                   modified: (T) -> Date?,
                   isDirectory: (T) -> Bool) -> [T] {
         let keyword = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let filtered = keyword.isEmpty
-            ? items
-            : items.filter { name($0).lowercased().contains(keyword) }
+        let showsHidden = showsHidden
+        var filtered = items
+        // 隐藏文件过滤在搜索之前：`.` 开头一律视为隐藏，本地与远程同规则
+        if !showsHidden {
+            filtered = filtered.filter { !name($0).hasPrefix(".") }
+        }
+        if !keyword.isEmpty {
+            filtered = filtered.filter { name($0).lowercased().contains(keyword) }
+        }
 
         return filtered.sorted { lhs, rhs in
             let lDir = isDirectory(lhs)
@@ -143,6 +179,12 @@ struct FilePaneQuery: Equatable, Sendable {
                 let ordered = name(lhs).localizedStandardCompare(name(rhs))
                 if ordered == .orderedSame { return false }
                 return ascending ? ordered == .orderedAscending : ordered == .orderedDescending
+            case .kind:
+                // 类型：按扩展名分组（无扩展名排最前），同类型再按名称
+                let lKind = Self.kindKey(of: name(lhs))
+                let rKind = Self.kindKey(of: name(rhs))
+                if lKind != rKind { return ascending ? lKind < rKind : lKind > rKind }
+                return name(lhs).localizedStandardCompare(name(rhs)) == .orderedAscending
             case .size:
                 // 目录没有大小语义，按名称兜底
                 let lSize = size(lhs) ?? 0
@@ -166,6 +208,12 @@ struct FilePaneQuery: Equatable, Sendable {
                 }
             }
         }
+    }
+
+    /// 类型排序键：扩展名小写；无扩展名为空串（升序时排最前）
+    static func kindKey(of name: String) -> String {
+        guard let dot = name.lastIndex(of: "."), name.index(after: dot) < name.endIndex else { return "" }
+        return String(name[name.index(after: dot)...]).lowercased()
     }
 }
 
@@ -194,5 +242,104 @@ struct TransferPanelLayout: Equatable, Sendable {
     /// 收起后只保留标题条高度；展开恢复上次高度
     var resolvedHeight: CGFloat {
         collapsed ? 0 : TransferPanelLayout.clamp(height)
+    }
+}
+
+// MARK: - 时间分组（P8-B §B4）
+//
+// 分组只改变展示顺序的组织方式，不改变目录内容；
+// 文件夹始终优先（目录单独成段、置于所有时间组之前）。
+
+/// 修改时间的时间桶
+enum TimeGroupBucket: String, CaseIterable, Codable, Hashable, Sendable {
+    case today
+    case yesterday
+    case last7Days
+    case thisMonth
+    case older
+    case unknown
+
+    var label: String {
+        switch self {
+        case .today: return "今天"
+        case .yesterday: return "昨天"
+        case .last7Days: return "过去 7 天"
+        case .thisMonth: return "本月"
+        case .older: return "更早"
+        case .unknown: return "未知时间"
+        }
+    }
+
+    /// 纯函数判定：便于测试固定 now 与日历。
+    /// 顺序：今天 → 昨天 → 过去 7 天 → 本月（同年同月）→ 更早；无时间归 unknown。
+    /// 未来时间（时钟偏差等）归入「今天」，避免凭空多出一段。
+    static func bucket(for date: Date?, now: Date, calendar: Calendar = .current) -> TimeGroupBucket {
+        guard let date else { return .unknown }
+        let startOfToday = calendar.startOfDay(for: now)
+        if date >= startOfToday { return .today }
+        if let day1 = calendar.date(byAdding: .day, value: -1, to: startOfToday), date >= day1 {
+            return .yesterday
+        }
+        if let day7 = calendar.date(byAdding: .day, value: -7, to: startOfToday), date >= day7 {
+            return .last7Days
+        }
+        let current = calendar.dateComponents([.year, .month], from: now)
+        let target = calendar.dateComponents([.year, .month], from: date)
+        if current.year == target.year, current.month == target.month, target.month != nil {
+            return .thisMonth
+        }
+        return .older
+    }
+
+    /// 把已排序条目切成「文件夹 + 各时间组」段落。文件夹段落 title 固定，
+    /// 文件按桶归组；每段内部保持传入顺序（排序已在 apply 完成）。
+    static func sections<T>(from items: [T],
+                            now: Date,
+                            calendar: Calendar = .current,
+                            modified: (T) -> Date?,
+                            isDirectory: (T) -> Bool) -> [(bucket: TimeGroupBucket?, title: String, items: [T])] {
+        let directories = items.filter(isDirectory)
+        var byBucket: [TimeGroupBucket: [T]] = [:]
+        var orderedBuckets: [TimeGroupBucket] = []
+        for item in items where !isDirectory(item) {
+            let bucket = bucket(for: modified(item), now: now, calendar: calendar)
+            if byBucket[bucket] == nil { orderedBuckets.append(bucket) }
+            byBucket[bucket, default: []].append(item)
+        }
+
+        var result: [(bucket: TimeGroupBucket?, title: String, items: [T])] = []
+        if !directories.isEmpty {
+            result.append((bucket: nil, title: "文件夹", items: directories))
+        }
+        for bucket in TimeGroupBucket.allCases {
+            if let items = byBucket[bucket], !items.isEmpty {
+                result.append((bucket: bucket, title: bucket.label, items: items))
+            }
+        }
+        return result
+    }
+}
+
+// MARK: - 单栏显示偏好持久化（P8-B §B2）
+//
+// 视图模式 + 搜索/排序/隐藏文件/时间分组。按「左/右」两个键持久化到
+// UserDefaults，应用重启后恢复；两栏互不影响。
+
+struct FilePaneSettings: Codable, Equatable, Sendable {
+    var query = FilePaneQuery()
+    var viewMode: PaneViewMode = .list
+
+    private static func storageKey(_ side: String) -> String { "tf.workspace.\(side).display" }
+
+    /// 读取失败（无记录/损坏数据）一律回退默认值，不抛错阻断窗口打开
+    static func load(side: String, defaults: UserDefaults = .standard) -> FilePaneSettings {
+        guard let data = defaults.data(forKey: storageKey(side)) else { return FilePaneSettings() }
+        return (try? JSONDecoder().decode(FilePaneSettings.self, from: data)) ?? FilePaneSettings()
+    }
+
+    func save(side: String, defaults: UserDefaults = .standard) {
+        if let data = try? JSONEncoder().encode(self) {
+            defaults.set(data, forKey: FilePaneSettings.storageKey(side))
+        }
     }
 }

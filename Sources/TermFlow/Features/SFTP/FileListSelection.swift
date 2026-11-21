@@ -81,4 +81,37 @@ struct FileListSelection<ID: Hashable>: Equatable {
     func ordered(in order: [ID]) -> [ID] {
         order.filter { selected.contains($0) }
     }
+
+    /// 键盘 ↑/↓ 移动选择（P8-C2）。
+    /// - 普通移动：单选移动到相邻条目（越界停在首/尾）
+    /// - Shift 扩展：从锚点到目标位置的区间并入选择（锚点不变）
+    /// - 列表为空或目标不存在时不动，返回值表示是否发生移动
+    @discardableResult
+    mutating func keyboardMove(_ offset: Int, in order: [ID], extend: Bool) -> Bool {
+        guard !order.isEmpty else { return false }
+
+        if extend, let anchor, let anchorIndex = order.firstIndex(of: anchor) {
+            // Shift 扩展：以当前可见的最后一个选中项为起点继续延伸
+            let currentEnd = ordered(in: order).last.flatMap { order.firstIndex(of: $0) } ?? anchorIndex
+            let next = max(0, min(order.count - 1, currentEnd + offset))
+            let range = min(anchorIndex, next)...max(anchorIndex, next)
+            selected = Set(order[range])
+            return true
+        }
+
+        // 普通移动：起点为当前选中项位置，无选择时从列表端点开始
+        let startIndex: Int
+        if let last = ordered(in: order).last, let idx = order.firstIndex(of: last) {
+            startIndex = idx
+        } else if offset < 0 {
+            startIndex = order.count   // ↑ 从末尾进入 → 选中最后一项
+        } else {
+            startIndex = -1            // ↓ 从顶部进入 → 选中第一项
+        }
+        let next = max(0, min(order.count - 1, startIndex + offset))
+        let target = order[next]
+        selected = [target]
+        anchor = target
+        return true
+    }
 }

@@ -9,6 +9,34 @@ import NIOSSH
 // 起一个真实 SFTP-over-SSH 本地服务端（走完整 Citadel 协议栈），
 // 提供远端目录、本地目录、已连接会话与可观测的读写延迟。
 
+/// 真机 shell exec 代理：在测试机上执行 `/bin/sh -c <command>`。
+///
+/// 智能上传的远端阶段（解压/校验/合并）必须在**真实 shell** 上验证，
+/// 用桩会掩盖引号、路径、权限这些最容易出错的地方。
+final class RealShellExec: ExecDelegate {
+    struct Context: ExecCommandContext {
+        let process: Process
+        func terminate() async throws { process.terminate() }
+    }
+
+    func start(command: String, outputHandler: ExecOutputHandler) async throws -> ExecCommandContext {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", command]
+        process.standardInput = outputHandler.stdinPipe
+        process.standardOutput = outputHandler.stdoutPipe
+        process.standardError = outputHandler.stderrPipe
+        nonisolated(unsafe) let handler = outputHandler
+        process.terminationHandler = { finished in
+            handler.succeed(exitCode: Int(finished.terminationStatus))
+        }
+        try process.run()
+        return Context(process: process)
+    }
+
+    func setEnvironmentValue(_ value: String, forKey key: String) async throws {}
+}
+
 @MainActor
 struct TransferHarness {
 
@@ -24,7 +52,8 @@ struct TransferHarness {
                      writeDelay: Duration = .zero,
                      listDelay: Duration = .zero,
                      username: String = "tester",
-                     faults: SFTPFaults = SFTPFaults()) async throws -> TransferHarness {
+                     faults: SFTPFaults = SFTPFaults(),
+                     enableExec: Bool = true) async throws -> TransferHarness {
         let fm = FileManager.default
         let remoteRoot = fm.temporaryDirectory
             .appendingPathComponent("tf-remote-\(UUID().uuidString)", isDirectory: true)
@@ -67,6 +96,11 @@ struct TransferHarness {
         }
         let port = chosenPort
         server.enableSFTP(withDelegate: delegate)
+        // 文件夹智能上传要在「远端」执行 tar/find/mv，所以测试服务端必须支持 exec。
+        // 需要模拟「远端没有 shell 能力」时传 enableExec: false。
+        if enableExec {
+            server.enableExec(withDelegate: RealShellExec())
+        }
 
         var config = SessionConfig()
         config.host = "127.0.0.1"

@@ -1038,6 +1038,10 @@ struct VNCWorkspaceView: View {
     @ObservedObject var model: VNCWindowModel
     var isDetached: Bool = false
     var onToggleDetached: (() -> Void)? = nil
+    /// 全部会话配置：只用于解析用户**显式指定**的 SSH/SFTP 备用连接（不自动匹配主机）
+    var fallbackSessions: [SessionConfig] = []
+    /// 打开备用连接的文件工作区
+    var onOpenFallback: ((UUID) -> Void)? = nil
     @ObservedObject private var settings = TerminalSettings.shared
 
     var body: some View {
@@ -1056,6 +1060,9 @@ struct VNCWorkspaceView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            // P8-G：VNC 没有可用文件通道时，明确告知并给出 SSH/SFTP 备用方案
+            fileTransferBar
 
             // v0.31.0：桌面快捷动作栏（按环境过滤；全屏/按键成对发送）
             VNCQuickActionsBar(model: model,
@@ -1087,6 +1094,60 @@ struct VNCWorkspaceView: View {
             }
         }
         // 标签切换不停止连接——关闭标签由 AppState.close 统一 model.stop()
+    }
+
+    // MARK: 文件传输（P8-G）
+
+    /// 能力检测输入：当前客户端未实现任何 VNC 文件通道（如实声明，不假装支持）
+    private var capability: VNCFileTransferCapability {
+        VNCFileTransferProbe.evaluate(.currentClient)
+    }
+
+    private var fallback: VNCFallbackResolver.Resolution {
+        VNCFallbackResolver.resolve(for: model.config, sessions: fallbackSessions)
+    }
+
+    /// 只在连接成功且确实没有可用文件通道时出现；不占用桌面区域，不影响远程画面
+    @ViewBuilder
+    private var fileTransferBar: some View {
+        if model.phase == .connected, capability.needsFallback {
+            HStack(spacing: 8) {
+                Image(systemName: "folder.badge.questionmark")
+                    .font(.system(size: 10))
+                    .foregroundStyle(TermFlowPalette.statusWarn)
+                Text(capability.title)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(TermFlowPalette.textPrimary)
+                if let session = fallback.session {
+                    Text("文件传输通过 SSH/SFTP：\(session.displayName)")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(TermFlowPalette.textSecondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 6)
+                    Button("打开文件工作区") {
+                        onOpenFallback?(session.id)
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 10))
+                    .foregroundStyle(TermFlowPalette.accent)
+                    .clickableCursor()
+                } else {
+                    Text(fallback.brokenLink
+                         ? "已配置的备用连接不存在（可能已被删除），请重新指定"
+                         : "在 会话设置 › VNC › 文件传输备用连接 里指定一台 SSH/SFTP 服务器")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                        .lineLimit(2)
+                    Spacer(minLength: 6)
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 26)
+            .background(TermFlowPalette.statusWarn.opacity(0.10))
+            .overlay(alignment: .top) {
+                Rectangle().fill(TermFlowPalette.divider).frame(height: 1)
+            }
+        }
     }
 
     /// 独立窗口使用与 RDP 一致的隐藏标题栏样式：38pt 顶部条 + 左侧会话胶囊

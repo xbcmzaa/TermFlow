@@ -61,6 +61,11 @@ struct ProtocolSettings: Codable, Hashable, Sendable {
     var viewOnly: Bool = false
     var shared: Bool = true
 
+    // 文件传输备用连接（P8-G）
+    /// VNC/RDP 自身不具备可用的文件通道时，用户显式指定的 SSH/SFTP 配置。
+    /// nil = 未配置：**不自动按主机名匹配**，避免连到"看起来像"的另一台机器。
+    var fileFallbackSessionID: UUID? = nil
+
     // 命令中心（v0.31.0；全部可选，旧 JSON 无此字段 → nil，完全兼容）
     /// 手动指定设备环境（TargetEnvironment rawValue，如 network.cisco-ios / desktop.windows）；
     /// nil = 自动识别（SSH 依据 osName），识别不出按未识别保守过滤

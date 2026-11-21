@@ -340,3 +340,208 @@ struct WorkspaceTransferPanelSnapshotTests {
         #expect(png.count > 2_000)
     }
 }
+
+// MARK: - P8-B：视图模式 / 类型排序 / 隐藏文件 / 时间分组 / 偏好持久化
+
+@Suite("文件工作区视图与排序（P8-B）")
+struct FilePaneViewAndSortTests {
+
+    // MARK: 视图模式
+
+    @Test func 视图模式覆盖三种且可编解码() throws {
+        #expect(PaneViewMode.allCases == [.list, .icon, .detail])
+        for mode in PaneViewMode.allCases {
+            let data = try JSONEncoder().encode(mode)
+            #expect(try JSONDecoder().decode(PaneViewMode.self, from: data) == mode)
+            #expect(!mode.label.isEmpty)
+            #expect(!mode.icon.isEmpty)
+        }
+    }
+
+    // MARK: 类型排序
+
+    private struct Item {
+        let name: String
+        let size: UInt64?
+        let modified: Date?
+        let isDirectory: Bool
+    }
+
+    private func sort(_ items: [Item], query: FilePaneQuery) -> [Item] {
+        query.apply(to: items,
+                    name: { $0.name },
+                    size: { $0.size },
+                    modified: { $0.modified },
+                    isDirectory: { $0.isDirectory })
+    }
+
+    @Test func 类型排序按扩展名分组且同类型按名称() {
+        let items: [Item] = [
+            Item(name: "zeta.txt", size: 1, modified: nil, isDirectory: false),
+            Item(name: "alpha.md", size: 1, modified: nil, isDirectory: false),
+            Item(name: "beta.txt", size: 1, modified: nil, isDirectory: false),
+            Item(name: "无扩展名", size: 1, modified: nil, isDirectory: false),
+        ]
+        let result = sort(items, query: FilePaneQuery(sortKey: .kind, ascending: true))
+        #expect(result.map(\.name) == ["无扩展名", "alpha.md", "beta.txt", "zeta.txt"])
+    }
+
+    @Test func 类型排序降序时目录仍在最前() {
+        let items: [Item] = [
+            Item(name: "b.txt", size: 1, modified: nil, isDirectory: false),
+            Item(name: "a.md", size: 1, modified: nil, isDirectory: false),
+            Item(name: "zdir", size: nil, modified: nil, isDirectory: true),
+        ]
+        let result = sort(items, query: FilePaneQuery(sortKey: .kind, ascending: false))
+        #expect(result.first?.isDirectory == true, "降序不得把目录反转到文件之后")
+        #expect(result.map(\.name).dropFirst() == ["b.txt", "a.md"])
+    }
+
+    @Test func 扩展名键大小写不敏感且无扩展名排最前() {
+        #expect(FilePaneQuery.kindKey(of: "Photo.JPG") == "jpg")
+        #expect(FilePaneQuery.kindKey(of: "Makefile") == "")
+        #expect(FilePaneQuery.kindKey(of: "archive.tar.gz") == "gz")
+        #expect(FilePaneQuery.kindKey(of: "ending.") == "", "以点结尾视为无扩展名")
+    }
+
+    // MARK: 隐藏文件
+
+    @Test func 隐藏文件默认不显示且开关后恢复() {
+        let items: [Item] = [
+            Item(name: ".DS_Store", size: 1, modified: nil, isDirectory: false),
+            Item(name: "readme.md", size: 1, modified: nil, isDirectory: false),
+            Item(name: ".git", size: nil, modified: nil, isDirectory: true),
+        ]
+        var query = FilePaneQuery()
+        #expect(sort(items, query: query).map(\.name) == ["readme.md"])
+        query.showsHidden = true
+        #expect(sort(items, query: query).map(\.name).contains(".git"))
+        #expect(sort(items, query: query).count == 3)
+    }
+
+    @Test func 隐藏过滤与搜索叠加() {
+        let items: [Item] = [
+            Item(name: ".secret.txt", size: 1, modified: nil, isDirectory: false),
+            Item(name: "notes.txt", size: 1, modified: nil, isDirectory: false),
+        ]
+        var query = FilePaneQuery()
+        query.searchText = "txt"
+        #expect(sort(items, query: query).map(\.name) == ["notes.txt"])
+        query.showsHidden = true
+        #expect(sort(items, query: query).count == 2)
+    }
+
+    // MARK: 时间分组
+
+    private var calendar: Calendar {
+        var c = Calendar(identifier: .gregorian)
+        c.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+        return c
+    }
+
+    private func date(_ string: String) -> Date {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+        return formatter.date(from: string)!
+    }
+
+    private let now = date_static("2026-11-19 22:00:00")
+
+    @Test func 时间桶判定覆盖任务书全部区间() {
+        #expect(TimeGroupBucket.bucket(for: date("2026-11-19 09:00:00"), now: now, calendar: calendar) == .today)
+        #expect(TimeGroupBucket.bucket(for: date("2026-11-18 23:59:59"), now: now, calendar: calendar) == .yesterday)
+        #expect(TimeGroupBucket.bucket(for: date("2026-11-16 12:00:00"), now: now, calendar: calendar) == .last7Days)
+        #expect(TimeGroupBucket.bucket(for: date("2026-11-05 08:00:00"), now: now, calendar: calendar) == .thisMonth)
+        #expect(TimeGroupBucket.bucket(for: date("2026-10-31 23:00:00"), now: now, calendar: calendar) == .older)
+        #expect(TimeGroupBucket.bucket(for: nil, now: now, calendar: calendar) == .unknown)
+        // 未来时间（时钟偏差）归入今天，不凭空多段
+        #expect(TimeGroupBucket.bucket(for: date("2026-11-20 08:00:00"), now: now, calendar: calendar) == .today)
+    }
+
+    @Test func 分组段落目录在前组按日历顺序() {
+        struct Entry { let name: String; let modified: Date?; let isDirectory: Bool }
+        let entries: [Entry] = [
+            Entry(name: "older-file", modified: date("2026-01-01 00:00:00"), isDirectory: false),
+            Entry(name: "today-file", modified: date("2026-11-19 10:00:00"), isDirectory: false),
+            Entry(name: "subdir", modified: nil, isDirectory: true),
+            Entry(name: "yesterday-file", modified: date("2026-11-18 12:00:00"), isDirectory: false),
+            Entry(name: "no-time-file", modified: nil, isDirectory: false),
+        ]
+        let sections = TimeGroupBucket.sections(from: entries,
+                                                now: now,
+                                                calendar: calendar,
+                                                modified: { $0.modified },
+                                                isDirectory: { $0.isDirectory })
+        // 文件夹段固定在最前
+        #expect(sections.first?.bucket == nil)
+        #expect(sections.first?.title == "文件夹")
+        #expect(sections.first?.items.map(\.name) == ["subdir"])
+        // 组顺序：今天 → 昨天 → 更早 → 未知时间（只包含非空组）
+        let bucketOrder = sections.compactMap(\.bucket)
+        #expect(bucketOrder == [.today, .yesterday, .older, .unknown])
+        #expect(sections[1].items.map(\.name) == ["today-file"])
+        #expect(sections[2].items.map(\.name) == ["yesterday-file"])
+        #expect(sections[3].items.map(\.name) == ["older-file"])
+        #expect(sections[4].items.map(\.name) == ["no-time-file"])
+    }
+
+    @Test func 关闭分组时整栏一段且不含文件夹标题() {
+        struct Entry { let name: String; let modified: Date?; let isDirectory: Bool }
+        let entries: [Entry] = [
+            Entry(name: "dir", modified: nil, isDirectory: true),
+            Entry(name: "file", modified: date("2026-11-19 10:00:00"), isDirectory: false),
+        ]
+        let sections = TimeGroupBucket.sections(from: entries,
+                                                now: now,
+                                                calendar: calendar,
+                                                modified: { $0.modified },
+                                                isDirectory: { $0.isDirectory })
+        #expect(sections.count == 2)
+        #expect(sections[0].title == "文件夹")
+        #expect(sections[1].title == "今天")
+    }
+
+    // MARK: 偏好持久化
+
+    @Test func 偏好序列化往返保持全部字段() throws {
+        var settings = FilePaneSettings()
+        settings.query.searchText = "log"
+        settings.query.sortKey = .kind
+        settings.query.ascending = false
+        settings.query.showsHidden = true
+        settings.query.groupByTime = true
+        settings.viewMode = .icon
+
+        let data = try JSONEncoder().encode(settings)
+        let restored = try JSONDecoder().decode(FilePaneSettings.self, from: data)
+        #expect(restored == settings)
+    }
+
+    @Test func 偏好存取走独立栏位键且损坏数据回退默认() {
+        let suiteName = "p8b-test-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        var settings = FilePaneSettings()
+        settings.viewMode = .detail
+        settings.query.sortKey = .modified
+        settings.save(side: "left", defaults: defaults)
+
+        #expect(FilePaneSettings.load(side: "left", defaults: defaults) == settings)
+        // 右栏键独立，读不到左栏的写入
+        #expect(FilePaneSettings.load(side: "right", defaults: defaults) == FilePaneSettings())
+
+        defaults.set(Data("not json".utf8), forKey: "tf.workspace.left.display")
+        #expect(FilePaneSettings.load(side: "left", defaults: defaults) == FilePaneSettings(),
+                "损坏数据必须回退默认值，不能阻断窗口打开")
+    }
+}
+
+/// 测试用固定「当前时间」（类型属性不能在 let 初始化里引用实例方法，故单独放置）
+private func date_static(_ string: String) -> Date {
+    let formatter = DateFormatter()
+    formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+    formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+    return formatter.date(from: string)!
+}

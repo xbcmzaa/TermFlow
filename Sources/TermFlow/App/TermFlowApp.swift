@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Quartz
 
 /// 主窗口标题栏融合处理：
 /// SwiftUI `.hiddenTitleBar` 隐藏标题但标题栏区域仍渲染系统底色（实测 macOS 27.2 SDK）。
@@ -50,6 +51,26 @@ final class TermFlowAppDelegate: NSObject, NSApplicationDelegate {
         for item in appMenu.items where item.title == "Settings…" || item.title == "Preferences…" {
             appMenu.removeItem(item)
         }
+    }
+
+    // MARK: - Quick Look 面板控制（TF-FMTS P8-E）
+    //
+    // QLPreviewPanel 在显示前沿响应链询问 `acceptsPreviewPanelControl:`，第一个返回 true
+    // 的对象成为面板控制者；**无人接受时面板立即自行收起**（用户看到的就是「闪现一下」）。
+    // SwiftUI 视图树里的 background NSView 不是「首要响应者的祖先」，通常收不到这条询问，
+    // 因此把接受点放在 App 代理：NSApp.nextResponder 恒为 delegate，链尾必达。
+    // 面板是否真有内容由 QuickLookPanelBridge 登记（仅预览打开期间非空）。
+
+    override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel) -> Bool {
+        QuickLookPanelBridge.controller != nil
+    }
+
+    override func beginPreviewPanelControl(_ panel: QLPreviewPanel) {
+        QuickLookPanelBridge.controller?.attachToPanel(panel)
+    }
+
+    override func endPreviewPanelControl(_ panel: QLPreviewPanel) {
+        QuickLookPanelBridge.controller?.detachFromPanel(panel)
     }
 
 #if DEBUG
@@ -790,18 +811,9 @@ struct TermFlowApp: App {
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 900, height: 680)
 
-        // v0.28.67：命令补全管理（命令补全的置顶/频次/加锁/删除 + 自定义命令）
-        // B4：窗口标题由「命令管理」改为「命令补全管理」——旧「命令管理」弹窗已删除，
-        //     再用同名会让用户把两个不同语义的东西当成同一个入口。
-        Window("命令补全管理", id: CommandCompletionManagerView.windowID) {
-            CommandCompletionManagerView()
-                .tint(settings.accentTintColor)
-        }
-        .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 780, height: 600)
-
         // 命令管理 / 配置统一在「设置 › 终端与命令」（快捷命令 / 命令补全两个独立分区）。
-        // 不再提供独立的命令中心窗口：设置负责管理，终端负责使用。
+        // 不再提供任何独立窗口：补全命令管理已内嵌在「命令补全」设置页中，
+        // 设置负责管理，终端负责使用。
 
         // v0.13.0：SFTP 浏览器窗口（本地 ↔ 远程；双向拖拽 / 智能上传 / 断点续传 / 预览 / Chmod）
         // v0.19.2：改名「SFTP 浏览器」；红绿灯融合（同主窗口）；外观跟随设置的字体/颜色外观项

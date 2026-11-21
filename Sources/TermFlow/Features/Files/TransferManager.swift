@@ -31,6 +31,8 @@ final class TransferManager: ObservableObject {
     @Published private(set) var quarantines: [TransferQuarantineRecord] = []
     /// 历史（终态，新→旧）
     @Published private(set) var history: [TransferJob] = []
+    /// 入队前目录扫描活动（P8-D6）：瞬态、不落库；扫描中断不产生任务，无需持久化
+    @Published private(set) var scans: [TransferScanActivity] = []
 
     /// 被隔离的目标键（保留给调度/UI 的只读查询）
     var quarantinedTargets: Set<String> {
@@ -135,7 +137,8 @@ final class TransferManager: ObservableObject {
     func enqueueUpload(local url: URL,
                        to remoteDir: String,
                        remoteName: String? = nil,
-                       session: SFTPSession) async -> [UUID] {
+                       session: SFTPSession,
+                       origin: TransferOrigin = .unattributed) async -> [UUID] {
         ensureBootstrap()
         guard acceptsNewJobs else { return [] }   // 退出中：不再接收新任务
         var isDir: ObjCBool = false
@@ -145,9 +148,28 @@ final class TransferManager: ObservableObject {
         if isDir.boolValue {
             // D-7：目录重命名必须作用于**实际目标根目录**，子项相对路径都基于它
             let base = join(remoteDir, remoteName ?? url.lastPathComponent)
+            // P8-D6：整树枚举期间队列里没有任何任务，必须用扫描活动如实呈现进度
+            let scanID = UUID()
+            beginScan(TransferScanActivity(id: scanID,
+                                           phaseLabel: "正在扫描目录",
+                                           rootName: url.lastPathComponent,
+                                           kindLabel: "上传",
+                                           scannedFiles: 0,
+                                           scannedDirectories: 0,
+                                           discoveredBytes: 0,
+                                           startedAt: Date()))
             let enumeration = await Task.detached(priority: .userInitiated) {
-                TransferManager.collectTree(at: url)
+                TransferManager.collectTree(at: url) { progress in
+                    Task { @MainActor [weak self] in
+                        self?.updateScan(id: scanID) {
+                            $0.scannedFiles = progress.files
+                            $0.scannedDirectories = progress.directories
+                            $0.discoveredBytes = progress.bytes
+                        }
+                    }
+                }
             }.value
+            endScan(id: scanID)
             guard !Task.isCancelled else { return [] }
             let tree = enumeration
             // 目录任务：只建目录（空目录也能创建），不产生文件传输
@@ -210,12 +232,16 @@ final class TransferManager: ObservableObject {
 
     /// 下载：目录递归展开为文件任务（先建本地目录结构，再逐文件入队）
     @discardableResult
-    func enqueueDownload(entries: [RemoteEntry], to localDir: URL, session: SFTPSession) async -> [UUID] {
+    func enqueueDownload(entries: [RemoteEntry],
+                         to localDir: URL,
+                         session: SFTPSession,
+                         origin: TransferOrigin = .unattributed) async -> [UUID] {
         ensureBootstrap()
         guard acceptsNewJobs else { return [] }
         var created: [UUID] = []
         for entry in entries {
-            created.append(contentsOf: await expandDownload(entry, into: localDir, session: session))
+            created.append(contentsOf: await expandDownload(entry, into: localDir,
+                                                            session: session, origin: origin))
         }
         return created
     }
@@ -225,15 +251,18 @@ final class TransferManager: ObservableObject {
     func enqueueDownload(entry: RemoteEntry,
                          to localDir: URL,
                          localName: String? = nil,
-                         session: SFTPSession) async -> [UUID] {
+                         session: SFTPSession,
+                         origin: TransferOrigin = .unattributed) async -> [UUID] {
         ensureBootstrap()
-        return await expandDownload(entry, into: localDir, localName: localName, session: session)
+        return await expandDownload(entry, into: localDir, localName: localName,
+                                    session: session, origin: origin)
     }
 
     private func expandDownload(_ entry: RemoteEntry,
                                 into localDir: URL,
                                 localName: String? = nil,
-                                session: SFTPSession) async -> [UUID] {
+                                session: SFTPSession,
+                                origin: TransferOrigin) async -> [UUID] {
         if entry.isDirectory {
             let dirURL = localDir.appendingPathComponent(entry.name, isDirectory: true)
             try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
@@ -242,7 +271,8 @@ final class TransferManager: ObservableObject {
                let children = try? await session.transferEndpointList(path: entry.absolutePath) {
                 for child in children {
                     if Task.isCancelled { break }
-                    ids.append(contentsOf: await expandDownload(child, into: dirURL, session: session))
+                    ids.append(contentsOf: await expandDownload(child, into: dirURL,
+                                                                session: session, origin: origin))
                 }
             }
             return ids
@@ -254,7 +284,8 @@ final class TransferManager: ObservableObject {
                           sourcePath: entry.absolutePath,
                           targetPath: target.path,
                           total: entry.size,
-                          session: session)
+                          session: session,
+                          origin: origin)
         register(job, session: session)
         enqueueWorker(job.id)
         return [job.id]
@@ -267,7 +298,8 @@ final class TransferManager: ObservableObject {
                                from source: SFTPSession,
                                to target: SFTPSession,
                                targetDir: String,
-                               targetName: String? = nil) -> UUID {
+                               targetName: String? = nil,
+                               origin: TransferOrigin = .unattributed) -> UUID {
         ensureBootstrap()
         let finalName = targetName ?? entry.name
         let targetPath = join(targetDir, finalName)
@@ -276,7 +308,8 @@ final class TransferManager: ObservableObject {
                           sourcePath: entry.absolutePath,
                           targetPath: targetPath,
                           total: entry.size,
-                          session: source)
+                          session: source,
+                          origin: origin)
         job.targetConnectionID = target.config.id
         job.targetLabel = "\(target.config.username)@\(target.config.host):\(targetPath)"
         job.isDirectory = entry.isDirectory
@@ -300,7 +333,8 @@ final class TransferManager: ObservableObject {
                                from source: SFTPSession,
                                to target: SFTPSession,
                                targetDir: String,
-                               targetNames: [String?]? = nil) async -> [UUID] {
+                               targetNames: [String?]? = nil,
+                               origin: TransferOrigin = .unattributed) async -> [UUID] {
         ensureBootstrap()
         var created: [UUID] = []
         for (offset, entry) in entries.enumerated() {
@@ -309,12 +343,14 @@ final class TransferManager: ObservableObject {
                                                  from: source,
                                                  to: target,
                                                  targetDir: targetDir,
-                                                 targetName: name))
+                                                 targetName: name,
+                                                 origin: origin))
             if entry.isDirectory {
                 created.append(contentsOf: await expandRelay(entry,
                                                              source: source,
                                                              target: target,
-                                                             targetDir: join(targetDir, entry.name)))
+                                                             targetDir: join(targetDir, entry.name),
+                                                             origin: origin))
             }
         }
         return created
@@ -323,7 +359,8 @@ final class TransferManager: ObservableObject {
     private func expandRelay(_ entry: RemoteEntry,
                              source: SFTPSession,
                              target: SFTPSession,
-                             targetDir: String) async -> [UUID] {
+                             targetDir: String,
+                             origin: TransferOrigin) async -> [UUID] {
         guard !Task.isCancelled,
               let children = try? await source.transferEndpointList(path: entry.absolutePath) else {
             return []
@@ -334,9 +371,154 @@ final class TransferManager: ObservableObject {
             ids.append(contentsOf: await enqueueRemoteToRemote(entries: [child],
                                                                from: source,
                                                                to: target,
-                                                               targetDir: targetDir))
+                                                               targetDir: targetDir,
+                                                               origin: origin))
         }
         return ids
+    }
+
+    // MARK: 本地跨栏复制（P8-C4）
+
+    /// 本地 A → 本地 B：目录后台递归展开（与上传同一模式），文件任务走 `.localCopy`。
+    /// `targetNames` 为冲突策略解析后的最终名（与 sourceNames 一一对应；nil = 原名）。
+    /// 调用方需先做 `LocalFileCopier.validate` 防护；此处对每项再校验一次。
+    @discardableResult
+    func enqueueLocalCopy(urls: [URL],
+                          to destinationDirectory: URL,
+                          targetNames: [String?]? = nil,
+                          origin: TransferOrigin = .unattributed) async -> [UUID] {
+        ensureBootstrap()
+        guard acceptsNewJobs else { return [] }
+        var created: [UUID] = []
+
+        for (offset, url) in urls.enumerated() {
+            let name = targetNames.flatMap { $0.count > offset ? $0[offset] : nil }
+            // 双保险：即使 UI 层已校验，这里再拦一次（失败静默跳过并在任务中心如实登记）
+            do {
+                try LocalFileCopier.validate(source: url,
+                                             destinationDirectory: destinationDirectory,
+                                             targetName: name)
+            } catch {
+                var job = TransferJob(kind: .localCopy,
+                                      sourceName: url.lastPathComponent,
+                                      destination: destinationDirectory.path,
+                                      totalBytes: nil)
+                job.state = .failed(error.localizedDescription)
+                job.finishedAt = Date()
+                job.sourceLabel = url.path
+                job.targetLabel = destinationDirectory.path
+                job.applyOrigin(origin, fallback: .local)
+                allJobs.append(job)
+                publish(force: true)
+                created.append(job.id)   // 防护拦截也如实登记 ID，UI/测试可追踪
+                continue
+            }
+
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
+
+            let targetRoot = destinationDirectory.appendingPathComponent(name ?? url.lastPathComponent)
+
+            if isDir.boolValue {
+                let root = url
+                let base = targetRoot.path
+                // P8-D6：本机复制目录的整树扫描同样用活动如实呈现（数字来自真实枚举）
+                let scanID = UUID()
+                beginScan(TransferScanActivity(id: scanID,
+                                               phaseLabel: "正在扫描目录",
+                                               rootName: url.lastPathComponent,
+                                               kindLabel: "本机复制",
+                                               scannedFiles: 0,
+                                               scannedDirectories: 0,
+                                               discoveredBytes: 0,
+                                               startedAt: Date()))
+                let tree = await Task.detached(priority: .userInitiated) {
+                    (try? LocalFileCopier.scan(source: root, targetName: nil) { progress in
+                        Task { @MainActor [weak self] in
+                            self?.updateScan(id: scanID) {
+                                $0.scannedFiles = progress.files
+                                $0.scannedDirectories = progress.directories
+                                $0.discoveredBytes = progress.bytes
+                            }
+                        }
+                    }) ?? LocalFileCopier.ScanResult()
+                }.value
+                endScan(id: scanID)
+
+                if tree.files.isEmpty {
+                    var dirJob = TransferJob(kind: .localCopy,
+                                             sourceName: url.lastPathComponent,
+                                             destination: base,
+                                             totalBytes: nil)
+                    dirJob.isDirectory = true
+                    dirJob.sourcePath = url.path
+                    dirJob.targetPath = base
+                    dirJob.sourceLabel = url.path
+                    dirJob.targetLabel = base
+                    dirJob.state = acceptsNewJobs ? .queued : .cancelled
+                    if !acceptsNewJobs { dirJob.finishedAt = Date() }
+                    dirJob.applyOrigin(origin, fallback: .local)
+                    allJobs.append(dirJob)
+                    publish(force: true)
+                    if acceptsNewJobs { enqueueWorker(dirJob.id) }
+                    created.append(dirJob.id)
+                    continue
+                }
+                // 子目录任务：保证空目录与嵌套结构一致
+                for relative in tree.directories {
+                    var dirJob = TransferJob(kind: .localCopy,
+                                             sourceName: relative,
+                                             destination: join(base, relative),
+                                             totalBytes: nil)
+                    dirJob.isDirectory = true
+                    dirJob.sourcePath = join(url.path, relative)
+                    dirJob.targetPath = join(base, relative)
+                    dirJob.sourceLabel = dirJob.sourcePath ?? ""
+                    dirJob.targetLabel = dirJob.targetPath ?? ""
+                    dirJob.applyOrigin(origin, fallback: .local)
+                    allJobs.append(dirJob)
+                    publish(force: true)
+                    enqueueWorker(dirJob.id)
+                    created.append(dirJob.id)
+                }
+                for (fileURL, relative, size) in tree.files {
+                    var job = makeLocalCopyJob(fileURL: fileURL,
+                                               targetPath: join(base, relative),
+                                               displayName: relative,
+                                               total: size)
+                    job.applyOrigin(origin, fallback: .local)
+                    register(job, session: nil)
+                    enqueueWorker(job.id)
+                    created.append(job.id)
+                }
+            } else {
+                let size = LocalTransferHandle.size(at: url)
+                var job = makeLocalCopyJob(fileURL: url,
+                                           targetPath: targetRoot.path,
+                                           displayName: url.lastPathComponent,
+                                           total: size)
+                job.applyOrigin(origin, fallback: .local)
+                register(job, session: nil)
+                enqueueWorker(job.id)
+                created.append(job.id)
+            }
+        }
+        return created
+    }
+
+    /// 本地复制任务的公共字段；`session` 传 nil（无 SFTP 会话参与）
+    private func makeLocalCopyJob(fileURL: URL, targetPath: String, displayName: String, total: UInt64?) -> TransferJob {
+        var job = TransferJob(kind: .localCopy,
+                              sourceName: displayName,
+                              destination: targetPath,
+                              totalBytes: total)
+        job.sourcePath = fileURL.path
+        job.targetPath = targetPath
+        job.localPath = fileURL.path
+        job.remotePath = nil
+        job.sourceLabel = fileURL.path
+        job.targetLabel = targetPath
+        return job
     }
 
     // MARK: - 控制
@@ -426,6 +608,128 @@ final class TransferManager: ObservableObject {
 
     func jobs(for sessionID: UUID) -> [TransferJob] {
         allJobs.filter { $0.sessionID == sessionID }
+    }
+
+    // MARK: - 作用域（P8-G）
+    //
+    // 三个入口共用同一份 allJobs，只是判据不同（见 TransferScope）。
+    // 这里不复制任务、不另建集合，避免出现两份状态。
+
+    /// 排序：运行 → 排队 → 暂停/中断 → 失败 → 终态；同级按创建时间倒序
+    static func displayOrder(_ a: TransferJob, _ b: TransferJob) -> Bool {
+        let ra = stateRank(a.state)
+        let rb = stateRank(b.state)
+        if ra != rb { return ra < rb }
+        if a.createdAt != b.createdAt { return a.createdAt > b.createdAt }
+        return a.id.uuidString < b.id.uuidString
+    }
+
+    private static func stateRank(_ state: TransferJob.State) -> Int {
+        switch state {
+        case .running, .pausing, .cancelling: return 0
+        case .queued: return 1
+        case .paused, .interrupted: return 2
+        case .failed: return 3
+        case .done, .cancelled: return 4
+        }
+    }
+
+    /// 某作用域下的任务（已排序）
+    func jobs(scope: TransferScope, workspaceID: String?) -> [TransferJob] {
+        allJobs.filter { $0.matches(scope: scope, workspaceID: workspaceID) }
+            .sorted(by: Self.displayOrder)
+    }
+
+    /// 该工作区是否还有未结束任务（关窗/切换时提示用）
+    func hasActiveJobs(workspaceID: String) -> Bool {
+        allJobs.contains { $0.workspaceID == workspaceID && $0.isActiveOrPending }
+    }
+
+    /// 无归属的旧任务条数（UI 提示「N 条历史未分类」）
+    var unattributedFinishedCount: Int {
+        allJobs.filter { $0.isTerminal && $0.workspaceID == nil }.count
+    }
+
+    /// 清空历史（只删**已结束且无需再处理**的任务：完成 / 已取消）。
+    ///
+    /// 失败任务虽然也是终态，但仍需要用户重试或查看错误（任务书 §3：失败待处理必须
+    /// 保留重试与错误查看能力），因此默认**不**被批量清理删除；只有显式传入
+    /// `includingFailed: true` 才会一并删除。
+    /// - Returns: 删除条数
+    @discardableResult
+    func clearHistory(_ query: TransferHistoryQuery = TransferHistoryQuery(),
+                      includingFailed: Bool = false,
+                      now: Date = Date()) -> Int {
+        let targets = allJobs.filter { job in
+            guard job.isTerminal, query.matches(job, now: now) else { return false }
+            return includingFailed || !job.state.isFailed
+        }
+        guard !targets.isEmpty else { return 0 }
+        let ids = Set(targets.map(\.id))
+        for job in targets where job.tempPath != nil {
+            discardTemp(of: job.id)
+        }
+        allJobs.removeAll { ids.contains($0.id) }
+        for id in ids { repository?.delete(id: id) }
+        publish(force: true)
+        refreshHistory()
+        return ids.count
+    }
+
+    /// 历史里仍待处理的失败任务条数（清理历史不会删除它们，UI 需如实说明）
+    func pendingFailureCount(_ query: TransferHistoryQuery = TransferHistoryQuery(),
+                             now: Date = Date()) -> Int {
+        allJobs.filter { $0.state.isFailed && query.matches($0, now: now) }.count
+    }
+
+    // MARK: - 外部协议任务（P8-G）
+    //
+    // RDP 的文件剪贴板由 FreeRDP 自己搬字节（不经 SFTP 调度器），但它必须出现在
+    // **同一个**传输中心里。这里只开「登记 / 更新进度 / 收尾」三个入口：
+    // 不新建队列、不接管它的传输节奏，状态与进度全部由协议引擎的真实回调驱动。
+    // 未实现的协议能力（例如远程→本机粘贴时没有进度回调）不会伪造任务。
+
+    /// 登记一条外部协议任务（调用方负责填好 kind / 归属 / 标签）
+    @discardableResult
+    func registerExternalJob(_ job: TransferJob) -> UUID {
+        allJobs.append(job)
+        repository?.upsert(job)
+        publish(force: true)
+        return job.id
+    }
+
+    /// 进度更新（外部引擎驱动；写库按 1Hz 节流，与 SFTP 任务同一策略）
+    func updateExternalProgress(id: UUID, transferred: UInt64, total: UInt64?) {
+        guard let index = index(of: id) else { return }
+        allJobs[index].transferredBytes = transferred
+        if let total { allJobs[index].totalBytes = total }
+        let now = Date()
+        if now.timeIntervalSince(lastPersist[id] ?? .distantPast) >= 1 {
+            lastPersist[id] = now
+            repository?.updateProgress(id: id, transferred: transferred, total: total)
+        }
+        publish()
+    }
+
+    /// 排队 → 传输中（第一块真实数据到达时才调用，不让"已复制"冒充进度）
+    func startExternalJob(id: UUID) {
+        guard let index = index(of: id), allJobs[index].state == .queued else { return }
+        allJobs[index].state = .running
+        allJobs[index].startedAt = Date()
+        persist(allJobs[index])
+        publish(force: true)
+    }
+
+    /// 收尾（完成 / 失败 / 中断）。失败原因放在 `state` 里，不额外加字段。
+    func finishExternalJob(id: UUID, state: TransferJob.State) {
+        guard let index = index(of: id) else { return }
+        guard !allJobs[index].isTerminal else { return }
+        allJobs[index].state = state
+        allJobs[index].bytesPerSecond = 0
+        allJobs[index].finishedAt = Date()
+        persist(allJobs[index])
+        publish(force: true)
+        refreshHistory()
     }
 
     /// 该配置是否还有未结束的任务（D-5：关窗时据此决定会话能否释放）
@@ -551,6 +855,294 @@ final class TransferManager: ObservableObject {
         ensureBootstrap()
         allJobs = jobs
         publish(force: true)
+    }
+
+    /// 仅供预览 / 快照渲染：注入一条扫描活动展示状态（不触发任何真实枚举）
+    func injectScanForPreview(_ activity: TransferScanActivity) {
+        ensureBootstrap()
+        guard !scans.contains(where: { $0.id == activity.id }) else { return }
+        scans.append(activity)
+    }
+
+    /// 仅供预览 / 快照渲染：清空扫描活动展示
+    func clearScansForPreview() {
+        scans.removeAll()
+    }
+
+    // MARK: - 文件夹智能上传（tar.gz 中转，单一逻辑任务）
+    //
+    // 背景：这条路径原来走 `SFTPSession.uploadCompressed`，任务只写进会话的 `transfers`
+    // 镜像、不进 TransferManager，于是在传输中心与主页摘要里完全看不见。
+    // 现在统一成**一个** TransferJob，内部用 `stage` 表示扫描/压缩/上传/解压/校验/清理。
+    //
+    // 为什么保留 tar.gz：远端文件数多时逐文件建目录+建句柄的开销远大于压缩成本
+    // （见验收报告的性能对比），删掉它会让「很多小文件」明显变慢。因此不删优化，
+    // 而是把优化搬进统一任务模型。
+    //
+    // 进度口径：只有「上传归档」有真实字节进度；扫描/压缩/解压/校验没有逐字节回调，
+    // 只展示阶段与真实计数，不编百分比。
+
+    @discardableResult
+    func enqueueSmartFolderUpload(local url: URL,
+                                  to remoteDir: String,
+                                  session: SFTPSession,
+                                  origin: TransferOrigin = .unattributed) async -> [UUID] {
+        ensureBootstrap()
+        guard acceptsNewJobs else { return [] }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { return [] }
+        guard isDir.boolValue else {
+            return await enqueueUpload(local: url, to: remoteDir, session: session, origin: origin)
+        }
+
+        // 择优：远端没有 tar/gzip、或文件数太少时，直接走统一的逐文件入队。
+        // 调度器本身就是并发的（同目标串行、跨目标并行），不需要再留一条私有并发实现。
+        let stats = await Task.detached(priority: .userInitiated) {
+            SFTPUploadPlanner.statistics(for: url)
+        }.value
+        let caps = await session.ensureRemoteCapabilities()
+        guard SFTPUploadPlanner.decide(stats: stats, hasTarGzip: caps) == .compress else {
+            return await enqueueUpload(local: url, to: remoteDir, session: session, origin: origin)
+        }
+
+        let targetDir = join(remoteDir, url.lastPathComponent)
+        var job = makeJob(kind: .upload,
+                          sourceName: url.lastPathComponent,
+                          sourcePath: url.path,
+                          targetPath: targetDir,
+                          total: nil,          // 归档大小要压缩之后才知道
+                          session: session,
+                          origin: origin)
+        job.stage = .scanning
+        job.stageNote = "已发现 \(stats.fileCount) 个文件"
+        register(job, session: session)
+        enqueueWorker(job.id)
+        return [job.id]
+    }
+
+    /// 扫描本地目录：**含隐藏项**，与 `tar -czf <name>` 的实际打包口径一致，
+    /// 这样后面的「解压条目数 == 扫描条目数」校验才有意义。
+    nonisolated static func folderExpectation(
+        at root: URL,
+        onProgress: (@Sendable (TransferScanProgress) -> Void)? = nil
+    ) -> (files: Int, dirs: Int, bytes: UInt64) {
+        var files = 0
+        var dirs = 0
+        var bytes: UInt64 = 0
+        var since = 0
+        guard let en = FileManager.default.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey]
+        ) else { return (0, 0, 0) }
+        while let item = en.nextObject() {
+            if Task.isCancelled { break }
+            guard let url = item as? URL else { continue }
+            let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+            if values?.isDirectory == true {
+                dirs += 1
+            } else {
+                files += 1
+                bytes += UInt64(values?.fileSize ?? 0)
+            }
+            since += 1
+            if since >= TransferScanTuning.reportInterval {
+                since = 0
+                onProgress?(TransferScanProgress(files: files, directories: dirs, bytes: bytes))
+            }
+        }
+        onProgress?(TransferScanProgress(files: files, directories: dirs, bytes: bytes))
+        return (files, dirs, bytes)
+    }
+
+    /// 归档上传：打包 → 上传（真实字节） → 远端解压到暂存 → 校验 → 合并 → 清理
+    private func performStagedFolderUpload(_ id: UUID,
+                                           job: TransferJob,
+                                           session: SFTPSession) async throws {
+        guard let folderPath = job.sourcePath, let targetPath = job.targetPath else {
+            throw TransferError.invalidPaths
+        }
+        let folder = URL(fileURLWithPath: folderPath)
+        let name = folder.lastPathComponent
+        let parentDir = folder.deletingLastPathComponent()
+        let token = id.uuidString.prefix(8)
+        let archive = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tf-smart-\(token).tar.gz")
+        try? FileManager.default.removeItem(at: archive)
+        defer { try? FileManager.default.removeItem(at: archive) }
+
+        // 远端临时产物都带任务 id：并发/重试/取消不会撞名，也不会互相踩
+        let remoteDir = parent(of: targetPath)
+        let remoteArchive = join(remoteDir, "tf-smart-\(token).tar.gz")
+        let stagingRoot = join(remoteDir, ".tf-stage-\(token)")
+
+        // 1) 扫描（真实枚举）
+        setStage(id, .scanning, note: nil)
+        let expectation = await Task.detached(priority: .userInitiated) {
+            TransferManager.folderExpectation(at: folder) { progress in
+                Task { @MainActor [weak self] in
+                    self?.setStageNote(id, "已扫描 \(progress.files) 个文件 · \(progress.directories) 个目录 · \(MonitorFormatting.bytesText(progress.bytes))")
+                }
+            }
+        }.value
+        try Task.checkCancellation()
+
+        // 2) 本地打包（可被取消打断：取消时直接 terminate tar）
+        setStage(id, .packing,
+                 note: "共 \(expectation.files) 个文件 · \(expectation.dirs) 个目录 · \(MonitorFormatting.bytesText(expectation.bytes))")
+        try await pack(folder: folder, parent: parentDir, into: archive)
+        try Task.checkCancellation()
+        let archiveSize = (try? FileManager.default.attributesOfItem(atPath: archive.path)[.size] as? UInt64)
+            .flatMap { $0 } ?? 0
+        guard archiveSize > 0 else {
+            throw TransferError.unsupportedOperation("压缩包为空或不可读，已停止上传（目标未做任何修改）")
+        }
+        transition(id) { $0.totalBytes = archiveSize; $0.transferredBytes = 0 }
+
+        // 3) 上传归档：唯一有真实字节进度的阶段
+        setStage(id, .uploading, note: "归档 \(MonitorFormatting.bytesText(archiveSize))（压缩后）")
+        try await makeRemoteDir(session, path: remoteDir)
+        transition(id) { $0.tempPath = remoteArchive }
+        let channel = try await TransferChannelFactory.upload(local: archive,
+                                                              session: session,
+                                                              remoteTempPath: remoteArchive,
+                                                              offset: 0,
+                                                              timeout: operationTimeout)
+        try await pump(id: id, channel: channel, startOffset: 0, chunk: 256 * 1024)
+        try Task.checkCancellation()
+        if let actual = try? await session.transferEndpointSize(path: remoteArchive),
+           actual != archiveSize {
+            await session.transferEndpointRemove(path: remoteArchive)
+            throw TransferError.sizeMismatch(expected: archiveSize, actual: actual)
+        }
+
+        do {
+            // 4) 解压到暂存目录：完成前不碰目标目录（绝不「先删原目录再替换」）
+            setStage(id, .extracting, note: "解压到暂存目录，完成前不修改目标")
+            try await session.runShell(
+                Self.shellPrelude
+                + "rm -rf \(Self.quote(stagingRoot)) && mkdir -p \(Self.quote(stagingRoot))"
+                + " && tar -xzf \(Self.quote(remoteArchive)) -C \(Self.quote(stagingRoot))"
+            )
+            try Task.checkCancellation()
+
+            // 5) 校验：条目数必须与扫描结果一致，否则不算成功
+            let extracted = join(stagingRoot, name)
+            setStage(id, .verifying, note: "核对 \(expectation.files) 个文件 · \(expectation.dirs) 个目录")
+            let fileCount = try await Self.countEntries(at: extracted, directory: false, session: session)
+            let dirCount = try await Self.countEntries(at: extracted, directory: true, session: session)
+            guard fileCount == expectation.files, dirCount == expectation.dirs else {
+                throw TransferError.unsupportedOperation(
+                    "解压结果与本地不一致（文件 \(fileCount)/\(expectation.files)，目录 \(dirCount)/\(expectation.dirs)）；"
+                    + "暂存目录已保留供排查：\(stagingRoot)"
+                )
+            }
+
+            // 6) 合并到目标并清理：目标已存在时 `cp -a` 覆盖合并，不删除目标里其它文件
+            setStage(id, .cleaning, note: "合并到目标并清理临时文件")
+            try await session.runShell(Self.mergeScript(staging: extracted,
+                                                        target: targetPath,
+                                                        stagingRoot: stagingRoot,
+                                                        archive: remoteArchive))
+        } catch {
+            // 失败/取消：远端临时产物必须清干净，不能留下半个目录
+            // （解压阶段本身无法中断远端 tar，会在其结束后才走到这里——见报告已知限制）
+            try? await session.runShell(
+                Self.shellPrelude + "rm -rf \(Self.quote(stagingRoot)) \(Self.quote(remoteArchive))"
+            )
+            throw error
+        }
+        transition(id) { $0.tempPath = nil; $0.resumeOffset = 0 }
+    }
+
+    private func setStage(_ id: UUID, _ stage: TransferJob.Stage?, note: String? = nil) {
+        transition(id) { $0.stage = stage; $0.stageNote = note }
+        publish(force: true)
+    }
+
+    private func setStageNote(_ id: UUID, _ note: String) {
+        guard let current = job(id), current.stageNote != note else { return }
+        transition(id) { $0.stageNote = note }
+        publish(force: true)
+    }
+
+    private static func countEntries(at path: String,
+                                     directory: Bool,
+                                     session: SFTPSession) async throws -> Int {
+        // `! -type d` 把符号链接也算作条目：tar 打包链接时不跟随，解压后仍是条目
+        let predicate = directory ? "-type d" : "! -type d"
+        let out = try await session.runShell(
+            shellPrelude + "find \(quote(path)) \(predicate) | wc -l"
+        )
+        let value = Int(out.trimmingCharacters(in: .whitespacesAndNewlines)) ?? -1
+        // `find` 会把根目录自身算进 -type d，扣掉它
+        return directory ? max(value - 1, 0) : max(value, 0)
+    }
+
+    private static func mergeScript(staging: String,
+                                    target: String,
+                                    stagingRoot: String,
+                                    archive: String) -> String {
+        """
+        set -e
+        \(shellPrelude)\
+        if [ -d \(quote(target)) ]; then
+          cp -a \(quote(staging))/. \(quote(target))/
+        else
+          mkdir -p \(quote((target as NSString).deletingLastPathComponent))
+          mv \(quote(staging)) \(quote(target))
+        fi
+        rm -rf \(quote(stagingRoot)) \(quote(archive))
+        """
+    }
+
+    /// 远端脚本统一前置：把标准系统目录放在 PATH 最前面。
+    ///
+    /// 理由：这条链路要调用 tar/find/cp/mv/rm，如果调用方 PATH 被改过（或被包装器
+    /// 劫持），远程解包会用错二进制、甚至被拒绝执行。把系统目录前置、原有 PATH 后置，
+    /// 既保证拿到系统工具，也不破坏自定义环境。
+    private static var shellPrelude: String {
+        "export PATH=/usr/bin:/bin:/usr/sbin:/sbin:\"$PATH\"\n"
+    }
+
+    /// 单引号包裹（POSIX shell）：路径里的 `'` 用 `'\''` 断开再拼
+    private static func isDirectory(_ path: String) -> Bool {
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
+    }
+
+    private static func quote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    /// 本地打包 tar.gz（后台线程；取消时直接 terminate）
+    private func pack(folder: URL, parent: URL, into archive: URL) async throws {
+        let box = ProcessBox()
+        try await withTaskCancellationHandler {
+            try await Task.detached(priority: .userInitiated) {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+                process.arguments = ["-czf", archive.path, "-C", parent.path, folder.lastPathComponent]
+                let stderr = Pipe()
+                process.standardError = stderr
+                process.standardOutput = Pipe()
+                if box.wasCancelled { throw CancellationError() }
+                box.attach(process)
+                try process.run()
+                process.waitUntilExit()
+                box.detach()
+                if box.wasCancelled { throw CancellationError() }
+                if process.terminationStatus != 0 {
+                    let data = (try? stderr.fileHandleForReading.readToEnd()) ?? Data()
+                    let text = String(data: data, encoding: .utf8)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    throw TransferError.unsupportedOperation(
+                        "本地压缩失败（tar 退出码 \(process.terminationStatus)）：\(text ?? "无输出")"
+                    )
+                }
+            }.value
+        } onCancel: {
+            box.terminate()
+        }
     }
 
     // MARK: - Worker 生命周期
@@ -697,7 +1289,7 @@ final class TransferManager: ObservableObject {
             if let session {
                 Task { await session.transferEndpointRemove(path: temp) }
             }
-        case .download:
+        case .download, .localCopy:
             try? FileManager.default.removeItem(at: URL(fileURLWithPath: temp))
         }
         transition(id) { $0.tempPath = nil; $0.resumeOffset = 0 }
@@ -707,6 +1299,13 @@ final class TransferManager: ObservableObject {
 
     private func performTransfer(_ id: UUID) async throws {
         guard let job = job(id) else { return }
+
+        // 本地复制不依赖任何 SFTP 会话，先行分流（resolveSourceSession 对它必然失败）
+        if job.kind == .localCopy {
+            try await performLocalCopy(id, job: job)
+            return
+        }
+
         guard let sourceSession = await resolveSourceSession(job) else {
             throw TransferError.sessionUnavailable
         }
@@ -727,6 +1326,11 @@ final class TransferManager: ObservableObject {
                 if let path = job.targetPath, let targetSession = targetSessions[id] {
                     try await makeRemoteDir(targetSession, path: path)
                 }
+            case .localCopy:
+                if let path = job.targetPath {
+                    try FileManager.default.createDirectory(
+                        at: URL(fileURLWithPath: path), withIntermediateDirectories: true)
+                }
             }
             return
         }
@@ -736,6 +1340,12 @@ final class TransferManager: ObservableObject {
 
         switch job.kind {
         case .upload:
+            // 源是目录 → 文件夹智能上传（一个任务，内部多阶段）。
+            // 这样重启后重试也能识别（判据来自真实文件系统，不依赖内存标记）。
+            if let sourcePath = job.sourcePath, Self.isDirectory(sourcePath) {
+                try await performStagedFolderUpload(id, job: job, session: sourceSession)
+                return
+            }
             guard let localPath = job.sourcePath ?? job.localPath,
                   let targetPath = job.targetPath ?? job.remotePath else {
                 throw TransferError.invalidPaths
@@ -807,7 +1417,77 @@ final class TransferManager: ObservableObject {
                                      target: targetPath,
                                      jobID: id,
                                      expectedSize: channel.totalBytes)
+
+        case .localCopy:
+            throw TransferError.invalidPaths   // 已在 performLocalCopy 分流，防御性兜底
         }
+    }
+
+    // MARK: 本地跨栏复制（P8-C4）
+
+    /// 本地复制的执行：目录壳建目录；文件走「流式复制到唯一临时名 → finalizeLocal
+    /// 原子提交」。不支持断点续传（源在本地，恢复从头复制成本可忽略，
+    /// 也避免本地同卷偏移拼接的复杂性）；取消/暂停清理临时文件，目标文件不受影响。
+    ///
+    /// `nonisolated`：整个块循环在 worker Task 的全局执行器上运行（阻塞的是后台
+    /// 线程而非主线程）；每块之间跨 actor 检查暂停并上报进度，`Task.isCancelled`
+    /// 在同一 worker Task 上原生有效。
+    nonisolated private func performLocalCopy(_ id: UUID, job: TransferJob) async throws {
+        if job.isDirectory {
+            if let path = job.targetPath {
+                try FileManager.default.createDirectory(
+                    at: URL(fileURLWithPath: path), withIntermediateDirectories: true)
+            }
+            return
+        }
+
+        guard let sourcePath = job.sourcePath,
+              let targetPath = job.targetPath else {
+            throw TransferError.invalidPaths
+        }
+        let source = URL(fileURLWithPath: sourcePath)
+        let target = URL(fileURLWithPath: targetPath)
+        let temp = target.deletingLastPathComponent()
+            .appendingPathComponent(".\(target.lastPathComponent).termflow-copy-\(id.uuidString.prefix(8))")
+
+        let tempPathForState = temp.path
+        await MainActor.run { [weak self] in
+            self?.transition(id) { $0.tempPath = tempPathForState }
+        }
+
+        // 与上传路径的 mkdir -p 兜底一致：目录任务与文件任务并发调度，
+        // 文件落点目录必须自建（不能假设目录壳任务先跑完）
+        try FileManager.default.createDirectory(
+            at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        let input = try LocalFileCopier.openReader(source)
+        let output = try LocalFileCopier.createTemp(at: temp)
+        defer {
+            try? input.close()
+            try? output.close()
+        }
+
+        var copied: UInt64 = 0
+        while true {
+            try Task.checkCancellation()
+            if await pauseRequests.contains(id) { throw CancellationError() }
+
+            let chunk = try input.read(upToCount: 1 << 20) ?? Data()
+            if chunk.isEmpty { break }
+
+            try output.write(contentsOf: chunk)
+            copied += UInt64(chunk.count)
+            await reportProgress(id: id, transferred: copied, total: job.totalBytes)
+        }
+
+        if await pauseRequests.contains(id) || Task.isCancelled {
+            throw CancellationError()
+        }
+        // 大小一致性校验（finalizeLocal 内还有 tempSize 对照的第二道）
+        if let sourceSize = LocalFileCopier.sourceSize(of: source), sourceSize != copied {
+            throw TransferError.sizeMismatch(expected: sourceSize, actual: copied)
+        }
+        try await finalizeLocal(temp: temp, target: target, jobID: id)
     }
 
     /// 统一分块循环：读 → 写 → 进度；每块前后响应取消/暂停
@@ -934,6 +1614,8 @@ final class TransferManager: ObservableObject {
                   let path = job.sourcePath else { return 0 }
             sourceSize = await remoteSize(session, path: path)
             sourceModified = await remoteModified(session, path: path)
+        case .localCopy:
+            return 0   // 本地复制不支持续传：源在本地，恢复从头复制成本可忽略
         }
         // mtime 比较留 1 秒容差：SFTP 属性为秒级，本地 Date 有亚毫秒精度，
         // 落库走 ISO8601（毫秒）后精确相等一定失败，会静默退化成全量重传。
@@ -957,6 +1639,8 @@ final class TransferManager: ObservableObject {
         case .download:
             guard let temp = job.tempPath else { return 0 }
             tempSize = LocalTransferHandle.size(at: URL(fileURLWithPath: temp))
+        case .localCopy:
+            return 0   // 本地复制不支持续传
         }
         guard tempSize == candidate else { return 0 }
 
@@ -1005,6 +1689,9 @@ final class TransferManager: ObservableObject {
             }
             guard let session = targetSessions[job.id], let temp = job.tempPath else { return nil }
             return await remoteRead(session, path: temp, offset: start, length: want)
+
+        case .localCopy:
+            return nil   // 无续传需求，指纹窗口不适用
         }
     }
 
@@ -1065,6 +1752,8 @@ final class TransferManager: ObservableObject {
                 $0.resumeSourceSize = size ?? $0.resumeSourceSize
                 $0.resumeSourceModified = modified ?? $0.resumeSourceModified
             }
+        case .localCopy:
+            return   // 不支持续传，无需记录源身份
         }
     }
 
@@ -1097,12 +1786,38 @@ final class TransferManager: ObservableObject {
         let now = Date()
         guard force || now.timeIntervalSince(lastPublish) >= 0.08 else { return }
         lastPublish = now
-        jobs = allJobs.sorted { $0.createdAt > $1.createdAt }
+        // 稳定排序：时间相同用 id 作次级键，避免任务顺序随集合内部排列抖动（P8-D2）
+        jobs = allJobs.sorted { lhs, rhs in
+            if lhs.createdAt != rhs.createdAt { return lhs.createdAt > rhs.createdAt }
+            return lhs.id.uuidString < rhs.id.uuidString
+        }
+    }
+
+    // MARK: 目录扫描活动（P8-D6）
+
+    /// 枚举线程回调节流：每枚举这么多项向主线程同步一次计数（常量在 TransferScanTuning）
+    private func beginScan(_ activity: TransferScanActivity) {
+        scans.append(activity)
+    }
+
+    private func updateScan(id: UUID, _ mutate: (inout TransferScanActivity) -> Void) {
+        guard let index = scans.firstIndex(where: { $0.id == id }) else { return }
+        mutate(&scans[index])
+    }
+
+    private func endScan(id: UUID) {
+        scans.removeAll { $0.id == id }
     }
 
     private func transition(_ id: UUID, _ mutate: (inout TransferJob) -> Void) {
         guard let index = index(of: id) else { return }
         mutate(&allJobs[index])
+        // 阶段只在运行期有意义：任务一进终态就清空，避免失败/完成的任务还挂着
+        // 「正在远端解压」这类过期文案
+        if allJobs[index].isTerminal {
+            allJobs[index].stage = nil
+            allJobs[index].stageNote = nil
+        }
         let job = allJobs[index]
         persist(job)
         publish(force: true)
@@ -1114,8 +1829,13 @@ final class TransferManager: ObservableObject {
     }
 
     private func refreshHistory() {
-        guard let repository else { return }
-        history = repository.history(limit: 200)
+        // 内存即真相：终态任务都在 allJobs 里（启动时已从仓储灌入），
+        // 纯内存模式（测试/预览）也要能看到历史。
+        history = allJobs.filter { $0.isTerminal }
+            .sorted { a, b in
+                if a.createdAt != b.createdAt { return a.createdAt > b.createdAt }
+                return a.id.uuidString < b.id.uuidString
+            }
     }
 
     /// SFTPSession.transfers 只读镜像（ADR-008），供旧 UI 继续工作
@@ -1130,7 +1850,8 @@ final class TransferManager: ObservableObject {
                          sourcePath: String,
                          targetPath: String,
                          total: UInt64?,
-                         session: SFTPSession) -> TransferJob {
+                         session: SFTPSession,
+                         origin: TransferOrigin = .unattributed) -> TransferJob {
         var job = TransferJob(kind: kind,
                               sourceName: sourceName,
                               destination: targetPath,
@@ -1147,6 +1868,8 @@ final class TransferManager: ObservableObject {
         job.targetLabel = kind == .download
             ? targetPath
             : "\(session.config.username)@\(session.config.host):\(targetPath)"
+        // 归属只在创建时写一次（P8-G）：之后窗口切目录、换连接都不改它
+        job.applyOrigin(origin, fallback: .sftp)
         return job
     }
 
@@ -1208,14 +1931,27 @@ final class TransferManager: ObservableObject {
     /// 生产路径不设置该闭包（每次枚举只有一次判空开销）。
     nonisolated(unsafe) static var collectTreeObserver: (@Sendable () -> Void)?
 
-    /// 目录枚举（**不**在 MainActor 上执行：由 enqueueUpload 放进 detached 任务）
-    nonisolated private static func collectTree(at root: URL) -> (dirs: [String], files: [(URL, String)]) {
+    /// 目录枚举（**不**在 MainActor 上执行：由 enqueueUpload 放进 detached 任务）。
+    /// `onProgress` 每枚举 `scanReportInterval` 项回调一次真实计数（P8-D6），
+    /// 由调用方负责跳回主线程更新扫描活动。
+    nonisolated private static func collectTree(at root: URL,
+                                                onProgress: (@Sendable (TransferScanProgress) -> Void)? = nil) -> (dirs: [String], files: [(URL, String)]) {
         collectTreeObserver?()
         var dirs: [String] = []
         var files: [(URL, String)] = []
+        var totalBytes: UInt64 = 0
+        var sinceReport = 0
+        func reportIfNeeded() {
+            guard let onProgress else { return }
+            sinceReport += 1
+            if sinceReport >= TransferScanTuning.reportInterval {
+                sinceReport = 0
+                onProgress(TransferScanProgress(files: files.count, directories: dirs.count, bytes: totalBytes))
+            }
+        }
         guard let en = FileManager.default.enumerator(
             at: root,
-            includingPropertiesForKeys: [.isDirectoryKey],
+            includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey],
             options: [.skipsHiddenFiles]
         ) else { return (dirs, files) }
         // 用「解析符号链接后的前缀」算相对路径：临时目录常是 /var → /private/var 的软链，
@@ -1229,14 +1965,56 @@ final class TransferManager: ObservableObject {
             guard resolved.hasPrefix(prefix) else { continue }
             let rel = String(resolved.dropFirst(prefix.count))
             guard !rel.isEmpty else { continue }
-            let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
-            if isDir { dirs.append(rel) } else { files.append((url, rel)) }
+            let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+            if values?.isDirectory == true {
+                dirs.append(rel)
+            } else {
+                files.append((url, rel))
+                totalBytes += UInt64(values?.fileSize ?? 0)
+            }
+            reportIfNeeded()
+        }
+        if let onProgress {
+            onProgress(TransferScanProgress(files: files.count, directories: dirs.count, bytes: totalBytes))
         }
         return (dirs, files)
     }
 }
 
 // MARK: - 错误
+
+/// `Process` 的线程安全持有者：让「取消」能把正在跑的 tar 立刻杀掉
+/// （`Process` 本身不是 Sendable，不能在并发闭包里裸传）
+final class ProcessBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var process: Process?
+
+    func attach(_ process: Process) {
+        lock.lock(); defer { lock.unlock() }
+        self.process = process
+    }
+
+    func detach() {
+        lock.lock(); defer { lock.unlock() }
+        process = nil
+    }
+
+    private var cancellationRequested = false
+
+    /// 是否是被「取消」杀掉的：用来把 tar 的非零退出码翻译成 `CancellationError`，
+    /// 否则暂停/退出应用会把任务记成「本地压缩失败」，用户看到的是假原因
+    var wasCancelled: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return cancellationRequested
+    }
+
+    func terminate() {
+        lock.lock(); defer { lock.unlock() }
+        cancellationRequested = true
+        guard let process, process.isRunning else { return }
+        process.terminate()
+    }
+}
 
 enum TransferError: LocalizedError {
     case sessionUnavailable

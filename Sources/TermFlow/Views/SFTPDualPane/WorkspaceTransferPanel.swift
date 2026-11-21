@@ -20,24 +20,33 @@ struct WorkspaceTransferPanel: View {
     /// 拖动起点高度（DragGesture 的 translation 是累计值，必须自己记基线）
     @State private var dragBaseHeight: CGFloat?
 
+    /// 所属工作区（P8-G）：底栏只显示本工作区的任务，全局任务去传输中心看
+    var workspaceID: String?
+
     init(layout: Binding<TransferPanelLayout>,
+         workspaceID: String? = nil,
          manager: TransferManager = .shared) {
         self._layout = layout
+        self.workspaceID = workspaceID
         self._manager = ObservedObject(wrappedValue: manager)
     }
 
-    private var allJobs: [TransferJob] { manager.jobs }
+    /// 本工作区的活动任务（成功/取消不进底栏，已归入历史）
+    private var allJobs: [TransferJob] {
+        workspaceID == nil ? manager.jobs : manager.jobs(scope: .workspace, workspaceID: workspaceID)
+    }
 
     private var visibleJobs: [TransferJob] {
         allJobs.filter { filter.matches($0) }.sorted(by: Self.ordering)
     }
 
-    /// 进行中 → 排队 → 暂停/中断 → 失败 → 终态；同级按创建时间倒序
+    /// 进行中 → 排队 → 暂停/中断 → 失败 → 终态；同级按创建时间倒序（时间相同用 id 稳定次级键）
     private static func ordering(_ a: TransferJob, _ b: TransferJob) -> Bool {
         let ra = rank(a.state)
         let rb = rank(b.state)
         if ra != rb { return ra < rb }
-        return a.createdAt > b.createdAt
+        if a.createdAt != b.createdAt { return a.createdAt > b.createdAt }
+        return a.id.uuidString < b.id.uuidString
     }
 
     private static func rank(_ state: TransferJob.State) -> Int {
@@ -170,7 +179,7 @@ struct WorkspaceTransferPanel: View {
 
     private var list: some View {
         Group {
-            if visibleJobs.isEmpty {
+            if visibleJobs.isEmpty && manager.scans.isEmpty {
                 VStack(spacing: 4) {
                     Text(allJobs.isEmpty ? "暂无传输任务" : "当前筛选无任务")
                         .font(.system(size: 10))
@@ -180,6 +189,10 @@ struct WorkspaceTransferPanel: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: 0) {
+                        // P8-D6：入队前目录扫描活动（与中心/摘要同一数据源）
+                        ForEach(manager.scans) { scan in
+                            scanRow(scan)
+                        }
                         ForEach(visibleJobs) { job in
                             row(job)
                         }
@@ -188,6 +201,39 @@ struct WorkspaceTransferPanel: View {
             }
         }
         .frame(maxHeight: .infinity)
+    }
+
+    /// 扫描活动行（紧凑版；枚举结束即消失）
+    private func scanRow(_ scan: TransferScanActivity) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass.circle")
+                .font(.system(size: 12))
+                .foregroundStyle(TermFlowPalette.statusInfo)
+                .frame(width: 16)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text("\(scan.phaseLabel)：\(scan.rootName)")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(TermFlowPalette.textPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Text(scan.summaryLine)
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            ProgressView()
+                .progressViewStyle(.linear)
+                .controlSize(.small)
+                .frame(width: 96)
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 44)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(TermFlowPalette.divider.opacity(0.5)).frame(height: 0.5)
+        }
     }
 
     private func row(_ job: TransferJob) -> some View {
@@ -291,6 +337,7 @@ struct WorkspaceTransferPanel: View {
         case .upload: return "arrow.up.circle.fill"
         case .download: return "arrow.down.circle.fill"
         case .remoteToRemote: return "arrow.left.arrow.right.circle.fill"
+        case .localCopy: return "arrow.triangle.2.circlepath.circle.fill"
         }
     }
 
@@ -299,6 +346,7 @@ struct WorkspaceTransferPanel: View {
         case .upload: return TermFlowPalette.chartYellow
         case .download: return TermFlowPalette.statusInfo
         case .remoteToRemote: return TermFlowPalette.accent
+        case .localCopy: return TermFlowPalette.chartGreen
         }
     }
 

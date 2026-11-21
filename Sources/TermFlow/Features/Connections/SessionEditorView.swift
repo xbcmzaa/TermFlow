@@ -1082,9 +1082,37 @@ struct SessionEditorView: View {
             noteEditor
         }
 
+        // P8-G：VNC 没有标准文件传输通道，备用方案必须由用户显式指定
+        VStack(alignment: .leading, spacing: 6) {
+            fieldTitle("文件传输备用连接", icon: "folder.badge.gearshape")
+            Picker("", selection: Binding(
+                get: { model.config.protoSettings.fileFallbackSessionID },
+                set: { model.config.protoSettings.fileFallbackSessionID = $0 }
+            )) {
+                Text("不配置").tag(UUID?.none)
+                ForEach(fallbackCandidates) { session in
+                    Text("\(session.displayName)（\(session.host):\(String(session.port))）")
+                        .tag(Optional(session.id))
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            Text("VNC（RFB）协议没有标准文件传输通道。文件操作请经一台 SSH/SFTP 服务器完成——这里需要你显式选择，不会按主机名自动匹配。")
+                .font(.system(size: 9))
+                .foregroundStyle(TermFlowPalette.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+
         Toggle("收藏（会话列表中置顶）", isOn: $model.config.isFavorite)
             .font(.system(size: 11))
             .toggleStyle(.checkbox)
+    }
+
+    /// 可作备用文件通道的 SSH 配置（排除自己）
+    private var fallbackCandidates: [SessionConfig] {
+        appState.store.sessions
+            .filter { $0.proto == .ssh && $0.id != model.config.id }
+            .sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
     }
 
     private var noteEditor: some View {

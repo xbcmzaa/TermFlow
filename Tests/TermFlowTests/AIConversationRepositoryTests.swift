@@ -52,7 +52,7 @@ final class AIConversationRepositoryTests: XCTestCase {
 
     func testFreshDatabaseUsesSchemaV12AndCreatesChatTables() throws {
         let db = try openDatabase()
-        XCTAssertEqual(try db.scalarInt("PRAGMA user_version"), 22)
+        XCTAssertEqual(try db.scalarInt("PRAGMA user_version"), 23)
 
         let tables = try db.query(
             "SELECT name FROM sqlite_master WHERE type = 'table'",
@@ -84,7 +84,7 @@ final class AIConversationRepositoryTests: XCTestCase {
         try makeV9Database(at: databasePath)
 
         let db = try openDatabase()
-        XCTAssertEqual(try db.scalarInt("PRAGMA user_version"), 22)
+        XCTAssertEqual(try db.scalarInt("PRAGMA user_version"), 23)
 
         let name = try db.query(
             "SELECT name FROM session WHERE id = 'legacy-session'",
@@ -96,21 +96,21 @@ final class AIConversationRepositoryTests: XCTestCase {
 
         // 迁移前快照必须存在
         let files = try FileManager.default.contentsOfDirectory(atPath: directory.path)
-        XCTAssertTrue(files.contains { $0.hasPrefix("termflow.sqlite.pre-v22-") },
-                      "v9 → v22 迁移前应生成备份快照")
+        XCTAssertTrue(files.contains { $0.hasPrefix("termflow.sqlite.pre-v23-") },
+                      "v9 → v23 迁移前应生成备份快照")
     }
 
     func testReopenMigratedDatabaseDoesNotCreateAnotherBackup() throws {
         try makeV9Database(at: databasePath)
         _ = try openDatabase()
         let firstBackups = try FileManager.default.contentsOfDirectory(atPath: directory.path)
-            .filter { $0.hasPrefix("termflow.sqlite.pre-v22-") }
+            .filter { $0.hasPrefix("termflow.sqlite.pre-v23-") }
         XCTAssertEqual(firstBackups.count, 1)
 
         _ = try openDatabase()
         let secondBackups = try FileManager.default.contentsOfDirectory(atPath: directory.path)
-            .filter { $0.hasPrefix("termflow.sqlite.pre-v22-") }
-        XCTAssertEqual(secondBackups.count, 1, "已是 v22 时不应重复备份")
+            .filter { $0.hasPrefix("termflow.sqlite.pre-v23-") }
+        XCTAssertEqual(secondBackups.count, 1, "已是 v23 时不应重复备份")
     }
 
     func testV10DatabaseAddsTargetConfigColumnWithoutLosingConversations() throws {
@@ -145,7 +145,7 @@ final class AIConversationRepositoryTests: XCTestCase {
         try db.run("PRAGMA user_version = 10")
 
         let migrated = try openDatabase()
-        XCTAssertEqual(try migrated.scalarInt("PRAGMA user_version"), 22)
+        XCTAssertEqual(try migrated.scalarInt("PRAGMA user_version"), 23)
         let columns = try migrated.query(
             "SELECT name FROM pragma_table_info('ai_conversation')",
             map: { $0.text(0) }

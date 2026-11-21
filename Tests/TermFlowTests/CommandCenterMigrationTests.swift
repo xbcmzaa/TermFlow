@@ -55,7 +55,7 @@ final class CommandCenterMigrationTests: XCTestCase {
         XCTAssertEqual(try db.scalarInt("PRAGMA user_version"), 20)
 
         let migrated = try openDatabase()
-        XCTAssertEqual(try migrated.scalarInt("PRAGMA user_version"), 22)
+        XCTAssertEqual(try migrated.scalarInt("PRAGMA user_version"), 23)
 
         let columns = try migrated.query("SELECT name FROM pragma_table_info('snippet')",
                                           map: { $0.text(0) })
@@ -98,7 +98,7 @@ final class CommandCenterMigrationTests: XCTestCase {
         XCTAssertEqual(count, 0, "预置内容只在代码中，迁移不得向状态表插入数据")
 
         let migrated = try openDatabase()
-        XCTAssertEqual(try migrated.scalarInt("PRAGMA user_version"), 22)
+        XCTAssertEqual(try migrated.scalarInt("PRAGMA user_version"), 23)
         let columns = try migrated.query("SELECT name FROM pragma_table_info('snippet')",
                                           map: { $0.text(0) })
         XCTAssertEqual(columns.filter { ["protocols", "environments", "vendors", "risk", "outputSensitivity"].contains($0) }.count,

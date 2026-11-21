@@ -231,9 +231,16 @@ struct TransferPerformanceTests {
         let state = await TransferWait.state(manager, id, timeout: 20, is: isTerminal)
         #expect(state == .cancelled, "取消后状态应为 cancelled，实际 \(String(describing: state))")
 
+        // discardTemp 对远端删除是 fire-and-forget Task，删除请求与断言存在竞速：
+        // 轮询等待删除落地（上限 10s），而不是假定同步完成
+        let cleared = await TransferWait.until(timeout: 10) {
+            let leftovers = (try? FileManager.default.contentsOfDirectory(atPath: h.remoteRoot.path))?
+                .filter { $0.contains(".termflow-part-") } ?? []
+            return leftovers.isEmpty
+        }
         let leftovers = (try? FileManager.default.contentsOfDirectory(atPath: h.remoteRoot.path))?
             .filter { $0.contains(".termflow-part-") } ?? []
-        #expect(leftovers.isEmpty, "取消后不得残留临时文件：\(leftovers)")
+        #expect(cleared, "取消后不得残留临时文件：\(leftovers)")
 
         let target = URL(fileURLWithPath: h.remotePath("cancel-me.bin"))
         #expect(!FileManager.default.fileExists(atPath: target.path),

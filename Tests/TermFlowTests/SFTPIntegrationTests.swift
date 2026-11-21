@@ -25,6 +25,7 @@ final class SFTPFaults: @unchecked Sendable {
     private var rules: [Op: [Int: SFTPStatusCode]] = [:]
     private var counters: [Op: Int] = [:]
     private var writeLimitStorage: Int?
+    private var readChunkLimitStorage: Int?
 
     /// 第 n 次调用某操作时返回失败状态码。
     /// 注意：**不能靠 throw** —— Citadel 的测试服务端在 delegate 抛错时不会回 status 包，
@@ -43,6 +44,18 @@ final class SFTPFaults: @unchecked Sendable {
     var writeLimit: Int? {
         lock.lock(); defer { lock.unlock() }
         return writeLimitStorage
+    }
+
+    /// 单次读最多返回 limit 字节（模拟服务端短读：协议允许服务端返回少于请求的长度，
+    /// 客户端不得把短读当作 EOF，否则文件会被截断）
+    func limitReadChunks(to limit: Int) {
+        lock.lock(); defer { lock.unlock() }
+        readChunkLimitStorage = limit
+    }
+
+    var readChunkLimit: Int? {
+        lock.lock(); defer { lock.unlock() }
+        return readChunkLimitStorage
     }
 
     func reset() {
@@ -263,8 +276,12 @@ private final class MockFileHandle: SFTPFileHandle {
     func read(at offset: UInt64, length: UInt32) async throws -> ByteBuffer {
         if readDelay > .zero { try? await Task.sleep(for: readDelay) }
         try handle.seek(toOffset: offset)
-        guard let data = try handle.read(upToCount: Int(length)) else {
-            throw CocoaError(.fileNoSuchFile)
+        // 服务端短读：返回少于请求的字节数（SFTP 协议允许，客户端必须继续读）
+        let allowed = faults.readChunkLimit.map { min(Int(length), $0) } ?? Int(length)
+        guard allowed > 0, let data = try handle.read(upToCount: allowed) else {
+            // EOF：与真实 SFTP 服务器语义一致——返回空数据（客户端据此结束），
+            // 而非抛错导致 SFTP 通道被服务端关闭
+            return ByteBuffer()
         }
         return ByteBuffer(bytes: data)
     }

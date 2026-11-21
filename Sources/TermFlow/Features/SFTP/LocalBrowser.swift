@@ -33,15 +33,16 @@ final class LocalBrowser: ObservableObject {
     }
 
     func list(_ url: URL) {
-        currentURL = url
         listing = true
         statusMessage = nil
         Task {
             do {
+                // P8-B：不再在数据层跳过隐藏文件，交给 FilePaneQuery 的 showsHidden
+                // 统一过滤（本地/远程同规则、每栏独立开关）
                 let children = try FileManager.default.contentsOfDirectory(
                     at: url,
                     includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey],
-                    options: [.skipsHiddenFiles]
+                    options: []
                 )
                 var items: [LocalEntry] = []
                 for child in children {
@@ -58,6 +59,8 @@ final class LocalBrowser: ObservableObject {
                     if a.isDirectory != b.isDirectory { return a.isDirectory }
                     return a.name.localizedCompare(b.name) == .orderedAscending
                 }
+                // P8-C1：成功列出才提交路径；失败保持原目录与原列表（导航失败不污染状态）
+                currentURL = url
             } catch {
                 statusMessage = "读取本地目录失败：\(error.localizedDescription)"
             }

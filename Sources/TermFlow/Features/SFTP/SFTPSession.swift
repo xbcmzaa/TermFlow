@@ -78,10 +78,21 @@ struct RemoteEntry: Identifiable, Hashable, Sendable {
 /// 且状态由会话内直接赋值。现在状态机由 `TransferManager` 独占，
 /// 新增 `cancelling/cancelled/paused/interrupted` 与 `remoteToRemote` 方向。
 struct TransferJob: Identifiable, Sendable, Equatable {
-    enum Kind: Sendable, Equatable {
+    enum Kind: Sendable, Equatable, Hashable {
         case upload
         case download
         case remoteToRemote
+        /// 本地文件系统内的复制（双栏均为本机；P8-C4）
+        case localCopy
+
+        var label: String {
+            switch self {
+            case .upload: return "上传"
+            case .download: return "下载"
+            case .remoteToRemote: return "跨主机"
+            case .localCopy: return "本机复制"
+            }
+        }
     }
     enum State: Sendable, Equatable {
         case queued
@@ -135,6 +146,52 @@ struct TransferJob: Identifiable, Sendable, Equatable {
     var resumeOffset: UInt64 = 0
     /// 是否使用原子替换（远端不支持时降级并如实标记）
     var atomicReplace: Bool = true
+
+    // MARK: 归属（P8-G，schema v23）
+
+    /// 传输协议（SFTP / RDP / VNC / 本机）。旧记录默认 sftp 由迁移的 DEFAULT 兜底。
+    var protocolKind: TransferProtocol = .sftp
+    /// 发起该任务的文件工作区实例（双栏窗口）。nil = 非双栏发起（如 RDP 剪贴板）
+    var workspaceID: String?
+    /// 发起栏位："left" / "right"
+    var originPane: String?
+    /// 工作区展示名快照（窗口标题），历史里用来认出任务来源
+    var workspaceLabel: String = ""
+
+    // MARK: 分阶段任务（文件夹智能上传）
+
+    /// 当前阶段。**只在内存里存在**：阶段是运行期瞬态信息，重启后未完成任务一律按中断处理，
+    /// 不存在「恢复阶段」的需求，因此不落库（schema 不变）。
+    var stage: Stage?
+    /// 阶段补充说明（真实计数/真实字节，例如「已扫描 128 个文件 · 3 个目录」）
+    var stageNote: String?
+
+    /// 文件夹智能上传的内部阶段（对外仍是一个任务）
+    enum Stage: String, Sendable, Equatable {
+        /// 枚举本地目录（真实计数）
+        case scanning
+        /// 本地打包 tar.gz
+        case packing
+        /// 上传归档（真实字节进度）
+        case uploading
+        /// 远端解压到暂存目录
+        case extracting
+        /// 核对解压结果（文件数/目录数）
+        case verifying
+        /// 合并到目标并清理临时文件
+        case cleaning
+
+        var label: String {
+            switch self {
+            case .scanning: return "正在扫描文件"
+            case .packing: return "正在压缩"
+            case .uploading: return "正在上传"
+            case .extracting: return "正在远端解压"
+            case .verifying: return "正在校验"
+            case .cleaning: return "正在清理临时文件"
+            }
+        }
+    }
 
     /// 显式 init：`id` 需要可从持久化记录恢复（否则重启后任务身份变化，无法续传/去重）
     init(id: UUID = UUID(),
@@ -461,114 +518,23 @@ final class SFTPSession: ObservableObject, Identifiable {
     ///
     /// TF-FMTS：统一交给 TransferManager（目录会递归展开为文件任务）；
     /// 任务所有权、取消/暂停/持久化都在 Manager，会话只提供连接与端点原语。
-    func upload(local url: URL, to remoteDir: String? = nil) {
+    func upload(local url: URL, to remoteDir: String? = nil,
+                origin: TransferOrigin = .unattributed) {
         let targetDir = remoteDir ?? currentPath
         // D-6：目录枚举在后台执行，入队本身是异步的
-        Task { await TransferManager.shared.enqueueUpload(local: url, to: targetDir, session: self) }
+        Task { await TransferManager.shared.enqueueUpload(local: url, to: targetDir,
+                                                         session: self, origin: origin) }
     }
 
     /// 下载远程条目到本地目录（目录递归展开）
-    func download(_ entries: [RemoteEntry], to localDir: URL) {
+    func download(_ entries: [RemoteEntry], to localDir: URL,
+                  origin: TransferOrigin = .unattributed) {
         Task { [weak self] in
             guard let self else { return }
             await TransferManager.shared.enqueueDownload(entries: entries,
                                                          to: localDir,
-                                                         session: self)
-        }
-    }
-
-    private func uploadRecursive(local url: URL, to remoteDir: String) async {
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { return }
-
-        if isDir.boolValue {
-            let dirName = url.lastPathComponent
-            let remoteDirPath = joinPath(remoteDir, dirName)
-            try? await performMkdir(remoteDirPath)
-            let children = (try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)) ?? []
-            for child in children {
-                await uploadRecursive(local: child, to: remoteDirPath)
-            }
-        } else {
-            let remotePath = joinPath(remoteDir, url.lastPathComponent)
-            await transferFile(
-                kind: .upload,
-                sourceName: url.lastPathComponent,
-                destination: remotePath,
-                totalBytes: (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? nil,
-                localPath: url.path,
-                remotePath: remotePath
-            ) { jobId in
-                try await self.performUpload(local: url, remotePath: remotePath, jobId: jobId)
-            }
-        }
-    }
-
-    private func downloadRecursive(entry: RemoteEntry, into localDir: URL) async {
-        if entry.isDirectory {
-            let dirURL = localDir.appendingPathComponent(entry.name, isDirectory: true)
-            try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
-            // 递归列目录继续下载
-            do {
-                let (_, items) = try await performList(entry.absolutePath)
-                for item in items {
-                    let child = RemoteEntry(
-                        name: item.name, longname: item.longname, isDirectory: item.isDirectory,
-                        isSymlink: item.isSymlink, size: item.size, permissions: item.permissions,
-                        modificationDate: item.modificationDate,
-                        absolutePath: joinPath(entry.absolutePath, item.name)
-                    )
-                    await downloadRecursive(entry: child, into: dirURL)
-                }
-            } catch {
-                statusMessage = "读取 \(entry.name) 失败：\(error.localizedDescription)"
-            }
-        } else {
-            let localURL = localDir.appendingPathComponent(entry.name)
-            await transferFile(
-                kind: .download,
-                sourceName: entry.name,
-                destination: localURL.path,
-                totalBytes: entry.size,
-                localPath: localURL.path,
-                remotePath: entry.absolutePath
-            ) { jobId in
-                try await self.performDownload(remotePath: entry.absolutePath, to: localURL, jobId: jobId)
-            }
-        }
-    }
-
-    /// 注册传输任务并执行，实时回报进度；返回是否成功（供压缩上传等串行流程判断）
-    @discardableResult
-    private func transferFile(
-        kind: TransferJob.Kind,
-        sourceName: String,
-        destination: String,
-        totalBytes: UInt64?,
-        localPath: String? = nil,
-        remotePath: String? = nil,
-        operation: (_ jobId: UUID) async throws -> Void
-    ) async -> Bool {
-        var job = TransferJob(
-            kind: kind, sourceName: sourceName, destination: destination, totalBytes: totalBytes
-        )
-        job.localPath = localPath
-        job.remotePath = remotePath
-        job.state = .running
-        let jobId = job.id
-        transfers.removeAll { $0.state == .done }  // 已完成的滚动清理
-        transfers.append(job)
-        updateJob(jobId) { $0.transferredBytes = 0 }
-
-        do {
-            try await operation(jobId)
-            updateJob(jobId) { $0.state = .done; $0.transferredBytes = $0.totalBytes ?? 0; $0.bytesPerSecond = 0 }
-            speedSamples[jobId] = nil
-            return true
-        } catch {
-            updateJob(jobId) { $0.state = .failed(error.localizedDescription); $0.bytesPerSecond = 0 }
-            speedSamples[jobId] = nil
-            return false
+                                                         session: self,
+                                                         origin: origin)
         }
     }
 
@@ -644,6 +610,8 @@ final class SFTPSession: ObservableObject, Identifiable {
                     try await performDownload(remotePath: remotePath, to: URL(fileURLWithPath: localPath), jobId: jobID)
                 case .remoteToRemote:
                     throw TransferError.unsupportedOperation("跨主机任务请在传输中心重试（需两端会话）")
+                case .localCopy:
+                    throw TransferError.unsupportedOperation("本机复制任务请在传输中心重试")
                 }
                 updateJob(jobID) {
                     $0.state = .done
@@ -678,26 +646,23 @@ final class SFTPSession: ObservableObject, Identifiable {
     }
 
     /// 智能文件夹上传：自动检测远端能力，压缩（≥15 文件且有 tar+gzip）或并发（4 路）择优
-    func uploadFolderSmart(local url: URL, to remoteDir: String? = nil) {
+    /// 文件夹上传：统一交给 TransferManager（P8-G2）。
+    ///
+    /// 这里**不再保留第二条上传通道**——所有文件夹上传都必须落成传输中心里的任务，
+    /// 否则用户会看到「有的任务有进度、有的任务看不见」。压缩/并发择优仍在
+    /// `TransferManager.enqueueSmartFolderUpload` 里完成。
+    func uploadFolderSmart(local url: URL,
+                           to remoteDir: String? = nil,
+                           origin: TransferOrigin = .unattributed) {
         let targetDir = remoteDir ?? currentPath
-        operationTask = Task {
-            let stats = SFTPUploadPlanner.statistics(for: url)
-            let caps = await ensureRemoteCapabilities()
-            let mode = SFTPUploadPlanner.decide(stats: stats, hasTarGzip: caps)
-            statusMessage = nil
-            switch mode {
-            case .single:
-                await uploadRecursive(local: url, to: targetDir)
-            case .concurrent:
-                await uploadConcurrent(local: url, to: targetDir)
-            case .compress:
-                do {
-                    try await uploadCompressed(local: url, to: targetDir)
-                } catch {
-                    statusMessage = "压缩上传失败：\(error.localizedDescription)"
-                }
-            }
-            await refresh()
+        statusMessage = nil
+        Task { [weak self] in
+            guard let self else { return }
+            await TransferManager.shared.enqueueSmartFolderUpload(local: url,
+                                                                  to: targetDir,
+                                                                  session: self,
+                                                                  origin: origin)
+            await self.refresh()
         }
     }
 
@@ -710,92 +675,6 @@ final class SFTPSession: ObservableObject, Identifiable {
         let has = result.contains("TF_HAS_TAR")
         hasTarGzip = has
         return has
-    }
-
-    /// 并发直传（v0.28.65：路数可配置，默认 4）：先建目录结构，再分批并发上传
-    private func uploadConcurrent(local url: URL, to remoteDir: String) async {
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { return }
-        if !isDir.boolValue {
-            await uploadRecursive(local: url, to: remoteDir)
-            return
-        }
-        let maxConcurrent = TerminalSettings.configuredMaxConcurrentUploads()
-        let baseDir = joinPath(remoteDir, url.lastPathComponent)
-        // 同步收集目录/文件树（DirectoryEnumerator 迭代在 async 上下文不可用）
-        let tree = Self.collectTree(at: url)
-        var dirs: [String] = [baseDir]
-        dirs.append(contentsOf: tree.dirs.map { joinPath(baseDir, $0) })
-        let files: [(URL, String)] = tree.files.map { ($0, joinPath(baseDir, $1)) }
-        for dir in dirs { try? await performMkdir(dir) }
-        var batch: [(URL, String)] = []
-        for item in files {
-            batch.append(item)
-            if batch.count >= maxConcurrent {
-                await uploadBatch(batch)
-                batch = []
-            }
-        }
-        if !batch.isEmpty { await uploadBatch(batch) }
-    }
-
-    private func uploadBatch(_ files: [(URL, String)]) async {
-        await withTaskGroup(of: Void.self) { group in
-            for (localURL, remotePath) in files {
-                group.addTask {
-                    await self.transferFile(
-                        kind: .upload,
-                        sourceName: localURL.lastPathComponent,
-                        destination: remotePath,
-                        totalBytes: (try? FileManager.default.attributesOfItem(atPath: localURL.path)[.size] as? UInt64) ?? nil,
-                        localPath: localURL.path,
-                        remotePath: remotePath
-                    ) { jobId in
-                        try await self.performUpload(local: localURL, remotePath: remotePath, jobId: jobId)
-                    }
-                }
-            }
-        }
-    }
-
-    /// 压缩上传：本地 tar.gz → 上传单文件 → 远端解包清理
-    private func uploadCompressed(local url: URL, to remoteDir: String) async throws {
-        let fm = FileManager.default
-        let parent = url.deletingLastPathComponent()
-        let name = url.lastPathComponent
-        let archiveName = "tf-upload-\(UUID().uuidString.prefix(8)).tar.gz"
-        let archiveURL = fm.temporaryDirectory.appendingPathComponent(archiveName)
-        defer { try? fm.removeItem(at: archiveURL) }
-
-        // 1) 本地打包（后台线程）
-        try await Task.detached(priority: .userInitiated) {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-            p.arguments = ["-czf", archiveURL.path, "-C", parent.path, name]
-            try p.run()
-            p.waitUntilExit()
-            if p.terminationStatus != 0 { throw SFTPSessionError.compressFailed }
-        }.value
-
-        // 2) 上传归档（进度 = 归档字节）
-        let archiveSize = (try? fm.attributesOfItem(atPath: archiveURL.path)[.size] as? UInt64) ?? nil
-        let remoteArchive = joinPath(remoteDir, archiveName)
-        let ok = await transferFile(
-            kind: .upload,
-            sourceName: "\(name).tar.gz（压缩模式）",
-            destination: remoteArchive,
-            totalBytes: archiveSize,
-            localPath: archiveURL.path,
-            remotePath: remoteArchive
-        ) { jobId in
-            try await self.performUpload(local: archiveURL, remotePath: remoteArchive, jobId: jobId)
-        }
-        guard ok else { throw SFTPSessionError.uploadFailed }
-
-        // 3) 远端解包并清理
-        _ = try await performExec(
-            "cd '\(remoteDir.replacingOccurrences(of: "'", with: "'\\''"))' && tar -xzf '\(archiveName)' && rm -f '\(archiveName)'"
-        )
     }
 
     // MARK: - nonisolated 执行域（全部 SSH/SFTP 网络操作）
@@ -865,6 +744,11 @@ final class SFTPSession: ObservableObject, Identifiable {
             try? await file.close()
             throw error
         }
+    }
+
+    /// 远端执行命令（统一传输的归档解包/校验阶段使用；输出上限 64KB）
+    func runShell(_ command: String) async throws -> String {
+        try await performExec(command)
     }
 
     /// 远端命令执行（能力检测/解包等；输出上限 64KB）
@@ -1172,5 +1056,157 @@ enum SFTPSessionError: LocalizedError {
         case .compressFailed: return "本地压缩失败（tar 退出码非 0）"
         case .uploadFailed: return "归档上传失败"
         }
+    }
+}
+
+// MARK: - Quick Look 预览下载（P8-E）
+
+extension SFTPSession {
+
+    /// 整文件下载到本地缓存（Quick Look 预览专用）：
+    /// - **独立于传输中心**——不产生 TransferJob、不进统一队列（预览是瞬时读，不是传输任务）；
+    /// - 256KB 分块读入本地文件，每个块检查取消、回报真实已下载字节；
+    /// - 总字节来自远端真实属性（可能为 nil——目录列举未带 size 时如实上报，不伪造总量）；
+    /// - 只读远端，绝不改变远程文件内容。
+    nonisolated func readFileForPreview(
+        _ entry: RemoteEntry,
+        to destination: URL,
+        progress: @escaping @Sendable (UInt64, UInt64?) -> Void
+    ) async throws {
+        guard !entry.isDirectory else { throw TransferError.unsupportedOperation("目录不支持文件预览") }
+        try await performReadWholeFile(entry.absolutePath,
+                                       knownSize: entry.size,
+                                       to: destination,
+                                       progress: progress)
+    }
+
+    nonisolated private func performReadWholeFile(
+        _ remotePath: String,
+        knownSize: UInt64?,
+        to destination: URL,
+        progress: @escaping @Sendable (UInt64, UInt64?) -> Void
+    ) async throws {
+        let sftpClient: SFTPClient
+        do {
+            guard let client = self.sftpClient else { throw SFTPError.connectionClosed }
+            sftpClient = client
+        } catch {
+            throw QuickLookDownloadError.step("建立连接失败", remotePath, error)
+        }
+        // 每一步失败都带上可理解的上下文；Citadel 对非 ok/eof 状态码会抛原始
+        // SFTPMessage.Status（用户看到的是「错误 1」这类天书），这里统一翻译。
+        // stat 失败不直接判死：部分服务器对特殊路径/挂载点拒绝 stat，但 open+read 可用；
+        // 此时退化为「按块读直到空数据」，仅在连打开都失败时才把 stat 原因一并报出。
+        var statFailure: Error?
+        var attrs: SFTPFileAttributes?
+        do {
+            attrs = try await sftpClient.getAttributes(at: remotePath)
+        } catch {
+            statFailure = error
+            QuickLookDiagnostics.log(
+                "read.statFailed path=\(remotePath) error=\(QuickLookDiagnostics.describe(error))")
+        }
+        let total = attrs?.size ?? knownSize
+        // 单次读取上限 32KB：OpenSSH sftp-server 默认单包上限约 32KB，
+        // 更大的 read 请求会导致服务端响应无法编码（实测 NIO SSH 服务端直接挂起）；
+        // 与 performDownload 同一约束
+        let chunkSize: UInt32 = 32 * 1024
+
+        FileManager.default.createFile(atPath: destination.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: destination)
+        defer { try? handle.close() }
+
+        let file: SFTPFile
+        do {
+            file = try await sftpClient.openFile(filePath: remotePath, flags: [.read])
+        } catch {
+            // stat 也失败时，把 stat 的原始原因附在后面（更接近真因，如「文件不存在」）
+            if let statFailure {
+                throw QuickLookDownloadError.step(
+                    "打开远程文件失败（读取属性也失败）", remotePath, statFailure)
+            }
+            throw QuickLookDownloadError.step("打开远程文件失败", remotePath, error)
+        }
+        do {
+            var offset: UInt64 = 0
+            while !Task.isCancelled {
+                // 按 stat 出的真实大小截取每次读取长度：绝不向服务器发起越过 EOF 的读，
+                // 规避部分 SFTP 实现对 EOF 读返回 FAILURE 等非标准状态的问题
+                if let total, offset >= total { break }
+                let requestLength: UInt32
+                if let total {
+                    requestLength = UInt32(min(UInt64(chunkSize), total - offset))
+                } else {
+                    requestLength = chunkSize
+                }
+                let buffer: ByteBuffer
+                do {
+                    buffer = try await file.read(from: offset, length: requestLength)
+                } catch {
+                    // size 未知时只能边界试探：EOF 状态（部分实现直接报错）视为正常结束，
+                    // 其余错误如实上抛
+                    if total == nil, error.isSFTPStatusEOF { break }
+                    throw QuickLookDownloadError.step("读取文件内容失败", remotePath, error)
+                }
+                let bytes = buffer.readableBytesView
+                if bytes.isEmpty { break }
+                try handle.write(contentsOf: Data(bytes))
+                offset += UInt64(bytes.count)
+                progress(offset, total)
+                // 注意：**不能**把「本次读到的字节少于请求长度」当作读完——
+                // SFTP 允许服务端返回短读（部分实现的单包上限远小于 32KB），
+                // 按短读收尾会把文件截断，Quick Look 只会给出「文件损坏/无法预览」。
+                // 结束条件只有两种：已读满 stat 出的总长度，或收到空数据/EOF。
+            }
+            try await file.close()
+            guard !Task.isCancelled else { throw CancellationError() }
+        } catch let error as QuickLookDownloadError {
+            try? await file.close()
+            throw error
+        } catch {
+            try? await file.close()
+            throw QuickLookDownloadError.step("读取文件内容失败", remotePath, error)
+        }
+    }
+}
+
+// MARK: - 预览下载错误（可读文案 + 原始状态码翻译）
+
+enum QuickLookDownloadError: LocalizedError {
+    /// 某一步失败：步骤名 + 远程路径 + 原始错误（含状态码翻译）
+    case step(String, String, Error)
+
+    var errorDescription: String? {
+        guard case .step(let stage, let path, let underlying) = self else { return nil }
+        let file = (path as NSString).lastPathComponent
+        return "\(stage)（\(file)）：\(readable(underlying))"
+    }
+
+    /// 原始错误 → 可读文案；Citadel 的 SFTPMessage.Status 直接抛出时逐码翻译，
+    /// 其余保留原描述并补上 domain/code（本地化描述里「错误 N」是桥接代码，
+    /// 只有 code 能定位真实原因；完整现场另见 QuickLookDiagnostics 日志）
+    private func readable(_ error: Error) -> String {
+        if let status = error as? SFTPMessage.Status {
+            switch status.errorCode {
+            case .eof: return "服务器意外返回 EOF（状态码 1）"
+            case .noSuchFile: return "文件不存在（可能已被删除或路径已变化，请刷新后重试）"
+            case .permissionDenied: return "权限不足（当前账号无读取权限）"
+            case .failure: return "服务器拒绝操作（状态码 4）"
+            case .badMessage: return "协议错误（服务器无法解析请求）"
+            case .unsupportedOperation: return "服务器不支持该操作"
+            default: break
+            }
+            if !status.message.isEmpty { return status.message }
+            return "SFTP 状态 \(status.errorCode.rawValue)"
+        }
+        let ns = error as NSError
+        return "\(error.localizedDescription)（\(ns.domain) \(ns.code)）"
+    }
+}
+
+private extension Error {
+    /// size 未知时的边界试探：部分 SFTP 实现对越过 EOF 的读直接报错而非返回空数据
+    var isSFTPStatusEOF: Bool {
+        (self as? SFTPMessage.Status)?.errorCode == .eof
     }
 }

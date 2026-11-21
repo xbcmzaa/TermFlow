@@ -36,8 +36,11 @@ final class RemoteDragOutService {
     func materialize(entry: RemoteEntry,
                      session: SFTPSession,
                      operation: DragOutOperation? = nil,
-                     manager: TransferManager = .shared) async throws -> URL {
+                     manager: TransferManager = .shared,
+                     origin: TransferOrigin = .unattributed) async throws -> URL {
         guard let root = stagingRoot else { throw DragOutError.stagingUnavailable }
+        // 连接已关闭：不给「等一下也许会好」的错觉，直接明确失败（D6）
+        if session.phase == .closed { throw DragOutError.connectionClosed }
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         pruneStale(root)
 
@@ -45,10 +48,27 @@ final class RemoteDragOutService {
         try fm.createDirectory(at: container, withIntermediateDirectories: true)
         operation?.stagingContainer = container
 
+        // 目录先做一次枚举探测：TransferManager 的展开对「列举失败」是静默容错的，
+        // 若不先探一次，用户会得到一个**空的**目录却没有任何错误提示。
+        if entry.isDirectory {
+            do {
+                _ = try await session.transferEndpointList(path: entry.absolutePath)
+            } catch {
+                try? fm.removeItem(at: container)
+                throw DragOutError.enumerationFailed(entry.absolutePath,
+                                                     (error as NSError).localizedDescription)
+            }
+        }
+
         let ids = await manager.enqueueDownload(entry: entry,
                                                 to: container,
-                                                session: session)
-        guard let first = ids.first else { throw DragOutError.enqueueFailed }
+                                                session: session,
+                                                origin: origin)
+        guard let first = ids.first else {
+            try? fm.removeItem(at: container)
+            throw DragOutError.enqueueFailed
+        }
+        FileDragOutDiagnostics.log("materialize.enqueue name=\(entry.name) dir=\(entry.isDirectory) jobs=\(ids.count)")
         // 入队后立刻登记：如果拖拽在此刻已被取消，操作会马上撤掉这些任务
         operation?.attach(ids)
         if operation?.isCancelled == true {
@@ -77,6 +97,10 @@ final class RemoteDragOutService {
             }
         }
         if let firstFailure {
+            FileDragOutDiagnostics.log("materialize.failed name=\(entry.name) \(firstFailure.localizedDescription)")
+            // 失败/超时可能是「任务还在跑但我们不等了」：先撤掉再删暂存目录，
+            // 否则会出现「一边删目录、一边往里写」的竞态，留下写了一半的残骸。
+            for id in ids { manager.cancel(id) }
             try? fm.removeItem(at: container)
             throw firstFailure
         }
@@ -120,66 +144,32 @@ final class RemoteDragOutService {
         }
     }
 
-    /// 构造 Finder 可接受的拖拽提供者：文件/目录都以「文件表示」交出，
-    /// 内容在落点时经队列下载后复制。
-    ///
-    /// 返回值里的 `Progress` 会交给系统：用户在 Finder 侧取消拖拽时，系统调
-    /// `cancel()`，我们据此撤销已经提交的任务（D-8）——不能出现「Finder 已放弃、
-    /// 后台还在闷头下载一堆文件」而界面无感知的情况。
-    func itemProvider(entry: RemoteEntry,
-                      session: SFTPSession) -> NSItemProvider {
-        let provider = NSItemProvider()
-        let operation = DragOutOperation()
-        let progress = Progress(totalUnitCount: 1)
-        progress.cancellationHandler = { [weak operation] in
-            Task { @MainActor in operation?.cancel() }
-        }
-        let type = entry.isDirectory ? UTType.folder : contentType(for: entry.name)
-        provider.suggestedName = entry.name
-        provider.registerFileRepresentation(forTypeIdentifier: type.identifier,
-                                           fileOptions: [],
-                                           visibility: .all) { [weak self] completion in
-            Task { @MainActor in
-                guard let self else {
-                    completion(nil, false, DragOutError.stagingUnavailable)
-                    return
-                }
-                do {
-                    let url = try await self.materialize(entry: entry,
-                                                          session: session,
-                                                          operation: operation)
-                    completion(url, false, nil)
-                } catch {
-                    completion(nil, false, error)
-                }
-            }
-            return progress
-        }
-        return provider
-    }
-
-    private func contentType(for name: String) -> UTType {
+    /// 条目的 UTType（目录 → public.folder，无扩展名 → public.data）
+    static func contentType(for name: String, isDirectory: Bool) -> UTType {
+        if isDirectory { return .folder }
         let ext = (name as NSString).pathExtension
-        if !ext.isEmpty, let type = UTType(filenameExtension: ext) {
-            return type
-        }
+        if !ext.isEmpty, let type = UTType(filenameExtension: ext) { return type }
         return .data
     }
-
     enum DragOutError: LocalizedError {
         case stagingUnavailable
         case enqueueFailed
         case timeout
         case cancelled
+        case connectionClosed
+        case enumerationFailed(String, String)
         case transferFailed(String)
         case missingOutput(String)
 
         var errorDescription: String? {
             switch self {
             case .stagingUnavailable: return "无法创建本地暂存目录"
-            case .enqueueFailed: return "未能加入传输队列"
+            case .enqueueFailed: return "未能加入传输队列（应用可能正在退出）"
             case .timeout: return "拖出超时（15 分钟未完成），请在传输中心查看"
             case .cancelled: return "拖出已取消"
+            case .connectionClosed: return "连接已断开，无法交付该文件"
+            case .enumerationFailed(let path, let message):
+                return "目录无法读取（\(path)）：\(message)"
             case .transferFailed(let message): return "拖出失败：\(message)"
             case .missingOutput(let name): return "下载完成但没有找到 \(name)"
             }
@@ -227,56 +217,181 @@ final class DragOutOperation {
     }
 }
 
-// MARK: - 组合拖拽提供者
+// MARK: - 文件承诺（NSFilePromiseProvider）
+//
+// 为什么不用 NSItemProvider.registerFileRepresentation：
+// NSItemProvider 只适合「一次拖一个条目」（SwiftUI `.onDrag` 的形态）；
+// 而 Finder 的多条目落盘要求 pasteboard 上有 N 个条目 —— 公开 API 里只有
+// NSFilePromiseProvider 能作为 NSDraggingItem 的 writer 且被 Finder 识别为文件，
+// 并且它的 `fileType` 明确允许 public.folder，目录交付因此是官方支持的形态。
+//
+// 取舍（诚实记录）：
+// - 承诺协议**没有**逐字节进度与取消回调；进度改由传输中心的真实任务承载，
+//   Finder 侧取消 = 目标不再请求写入（我们就不开始下载），不会白下载。
+// - delegate 是 weak：承诺对象必须由我们保活到写入结束，这里用 `userInfo`
+//   反向持有（provider 由 AppKit 拖动会话/目标持有），写入完成后立刻解开。
+
+@MainActor
+final class RemoteFilePromise: NSObject, NSFilePromiseProviderDelegate {
+
+    let entry: RemoteEntry
+    let session: SFTPSession
+    private let batch: FileDragBatch?
+    /// 起拖瞬间冻结的归属快照（P8-G）：拖动中切目录/换连接都不改来源
+    private let origin: TransferOrigin
+    let provider: NSFilePromiseProvider
+    /// 写入请求所在队列：串行，避免同一拖拽的 N 个条目同时打满 SFTP 连接
+    private let queue: OperationQueue
+    /// 进行中的下载操作（应用内取消时撤销任务并清理暂存）
+    private(set) var operation: DragOutOperation?
+    /// 本次交付用过的暂存容器（`release()` 会清空 `operation`，但容器路径要留得住：
+    /// 交付结束后用它核对「有没有留下空容器」，也是诊断日志的定位依据）
+    private(set) var lastStagingContainer: URL?
+
+    init(entry: RemoteEntry, session: SFTPSession, batch: FileDragBatch?,
+         origin: TransferOrigin = .unattributed) {
+        self.entry = entry
+        self.session = session
+        self.batch = batch
+        self.origin = origin
+        let type = RemoteDragOutService.contentType(for: entry.name, isDirectory: entry.isDirectory)
+        // 先把 provider 与 queue 备好，再 super.init() 之后挂 delegate
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 1
+        queue.qualityOfService = .userInitiated
+        self.queue = queue
+        self.provider = NSFilePromiseProvider()
+        super.init()
+        provider.fileType = type.identifier
+        provider.delegate = self
+        provider.userInfo = self      // 保活（delegate 为弱引用）；写入完成后解开
+    }
+
+    /// 应用内放弃拖拽：还没开始下载就什么都不用撤；已开始则撤销任务
+    func cancel() {
+        operation?.cancel()
+    }
+
+    // MARK: NSFilePromiseProviderDelegate
+
+    func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider,
+                             fileNameForType fileType: String) -> String {
+        entry.name
+    }
+
+    func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue {
+        queue
+    }
+
+    /// 由 AppKit 在 promiseOperationQueue 上调用（非主线程）
+    nonisolated func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider,
+                                         writePromiseTo url: URL,
+                                         completionHandler: @escaping @Sendable (Error?) -> Void) {
+        Task { @MainActor in
+            await self.write(to: url, completion: completionHandler)
+        }
+    }
+
+    // MARK: 写入
+
+    private func write(to destination: URL,
+                       completion: @escaping @Sendable (Error?) -> Void) async {
+        // 拖动已经被放弃（Esc / 目标拒绝）之后才迟到的写入请求：直接拒绝。
+        // 关键点：这里**不能**继续下载 —— 否则用户按了 Esc，传输中心里却还在跑，
+        // 就是一条没人看见的后台任务。放弃时 promise.cancel() 只能撤已提交的任务，
+        // 撤不到「还没开始的这一次」，因此必须在这里补一道门。
+        if batch?.isAbandoned == true {
+            FileDragOutDiagnostics.log("promise.reject name=\(entry.name) 拖动已取消")
+            batch?.markFailed(entry.id, "拖动已取消")
+            release()
+            completion(RemoteDragOutService.DragOutError.cancelled)
+            return
+        }
+        // 目标**真的**请求了这一项，从这里开始计数与下载
+        batch?.markLoading(entry.id)
+        let operation = DragOutOperation()
+        self.operation = operation
+        do {
+            let staged = try await RemoteDragOutService.shared.materialize(entry: entry,
+                                                                          session: session,
+                                                                          operation: operation,
+                                                                          origin: origin)
+            lastStagingContainer = operation.stagingContainer
+            // 交付完成后暂存容器（Caches/TermFlow/drag-out/<uuid>）就没用了：
+            // 成功时文件已被 move 到 Finder 目标，失败时也不该留着半成品。
+            // 这样正常路径下不会在 Caches 里堆空目录，只剩异常退出的情况交给 24h 清理。
+            defer { try? FileManager.default.removeItem(at: staged.deletingLastPathComponent()) }
+            try Self.deliver(staged, to: destination)
+            batch?.markDone(entry.id)
+            release()
+            completion(nil)
+        } catch {
+            batch?.markFailed(entry.id, error.localizedDescription)
+            release()
+            completion(error)
+        }
+    }
+
+    /// 暂存 → 承诺目标目录。
+    ///
+    /// 目标不存在时走原子移动（同卷零拷贝，跨卷退化复制）。
+    /// 目标**已存在**时不能用「先删再移」：删除成功、移动失败（跨卷/权限/磁盘满）
+    /// 就会把用户原有的文件弄丢，而 Finder 那边只会显示一个失败。
+    /// 这里改用 `replaceItemAt` —— 失败时原文件保持完好，只有全部写成功才替换。
+    /// 冲突策略（保留两者 / 替换 / 停止）由 Finder 在拖放之前问用户，
+    /// 传进来的 `destination` 就是用户已经确认过的最终路径，我们不再自作主张改名。
+    nonisolated static func deliver(_ staged: URL, to destination: URL) throws {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: destination.path) else {
+            do {
+                try fm.moveItem(at: staged, to: destination)
+            } catch {
+                // 跨卷 / 权限：退回复制（复制失败会抛出，绝不留下「半截也算成功」）
+                try fm.copyItem(at: staged, to: destination)
+                try? fm.removeItem(at: staged)
+            }
+            return
+        }
+        do {
+            _ = try fm.replaceItemAt(destination, withItemAt: staged)
+            return
+        } catch {
+            // 跨卷时 replaceItemAt 无法直接搬移：先复制到目标同目录的临时名，再做原子替换。
+            // 这一步失败只清临时副本，原文件与暂存文件都保留，用户可以重试。
+            let scratch = destination.deletingLastPathComponent()
+                .appendingPathComponent(".termflow-drag-\(UUID().uuidString.prefix(8)).tmp")
+            try fm.copyItem(at: staged, to: scratch)
+            do {
+                _ = try fm.replaceItemAt(destination, withItemAt: scratch)
+                try? fm.removeItem(at: staged)
+            } catch {
+                try? fm.removeItem(at: scratch)
+                throw error
+            }
+        }
+    }
+
+    private func release() {
+        provider.userInfo = nil       // 解开 provider ↔ delegate 的循环引用
+        operation = nil
+    }
+}
+
+// MARK: - 拖出条目工厂
 
 enum RemoteDragProvider {
 
-    /// 同时注册「应用内自定义类型」与「Finder 文件表示」：
-    /// - 拖到本地面板/另一远程面板：走自定义类型（支持整批、原地入队）
-    /// - 拖到 Finder：走文件表示（经 TransferManager 下载后交出暂存 URL）
-    ///
-    /// 已知限制：一次拖拽只有一个 NSItemProvider，Finder 侧因此只接收到主条目；
-    /// 多选批量拖出请使用右键「下载选中 N 项」（会拆成独立任务）。
+    /// 远程条目 → 一个 Finder 可交付的拖动条目（每项一个 pasteboard item）
     @MainActor
-    static func make(entries: [RemoteEntry],
-                     primary: RemoteEntry,
-                     session: SFTPSession) -> NSItemProvider {
-        let primaryPayload = RemoteDragPayload(name: primary.name,
-                                               absolutePath: primary.absolutePath,
-                                               isDirectory: primary.isDirectory)
-        let provider = primaryPayload.itemProvider(for: entries.map {
-            RemoteDragPayload(name: $0.name, absolutePath: $0.absolutePath, isDirectory: $0.isDirectory)
-        })
-        guard entries.count <= 1 else { return provider }
-
-        let type = fileType(for: primary)
-        let operation = DragOutOperation()
-        let progress = Progress(totalUnitCount: 1)
-        progress.cancellationHandler = { [weak operation] in
-            Task { @MainActor in operation?.cancel() }
-        }
-        provider.registerFileRepresentation(forTypeIdentifier: type.identifier,
-                                           fileOptions: [],
-                                           visibility: .all) { completion in
-            Task { @MainActor in
-                do {
-                    let url = try await RemoteDragOutService.shared.materialize(entry: primary,
-                                                                                session: session,
-                                                                                operation: operation)
-                    completion(url, false, nil)
-                } catch {
-                    completion(nil, false, error)
-                }
-            }
-            return progress
-        }
-        return provider
-    }
-
-    private static func fileType(for entry: RemoteEntry) -> UTType {
-        if entry.isDirectory { return .folder }
-        let ext = (entry.name as NSString).pathExtension
-        if !ext.isEmpty, let type = UTType(filenameExtension: ext) { return type }
-        return .data
+    static func make(entry: RemoteEntry,
+                     session: SFTPSession,
+                     batch: FileDragBatch?,
+                     origin: TransferOrigin = .unattributed) -> FileDragItem {
+        let promise = RemoteFilePromise(entry: entry, session: session, batch: batch, origin: origin)
+        return FileDragItem(id: entry.id,
+                            name: entry.name,
+                            isDirectory: entry.isDirectory,
+                            writer: promise.provider,
+                            promise: promise)
     }
 }

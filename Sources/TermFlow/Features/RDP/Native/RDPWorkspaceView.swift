@@ -64,8 +64,15 @@ struct RDPWorkspaceView: View {
         // 整窗 NSView/CALayer 层级 + 自截图全窗 PNG 到 ~/Desktop/termflow-rdp-dump/
         //（同 tag 幂等；延时 3s 等首帧与玻璃效果渲染稳定）
         .onChange(of: session.phase) { _, phase in
-            if phase == .connected {
+            if phase == RDPNativeEngine.Phase.connected {
                 RDPViewHierarchyDiagnostics.dumpWindowHierarchyOnce(tag: "connected")
+            }
+            // 连接断了：还在飞的 RDP 文件传输按中断记账（可重试），不能静默消失
+            switch phase {
+            case .disconnected, .failed:
+                RDPTransferAdapter.shared.connectionClosed()
+            case .preparing, .connecting, .connected:
+                break
             }
         }
         .onChange(of: displayScale) { _, _ in
@@ -75,9 +82,17 @@ struct RDPWorkspaceView: View {
         // v0.28.40：远程复制文件 → 状态条临时提示（内容在粘贴时才传输，不伪造进度）
         // v0.28.41：本地复制文件 → 即时提示；远程粘贴时展示按字节累计的真实进度
         .task {
+            // P8-G：文件剪贴板同时适配进统一的传输中心（协议 = RDP）。
+            // 远程→本机方向没有逐字节回调，不登记带进度的任务（见适配器注释）。
+            let adapter = RDPTransferAdapter.shared
+            let connectionID = session.config.id
+            let connectionLabel = session.config.displayName
             session.engine.onFileClipboardAvailable = { count in
+                adapter.remoteFilesAvailable(count: count)
                 fileClipNoticeTask?.cancel()
-                fileClipNotice = "远程 \(count) 项文件已在粘贴板 · 粘贴时下载内容"
+                // 远程 → 本机：CLIPRDR 只在粘贴时按块拉取，引擎没有逐字节回调，
+                // 因此只如实说「就绪」，不给百分比（§6.2：无可靠状态回调就不伪造进度）
+                fileClipNotice = "远程 \(count) 项文件已在粘贴板 · 粘贴后按需下载（无进度显示）"
                 fileClipNoticeTask = Task {
                     try? await Task.sleep(for: .seconds(8))
                     guard !Task.isCancelled else { return }
@@ -85,6 +100,9 @@ struct RDPWorkspaceView: View {
                 }
             }
             session.engine.onLocalFilesCopied = { count, totalBytes in
+                adapter.localFilesAnnounced(count: count, totalBytes: totalBytes,
+                                            connectionID: connectionID,
+                                            connectionLabel: connectionLabel)
                 fileTransferTask?.cancel()
                 fileTransferFraction = nil
                 let size = totalBytes > 0 ? "（\(byteText(totalBytes))）" : ""
@@ -100,6 +118,7 @@ struct RDPWorkspaceView: View {
             }
             session.engine.onFileTransferProgress = { sent, total in
                 guard total > 0 else { return }
+                adapter.uploadProgress(sent: sent, total: total)
                 fileTransferTask?.cancel()
                 let fraction = min(1, Double(sent) / Double(total))
                 if sent >= total {
@@ -349,7 +368,7 @@ struct RDPWorkspaceView: View {
                     .font(.system(size: 10))
                     .foregroundStyle(Color.orange)
                     .transition(.opacity)
-                    .help("文件列表已就绪，文件内容在粘贴时按块传输；大文件粘贴时会有等待")
+                    .help("文件列表已就绪；内容在粘贴时按块传输。FreeRDP 不提供逐字节回调，因此这里不显示百分比，也不提供「取消」——那会变成假按钮。大文件粘贴时会有等待。")
             }
             // v0.28.39：窗口宿主切换（同一会话/引擎，不重连）
             if session.isDetached {

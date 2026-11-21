@@ -43,8 +43,9 @@ final class TransferRepository {
             total_bytes, transferred_bytes, error_message, retry_count,
             created_at, started_at, finished_at,
             resume_source_size, resume_source_modified, resume_offset, atomic_replace,
-            temp_path
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            temp_path,
+            protocol, workspace_id, origin_pane, workspace_label
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """
         let errorText: String
         if case .failed(let message) = job.state { errorText = message } else { errorText = "" }
@@ -73,6 +74,10 @@ final class TransferRepository {
             .int(Int64(job.resumeOffset)),
             .int(job.atomicReplace ? 1 : 0),
             job.tempPath.map { .text($0) } ?? .null,
+            .text(job.protocolKind.rawValue),
+            job.workspaceID.map { .text($0) } ?? .null,
+            job.originPane.map { .text($0) } ?? .null,
+            .text(job.workspaceLabel),
         ]
         do {
             _ = try db.run(sql, args)
@@ -190,8 +195,19 @@ final class TransferRepository {
         job.resumeOffset = UInt64(max(0, row.int(21)))
         job.atomicReplace = row.int(22) != 0
         job.tempPath = row.text(23).isEmpty ? nil : row.text(23)
-        job.localPath = job.sourcePath
-        job.remotePath = job.targetPath
+        // v23 追加在表尾（ALTER TABLE 追加列），列序号固定为 24…27。
+        // 旧记录（v23 之前写入）protocol 由 DEFAULT 'sftp' 兜底、workspace 为空——
+        // 空归属一律按「未分类」处理，不得凭路径推测。
+        job.protocolKind = TransferProtocol(rawValue: row.text(24)) ?? .unknown
+        job.workspaceID = row.text(25).isEmpty ? nil : row.text(25)
+        job.originPane = row.text(26).isEmpty ? nil : row.text(26)
+        job.workspaceLabel = row.text(27)
+        // 旧字段（断点续传）与 source/target 的方向**相反**才是对的：
+        // 下载任务的 sourcePath 是远端、targetPath 是本地。
+        // 之前无条件 source→local / target→remote 会把下载的方向写反，
+        // 重启后按 localPath/remotePath 续传会朝错误的一端发请求（P8-G 修正）。
+        job.localPath = kind == .download ? job.targetPath : job.sourcePath
+        job.remotePath = kind == .download ? job.sourcePath : job.targetPath
         job.bytesPerSecond = 0
         return job
     }
@@ -210,6 +226,7 @@ final class TransferRepository {
         case .upload: return "upload"
         case .download: return "download"
         case .remoteToRemote: return "remoteToRemote"
+        case .localCopy: return "localCopy"
         }
     }
 
@@ -217,6 +234,7 @@ final class TransferRepository {
         switch text {
         case "download": return .download
         case "remoteToRemote": return .remoteToRemote
+        case "localCopy": return .localCopy
         default: return .upload
         }
     }

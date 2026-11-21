@@ -150,9 +150,14 @@ final class BroadcastManager: ObservableObject {
         let plan = BroadcastDispatch.plan(selected: targets.shellIDs,
                                           source: source,
                                           shells: shellRecords.map(\.shell))
+        // ShellID → record 字典一次建立（TF-CODE-QUALITY Phase 6）：
+        // 消除逐目标 first(where:) 线性查找——32 目标时 O(n²) → O(n)。
+        // Registry 独占语义下 ShellID 理论不重复；防御性去重保持首条。
+        let recordByID = Dictionary(shellRecords.map { ($0.shell.id, $0) },
+                                    uniquingKeysWith: { first, _ in first })
         var delivered = 0
         for id in plan.delivered {
-            guard let record = shellRecords.first(where: { $0.shell.id == id }) else { continue }
+            guard let record = recordByID[id] else { continue }
             record.session.send(data)
             delivered += 1
         }

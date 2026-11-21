@@ -796,31 +796,53 @@ final class MonitorSession: ObservableObject, Identifiable {
     /// 带超时执行：用于采样阶段（Citadel executeCommand 对命令执行无超时，
     /// 受限 shell / 网络黑洞下永不返回，必须自行加闸）。
     /// v0.18.3 实现：op 与定时器均为【非结构化任务】，经 RaceGate continuation
-    /// 竞速，谁先完成谁唤醒 withTimeout 返回——不依赖任何对挂死任务的等待：
-    /// 超时胜出后 opTask best-effort cancel（Citadel 现版本不响应取消，无害）；
-    /// 真正卡死的执行随监控连接关闭自然回收（runLoop 熔断退出时关闭连接）。
-    /// 调用方被取消时立即以 CancellationError 唤醒，不会拖到超时。
-    private nonisolated func withTimeout<T: Sendable>(
+    /// 竞速，谁先完成谁唤醒 withTimeout 返回——不依赖任何对挂死任务的等待。
+    /// TF-CODE-QUALITY Phase 5 重构：
+    /// 1. 结果通路并入 opTask 自身（op 完成时直接 offer）——原来独立 watcher 任务
+    ///    `await opTask.value` 在 op 挂死时同样永久滞留，现在滞留任务数 2 → 1；
+    /// 2. 保存 timeoutTask 句柄：op 提前完成立即取消定时器（不再睡满 5s/30s），
+    ///    调用方被外部取消时同时取消 opTask 与定时器——无滞留定时器；
+    /// 3. RaceGate 单结果语义不变：被取消的定时器醒来后不再 offer；
+    /// 4. 不破坏 Citadel 超时隔离：仍不用任务组（挂死的 executeCommand 不响应取消，
+    ///    任务组退出会永久等待）；超时胜出后 opTask cancel 仍为 best-effort，
+    ///    真正卡死的执行随监控连接关闭自然回收。
+    /// internal（Phase 5）：供超时生命周期测试直接驱动。
+    nonisolated func withTimeout<T: Sendable>(
         seconds: TimeInterval, _ op: @escaping @Sendable () async throws -> T
     ) async throws -> T {
         let gate = RaceGate<T>()
-        let opTask = Task<T, Error> { try await op() }
-        Task<Void, Never> {
-            // op 卡死时本任务随之挂起，但无人等待它（无任务组），随连接关闭自然回收
-            do { _ = gate.offer(.success(try await opTask.value)) }
-            catch { _ = gate.offer(.failure(error)) }
+        let opTask = Task<T, Error> {
+            do {
+                let value = try await op()
+                _ = gate.offer(.success(value))
+                return value
+            } catch {
+                _ = gate.offer(.failure(error))
+                throw error
+            }
         }
         let timeout = SampleFailure(description: "采集超时（\(Int(seconds.rounded(.up))) 秒）：命令未返回，可能受限 shell 或网络异常")
-        Task<Void, Never> {
-            try? await Task.sleep(for: .seconds(seconds))
+        let timeoutTask = Task<Void, Never> {
+            do { try await Task.sleep(for: .seconds(seconds)) }
+            catch { return } // 定时器被取消（op 提前完成/调用方退出）——不 offer
             if gate.offer(.failure(timeout)) {
                 opTask.cancel()
             }
         }
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { gate.attach($0) }
-        } onCancel: {
-            _ = gate.offer(.failure(CancellationError()))
+        do {
+            let value = try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { gate.attach($0) }
+            } onCancel: {
+                _ = gate.offer(.failure(CancellationError()))
+            }
+            // op 提前完成：立即撤掉定时器（Phase 5 前定时器会睡满设定时长滞留）
+            timeoutTask.cancel()
+            return value
+        } catch {
+            // 调用方取消/超时/错误：同时撤定时器并 best-effort 取消原操作
+            timeoutTask.cancel()
+            opTask.cancel()
+            throw error
         }
     }
 

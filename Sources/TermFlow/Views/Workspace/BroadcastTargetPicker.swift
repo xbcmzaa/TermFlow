@@ -11,14 +11,15 @@ import SwiftUI
 /// 终端二级标签栏右侧的广播入口：图标（开启时显示目标数量）。
 struct BroadcastTargetButton: View {
 
-    @ObservedObject var appState: AppState
+    /// 本窗口的广播状态机（TF-CODE-QUALITY Phase 1：按 Workspace 隔离）
+    @ObservedObject var broadcast: BroadcastManager
     /// 当前焦点 Shell（仅用于在面板里标注，不参与目标判定）
     var focusedShellID: UUID?
 
     @State private var showingPicker = false
 
-    private var isOn: Bool { appState.broadcastEnabled }
-    private var count: Int { appState.broadcastTargetCount }
+    private var isOn: Bool { broadcast.isEnabled }
+    private var count: Int { broadcast.targetCount }
 
     var body: some View {
         Button { showingPicker.toggle() } label: {
@@ -41,7 +42,7 @@ struct BroadcastTargetButton: View {
         .buttonStyle(.plain)
         .help(isOn ? "广播输入已开启 · \(count) 个目标" : "广播输入（选择要同步输入的 Shell）")
         .popover(isPresented: $showingPicker, arrowEdge: .bottom) {
-            BroadcastTargetPopover(appState: appState, focusedShellID: focusedShellID)
+            BroadcastTargetPopover(broadcast: broadcast, focusedShellID: focusedShellID)
                 .frame(width: 312)
                 .background(TermFlowPalette.panelBackground)
         }
@@ -51,16 +52,16 @@ struct BroadcastTargetButton: View {
 /// 广播目标面板：开关 + 目标清单（按 SSH 会话分组）+ 全选/清空 + 安全提示。
 struct BroadcastTargetPopover: View {
 
-    @ObservedObject var appState: AppState
+    @ObservedObject var broadcast: BroadcastManager
     var focusedShellID: UUID?
 
-    private var isOn: Bool { appState.broadcastEnabled }
+    private var isOn: Bool { broadcast.isEnabled }
 
     private var enabledBinding: Binding<Bool> {
-        Binding(get: { appState.broadcastEnabled },
+        Binding(get: { broadcast.isEnabled },
                 set: { newValue in
-                    guard newValue != appState.broadcastEnabled else { return }
-                    appState.toggleBroadcastInput()
+                    guard newValue != broadcast.isEnabled else { return }
+                    broadcast.toggleBroadcastInput()
                 })
     }
 
@@ -109,7 +110,7 @@ struct BroadcastTargetPopover: View {
     // MARK: 目标清单
 
     private var shellList: some View {
-        let groups = appState.broadcastShellGroups
+        let groups = broadcast.shellGroups
         return ScrollView {
             VStack(alignment: .leading, spacing: 2) {
                 if groups.isEmpty {
@@ -139,10 +140,10 @@ struct BroadcastTargetPopover: View {
     }
 
     private func row(for shell: BroadcastShell) -> some View {
-        let picked = appState.isBroadcastTarget(shell.id)
+        let picked = broadcast.isTarget(shell.id)
         let isFocus = shell.id == focusedShellID
         return Button {
-            appState.toggleBroadcastTarget(shell.id)
+            broadcast.toggleTarget(shell.id)
         } label: {
             HStack(spacing: 7) {
                 Image(systemName: picked ? "checkmark.square.fill" : "square")
@@ -182,16 +183,16 @@ struct BroadcastTargetPopover: View {
     private var footer: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
-                Button("全选") { appState.selectAllBroadcastTargets() }
+                Button("全选") { broadcast.selectAll() }
                     .buttonStyle(.plain)
                     .font(.system(size: 10))
                     .foregroundStyle(TermFlowPalette.accent)
-                Button("取消全选") { appState.clearBroadcastTargets() }
+                Button("取消全选") { broadcast.clearAll() }
                     .buttonStyle(.plain)
                     .font(.system(size: 10))
                     .foregroundStyle(TermFlowPalette.textSecondary)
                 Spacer(minLength: 4)
-                Text("已选 \(appState.broadcastTargetCount) · 已连接 \(appState.broadcastLiveTargetCount)")
+                Text("已选 \(broadcast.targetCount) · 已连接 \(broadcast.liveTargetCount)")
                     .font(.system(size: 10).monospacedDigit())
                     .foregroundStyle(TermFlowPalette.textTertiary)
             }

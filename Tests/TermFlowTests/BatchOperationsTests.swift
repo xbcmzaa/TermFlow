@@ -80,9 +80,12 @@ struct BatchOperationsTests {
         let store = SessionStore(database: db)
         let appState = AppState(store: store)
 
-        #expect(appState.connectedSSHTerminalCount == 0)
-        appState.toggleBroadcastInput()
-        #expect(!appState.broadcastEnabled, "0 台连接时不得开启广播")
-        #expect(appState.broadcastNotice != nil, "应给出连接数不足提示")
+        // TF-CODE-QUALITY Phase 1：广播按 Workspace 隔离，开关在 Workspace 自己的 manager 上
+        let (_, broadcast) = appState.registerTestWorkspace(shells: [])
+
+        #expect(broadcast.connectedShellCount == 0)
+        broadcast.toggleBroadcastInput()
+        #expect(!broadcast.isEnabled, "0 台连接时不得开启广播")
+        #expect(broadcast.notice != nil, "应给出连接数不足提示")
     }
 }

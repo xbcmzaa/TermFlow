@@ -126,7 +126,23 @@ final class TerminalSession: ObservableObject, Identifiable {
     }
     private var outputSinks: [OutputSubscription] = []
     /// 无任何订阅者时的 head 输出缓存（避免连接先于视图挂载导致黑屏）
+    /// 双重上限（TF-CODE-QUALITY Phase 4）：片段数 2000 段 + 总字节 8MB，
+    /// 超限从最旧丢弃；丢弃量累计到 droppedBacklogBytes（DEBUG 可观测）
     private var outputBacklog: [[UInt8]] = []
+    private var outputBacklogBytes = 0
+    /// 因超限被丢弃的累计字节数（诊断用：dropped + 当前缓存 ≈ 无订阅期总输出）
+    private var droppedBacklogBytes = 0
+    private static let maxBacklogSegments = 2000
+    private static let maxBacklogBytes = 8 << 20
+    // MARK: 空闲自动断开（TF-CODE-QUALITY Phase 2）
+    /// 最后一次**用户活动**时刻（send = 键盘/粘贴；emit（服务器输出）不重置）
+    private var lastUserActivityAt = Date()
+    /// 空闲监控循环（connected 期间运行；相位离开 connected 自动退出）
+    private var idleMonitorTask: Task<Void, Never>?
+    /// 空闲预警（非 nil 时 pane 显示「即将断开」卡片；用户输入立即清除）
+    @Published private(set) var idleWarningMessage: String?
+    /// 空闲超时自动断开后的说明（stateOverlay 已结束卡片显示；restart 时清除）
+    @Published private(set) var idleDisconnectedMessage: String?
     /// 会话彻底结束（正常退出/失败且不重连）
     var onEnded: ((TerminalSession) -> Void)?
 
@@ -134,6 +150,16 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// 避免 non-Sendable 类型跨隔离域传递
     private var userClosed = false
     private var runTask: Task<Void, Never>?
+    /// 用户主动停止自动重连（TF-CODE-QUALITY Phase 2）：
+    /// 置位后本轮不再自动重试（restart 手动重连会清零）；与 userClosed 区分
+    private var reconnectStopped = false
+    /// 最大自动重连次数覆盖（测试注入；nil = 跟随 TerminalSettings.sshMaxReconnectAttempts，0 = 不限）
+    var maxReconnectAttemptsOverride: Int?
+    /// 空闲自动断开分钟数覆盖（测试注入；nil = 跟随 TerminalSettings.sshIdleDisconnectMinutes）
+    var idleDisconnectMinutesOverride: Int?
+    /// 受保护前台任务探针（AppState 注入：AI 运维任务进行中 / 待审批返回 true）
+    /// ——空闲断开在受保护任务期间暂缓
+    var protectedActivityChecker: (() -> Bool)?
 
     /// P5：远程补全 exec 代理（只读命令）。
     /// 常量闭包（init 一次构造）：连接状态由 execHandle.client 动态表达——
@@ -184,6 +210,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         }
         let pending = outputBacklog
         outputBacklog = []
+        outputBacklogBytes = 0
         guard !pending.isEmpty else { return }
         Self.log.notice("flush \(pending.count, privacy: .public) 段缓存输出到 token=\(token.uuidString, privacy: .public)")
         for chunk in pending {
@@ -204,6 +231,7 @@ final class TerminalSession: ObservableObject, Identifiable {
     func detachAllOutputSinks() {
         outputSinks.removeAll()
         outputBacklog.removeAll()
+        outputBacklogBytes = 0
     }
 
     #if DEBUG
@@ -211,6 +239,19 @@ final class TerminalSession: ObservableObject, Identifiable {
     func debugEmitOutput(_ bytes: [UInt8]) { emit(bytes) }
     /// 测试观测：当前订阅数量
     var debugOutputSubscriptionCount: Int { outputSinks.count }
+    /// 测试观测：backlog 双重上限状态（Phase 4）
+    var debugBacklogSegments: Int { outputBacklog.count }
+    var debugBacklogBytes: Int { outputBacklogBytes }
+    var debugDroppedBacklogBytes: Int { droppedBacklogBytes }
+    // MARK: 生命周期测试钩子（TF-CODE-QUALITY Phase 2；仅 DEBUG）
+    /// 测试观测：最后一次用户活动时刻（验证 emit 不重置 / send 重置）
+    var debugLastUserActivityAt: Date { lastUserActivityAt }
+    /// 测试注入：直接改写用户活动时刻（模拟空闲时长）
+    func debugSetLastUserActivity(_ date: Date) { lastUserActivityAt = date }
+    /// 测试注入：直接置相位（空闲评估需要 connected 前提）
+    func debugSetPhaseForTest(_ newPhase: Phase) { phase = newPhase }
+    /// 测试入口：手动触发一次空闲评估（绕过 5 秒轮询与时钟等待）
+    func debugCheckIdleTimeout() { checkIdleTimeout() }
     #endif
 
     // MARK: - 生命周期（MainActor）
@@ -224,9 +265,24 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// 失败后手动重连
     func restart() {
         guard runTask == nil, !userClosed else { return }
+        reconnectStopped = false
+        idleDisconnectedMessage = nil
         phase = .idle
         beginConnectTrace()
         runTask = Task { await run() }
+    }
+
+    /// 用户主动停止自动重连（TF-CODE-QUALITY Phase 2）：
+    /// 仅在 connecting / reconnecting 相位有效。停止后不再自动重试
+    /// （重启走 restart 手动路径）；与 disconnect（关标签）不同，不置 userClosed。
+    func stopReconnecting() {
+        guard runTask != nil, !userClosed else { return }
+        switch phase {
+        case .connecting, .reconnecting: break
+        default: return
+        }
+        reconnectStopped = true
+        runTask?.cancel()
     }
 
     /// 用户主动关闭标签（连同全部分屏 pane）
@@ -235,6 +291,9 @@ final class TerminalSession: ObservableObject, Identifiable {
         runTask?.cancel()
         pump.clearWriter()
         execHandle.client = nil
+        idleMonitorTask?.cancel()
+        idleMonitorTask = nil
+        idleWarningMessage = nil
         phase = .closed
         for pane in panes {
             pane.disconnect()
@@ -246,6 +305,9 @@ final class TerminalSession: ObservableObject, Identifiable {
 
     func send(_ data: [UInt8]) {
         guard !data.isEmpty else { return }
+        // 用户活动（键盘/粘贴）：重置空闲计时并清除预警（服务器输出 emit 不走这里）
+        lastUserActivityAt = Date()
+        idleWarningMessage = nil
         Task { await pump.write(data) }
     }
 
@@ -352,6 +414,9 @@ final class TerminalSession: ObservableObject, Identifiable {
 
                 await setPhase(.connected)
                 attempt = 0
+                // TF-CODE-QUALITY Phase 2：进入 connected 后启动空闲监控
+                // （仅用户活动重置计时；服务器输出/监控轮询不重置；相位离开自动退出循环）
+                await startIdleMonitor()
 
                 // P5：连接存续期内登记 exec 客户端（代理闭包常量在 init 构造，
                 // 经句柄动态读取；退出路径统一置空）
@@ -436,7 +501,11 @@ final class TerminalSession: ObservableObject, Identifiable {
                 }
 
                 if await isUserClosed() || Task.isCancelled {
-                    await setPhase(.closed)
+                    if await wasReconnectStopped() {
+                        await setPhase(.failed("已停止自动重连"))
+                    } else {
+                        await setPhase(.closed)
+                    }
                     await fireEnded()
                     return activeConnection
                 }
@@ -450,12 +519,25 @@ final class TerminalSession: ObservableObject, Identifiable {
                 }
 
                 attempt += 1
+                // TF-CODE-QUALITY Phase 2：达到最大重连次数 → 明确失败态（可手动重连），
+                // 不再无限循环重试；0 = 不限（默认，保持既有行为）
+                if let cap = await currentMaxReconnectAttempts(), cap > 0, attempt >= cap {
+                    await setPhase(.failed("重连失败：已自动重试 \(attempt) 次（达到上限），可手动重连"))
+                    await fireEnded()
+                    return activeConnection
+                }
                 let delay = min(pow(2.0, Double(attempt)), 30.0) // 2s,4s,8s,16s,30s 封顶
                 await setPhase(.reconnecting(attempt: attempt))
                 do {
                     try await Task.sleep(for: .seconds(delay))
                 } catch {
-                    await setPhase(.closed)
+                    // 用户主动停止重连（stopReconnecting 取消退避等待）→ 明确失败态；
+                    // 其余取消（关标签）→ 已结束
+                    if await wasReconnectStopped() {
+                        await setPhase(.failed("已停止自动重连"))
+                    } else {
+                        await setPhase(.closed)
+                    }
                     await fireEnded()
                     return activeConnection
                 }
@@ -527,17 +609,116 @@ final class TerminalSession: ObservableObject, Identifiable {
     private func setFailureNeedsCredentials(_ value: Bool) { failureNeedsCredentials = value }
     private func shouldContinue() -> Bool { !userClosed }
     private func isUserClosed() -> Bool { userClosed }
+    private func wasReconnectStopped() -> Bool { reconnectStopped }
+
+    /// 最大自动重连次数（MainActor 桥；override 优先，其次全局设置；<=0 = 不限）
+    private func currentMaxReconnectAttempts() -> Int? {
+        if let maxReconnectAttemptsOverride { return maxReconnectAttemptsOverride }
+        let value = TerminalSettings.shared.sshMaxReconnectAttempts
+        return value > 0 ? value : 0
+    }
+
+    // MARK: 空闲自动断开（TF-CODE-QUALITY Phase 2）
+
+    /// connected 期间的空闲监控循环：每 5 秒评估一次；相位离开 connected / 会话关闭自动退出
+    private func startIdleMonitor() {
+        guard idleMonitorTask == nil else { return }
+        idleMonitorTask = Task { [weak self] in
+            while let self, self.phase == .connected, !self.userClosed {
+                try? await Task.sleep(for: .seconds(5))
+                guard self.phase == .connected, !self.userClosed else { break }
+                self.checkIdleTimeout()
+            }
+            self?.idleMonitorTask = nil
+        }
+    }
+
+    /// 单次空闲评估：受保护任务暂缓断开；预警/断开见 IdleDisconnectPolicy
+    private func checkIdleTimeout() {
+        let minutes: Int
+        if let idleDisconnectMinutesOverride {
+            minutes = idleDisconnectMinutesOverride
+        } else {
+            minutes = TerminalSettings.shared.sshIdleDisconnectMinutes
+        }
+        let timeoutSeconds = minutes * 60
+        guard timeoutSeconds > 0 else { return }
+        let policy = IdleDisconnectPolicy(
+            timeoutSeconds: timeoutSeconds,
+            warningLeadSeconds: 30,
+            protectedTaskRunning: protectedActivityChecker?() ?? false
+        )
+        switch policy.evaluate(lastUserActivity: lastUserActivityAt, now: Date()) {
+        case .none:
+            idleWarningMessage = nil
+        case .warn(let remaining):
+            idleWarningMessage = "已空闲超过 \(timeoutSeconds - remaining) 秒；\(remaining) 秒后自动断开（输入任意内容取消）"
+        case .disconnect:
+            idleWarningMessage = nil
+            disconnectForIdleTimeout()
+        }
+    }
+
+    /// 空闲超时安全断开：不置 userClosed（之后可手动重连恢复）；
+    /// 相位由 runLoop 取消路径收敛为 closed；断开说明在状态浮层展示
+    func disconnectForIdleTimeout() {
+        guard runTask != nil || phase == .connected, !userClosed else { return }
+        let minutes: Int
+        if let idleDisconnectMinutesOverride {
+            minutes = idleDisconnectMinutesOverride
+        } else {
+            minutes = TerminalSettings.shared.sshIdleDisconnectMinutes
+        }
+        idleDisconnectedMessage = "空闲超时（\(max(minutes, 1)) 分钟无输入），已自动断开"
+        recordConnectLog("空闲超时，已自动断开连接", level: .failure)
+        Self.log.notice("空闲自动断开 \(self.config.host, privacy: .public)")
+        runTask?.cancel()
+        pump.clearWriter()
+        execHandle.client = nil
+        idleMonitorTask?.cancel()
+        idleMonitorTask = nil
+        // runTask 为空（测试/未连接场景）时取消路径不会执行 → 直接收敛相位
+        if runTask == nil {
+            phase = .closed
+            fireEnded()
+        }
+    }
     private func emit(_ bytes: [UInt8]) {
         guard !outputSinks.isEmpty else {
-            // 无订阅者（Surface 尚未挂载/全部释放）：缓存 head 输出（上限 2000 段防内存失控）
-            if outputBacklog.count > 2000 { outputBacklog.removeFirst(outputBacklog.count - 2000) }
+            // 无订阅者（Surface 尚未挂载/全部释放）：缓存 head 输出
+            //（片段数 + 字节数双重上限，防高频 cat 大文件等场景内存失控）
             outputBacklog.append(bytes)
+            outputBacklogBytes += bytes.count
+            trimBacklogIfNeeded()
             return
         }
         // 快照遍历：分发期间即使有订阅增删也不会漏发/重发本段
         for subscription in outputSinks {
             subscription.sink(bytes[...])
         }
+    }
+
+    /// Phase 4：backlog 双重上限裁剪——超限从最旧丢弃，丢弃量计入 droppedBacklogBytes。
+    /// 每次 append 后调用，保证缓存始终有界（≤ 2000 段且 ≤ 8MB）。
+    private func trimBacklogIfNeeded() {
+        let segmentExcess = outputBacklog.count - Self.maxBacklogSegments
+        let byteExcess = outputBacklogBytes - Self.maxBacklogBytes
+        guard segmentExcess > 0 || byteExcess > 0 else { return }
+        // 片段数超限：至少裁 segmentExcess 段；字节超限：从最旧累加找到越界位置
+        var dropCount = max(segmentExcess, 0)
+        if byteExcess > 0 {
+            var acc = 0
+            var index = 0
+            while index < outputBacklog.count && acc < byteExcess {
+                acc += outputBacklog[index].count
+                index += 1
+            }
+            dropCount = max(dropCount, index)
+        }
+        let droppedBytes = outputBacklog.prefix(dropCount).reduce(0) { $0 + $1.count }
+        droppedBacklogBytes += droppedBytes
+        outputBacklogBytes -= droppedBytes
+        outputBacklog.removeFirst(dropCount)
     }
     private func fireEnded() {
         runTask = nil

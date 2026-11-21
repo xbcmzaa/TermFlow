@@ -215,12 +215,16 @@ struct WorkspaceTests {
         // 两个恢复态（idle 未连接）终端标签：广播不崩溃、不发送
         appState.openNewTerminal(config, restored: true)
         appState.openNewTerminal(config, restored: true)
-        #expect(appState.broadcastEnabled == false)
-        appState.broadcastEnabled = true
+        let shells = appState.terminalSessions
+        let (_, broadcast) = appState.registerTestWorkspace(shells: shells)
+        #expect(broadcast.isEnabled == false)
+        broadcast.isEnabled = true
 
-        appState.broadcast(Array("echo hi\n".utf8), excluding: appState.openTabs.first?.id)
-        appState.broadcast(Array("echo hi\n".utf8), excluding: nil)
-        #expect(appState.broadcastEnabled == true)
+        if case .terminal(let first)? = appState.openTabs.first {
+            broadcast.dispatch(Array("echo hi\n".utf8), excluding: first.id)
+        }
+        broadcast.dispatch(Array("echo hi\n".utf8), excluding: nil)
+        #expect(broadcast.isEnabled == true)
 
         // 未连接的会话保持 idle（广播不影响状态）
         for tab in appState.openTabs {
@@ -287,10 +291,11 @@ struct WorkspaceTests {
         )
         pane.isRestored = true
         main.panes.append(pane)
-        appState.broadcastEnabled = true
+        let (_, broadcast) = appState.registerTestWorkspace(shells: [main, pane])
+        broadcast.isEnabled = true
 
         // 主/pane 均 idle：广播不崩溃、状态不变
-        appState.broadcast(Array("echo hi\n".utf8), excluding: nil)
+        broadcast.dispatch(Array("echo hi\n".utf8), excluding: nil)
         #expect(pane.phase == .idle)
         #expect(main.phase == .idle)
     }

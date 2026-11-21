@@ -50,14 +50,16 @@ struct BroadcastTargetPickerSnapshotTests {
         addPane(a, configA)
         addPane(b, configB)
 
-        appState.broadcastEnabled = true
-        appState.setBroadcastTarget(a.id, isOn: true)
-        appState.setBroadcastTarget(a.panes[0].id, isOn: true)
-        appState.setBroadcastTarget(b.id, isOn: true)
+        // TF-CODE-QUALITY Phase 1：广播按 Workspace 隔离，picker 数据源 = Workspace 自己的 manager
+        let (_, broadcast) = appState.registerTestWorkspace(shells: [a, b, a.panes[0], b.panes[0]])
+        broadcast.isEnabled = true
+        broadcast.setTarget(a.id, isOn: true)
+        broadcast.setTarget(a.panes[0].id, isOn: true)
+        broadcast.setTarget(b.id, isOn: true)
 
         let size = CGSize(width: 312, height: 340)
         func view() -> some View {
-            BroadcastTargetPopover(appState: appState, focusedShellID: a.id)
+            BroadcastTargetPopover(broadcast: broadcast, focusedShellID: a.id)
                 .frame(width: size.width)
                 .background(TermFlowPalette.panelBackground)
         }

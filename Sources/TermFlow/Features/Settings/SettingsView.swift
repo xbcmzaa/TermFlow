@@ -641,14 +641,29 @@ struct SettingsView: View {
     private var connectionsPane: some View {
         VStack(alignment: .leading, spacing: 22) {
             SettingsGroup("SSH 与 SFTP") {
-                SettingsRow("建连超时", subtitle: "新建 SSH / SFTP 会话的初始值",
-                            showsDivider: false) {
+                SettingsRow("建连超时", subtitle: "新建 SSH / SFTP 会话的初始值") {
                     HStack(spacing: 10) {
                         Text("\(settings.sshConnectTimeoutSeconds) 秒")
                             .font(.system(size: 12, design: .monospaced))
                             .foregroundStyle(TermFlowPalette.textSecondary)
                         Stepper("", value: $settings.sshConnectTimeoutSeconds, in: 3...300, step: 1)
                             .labelsHidden()
+                    }
+                }
+                // TF-CODE-QUALITY Phase 2：SSH 连接生命周期
+                SettingsRow("空闲自动断开",
+                            subtitle: "无键盘/粘贴输入达到时长后自动断开；服务器输出与监控轮询不重置计时；AI 运维任务进行中暂缓断开",
+                            showsDivider: false) {
+                    SettingsPopup(items: [0, 5, 15, 30, 60],
+                                  selection: $settings.sshIdleDisconnectMinutes) { value in
+                        value == 0 ? "关闭（默认）" : "\(value) 分钟"
+                    }
+                }
+                SettingsRow("最大自动重连次数",
+                            subtitle: "网络中断后自动重试的上限；达到后进入失败态，可手动重连") {
+                    SettingsPopup(items: [0, 3, 5, 10, 20],
+                                  selection: $settings.sshMaxReconnectAttempts) { value in
+                        value == 0 ? "不限（默认）" : "\(value) 次"
                     }
                 }
             }

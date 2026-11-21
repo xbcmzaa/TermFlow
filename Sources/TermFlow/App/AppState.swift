@@ -180,9 +180,8 @@ final class AppState: ObservableObject {
                                          database: try? AppDatabase.shared())
         // Workspace Shell Registry：索引变更 → AppState objectWillChange（驱动选择器/面板刷新）
         shellRegistry.onMutate = { [weak self] in self?.objectWillChange.send() }
-        // 广播状态机：Shell 枚举源 + 变更转发（Phase 4 状态机抽入 BroadcastManager）
-        broadcast.shellsProvider = { [weak self] in self?.broadcastShellRecords() ?? [] }
-        broadcast.onMutate = { [weak self] in self?.objectWillChange.send() }
+        // 广播状态机按 Workspace 隔离（TF-CODE-QUALITY Phase 1）：实例由窗口宿主持有并
+        // 经 registerWorkspaceBroadcast 注册，AppState 不再持有全局实例
         // TF-FMTS：传输任务权威初始化（加载历史；上次未收尾任务标记 interrupted）
         TransferManager.shared.bootstrap(repository: TransferRepository.sharedOrNil())
         // TF-FMTS：重启后恢复中断任务时按 configID 重建文件会话（等待连接就绪再交给传输层）
@@ -1589,9 +1588,29 @@ final class AppState: ObservableObject {
                 jumpPlan: jumpPlan
             )
             forwardPhaseChanges(of: pane)
+            wireSessionLifecycle(pane)
             session.panes.append(pane)
             pane.start()
         }
+    }
+
+    /// TF-CODE-QUALITY Phase 2：会话级生命周期接线（空闲自动断开的前台任务保护探针）
+    private func wireSessionLifecycle(_ session: TerminalSession) {
+        let configID = session.config.id
+        session.protectedActivityChecker = { [weak self] in
+            self?.hasProtectedForegroundTask(forConfigID: configID) ?? false
+        }
+    }
+
+    /// 该配置是否存在受保护的前台任务（AI 运维任务进行中 / 有待审批请求）——
+    /// 空闲自动断开在保护期间暂缓。监控轮询与文件传输使用独立连接，不在此列。
+    func hasProtectedForegroundTask(forConfigID configID: UUID) -> Bool {
+        for conversation in aiAssistant.conversations {
+            guard conversation.targetConfigIDs.contains(configID) else { continue }
+            if aiOps.isRunning(conversationID: conversation.id) { return true }
+            if !aiOps.pendingApprovals(conversationID: conversation.id).isEmpty { return true }
+        }
+        return false
     }
 
     /// 已打开且未结束的同配置终端标签 → 激活它（返回 true 表示已激活，调用方应终止流程）
@@ -1642,6 +1661,7 @@ final class AppState: ObservableObject {
         let session = TerminalSession(config: config, credentials: credentials, hostKeyDecider: makeHostKeyDecider(config: config), jumpPlan: jumpPlan)
         session.isRestored = restored
         forwardPhaseChanges(of: session)
+        wireSessionLifecycle(session)
         if let idx = insertAt, openTabs.indices.contains(idx) {
             openTabs.insert(.terminal(session), at: idx)
         } else {
@@ -1697,6 +1717,8 @@ final class AppState: ObservableObject {
                     hostKeyDecider: makeHostKeyDecider(config: config)
                 )
                 pane.isRestored = true
+                forwardPhaseChanges(of: pane)
+                wireSessionLifecycle(pane)
                 session.panes.append(pane)
             }
         }
@@ -2056,121 +2078,77 @@ final class AppState: ObservableObject {
     }
 
     // MARK: 广播输入（v0.11.0 起；TF-BROADCAST-MULTISHELL 收敛为 Shell 级目标；
-    // TF-WORKSPACE-MULTISESSION Phase 4 状态机抽入 BroadcastManager，此处只做兼容转发）
+    // TF-WORKSPACE-MULTISESSION Phase 4 状态机抽入 BroadcastManager；
+    // TF-CODE-QUALITY Phase 1 状态机按 Workspace 隔离：每窗口一份实例，AppState 只做登记与路由）
 
-    /// 广播状态机（Workspace 化载体：每个 Workspace 持有自己的实例即可隔离）。
-    /// Shell 枚举源与变更转发在 init 接线。
-    let broadcast = BroadcastManager()
+    /// workspaceID → 广播状态机。实例由 Workspace 宿主（MainWorkspaceView）持有并注册，
+    /// AppState 不负责其生命周期；窗口关闭时注销，目标集合随之消亡。
+    /// 两个 Workspace 的开关 / 目标集合 / Shell 列表完全独立（互不可见、互不可改）。
+    private(set) var workspaceBroadcasts: [UUID: BroadcastManager] = [:]
 
-    /// 广播开关（转发 manager；seed 语义在 manager 的 didSet 里）
-    var broadcastEnabled: Bool {
-        get { broadcast.isEnabled }
-        set {
-            guard broadcast.isEnabled != newValue else { return }
-            broadcast.isEnabled = newValue
-            objectWillChange.send()
+    /// Workspace 宿主注册自己的广播状态机（接线 Shell 枚举源：只暴露本 Workspace 占用的 Shell）
+    func registerWorkspaceBroadcast(_ manager: BroadcastManager, for workspaceID: UUID) {
+        manager.shellsProvider = { [weak self] in
+            self?.broadcastRecords(for: workspaceID) ?? []
         }
+        workspaceBroadcasts[workspaceID] = manager
     }
 
-    /// 广播目标集合（Shell 身份 = TerminalSession.id；只读快照）
-    var broadcastTargets: BroadcastTargetSet { broadcast.targets }
-
-    /// 广播开启失败 / 自动关闭的提示（由工作区弹窗展示，避免静默失败）
-    var broadcastNotice: String? {
-        get { broadcast.notice }
-        set { broadcast.notice = newValue }
+    /// 窗口 / Workspace 关闭：只清理该 Workspace 的广播状态
+    func unregisterWorkspaceBroadcast(for workspaceID: UUID) {
+        workspaceBroadcasts[workspaceID] = nil
     }
 
-    /// 已连接的 SSH Shell 数（含各标签分屏 pane）——广播输入至少需要 2 个
-    var connectedSSHTerminalCount: Int { broadcast.connectedShellCount }
-
-    /// 广播目标数量（UI 展示用；含当前断开但仍被选中的 Shell）
-    var broadcastTargetCount: Int { broadcast.targetCount }
-
-    /// 广播目标中当前真正能收到输入的 Shell 数
-    var broadcastLiveTargetCount: Int { broadcast.liveTargetCount }
-
-    /// 当前工作区里全部 SSH Shell 的只读快照（顺序 = 标签顺序 ×（主会话、pane1…））
-    var broadcastShells: [BroadcastShell] { broadcast.shells }
-
-    /// 全部 SSH Shell 按会话分组（目标面板直接渲染；顺序随标签顺序稳定）
-    var broadcastShellGroups: [(sessionID: UUID, sessionName: String, shells: [BroadcastShell])] {
-        broadcast.shellGroups
-    }
-
-    func isBroadcastTarget(_ shellID: UUID) -> Bool { broadcast.isTarget(shellID) }
-
-    /// 加入 / 移出广播目标（单点操作；不改变开关状态）
-    func setBroadcastTarget(_ shellID: UUID, isOn: Bool) {
-        broadcast.setTarget(shellID, isOn: isOn)
-    }
-
-    func toggleBroadcastTarget(_ shellID: UUID) {
-        broadcast.toggleTarget(shellID)
-    }
-
-    /// 全选当前可接收范围（仅已连接 Shell：未连接的选了也收不到，只会制造假象）
-    func selectAllBroadcastTargets() { broadcast.selectAll() }
-
-    /// 取消全选（开关保持用户原状态；不会有任何 Shell 收到广播输入）
-    func clearBroadcastTargets() { broadcast.clearAll() }
-
-    /// Shell 被移出当前工作区布局但仍存活（「移除视图」）：
-    /// 不能再静默接收本工作区的广播，从目标集合移除。
-    func noteShellsLeftWorkspace(_ shellIDs: [UUID]) {
-        broadcast.noteShellsLeftWorkspace(shellIDs)
-    }
-
-    /// 广播输入开关（带连接数校验）：不足 2 个已连接 Shell 时给出提示且不开启
-    func toggleBroadcastInput() { broadcast.toggleBroadcastInput() }
-
-    /// 把输入字节分发到「已选目标」，排除本次输入来源 Shell（避免重复写入）。
-    /// 语义边界见 `BroadcastManager.dispatch`。
-    @discardableResult
-    func broadcast(_ data: [UInt8], excluding source: UUID?) -> Int {
-        broadcast.dispatch(data, excluding: source)
-    }
-
-    /// 广播日志（诊断分发失败原因：缺失 / 未连接 / 来源排除）
-    static let broadcastLog = BroadcastManager.log
-
-    // MARK: 广播数据源与生命周期（接线）
-
-    /// Shell 身份 → 会话对象 + 归属元数据（Manager 的枚举源；App 级 = 全部 openTabs 的 Shell）
-    private func broadcastShellRecords() -> [(shell: BroadcastShell, session: TerminalSession)] {
+    /// 本 Workspace 有权使用的 Shell = 被**本 Workspace 占用**的 Shell
+    /// （WorkspaceShellRegistry 独占语义）。禁止从全部 openTabs 无差别聚合。
+    private func broadcastRecords(for workspaceID: UUID) -> [(shell: BroadcastShell, session: TerminalSession)] {
         var records: [(shell: BroadcastShell, session: TerminalSession)] = []
-        for tab in openTabs {
-            guard case .terminal(let main) = tab else { continue }
-            let shells: [TerminalSession] = [main] + main.panes
-            for (index, shell) in shells.enumerated() {
-                let phase = shell.phase
-                let dead: Bool = {
-                    if case .failed = phase { return true }
-                    return phase == .closed
-                }()
-                records.append((
-                    BroadcastShell(id: shell.id,
-                                   sessionID: main.id,
-                                   sessionName: main.config.displayName,
-                                   shellIndex: index + 1,
-                                   oscTitle: shell.title,
-                                   isConnected: phase == .connected,
-                                   isTerminallyDead: dead),
-                    shell
-                ))
-            }
+        for shellID in shellRegistry.shellIDs {
+            guard let entry = shellRegistry.entry(shellID),
+                  entry.workspaceID == workspaceID,
+                  let shell = entry.shell else { continue }
+            let phase = shell.phase
+            let dead: Bool = {
+                if case .failed = phase { return true }
+                return phase == .closed
+            }()
+            records.append((
+                BroadcastShell(id: shell.id,
+                               sessionID: entry.sessionID,
+                               sessionName: entry.sessionName,
+                               shellIndex: entry.shellIndex,
+                               oscTitle: shell.title,
+                               isConnected: phase == .connected,
+                               isTerminallyDead: dead),
+                shell
+            ))
         }
         return records
     }
 
-    /// 生命周期收敛（转发 manager；目标全失效 → 自动退出广播并提示）
-    func reconcileBroadcastTargets(reason: String = "lifecycle") {
-        broadcast.reconcile(reason: reason)
+    /// 广播输入入口：来源 Shell → 所属 Workspace → 该 Workspace 的广播分发。
+    /// 未注册 / 未被任何 Workspace 占用的 Shell 不参与广播（跨窗口输入天然隔离）。
+    @discardableResult
+    func broadcastInput(_ data: [UInt8], from sourceShellID: UUID) -> Int {
+        guard !data.isEmpty,
+              let workspaceID = shellRegistry.workspaceID(occupying: sourceShellID),
+              let manager = workspaceBroadcasts[workspaceID] else { return 0 }
+        return manager.dispatch(data, excluding: sourceShellID)
     }
 
-    /// 相位变化后的轻量收敛（广播关闭时零成本返回）
+    /// 生命周期收敛：遍历全部已注册 Workspace
+    /// （close-tab 等事件后统一裁决；广播关闭的 Manager 只做零成本裁剪）
+    func reconcileBroadcastTargets(reason: String = "lifecycle") {
+        for manager in workspaceBroadcasts.values {
+            manager.reconcile(reason: reason)
+        }
+    }
+
+    /// 相位变化后的轻量收敛（广播关闭的 Manager 零成本返回）
     func reconcileBroadcastAfterPhaseChange() {
-        broadcast.reconcileAfterPhaseChange()
+        for manager in workspaceBroadcasts.values {
+            manager.reconcileAfterPhaseChange()
+        }
     }
 
     /// 当前激活终端标签添加分屏（同一配置新开连接，最多 3 个附加格）
@@ -2188,6 +2166,7 @@ final class AppState: ObservableObject {
         )
         // 新 Shell 不自动加入广播目标（任务书 §5 默认规则）；相位转发用于目标失效收敛
         forwardPhaseChanges(of: pane)
+        wireSessionLifecycle(pane)
         session.panes.append(pane)
         pane.start()
         return true
@@ -2207,6 +2186,7 @@ final class AppState: ObservableObject {
         )
         // 同上：新 Shell 不进广播目标，只订阅相位变化
         forwardPhaseChanges(of: pane)
+        wireSessionLifecycle(pane)
         session.panes.append(pane)
         pane.start()
         return true
@@ -2219,15 +2199,17 @@ final class AppState: ObservableObject {
 
     /// 关闭指定分屏 pane（关闭整个标签走 close(tab:)）
     func closePane(of owner: TerminalSession, paneID: UUID) {
+        // 关闭的 Shell 退出其所在 Workspace 的广播目标（占用关系在 sync 前仍可查；
+        // 只关非目标 Shell 时其余目标不受影响，是否退出广播由 reconcile 统一裁决）
+        if let workspaceID = shellRegistry.workspaceID(occupying: paneID) {
+            workspaceBroadcasts[workspaceID]?.noteShellsLeftWorkspace([paneID])
+        }
         if let idx = owner.panes.firstIndex(where: { $0.id == paneID }) {
             // 方案 A / A3：分屏 pane 关闭 → 释放其 Surface 与输出订阅
             TerminalSurfaceRegistry.shared.purge(session: owner.panes[idx])
             owner.panes[idx].disconnect()
             owner.panes.remove(at: idx)
         }
-        // 关闭的 Shell 退出广播目标；只关非目标 Shell 时其余目标不受影响
-        broadcast.setTarget(paneID, isOn: false)
-        reconcileBroadcastTargets(reason: "close-pane")
         // pane 增删不触发 openTabs didSet → 显式刷新 Shell 索引（含占用清理）
         shellRegistry.sync(from: terminalSessions)
     }

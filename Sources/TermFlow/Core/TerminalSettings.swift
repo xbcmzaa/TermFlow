@@ -226,6 +226,20 @@ final class TerminalSettings: ObservableObject {
         didSet { defaults.set(aiContextWindowTokens, forKey: "ai.contextWindowTokens") }
     }
 
+    // MARK: SSH 连接生命周期（TF-CODE-QUALITY Phase 2）
+
+    /// SSH 空闲自动断开（分钟；0 = 关闭，默认关闭——不改变既有用户行为）。
+    /// 用户活动 = 键盘输入 / 粘贴（经 TerminalSession.send）；
+    /// 服务器输出、监控轮询、传输进度不重置空闲计时。
+    @Published var sshIdleDisconnectMinutes: Int {
+        didSet { defaults.set(sshIdleDisconnectMinutes, forKey: "terminal.ssh.idleDisconnectMinutes") }
+    }
+    /// SSH 最大自动重连次数（0 = 不限，默认不限，保持既有行为）。
+    /// 达到上限后进入失败态（可手动重连），不再无限循环重试。
+    @Published var sshMaxReconnectAttempts: Int {
+        didSet { defaults.set(sshMaxReconnectAttempts, forKey: "terminal.ssh.maxReconnectAttempts") }
+    }
+
     /// 启用命令提示总开关
     @Published var suggestionEnabled: Bool {
         didSet { defaults.set(suggestionEnabled, forKey: "terminal.suggest.enabled") }
@@ -478,6 +492,8 @@ final class TerminalSettings: ObservableObject {
         aiAssistantEnabled = defaults.object(forKey: "ai.assistantEnabled") as? Bool ?? true
         let contextWindow = defaults.integer(forKey: "ai.contextWindowTokens")
         aiContextWindowTokens = contextWindow > 0 ? contextWindow : 8_000
+        sshIdleDisconnectMinutes = defaults.object(forKey: "terminal.ssh.idleDisconnectMinutes") as? Int ?? 0
+        sshMaxReconnectAttempts = defaults.object(forKey: "terminal.ssh.maxReconnectAttempts") as? Int ?? 0
     }
 
     /// 供后台传输线程读取（不走 MainActor）

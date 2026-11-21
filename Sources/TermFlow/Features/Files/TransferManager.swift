@@ -64,6 +64,11 @@ final class TransferManager: ObservableObject {
     /// 测试可调小以快速验证超时路径。
     var operationTimeout: TimeInterval = 30
 
+    /// 历史保留上限（TF-CODE-QUALITY Phase 3）：内存终态任务与数据库历史采用**同一**规则，
+    /// 超限后内存裁掉最旧终态任务并同步触发 DB trim——内存长期运行有界；
+    /// 活跃（非终态）任务不参与裁剪，绝不因历史裁剪丢失。0 = 不裁剪（测试用）。
+    var historyRetentionLimit: Int = 500
+
     init(scheduler: TransferScheduler = TransferScheduler(maxConcurrent: 3),
          quarantineStore: TransferQuarantineStoring = FileQuarantineStore()) {
         self.scheduler = scheduler
@@ -1836,6 +1841,29 @@ final class TransferManager: ObservableObject {
                 if a.createdAt != b.createdAt { return a.createdAt > b.createdAt }
                 return a.id.uuidString < b.id.uuidString
             }
+        pruneHistoryIfNeeded()
+    }
+
+    /// 历史裁剪（TF-CODE-QUALITY Phase 3）：终态任务超过「保留上限 + 迟滞带」时
+    /// 一次裁回上限，内存与数据库同步收敛。只裁终态；活跃任务一律保留。
+    /// 迟滞带摊销逐条终态转换的裁剪开销（Phase 3 基准：N=5000 时 4500 次 O(n) 裁剪
+    /// 收敛到 ~70 次），内存有界性不变——历史始终 ≤ 上限 + 迟滞带。
+    private var historyHysteresisBand: Int { max(16, historyRetentionLimit / 8) }
+
+    private func pruneHistoryIfNeeded() {
+        guard historyRetentionLimit > 0 else { return }
+        let trigger = historyRetentionLimit + historyHysteresisBand
+        guard history.count > trigger else { return }
+        let excess = history.count - historyRetentionLimit
+        // history 已由 refreshHistory 按 createdAt 降序排好（新→旧），
+        // suffix(excess) 就是最旧的一批——无需再排序，O(excess) 取出即可。
+        let victimIDs = Set(history.suffix(excess).map(\.id))
+        // 活跃任务不在 history 里，天然不受影响
+        allJobs.removeAll { victimIDs.contains($0.id) }
+        history.removeLast(excess)
+        // 数据库同一规则：内存裁掉的任务在 DB 侧同样收敛（恢复/详情查询走 DB）
+        repository?.trimHistory(keeping: historyRetentionLimit)
+        publish()
     }
 
     /// SFTPSession.transfers 只读镜像（ADR-008），供旧 UI 继续工作

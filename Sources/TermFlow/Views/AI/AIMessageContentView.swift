@@ -24,9 +24,6 @@ struct AIMessageContentView: View {
     let message: AIConversationMessage
     /// 流式生成中不做折叠，避免内容反复跳动
     var isStreaming: Bool = false
-    /// 当前对话存在真实执行记录时，提供「执行证据」入口（数据来源追溯）
-    var hasExecutionEvidence: Bool = false
-    var onShowEvidence: (() -> Void)?
 
     /// 用户显式折叠/展开选择（未设置时按章节默认值）
     @State private var expansion: [Int: Bool] = [:]
@@ -85,23 +82,6 @@ struct AIMessageContentView: View {
                         .foregroundStyle(TermFlowPalette.textSecondary)
                 }
                 Spacer(minLength: 4)
-                if hasExecutionEvidence, let onShowEvidence {
-                    Button(action: onShowEvidence) {
-                        Text("执行证据")
-                            .font(.system(size: 8.5))
-                            .foregroundStyle(TermFlowPalette.textTertiary)
-                            .padding(.horizontal, 5)
-                            .frame(height: 16)
-                            .background(
-                                RoundedRectangle(cornerRadius: 4)
-                                    .fill(TermFlowPalette.panelSubBackground)
-                            )
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .clickableCursor()
-                    .help("打开本对话的任务面板：查看工具调用、目标服务器、采集时间与退出码")
-                }
             }
             if !report.metrics.isEmpty {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 92), spacing: 6)],

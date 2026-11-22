@@ -20,7 +20,6 @@ struct AIAssistantView: View {
 
     @Environment(\.openWindow) private var openWindow
     @State private var showHistory = false
-    @State private var showTaskPopover = false
     @State private var showModeMenu = false
     @State private var showServerPicker = false
     @State private var showModelMenu = false
@@ -28,9 +27,6 @@ struct AIAssistantView: View {
     @State private var collapsedServerGroups: Set<String> = []
     @State private var showSkills = false
     @State private var attachmentError: String?
-    /// 任务卡片复制反馈（token 用于区分不同复制项）
-    @State private var taskCopyToken: String?
-    @State private var taskCopyReset: Task<Void, Never>?
     /// 会话滚动内容实测高度：收缩时重新锚定到底部（见 messageList 内注释）
     @State private var messageContentHeight: CGFloat = 0
     @ObservedObject private var skillStore = AISkillStore.shared
@@ -44,11 +40,11 @@ struct AIAssistantView: View {
             Divider().overlay(TermFlowPalette.divider)
             messageList
             backgroundTasksBar
-            // 安全横幅独立保留（远端状态未知阻断）；任务明细改由顶栏「任务」入口查看（TF-AI-TASKS-INLINE：
-            // 常驻任务面板占对话空间，用户要求收进会话记录入口）
+            // 安全横幅独立保留（远端状态未知阻断）；命令执行记录统一展示在消息内的
+            // 「思考与执行过程」块里，不再提供独立的顶栏任务面板
             unresolvedUnknownBanner
             composer
-            // 风险提示（常驻，样式对齐截图：细分割线 + 居中小字）
+            // 风险提示（常驻：居中小字，不再画分割线）
             disclaimerFooter
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -231,12 +227,6 @@ struct AIAssistantView: View {
             .popover(isPresented: $showHistory, arrowEdge: .top) {
                 AIConversationHistoryPopover(store: store) { showHistory = false }
             }
-
-            // 任务入口（TF-AI-TASKS-INLINE）：任务明细收进这里，不再常驻对话流
-            taskPanelEntry
-                .popover(isPresented: $showTaskPopover, arrowEdge: .top) {
-                    taskListPopover
-                }
 
             Spacer(minLength: 4)
 
@@ -509,14 +499,7 @@ struct AIAssistantView: View {
                         // Phase 12-A：分层渲染（章节 / 列表 / 代码块 / 表格）+ 折叠 + 复制
                         AIMessageContentView(
                             message: message,
-                            isStreaming: message.state == .streaming,
-                            hasExecutionEvidence: !ops.taskHistory(
-                                conversationID: store.activeConversationID
-                            ).isEmpty,
-                            onShowEvidence: {
-                                // 任务明细已收进顶栏任务入口（TF-AI-TASKS-INLINE）
-                                showTaskPopover = true
-                            }
+                            isStreaming: message.state == .streaming
                         )
                     }
                     if message.state == .cancelled {
@@ -584,63 +567,6 @@ struct AIAssistantView: View {
             get: { ops.pendingApprovals(conversationID: store.activeConversationID).first },
             set: { _ in }
         )
-    }
-
-    // MARK: 任务执行面板（Phase 12-B：多任务独立卡片）
-
-    @State private var taskExpansion: [UUID: Bool] = [:]
-
-    /// 当前对话的任务（最新在前）
-    private var conversationTasks: [AITask] {
-        ops.taskHistory(conversationID: store.activeConversationID)
-    }
-
-    private func taskStateColor(_ task: AITask) -> Color {
-        switch task.state {
-        case .completed: return TermFlowPalette.statusOK
-        case .partiallyCompleted: return TermFlowPalette.statusWarn
-        case .failed, .rejected: return TermFlowPalette.statusError
-        case .cancelled, .interrupted: return TermFlowPalette.textTertiary
-        case .awaitingApproval: return TermFlowPalette.statusWarn
-        default: return TermFlowPalette.statusInfo
-        }
-    }
-
-    /// 展开状态：最新任务默认展开，历史任务默认折叠（可逐个展开）
-    private func isTaskExpanded(_ task: AITask, isNewest: Bool) -> Bool {
-        if let explicit = taskExpansion[task.id] { return explicit }
-        return isNewest
-    }
-
-    private func taskPhaseText(_ task: AITask) -> String {
-        let current = task.steps.last {
-            $0.state == .running || $0.state == .awaitingApproval
-        }
-        switch task.state {
-        case .pending: return "正在识别目标服务器"
-        case .planning:
-            return current.map { "正在执行：\($0.title)" } ?? "正在采集服务器信息"
-        case .awaitingApproval:
-            return current.map { "等待审批：\($0.title)" } ?? "等待审批"
-        case .approved, .running:
-            return current.map { "正在执行：\($0.title)" } ?? "正在执行"
-        case .verifying: return "正在验证结果"
-        case .completed: return "已完成"
-        case .partiallyCompleted: return "部分成功 · 有步骤未成功"
-        case .failed: return "执行失败"
-        case .cancelled: return "已取消"
-        case .interrupted: return "已中断 · 存在状态未知步骤"
-        case .rejected: return "已拒绝"
-        }
-    }
-
-    private func taskOutcomeText(_ task: AITask) -> String {
-        let unknown = task.steps.filter { $0.state.isUnknown }.count
-        var parts = ["成功 \(task.succeededSteps)", "失败 \(task.failedSteps)"]
-        if unknown > 0 { parts.append("状态未知 \(unknown)") }
-        let notExecuted = task.steps.count - task.succeededSteps - task.failedSteps - unknown
-        if notExecuted > 0 { parts.append("未执行 \(notExecuted)") }
-        return parts.joined(separator: " · ")
     }
 
     // MARK: 其他对话的后台任务（关闭面板不取消，但必须可发现）
@@ -762,460 +688,6 @@ struct AIAssistantView: View {
         }
     }
 
-    /// 顶栏任务入口：图标 + 任务数徽章 + 运行指示（不占对话流空间）
-    private var taskPanelEntry: some View {
-        let history = conversationTasks
-        let running = ops.isRunning(conversationID: store.activeConversationID)
-        return ZStack(alignment: .topTrailing) {
-            iconButton("list.bullet.rectangle", help: "本对话的 AI 任务记录") {
-                showTaskPopover.toggle()
-            }
-            if !history.isEmpty {
-                Text("\(history.count)")
-                    .font(.system(size: 7.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(running ? TermFlowPalette.statusInfo : TermFlowPalette.textSecondary)
-                    .padding(.horizontal, 3)
-                    .padding(.vertical, 0.5)
-                    .background(Capsule().fill(TermFlowPalette.controlBackground))
-                    .offset(x: 6, y: -3)
-            }
-        }
-        .help(history.isEmpty ? "尚无任务记录" : "\(history.count) 个任务 · 点击查看明细")
-    }
-
-    /// 任务明细列表（原对话流常驻面板收进 popover；展开状态沿用 taskExpansion）
-    private var taskListPopover: some View {
-        let history = conversationTasks
-        return Group {
-            if history.isEmpty {
-                VStack(spacing: 6) {
-                    Image(systemName: "list.bullet.rectangle")
-                        .font(.system(size: 14))
-                        .foregroundStyle(TermFlowPalette.textTertiary)
-                    Text("本次对话还没有 AI 任务")
-                        .font(.system(size: 10))
-                        .foregroundStyle(TermFlowPalette.textSecondary)
-                    Text("AI 执行的工具调用与结果会记录在这里")
-                        .font(.system(size: 8.5))
-                        .foregroundStyle(TermFlowPalette.textTertiary)
-                }
-                .padding(20)
-                .frame(width: 320)
-            } else {
-                ScrollView {
-                    VStack(spacing: 4) {
-                        ForEach(Array(history.enumerated()), id: \.element.id) { index, task in
-                            taskCard(task, isNewest: index == 0)
-                        }
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 6)
-                }
-                .frame(width: 380, height: 320)
-                .termFlowOverlayScrollers()
-            }
-        }
-        .background(TermFlowPalette.panelBackground)
-    }
-
-    /// 独立任务卡片：每个任务有独立标题、状态、结果与步骤；历史任务默认折叠
-    private func taskCard(_ task: AITask, isNewest: Bool) -> some View {
-        let expanded = isTaskExpanded(task, isNewest: isNewest)
-        let running = isNewest && ops.isRunning(conversationID: store.activeConversationID)
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 5) {
-                Image(systemName: taskIcon(task.state))
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(taskStateColor(task))
-                Text(task.state.label)
-                    .font(.system(size: 9.5, weight: .medium))
-                    .foregroundStyle(TermFlowPalette.textSecondary)
-                Text(taskTitleText(task))
-                    .font(.system(size: 9))
-                    .foregroundStyle(TermFlowPalette.textTertiary)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                Text("\(task.succeededSteps)/\(task.steps.count)")
-                    .font(.system(size: 8.5, design: .monospaced))
-                    .foregroundStyle(TermFlowPalette.textTertiary)
-                taskCopyMenu(task)
-                if running {
-                    TermFlowIconButton(systemImage: "stop.circle",
-                                       size: .compact,
-                                       help: "停止当前任务") {
-                        store.stopGenerating()
-                    }
-                }
-                TermFlowIconButton(systemImage: expanded ? "chevron.down" : "chevron.right",
-                                   size: .compact,
-                                   help: expanded ? "收起步骤" : "展开步骤") {
-                    taskExpansion[task.id] = !expanded
-                }
-            }
-            if !task.state.isTerminal {
-                HStack(spacing: 5) {
-                    if task.state == .awaitingApproval {
-                        Image(systemName: "hand.raised.fill")
-                            .font(.system(size: 8))
-                            .foregroundStyle(TermFlowPalette.statusWarn)
-                    } else {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .scaleEffect(0.6)
-                            .frame(width: 12, height: 10)
-                    }
-                    Text(taskPhaseText(task))
-                        .font(.system(size: 8.5))
-                        .foregroundStyle(task.state == .awaitingApproval
-                                         ? TermFlowPalette.statusWarn
-                                         : TermFlowPalette.textTertiary)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                }
-            }
-            if expanded {
-                // 任务头部：权限模式 / 开始时间 / 耗时
-                HStack(spacing: 4) {
-                    Text(taskMetaText(task))
-                        .font(.system(size: 8, design: .monospaced))
-                        .foregroundStyle(TermFlowPalette.textTertiary)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    if task.state.isTerminal {
-                        Text(taskOutcomeText(task))
-                            .font(.system(size: 8, design: .monospaced))
-                            .foregroundStyle(task.state == .completed
-                                             ? TermFlowPalette.statusOK
-                                             : TermFlowPalette.textTertiary)
-                            .lineLimit(1)
-                    }
-                }
-                if let notice = taskCopyToken, notice.hasPrefix("task-") {
-                    Text("已复制到剪贴板")
-                        .font(.system(size: 8))
-                        .foregroundStyle(TermFlowPalette.statusOK)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                if !task.planSummary.isEmpty {
-                    Text(task.planSummary)
-                        .font(.system(size: 8.5))
-                        .foregroundStyle(TermFlowPalette.textTertiary)
-                        .lineLimit(2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                if !task.cancelReason.isEmpty,
-                   task.state == .cancelled || task.state == .interrupted {
-                    Text(task.cancelReason)
-                        .font(.system(size: 8.5))
-                        .foregroundStyle(TermFlowPalette.statusWarn)
-                        .lineLimit(2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                taskSteps(task)
-            }
-        }
-        .padding(6)
-        .background(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(isNewest ? TermFlowPalette.cardBackground : Color.clear)
-        )
-        .overlay(alignment: .leading) {
-            // 运行中 / 等待审批的任务在左侧高亮，便于区分多个任务
-            if running || task.state == .awaitingApproval {
-                RoundedRectangle(cornerRadius: 1)
-                    .fill(task.state == .awaitingApproval
-                          ? TermFlowPalette.statusWarn
-                          : TermFlowPalette.accent)
-                    .frame(width: 2)
-                    .padding(.vertical, 4)
-            }
-        }
-    }
-
-    private func taskSteps(_ task: AITask) -> some View {
-            VStack(alignment: .leading, spacing: 6) {
-                if task.steps.isEmpty {
-                    Text("尚未执行工具步骤")
-                        .font(.system(size: 8.5))
-                        .foregroundStyle(TermFlowPalette.textTertiary)
-                }
-                ForEach(task.steps) { step in
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 4) {
-                            Image(systemName: stepIcon(step.state))
-                                .font(.system(size: 8))
-                                .foregroundStyle(stepColor(step.state))
-                            Text(step.title)
-                                .font(.system(size: 8.5, weight: .medium))
-                                .foregroundStyle(TermFlowPalette.textSecondary)
-                            if step.risk >= .high {
-                                Text(step.risk.label)
-                                    .font(.system(size: 7.5))
-                                    .padding(.horizontal, 3)
-                                    .padding(.vertical, 1)
-                                    .background(TermFlowPalette.statusWarn.opacity(0.15))
-                                    .foregroundStyle(TermFlowPalette.statusWarn)
-                                    .clipShape(RoundedRectangle(cornerRadius: 3))
-                            }
-                            Spacer(minLength: 2)
-                            if let code = step.exitCode {
-                                Text("exit \(code)")
-                                    .font(.system(size: 7.5, design: .monospaced))
-                                    .foregroundStyle(code == 0 ? TermFlowPalette.textTertiary : TermFlowPalette.statusError)
-                            }
-                            if let duration = step.duration {
-                                Text(String(format: "%.1fs", duration))
-                                    .font(.system(size: 7.5, design: .monospaced))
-                                    .foregroundStyle(TermFlowPalette.textTertiary)
-                            }
-                        }
-                        // Phase 12-A：步骤详情补充工具名 / 目标服务器 / 审批状态 / 执行时间，并支持单独复制
-                        HStack(spacing: 3) {
-                            Text(stepMetaText(step, task: task))
-                                .font(.system(size: 7.5))
-                                .foregroundStyle(TermFlowPalette.textTertiary)
-                                .lineLimit(1)
-                            Spacer(minLength: 2)
-                            if !step.commandText.isEmpty {
-                                stepCopyButton(token: "step-cmd-\(step.id)") {
-                                    copyTask(step.commandText, token: "step-cmd-\(step.id)")
-                                }
-                                .help("复制该步骤命令")
-                            }
-                        }
-                        if !step.commandText.isEmpty {
-                            Text(step.commandText)
-                                .font(.system(size: 8, design: .monospaced))
-                                .foregroundStyle(TermFlowPalette.textTertiary)
-                                .lineLimit(3)
-                                .textSelection(.enabled)
-                        }
-                        if !step.errorMessage.isEmpty {
-                            Text(step.errorMessage)
-                                .font(.system(size: 8))
-                                .foregroundStyle(step.state == .rejected
-                                                 ? TermFlowPalette.statusWarn
-                                                 : TermFlowPalette.statusError)
-                                .lineLimit(3)
-                        }
-                        if !step.stdout.isEmpty || !step.stderr.isEmpty {
-                            DisclosureGroup("输出") {
-                                HStack(spacing: 4) {
-                                    if step.stdoutTruncated || step.stderrTruncated {
-                                        Text("输出已截断")
-                                            .font(.system(size: 7.5))
-                                            .foregroundStyle(TermFlowPalette.textTertiary)
-                                    }
-                                    Spacer(minLength: 0)
-                                    stepCopyButton(token: "step-out-\(step.id)") {
-                                        copyTask(stepOutputText(step), token: "step-out-\(step.id)")
-                                    }
-                                    .help("复制该步骤完整输出")
-                                }
-                                ScrollView {
-                                    Text((step.stdout.isEmpty ? step.stderr : step.stdout).prefix(4_000))
-                                        .font(.system(size: 8, design: .monospaced))
-                                        .foregroundStyle(TermFlowPalette.textSecondary)
-                                        .textSelection(.enabled)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                                .frame(maxHeight: 90)
-                            }
-                            .font(.system(size: 8))
-                        }
-                    }
-                    .padding(5)
-                    .background(TermFlowPalette.cardBackground)
-                    .clipShape(RoundedRectangle(cornerRadius: 4))
-                }
-            }
-    }
-
-    // MARK: 任务卡片复制（真实执行记录，与 AI 消息复制区分）
-
-    private func taskCopyMenu(_ task: AITask) -> some View {
-        Menu {
-            Button("复制任务摘要") { copyTask(taskSummaryText(task), token: "task-summary") }
-            Button("复制全部命令") { copyTask(taskCommandsText(task), token: "task-commands") }
-            Button("复制执行结果") { copyTask(taskResultText(task), token: "task-result") }
-            if !taskFailureText(task).isEmpty {
-                Button("复制失败原因") { copyTask(taskFailureText(task), token: "task-failure") }
-            }
-        } label: {
-            Image(systemName: "doc.on.doc")
-                .font(.system(size: 9))
-                .foregroundStyle(TermFlowPalette.textTertiary)
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .help("复制任务摘要 / 命令 / 执行结果（来自真实执行记录）")
-    }
-
-    private func stepCopyButton(token: String, action: @escaping () -> Void) -> some View {
-        let copied = taskCopyToken == token
-        return Button(action: action) {
-            Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                .font(.system(size: 8))
-                .foregroundStyle(copied ? TermFlowPalette.statusOK : TermFlowPalette.textTertiary)
-                .frame(width: 16, height: 14)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .clickableCursor()
-    }
-
-    private func copyTask(_ text: String, token: String) {
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        AIClipboard.copy(text)
-        taskCopyToken = token
-        taskCopyReset?.cancel()
-        taskCopyReset = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(1_400))
-            guard !Task.isCancelled else { return }
-            if taskCopyToken == token { taskCopyToken = nil }
-        }
-    }
-
-    private func taskTitleText(_ task: AITask) -> String {
-        let request = task.userRequest.trimmingCharacters(in: .whitespacesAndNewlines)
-        if request.isEmpty { return task.primaryTarget?.name ?? "AI 任务" }
-        return String(request.prefix(28))
-    }
-
-    private func taskMetaText(_ task: AITask) -> String {
-        var parts: [String] = [task.approvalMode.label]
-        if let started = task.startedAt {
-            parts.append(started.formatted(date: .omitted, time: .shortened))
-        }
-        if let elapsed = taskElapsed(task) { parts.append(elapsed) }
-        return parts.joined(separator: " · ")
-    }
-
-    private func taskElapsed(_ task: AITask) -> String? {
-        guard let started = task.startedAt else { return nil }
-        let end = task.finishedAt ?? Date()
-        let seconds = max(0, end.timeIntervalSince(started))
-        if seconds < 60 { return String(format: "%.0fs", seconds) }
-        return "\(Int(seconds) / 60)m\(Int(seconds) % 60)s"
-    }
-
-    private func stepMetaText(_ step: AITaskStep, task: AITask) -> String {
-        var parts: [String] = [step.toolName]
-        if let targetID = step.targetConfigID,
-           let name = task.targets.first(where: { $0.configID == targetID })?.name {
-            parts.append(name)
-        }
-        parts.append(approvalLabel(step.approvalState))
-        if let started = step.startedAt {
-            parts.append(started.formatted(date: .omitted, time: .shortened))
-        }
-        return parts.joined(separator: " · ")
-    }
-
-    private func approvalLabel(_ state: AIApprovalState) -> String {
-        switch state {
-        case .notRequired: return "无需审批"
-        case .pending: return "等待审批"
-        case .approved: return "已批准"
-        case .rejected: return "已拒绝"
-        case .expired: return "审批过期"
-        }
-    }
-
-    private func stepOutputText(_ step: AITaskStep) -> String {
-        var parts: [String] = []
-        if !step.stdout.isEmpty { parts.append(step.stdout) }
-        if !step.stderr.isEmpty {
-            parts.append("--- stderr ---\n" + step.stderr)
-        }
-        return parts.joined(separator: "\n")
-    }
-
-    private func taskSummaryText(_ task: AITask) -> String {
-        let targets = task.targets.map(\.name).joined(separator: "、")
-        let unknown = task.steps.filter { $0.state.isUnknown }.count
-        var lines: [String] = []
-        lines.append("任务：\(task.userRequest)")
-        if !targets.isEmpty { lines.append("目标服务器：\(targets)") }
-        lines.append("状态：\(task.state.label)")
-        lines.append("权限：\(task.approvalMode.label)")
-        let started = task.startedAt?.formatted(date: .abbreviated, time: .shortened) ?? "-"
-        lines.append("开始：\(started) · 耗时：\(taskElapsed(task) ?? "-")")
-        lines.append("步骤：成功 \(task.succeededSteps) / 失败 \(task.failedSteps) / 未知 \(unknown) / 共 \(task.steps.count)")
-        if !task.cancelReason.isEmpty { lines.append("说明：\(task.cancelReason)") }
-        return lines.joined(separator: "\n")
-    }
-
-    private func taskCommandsText(_ task: AITask) -> String {
-        guard !task.steps.isEmpty else { return "" }
-        var lines = ["# 任务命令记录（\(task.state.label)）"]
-        for (index, step) in task.steps.enumerated() {
-            lines.append("\(index + 1). [\(step.state.rawValue)] \(step.title)")
-            if !step.commandText.isEmpty { lines.append(step.commandText) }
-        }
-        return lines.joined(separator: "\n")
-    }
-
-    private func taskResultText(_ task: AITask) -> String {
-        guard !task.steps.isEmpty else { return "" }
-        var lines = ["任务结果：\(task.state.label)"]
-        for (index, step) in task.steps.enumerated() {
-            var head = "\(index + 1). \(step.title) [\(step.state.rawValue)]"
-            if let code = step.exitCode { head += " exit=\(code)" }
-            lines.append(head)
-            if !step.errorMessage.isEmpty { lines.append("错误：\(step.errorMessage)") }
-            let output = stepOutputText(step)
-            if !output.isEmpty { lines.append(output) }
-        }
-        return lines.joined(separator: "\n")
-    }
-
-    private func taskFailureText(_ task: AITask) -> String {
-        let failed = task.steps.filter { $0.state.isFailure || $0.state.isUnknown }
-        guard !failed.isEmpty else { return "" }
-        let lines = failed.map { step -> String in
-            let reason = step.errorMessage.isEmpty ? step.state.rawValue : step.errorMessage
-            return "- \(step.title) [\(step.state.rawValue)]：\(reason)"
-        }
-        return (["失败与未知步骤："] + lines).joined(separator: "\n")
-    }
-
-    private func taskIcon(_ state: AITaskState) -> String {
-        switch state {
-        case .completed: return "checkmark.circle.fill"
-        case .partiallyCompleted: return "exclamationmark.circle.fill"
-        case .failed, .rejected: return "xmark.circle.fill"
-        case .cancelled, .interrupted: return "slash.circle.fill"
-        case .awaitingApproval: return "hand.raised.fill"
-        default: return "gearshape.2.fill"
-        }
-    }
-
-    private func stepIcon(_ state: AITaskStepState) -> String {
-        switch state {
-        case .succeeded: return "checkmark.circle.fill"
-        case .failed: return "xmark.circle.fill"
-        case .rejected: return "hand.raised.fill"
-        case .cancelled: return "slash.circle.fill"
-        case .awaitingApproval: return "clock.fill"
-        case .running: return "arrow.triangle.2.circlepath"
-        case .unknown: return "questionmark.circle.fill"
-        case .pending, .skipped: return "circle"
-        }
-    }
-
-    private func stepColor(_ state: AITaskStepState) -> Color {
-        switch state {
-        case .succeeded: return TermFlowPalette.statusOK
-        case .failed: return TermFlowPalette.statusError
-        case .rejected: return TermFlowPalette.statusWarn
-        case .unknown: return TermFlowPalette.statusWarn
-        case .running, .awaitingApproval: return TermFlowPalette.statusInfo
-        default: return TermFlowPalette.textTertiary
-        }
-    }
-
     // MARK: 访问模式与计划模式
 
     private var approvalMode: AIApprovalMode {
@@ -1303,10 +775,9 @@ struct AIAssistantView: View {
 
     // MARK: 输入区
 
-    /// 风险提示脚注（常驻）：细分割线 + 居中小字，不占过多空间
+    /// 风险提示脚注（常驻）：居中小字，不占过多空间（不再画分割线，与输入区连成一片）
     private var disclaimerFooter: some View {
         VStack(spacing: 0) {
-            Divider().overlay(TermFlowPalette.divider)
             Text("AI操作存在风险，请核实重要信息及审慎操作")
                 .font(.system(size: 9))
                 .foregroundStyle(TermFlowPalette.textTertiary)
@@ -1721,32 +1192,23 @@ struct AIAssistantView: View {
     /// 无会话用量数据时显示空环（不再显示「—」占位文本）。
     private var contextUsagePill: some View {
         let usage = store.contextUsage(for: store.activeConversationID)
-        let ratio = usage.map { usage in
-            usage.budgetTokens > 0
-                ? min(1, Double(usage.usedTokens) / Double(usage.budgetTokens))
-                : 0
-        } ?? 0
-        let tint: Color = ratio > 0.85 ? TermFlowPalette.statusWarn : TermFlowPalette.accent
-        return ZStack {
-            Circle()
-                .stroke(TermFlowPalette.segmentTrack, style: StrokeStyle(lineWidth: 2.4))
-            Circle()
-                .trim(from: 0, to: ratio > 0 ? max(ratio, 0.04) : 0)
-                .stroke(tint, style: StrokeStyle(lineWidth: 2.4, lineCap: .round))
-                .rotationEffect(.degrees(-90))
-        }
-        .frame(width: 14, height: 14)
-        .padding(5) // 24pt 命中区，与其他控件对齐
-        .contentShape(Circle())
-        .onTapGesture { showContextManager = true }
-        .clickableCursor()
-        .help(usage != nil
-              ? "上下文用量 \(Int((ratio * 100).rounded()))%——点击查看详情与调整大小"
-              : "上下文用量与大小调整")
-        .popover(isPresented: $showContextManager, arrowEdge: .top) {
-            ContextUsageManagerPopover(usage: usage,
-                                       modelInputLimit: resolvedModelSelection?.model.contextInputTokens)
-        }
+        return AIContextUsageRing(ratio: ratio(of: usage))
+            .padding(5) // 24pt 命中区，与其他控件对齐
+            .contentShape(Circle())
+            .onTapGesture { showContextManager = true }
+            .clickableCursor()
+            .help(usage != nil
+                  ? "上下文用量 \(Int((ratio(of: usage) * 100).rounded()))%——点击查看详情与调整大小"
+                  : "上下文用量与大小调整")
+            .popover(isPresented: $showContextManager, arrowEdge: .top) {
+                ContextUsageManagerPopover(usage: usage,
+                                           modelInputLimit: resolvedModelSelection?.model.contextInputTokens)
+            }
+    }
+
+    private func ratio(of usage: AIContextUsage?) -> Double {
+        guard let usage, usage.budgetTokens > 0 else { return 0 }
+        return min(1, Double(usage.usedTokens) / Double(usage.budgetTokens))
     }
 
     private func isCurrentSelection(provider: AIProviderConfig,
@@ -2236,6 +1698,35 @@ private struct AIReasoningStepRow: View {
 /// 调整写入 TerminalSettings.aiContextWindowTokens，下次发送即按新预算组织输入；
 /// 原始消息始终完整保存在本地，预算只影响本次发送的历史窗口。
 /// internal：供离屏渲染验证直接构造。
+/// 上下文用量环形指示（internal：供离屏渲染测试校验深浅色可辨识度）。
+/// 轨道用专用 gaugeTrack：深色面板上 segmentTrack 的暗轨几乎不可见，细环会看成断弧。
+struct AIContextUsageRing: View {
+    /// 0…1 用量占比
+    let ratio: Double
+    var size: CGFloat = 14
+    var lineWidth: CGFloat = 2.6
+
+    private var tint: Color {
+        ratio > 0.85 ? TermFlowPalette.statusWarn : TermFlowPalette.accent
+    }
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .stroke(TermFlowPalette.gaugeTrack, style: StrokeStyle(lineWidth: lineWidth))
+            Circle()
+                // 极小比例也保留一小段弧，避免「有数据但看起来是空环」
+                .trim(from: 0, to: ratio > 0 ? max(ratio, 0.05) : 0)
+                .stroke(tint, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+        }
+        .frame(width: size, height: size)
+        .accessibilityElement()
+        .accessibilityLabel("上下文用量")
+        .accessibilityValue("\(Int((ratio * 100).rounded()))%")
+    }
+}
+
 struct ContextUsageManagerPopover: View {
     let usage: AIContextUsage?
     /// 所选模型的输入上限（contextInputTokens）；nil = 未配置，用通用档位
@@ -2273,7 +1764,7 @@ struct ContextUsageManagerPopover: View {
                     .foregroundStyle(TermFlowPalette.textSecondary)
                 GeometryReader { geo in
                     ZStack(alignment: .leading) {
-                        Capsule().fill(TermFlowPalette.segmentTrack)
+                        Capsule().fill(TermFlowPalette.gaugeTrack)
                         Capsule()
                             .fill(usageTint)
                             .frame(width: geo.size.width * ratio)

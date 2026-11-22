@@ -378,4 +378,70 @@ extension AIModelNamingTests {
             #expect(!png.isEmpty, "渲染失败")
         }
     }
+
+    // MARK: 上下文用量环暗夜可辨识度（v0.39.2）
+
+    @Test("上下文用量环：深色轨道与卡片底色对比度达标 + 离屏渲染")
+    func contextUsageRingAdaptsToDarkMode() throws {
+        let outputDir = URL(fileURLWithPath: (#filePath as NSString)
+            .deletingLastPathComponent)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent(".temp/ui-verify")
+        try? FileManager.default.createDirectory(at: outputDir,
+                                                 withIntermediateDirectories: true)
+
+        for (scheme, suffix) in [(ColorScheme.light, "light"), (.dark, "dark")] {
+            let view = AIContextUsageRing(ratio: 0.45)
+                .padding(6)
+                .background(RoundedRectangle(cornerRadius: 6)
+                    .fill(TermFlowPalette.cardBackground))
+            let png = try #require(
+                renderPNG(view, scheme: scheme, size: CGSize(width: 64, height: 64)),
+                "\(suffix) 用量环渲染失败")
+            #expect(png.count > 300, "\(suffix) 渲染字节异常")
+            try? png.write(to: outputDir.appendingPathComponent("ai-context-ring-\(suffix).png"))
+        }
+
+        // 深色：轨道必须明显亮于输入卡片底色，否则细环只剩一段断弧、看不出总量
+        let darkContrast = contrastRatio(
+            resolved(TermFlowPalette.gaugeTrack, scheme: .dark),
+            resolved(TermFlowPalette.cardBackground, scheme: .dark))
+        #expect(darkContrast >= 1.7,
+                "深色轨道对比 \(String(format: "%.2f", darkContrast)) 过低（需 ≥1.7）")
+
+        // 浅色：保持与分割线同级的可见度即可，不追求高对比（避免抢视觉）
+        let lightContrast = contrastRatio(
+            resolved(TermFlowPalette.gaugeTrack, scheme: .light),
+            resolved(TermFlowPalette.cardBackground, scheme: .light))
+        #expect(lightContrast >= 1.15,
+                "浅色轨道对比 \(String(format: "%.2f", lightContrast)) 过低（需 ≥1.15）")
+    }
+
+    // MARK: 颜色工具
+
+    private func resolved(_ color: Color, scheme: ColorScheme) -> NSColor {
+        let appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)!
+        var result = NSColor.white
+        appearance.performAsCurrentDrawingAppearance {
+            result = NSColor(color).usingColorSpace(.sRGB) ?? .white
+        }
+        return result
+    }
+
+    private func contrastRatio(_ a: NSColor, _ b: NSColor) -> Double {
+        let la = relativeLuminance(a)
+        let lb = relativeLuminance(b)
+        return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+    }
+
+    private func relativeLuminance(_ color: NSColor) -> Double {
+        guard let c = color.usingColorSpace(.sRGB) else { return 0 }
+        func linear(_ v: Double) -> Double {
+            v <= 0.03928 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linear(Double(c.redComponent))
+            + 0.7152 * linear(Double(c.greenComponent))
+            + 0.0722 * linear(Double(c.blueComponent))
+    }
 }

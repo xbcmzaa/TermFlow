@@ -59,6 +59,9 @@ enum TermFlowPalette {
     // 分段控件（v0.28.62）：轨道与选中滑块，浅色灰轨白块 / 深色暗轨浅块
     static let segmentTrack = dyn(0xECEEF2, 0x1B1E24)
     static let segmentSelected = dyn(0xFFFFFF, 0x2A2F39)
+    /// 进度环 / 用量条轨道（v0.39.2）：分段控件的暗轨在深色面板上几乎与底色同色，
+    /// 2pt 细环会「只剩一截弧、看不出总量」。轨道单独提亮到可辨识（深色 ≥2:1 图形对比）。
+    static let gaugeTrack = dyn(0xDCE0E7, 0x454E5D)
 
     // 图表曲线（深浅同色系，蓝=下行/主指标，红=上行/告警，绿=内存）
     static let chartBlue = dyn(0x2563EB, 0x4F8EF7)

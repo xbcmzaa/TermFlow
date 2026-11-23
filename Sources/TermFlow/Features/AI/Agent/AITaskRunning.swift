@@ -19,6 +19,8 @@ protocol AITaskRunning: AnyObject {
 
     /// 运行工具循环。返回最终回答的流式事件；任务进度通过协调器发布。
     func run(conversationID: UUID,
+             assistantMessageID: UUID?,
+             generationID: UUID?,
              provider: AIProviderConfig,
              model: AIModelConfig,
              userText: String,
@@ -30,4 +32,23 @@ protocol AITaskRunning: AnyObject {
 extension AITaskRunning {
     /// 假执行器（测试）无需提供细节原因
     var lastToolBlockedReason: String? { nil }
+
+    /// 兼容旧调用点：不携带消息归属（新代码应显式传 assistantMessageID/generationID）。
+    func run(conversationID: UUID,
+             provider: AIProviderConfig,
+             model: AIModelConfig,
+             userText: String,
+             history: [AIChatMessage],
+             mode: AIApprovalMode,
+             contextPayload: AIContextPayload?) -> AsyncThrowingStream<AIStreamEvent, Error> {
+        run(conversationID: conversationID,
+            assistantMessageID: nil,
+            generationID: nil,
+            provider: provider,
+            model: model,
+            userText: userText,
+            history: history,
+            mode: mode,
+            contextPayload: contextPayload)
+    }
 }

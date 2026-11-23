@@ -65,6 +65,16 @@ private struct ReproNoBounceAnchor: NSViewRepresentable {
             }
         }
 
+        /// 显式停止：视图拆卸 / 释放时取消轮询，避免测试结束后仍有 Task 存活。
+        func stopPolling() {
+            pollTask?.cancel()
+            pollTask = nil
+        }
+
+        deinit {
+            pollTask?.cancel()
+        }
+
         static func apply(from view: NSView, root: NSView) {
             let anchorFrame = view.convert(view.bounds, to: nil)
             guard anchorFrame.width > 1, anchorFrame.height > 1 else { return }
@@ -118,6 +128,10 @@ private struct ReproNoBounceAnchor: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSView, context: Context) {
         (nsView as? ProbeView)?.startPolling()
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: ()) {
+        (nsView as? ProbeView)?.stopPolling()
     }
 }
 

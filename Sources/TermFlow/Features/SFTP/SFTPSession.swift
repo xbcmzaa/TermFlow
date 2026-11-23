@@ -470,16 +470,31 @@ final class SFTPSession: ObservableObject, Identifiable {
         list(parent.isEmpty ? "/" : parent)
     }
 
-    func makeDirectory(named name: String) {
+    func makeDirectory(named name: String, in parent: String? = nil) {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
-        let target = joinPath(currentPath, clean)
+        let target = joinPath(parent ?? currentPath, clean)
         operationTask = Task {
             do {
                 try await performMkdir(target)
                 await refresh()
             } catch {
                 statusMessage = "新建文件夹失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    /// 新建空文件（右键「新建文件」）
+    func createFile(named name: String, in parent: String? = nil) {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        let target = joinPath(parent ?? currentPath, clean)
+        operationTask = Task {
+            do {
+                try await performCreateFile(target)
+                await refresh()
+            } catch {
+                statusMessage = "新建文件失败：\(error.localizedDescription)"
             }
         }
     }
@@ -708,6 +723,12 @@ final class SFTPSession: ObservableObject, Identifiable {
     nonisolated private func performMkdir(_ path: String) async throws {
         guard let sftpClient else { throw SFTPError.connectionClosed }
         try await sftpClient.createDirectory(atPath: path)
+    }
+
+    nonisolated private func performCreateFile(_ path: String) async throws {
+        guard let sftpClient else { throw SFTPError.connectionClosed }
+        let file = try await sftpClient.openFile(filePath: path, flags: [.write, .create])
+        try await file.close()
     }
 
     nonisolated private func performDelete(_ entry: RemoteEntry) async throws {

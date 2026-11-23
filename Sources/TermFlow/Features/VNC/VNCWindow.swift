@@ -2,30 +2,86 @@ import AppKit
 import SwiftUI
 import RoyalVNCKit
 
-// MARK: - 显示容器（Retina 感知；v0.33.0 起承载于主工作区标签）
+// MARK: - 显示比例模式（TF-VNC-D1）
 
+/// 三种显示模式。持久化仍使用字符串（`displayMode`），旧值 `cover` 归一化为 `fit`。
+enum VNCDisplayScaleMode: String, CaseIterable {
+    /// 适应窗口：等比铺满，可放大/缩小，不裁切。
+    case fit
+    /// 清晰优先：1 远端像素最多 1 物理像素，只缩小不放大。
+    case sharp
+    /// 原始大小：1 远端像素 = 1 物理像素，超出窗口时滚动。
+    case actual
+
+    static func normalized(_ raw: String) -> VNCDisplayScaleMode {
+        switch raw {
+        case "actual": return .actual
+        case "sharp": return .sharp
+        case "cover": return .fit
+        default: return .fit
+        }
+    }
+
+    var contentScaleMode: VNCContentScaleMode {
+        switch self {
+        case .fit: return .fit
+        case .sharp: return .sharp
+        case .actual: return .actual
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .fit: return "适应窗口"
+        case .sharp: return "清晰优先"
+        case .actual: return "原始大小"
+        }
+    }
+
+    var menuTitle: String {
+        switch self {
+        case .fit: return "适应窗口（等比铺满，可放大）"
+        case .sharp: return "清晰优先（1:1 物理像素，只缩小）"
+        case .actual: return "原始大小（1:1 物理像素，可滚动）"
+        }
+    }
+}
+
+// MARK: - 显示容器（Retina 感知；v0.33.0 起承载于主工作区标签）
 
 /// 承载 VNCCAFramebufferView 的容器。
 ///
-/// Retina 说明：
-/// - RoyalVNCKit 的 framebuffer 视图按「1 远端像素 = 1 点」绘制（Metal layer 的 drawableSize 固定为远端分辨率）。
-/// - 因此在「适应窗口」模式下，窗口尺寸若取 `远端分辨率 / backingScaleFactor`，内容正好 1 远端像素 ≈ 1 物理像素，
-///   在 Retina 上即为原生清晰度；窗口再大则由内部 `scaleRatio` 限制为不放大（保持清晰、居中留边）。
-/// - 「实际大小」模式保持 1 点 = 1 远端像素（传统语义，Retina 下为 2x 放大）。
+/// Retina 说明（TF-VNC-D1 起）：
+/// - 远端 Framebuffer 尺寸始终是服务端报告的物理像素，不随窗口或 backing scale 改变。
+/// - 显示比例由 `VNCFramebufferDisplayMath` 统一计算：远端像素 → 逻辑点 → 屏幕物理像素。
+/// - `fit` 允许放大；`sharp` 最多 1 远端像素 = 1 物理像素；`actual` 固定 1:1 物理像素并启用滚动。
 final class VNCDisplayContainer: NSView {
     private(set) var framebufferView: VNCCAFramebufferView?
     private(set) var framebufferSize: CGSize = .zero
+    /// 单屏查看区域（Framebuffer 像素）；nil = 显示整个 Framebuffer（TF-VNC-D4）
+    private(set) var screenRegion: CGRect?
     /// 当前承载本容器的宿主视图（标签 / 独立窗口 / 全屏窗口间迁移时用于原位归还）
     weak var host: VNCDisplayHostView?
-    /// fit：等比适应（可能留边）；cover：等比填满（裁切多余边缘）；actual：1:1 原始大小
+    /// fit / sharp / actual（旧值 cover 归一化为 fit）
     var displayMode: String = "fit" {
-        didSet { needsLayout = true }
+        didSet {
+            let normalized = VNCDisplayScaleMode.normalized(displayMode).rawValue
+            if normalized != displayMode {
+                displayMode = normalized
+                return
+            }
+            applyDisplayMode()
+        }
     }
 
     /// 内容区域尺寸变化（逻辑点，已排除标题栏/工具栏/状态栏/动作栏/状态栏）。
     /// 动态分辨率只依据这个尺寸计算，绝不使用整个 NSWindow 尺寸。
     var onContentSizeChange: ((CGSize) -> Void)?
     private var lastReportedContentSize: CGSize = .zero
+
+    /// 原始大小模式的滚动宿主；fit/sharp 不使用。
+    private let scrollView = NSScrollView()
+    private let centeringClipView = VNCCenteringClipView(frame: .zero)
 
     override var isFlipped: Bool { true }
 
@@ -34,6 +90,7 @@ final class VNCDisplayContainer: NSView {
         wantsLayer = true
         layer?.masksToBounds = true
         layer?.backgroundColor = NSColor.black.cgColor
+        configureScrollView()
     }
 
     required init?(coder: NSCoder) {
@@ -58,10 +115,15 @@ final class VNCDisplayContainer: NSView {
                                                    object: window)
         }
         reportContentSizeIfNeeded(force: true)
+        needsLayout = true
     }
 
     @objc private func windowGeometryDidChange(_ notification: Notification) {
         reportContentSizeIfNeeded(force: true)
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+        // backing scale 变化后，渲染层的 contentsScale/drawable 需要重算
+        framebufferView?.refreshFramebuffer()
     }
 
     /// 上报内容区域尺寸；最小化期间不上报（避免无意义的远端尺寸请求）。
@@ -75,18 +137,22 @@ final class VNCDisplayContainer: NSView {
     }
 
     func install(framebufferView view: VNCCAFramebufferView, size: CGSize) {
-        framebufferView?.removeFromSuperview()
+        detachFramebufferView()
         framebufferSize = size
         self.framebufferView = view
-        addSubview(view)
+        view.sourceRegion = screenRegion
+        view.contentScaleMode = VNCDisplayScaleMode.normalized(displayMode).contentScaleMode
+        attachFramebufferView()
         needsLayout = true
         window?.makeFirstResponder(view)
     }
 
     func clear() {
-        framebufferView?.removeFromSuperview()
+        detachFramebufferView()
         framebufferView = nil
         framebufferSize = .zero
+        screenRegion = nil
+        scrollView.isHidden = true
     }
 
     /// 标签切回时恢复键盘焦点（首帧安装时窗口可能不在前台，makeFirstResponder 落空）
@@ -100,42 +166,123 @@ final class VNCDisplayContainer: NSView {
         needsLayout = true
     }
 
+    /// 切换单屏查看区域；nil 恢复整屏。不改变远端分辨率，也不重连。
+    func setScreenRegion(_ rect: CGRect?) {
+        guard screenRegion != rect else { return }
+        screenRegion = rect
+        framebufferView?.sourceRegion = rect
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+        if VNCDisplayScaleMode.normalized(displayMode) == .actual {
+            scrollToTopLeft()
+        }
+        framebufferView?.refreshFramebuffer()
+    }
+
+    /// 当前实际要显示的远端像素尺寸（单屏查看时为该屏尺寸）。
+    private var displayedSize: CGSize {
+        screenRegion?.size ?? framebufferSize
+    }
+
     override func layout() {
         super.layout()
         reportContentSizeIfNeeded()
-        guard let view = framebufferView, framebufferSize.width > 0, framebufferSize.height > 0 else { return }
-        view.frame = Self.framebufferFrame(mode: displayMode,
-                                          framebufferSize: framebufferSize,
-                                          containerBounds: bounds)
+        guard let view = framebufferView,
+              displayedSize.width > 0,
+              displayedSize.height > 0 else {
+            return
+        }
+
+        let mode = VNCDisplayScaleMode.normalized(displayMode)
+
+        switch mode {
+        case .actual:
+            scrollView.frame = bounds
+            let documentSize = VNCFramebufferDisplayMath.documentSize(
+                mode: .actual,
+                framebufferSize: displayedSize,
+                backingScale: currentBackingScale
+            )
+            view.frame = CGRect(origin: .zero, size: documentSize)
+            scrollView.hasVerticalScroller = documentSize.height > bounds.height + 0.5
+            scrollView.hasHorizontalScroller = documentSize.width > bounds.width + 0.5
+        case .fit, .sharp:
+            view.frame = bounds
+        }
+
         view.needsLayout = true
     }
 
-    /// 纯布局计算（可单测）：返回 framebuffer 视图在容器内的 frame。
-    /// - fit：视图与容器同尺寸，RoyalVNCKit 内部等比缩放置中；
-    /// - cover：按较大比例放大到覆盖容器并居中，超出部分由容器裁切（不留黑边）；
-    /// - actual：1 点 = 1 远端像素，居中显示。
-    static func framebufferFrame(mode: String,
-                                 framebufferSize: CGSize,
-                                 containerBounds: CGRect) -> CGRect {
-        switch mode {
-        case "actual":
-            let w = framebufferSize.width
-            let h = framebufferSize.height
-            return CGRect(x: max(0, (containerBounds.width - w) / 2),
-                          y: max(0, (containerBounds.height - h) / 2),
-                          width: w, height: h)
-        case "cover":
-            guard containerBounds.width > 0, containerBounds.height > 0 else { return containerBounds }
-            let scale = max(containerBounds.width / framebufferSize.width,
-                            containerBounds.height / framebufferSize.height)
-            let w = framebufferSize.width * scale
-            let h = framebufferSize.height * scale
-            return CGRect(x: (containerBounds.width - w) / 2,
-                          y: (containerBounds.height - h) / 2,
-                          width: w, height: h)
-        default:
-            return containerBounds
+    // MARK: 私有
+
+    private var currentBackingScale: CGFloat {
+        window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+    }
+
+    private func configureScrollView() {
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.autohidesScrollers = true
+        scrollView.scrollerStyle = .overlay
+        scrollView.hasVerticalScroller = false
+        scrollView.hasHorizontalScroller = false
+        scrollView.contentView = centeringClipView
+        scrollView.autoresizingMask = [.width, .height]
+        scrollView.isHidden = true
+    }
+
+    private func attachFramebufferView() {
+        guard let view = framebufferView else { return }
+
+        view.removeFromSuperview()
+        scrollView.documentView = nil
+
+        if VNCDisplayScaleMode.normalized(displayMode) == .actual {
+            scrollView.documentView = view
+            if scrollView.superview !== self {
+                addSubview(scrollView)
+            }
+            scrollView.frame = bounds
+            scrollView.isHidden = false
+        } else {
+            scrollView.isHidden = true
+            addSubview(view)
+            view.frame = bounds
         }
+    }
+
+    private func detachFramebufferView() {
+        framebufferView?.removeFromSuperview()
+        scrollView.documentView = nil
+    }
+
+    private func applyDisplayMode() {
+        guard let view = framebufferView else {
+            needsLayout = true
+            return
+        }
+
+        view.contentScaleMode = VNCDisplayScaleMode.normalized(displayMode).contentScaleMode
+        attachFramebufferView()
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+
+        if VNCDisplayScaleMode.normalized(displayMode) == .actual {
+            scrollToTopLeft()
+        }
+
+        window?.makeFirstResponder(view)
+        view.refreshFramebuffer()
+    }
+
+    /// 原始大小模式切换/安装时回到画面左上角；文档小于视口时由 VNCCenteringClipView 居中。
+    private func scrollToTopLeft() {
+        scrollView.layoutSubtreeIfNeeded()
+        let clipView = scrollView.contentView
+        let documentHeight = framebufferView?.frame.height ?? 0
+        let maxY = max(0, documentHeight - clipView.bounds.height)
+        clipView.scroll(to: NSPoint(x: 0, y: maxY))
+        scrollView.reflectScrolledClipView(clipView)
     }
 }
 
@@ -255,10 +402,20 @@ final class VNCWindowModel: NSObject, ObservableObject {
     @Published private(set) var hasFirstFrame = false
     /// 服务端最终生效的远端分辨率（不是目标尺寸）
     @Published private(set) var remoteSize: CGSize = .zero
-    /// 动态分辨率策略（auto / original / fixed）
+    /// 动态分辨率策略（keepRemote / fixed）
     @Published private(set) var resolutionPolicy: VNCResolutionPolicy
-    /// 动态分辨率模式（检测中 / 动态 / 原始 / 兼容）
-    @Published private(set) var resolutionMode: VNCDynamicResolutionMode = .detecting
+    /// 动态分辨率模式（原始 / 兼容 / 固定）
+    @Published private(set) var resolutionMode: VNCDynamicResolutionMode = .original
+    /// 用户主动分辨率请求的可见状态（请求中/失败/超时）；绝不提前宣称已生效
+    @Published private(set) var requestState: VNCDesktopSizeRequestState = .idle
+    /// 服务端声明的桌面布局（多显示器只认协议数据）
+    @Published private(set) var screenLayout: VNCDesktopLayout = .empty
+    /// 单屏查看：选中的服务端屏幕 id；nil = 整屏
+    @Published private(set) var selectedScreenID: UInt32?
+    /// 可关联的 SSH/SFTP 配置快照（D5：只用于解析用户显式关联）
+    @Published private(set) var fallbackSessions: [SessionConfig] = []
+    /// 用户显式关联的 SSH/SFTP 配置 id；nil = 未配置（绝不按主机名猜测）
+    @Published private(set) var fileFallbackSessionID: UUID?
     private var didLogFramebuffer = false
     private var firstFrameFallback: Task<Void, Never>?
     private var environmentManuallyChosen = false
@@ -276,8 +433,6 @@ final class VNCWindowModel: NSObject, ObservableObject {
     /// 尺寸变化后新 framebuffer 尚未出画：先保留旧画面，等首帧到达再切换，避免黑屏
     private var pendingFramebuffer: (framebuffer: VNCFramebuffer, connection: VNCConnection)?
     private var pendingInstallFallback: Task<Void, Never>?
-    /// 沉浸式全屏：策略由 matchWindow 切换为 matchDisplay
-    private var isImmersiveFullScreen = false
 
     /// 当前环境是手动选择还是按服务器桌面名自动推断
     var environmentIsManual: Bool { environmentManuallyChosen }
@@ -288,8 +443,12 @@ final class VNCWindowModel: NSObject, ObservableObject {
     var onEnvironmentChange: ((String?) -> Void)? = nil
     /// 缩放模式回写；由 AppState 注入以持久化
     var onDisplayScaleChange: ((String) -> Void)? = nil
-    /// 分辨率策略回写（auto / original / fixed:WxH）；由 AppState 注入以持久化
+    /// 分辨率策略回写（original / fixed:WxH）；由 AppState 注入以持久化
     var onResolutionPolicyChange: ((String) -> Void)? = nil
+    /// 文件传输备用连接回写（D5）；由 AppState 注入以持久化
+    var onFileFallbackChange: ((UUID?) -> Void)? = nil
+    /// 最新会话列表来源（D5：只用于解析用户显式关联的 SSH/SFTP，不自动匹配）
+    var fallbackSessionsProvider: (() -> [SessionConfig])? = nil
 
     private var connection: VNCConnection?
     private var currentFramebuffer: VNCFramebuffer?
@@ -301,18 +460,16 @@ final class VNCWindowModel: NSObject, ObservableObject {
         self.password = password
         self.desktopEnvironment = config.protoSettings.commandEnvironment
             .flatMap(TargetEnvironment.init(rawValue:)) ?? .unknownDesktop
-        let mode = ["fit", "cover", "actual"].contains(config.protoSettings.displayMode)
-            ? config.protoSettings.displayMode : "fit"
+        let mode = VNCDisplayScaleMode.normalized(config.protoSettings.displayMode).rawValue
         self.displayScaleMode = mode
         self.resolutionPolicy = VNCResolutionPolicy.fromPersistedValue(config.protoSettings.vncResolutionPolicy)
+        self.fileFallbackSessionID = config.protoSettings.fileFallbackSessionID
         self.environmentManuallyChosen = config.protoSettings.commandEnvironment != nil
         displayContainer.displayMode = mode
         super.init()
 
-        // 内容区域尺寸变化 → 防抖后请求远端调整（只使用内容区域，不含标题栏等）
-        displayContainer.onContentSizeChange = { [weak self] size in
-            self?.contentSizeDidChange(size)
-        }
+        // 窗口尺寸变化不触发远端分辨率调整（TF-VNC-D2）；防抖队列只服务于
+        // 用户主动选择的固定分辨率请求。
         resizeDebouncer.setHandler { [weak self] width, height in
             self?.sendDesktopSizeRequest(width: width, height: height)
         }
@@ -325,12 +482,14 @@ final class VNCWindowModel: NSObject, ObservableObject {
         onEnvironmentChange?(environment == .unknownDesktop ? nil : environment.rawValue)
     }
 
-    /// 切换本地缩放模式（fit / cover / actual）
+    /// 切换本地显示模式（fit / sharp / actual；旧值 cover 归一化为 fit）
     func setDisplayScaleMode(_ mode: String) {
-        guard ["fit", "cover", "actual"].contains(mode) else { return }
-        displayScaleMode = mode
-        displayContainer.displayMode = mode
-        onDisplayScaleChange?(mode)
+        guard ["fit", "sharp", "actual", "cover"].contains(mode) else { return }
+        let normalized = VNCDisplayScaleMode.normalized(mode).rawValue
+        guard normalized != displayScaleMode else { return }
+        displayScaleMode = normalized
+        displayContainer.displayMode = normalized
+        onDisplayScaleChange?(normalized)
         displayContainer.focusFramebufferIfNeeded()
     }
 
@@ -343,11 +502,7 @@ final class VNCWindowModel: NSObject, ObservableObject {
     }
 
     var displayModeLabel: String {
-        switch displayScaleMode {
-        case "actual": return "原始大小"
-        case "cover": return "填满窗口"
-        default: return "适应窗口"
-        }
+        VNCDisplayScaleMode.normalized(displayScaleMode).title
     }
 
     /// 建连（标签首次出现时调用；已建连则幂等返回，标签切换不重连）
@@ -370,7 +525,15 @@ final class VNCWindowModel: NSObject, ObservableObject {
         remoteSize = .zero
         originalRemoteSize = .zero
         didLogCapability = false
-        resolutionMode = resolutionPolicy == .keepRemote ? .original : .detecting
+        requestState = .idle
+        screenLayout = .empty
+        selectedScreenID = nil
+        displayContainer.setScreenRegion(nil)
+        refreshFallbackSessions()
+        resolutionMode = .resolve(capabilities: VNCCapabilities(),
+                                  policy: resolutionPolicy,
+                                  disabledReason: nil)
+        connectLog.append(ConnectionProgressEntry("画质策略：\(VNCQualityProfile.summary(for: config.protoSettings.quality))"))
         connectLog.append(ConnectionProgressEntry("开始 TCP 连接 \(config.host):\(config.port == 0 ? 5900 : config.port)"))
 
         let settings = VNCConnection.Settings(
@@ -382,14 +545,18 @@ final class VNCWindowModel: NSObject, ObservableObject {
             useDisplayLink: false,
             inputMode: config.protoSettings.viewOnly ? .none : .forwardKeyboardShortcutsIfNotInUseLocally,
             isClipboardRedirectionEnabled: true,
-            colorDepth: Self.colorDepth(for: config.protoSettings.quality),
-            frameEncodings: Self.frameEncodings(for: config.protoSettings.quality)
+            colorDepth: VNCQualityProfile.colorDepth(for: config.protoSettings.quality),
+            frameEncodings: VNCQualityProfile.frameEncodings(for: config.protoSettings.quality)
         )
 
         let connection = VNCConnection(settings: settings, logger: logger)
         connection.delegate = self
         // 服务端 ExtendedDesktopSize / 请求结果（库保证投递到主线程）
         connection.setDesktopSizeEventHandler(makeDesktopSizeEventHandler())
+        // Continuous Updates 生命周期（回调已在主线程）
+        connection.setContinuousUpdatesStatusChangeHandler { [weak self] status in
+            self?.handleContinuousUpdatesStatus(status)
+        }
         self.connection = connection
         connection.connect()
     }
@@ -400,9 +567,12 @@ final class VNCWindowModel: NSObject, ObservableObject {
         hasFirstFrame = false
         cancelResolutionWork()
         connection?.setDesktopSizeEventHandler(nil)
+        connection?.setContinuousUpdatesStatusChangeHandler(nil)
         connection?.disconnect()
         connection = nil
         remoteSize = .zero
+        screenLayout = .empty
+        selectedScreenID = nil
         displayContainer.clear()
     }
 
@@ -440,6 +610,7 @@ final class VNCWindowModel: NSObject, ObservableObject {
         pendingInstallFallback = nil
         pendingFramebuffer = nil
         requestTracker.reset()
+        requestState = .idle
     }
 
     /// 视图宿主变化（工作区标签 ↔ 独立窗口 ↔ 全屏）后恢复画面：
@@ -454,20 +625,22 @@ final class VNCWindowModel: NSObject, ObservableObject {
         displayContainer.reportContentSizeIfNeeded(force: true)
     }
 
-    /// 服务端是否已通过协议行为证明可以主动调整尺寸
+    /// 服务端是否已通过协议行为证明可以主动调整尺寸。
+    /// 多屏布局下改写单屏尺寸会破坏服务端排列，因此视为不可调整（D4）。
     var canAdjustRemoteResolution: Bool {
-        connection?.capabilities.supportsExtendedDesktopSize == true
+        guard connection?.capabilities.supportsExtendedDesktopSize == true else { return false }
+        return !screenLayout.isMultiMonitor
     }
 
-    /// 状态栏模式文案（与真实能力保持一致，不让用户误以为动态分辨率已生效）
+    /// 状态栏模式文案（与真实能力保持一致，不让用户误以为固定分辨率已生效）
     var resolutionModeLabel: String {
+        if case .requesting(let width, let height) = requestState {
+            return "请求 \(width)×\(height)…"
+        }
         switch resolutionMode {
-        case .detecting:
-            return resolutionPolicy == .keepRemote ? "原始分辨率" : "检测分辨率能力…"
-        case .dynamic:
-            guard resolutionPolicy == .matchWindow else { return "动态分辨率" }
-            return isImmersiveFullScreen ? "自动匹配全屏" : "自动匹配窗口"
         case .original:
+            if case .failed = requestState { return "沿用原始分辨率" }
+            if case .timedOut = requestState { return "沿用当前分辨率" }
             return "原始分辨率"
         case .compatibility:
             return "兼容模式"
@@ -477,24 +650,30 @@ final class VNCWindowModel: NSObject, ObservableObject {
     }
 
     var resolutionModeHelp: String {
-        let base: String
+        var parts: [String] = []
         if let detail = resolutionMode.detail {
-            base = detail
+            parts.append(detail)
         } else {
-            base = resolutionModeBaseHelp
+            parts.append(resolutionModeBaseHelp)
         }
-        guard !serverCapabilitySummary.isEmpty else { return base }
-        return base + "\n服务端：\(serverCapabilitySummary)"
+        if let status = requestState.statusText {
+            parts.append(status)
+        }
+        if let reason = screenLayout.untrustedReason {
+            parts.append("多屏布局不可信：\(reason)；已按单一 Framebuffer 显示")
+        } else if screenLayout.isMultiMonitor {
+            parts.append("远端 \(screenLayout.screens.count) 块屏幕；多屏布局下不提供单屏尺寸调整")
+        }
+        if !serverCapabilitySummary.isEmpty {
+            parts.append("服务端：\(serverCapabilitySummary)")
+        }
+        return parts.joined(separator: "\n")
     }
 
     private var resolutionModeBaseHelp: String {
         switch resolutionMode {
-        case .dynamic:
-            return "远端桌面会随窗口/全屏尺寸自动调整（ExtendedDesktopSize）"
         case .original:
             return "保持服务端原始分辨率，窗口缩放只做本地等比缩放"
-        case .detecting:
-            return "等待服务端返回尺寸能力证据"
         case .compatibility(let reason):
             return reason
         case .fixed:
@@ -502,77 +681,176 @@ final class VNCWindowModel: NSObject, ObservableObject {
         }
     }
 
-    /// 切换分辨率策略（自动 / 原始 / 固定）
+    // MARK: - D3 可选分辨率（只来自协议证据）
+
+    /// 只列出有依据的尺寸：当前 Framebuffer、连接初始尺寸、服务端屏幕尺寸、上次选择。
+    /// RFB 没有“模式列表”，因此不凭空生成 720p/1080p 之类预设。
+    var availableResolutions: [VNCResolutionOption] {
+        let persisted: (width: Int, height: Int)?
+        if case .fixed(let width, let height) = resolutionPolicy {
+            persisted = (width, height)
+        } else {
+            persisted = nil
+        }
+        return VNCResolutionOptions.evidenceBased(
+            current: remoteSize,
+            original: originalRemoteSize,
+            screens: screenLayout.screens.map(\.frame.size),
+            persisted: persisted
+        )
+    }
+
+    /// 请求失败/超时后保留画面的说明（供菜单底部展示）
+    var resolutionRequestNotice: String? {
+        requestState.statusText
+    }
+
+    // MARK: - D4 多显示器
+
+    /// 状态栏多屏摘要：只在服务端提供了可信布局且确实多屏时展示控制。
+    var screenMenuTitle: String {
+        if let reason = screenLayout.untrustedReason { return "布局不可用（\(reason)）" }
+        guard screenLayout.isMultiMonitor else { return "单显示器" }
+        let selected = selectedScreenID.flatMap { id in
+            screenLayout.screens.firstIndex(where: { $0.id == id }).map { "屏幕 \($0 + 1)" }
+        }
+        return "\(screenLayout.screens.count) 屏" + (selected.map { " · \($0)" } ?? "")
+    }
+
+    /// 单屏查看：只改变本地渲染区域，不触发分辨率请求，也不断开会话。
+    func selectScreen(_ id: UInt32?) {
+        guard id != selectedScreenID else { return }
+        guard id == nil || screenLayout.isMultiMonitor else { return }
+        selectedScreenID = id
+        displayContainer.setScreenRegion(screenLayout.cropRect(forScreenID: id))
+        if let id, let index = screenLayout.screens.firstIndex(where: { $0.id == id }) {
+            connectLog.append(ConnectionProgressEntry(
+                "单屏查看：屏幕 \(index + 1) \(screenLayout.screens[index].sizeText)"))
+        } else {
+            connectLog.append(ConnectionProgressEntry("查看整个远端桌面"))
+        }
+    }
+
+    // MARK: - D5 文件传输关联（VNC 负责桌面，SFTP 负责文件）
+
+    var fileTransferCapability: VNCFileTransferCapability {
+        VNCFileTransferProbe.evaluate(.currentClient)
+    }
+
+    var fileFallbackResolution: VNCFallbackResolver.Resolution {
+        VNCFallbackResolver.resolve(linkedID: fileFallbackSessionID, sessions: fallbackSessions)
+    }
+
+    /// 可被关联的 SSH/SFTP 配置（排除自身）
+    var linkableFallbackSessions: [SessionConfig] {
+        fallbackSessions.filter { $0.proto == .ssh && $0.id != config.id }
+    }
+
+    /// 从 AppState 注入的来源刷新快照（标签/独立窗口切换后仍能解析关联）
+    func refreshFallbackSessions() {
+        if let provider = fallbackSessionsProvider {
+            fallbackSessions = provider()
+        }
+    }
+
+    /// 外部（工作区视图）推送最新会话列表。
+    func updateFallbackSessions(_ sessions: [SessionConfig]) {
+        fallbackSessions = sessions
+    }
+
+    /// 会话设置在别处（会话编辑器）被修改后，同步运行中会话的关联状态；
+    /// 只读取已持久化的显式关联，不做任何自动匹配。
+    func syncFileFallbackLink(from stored: SessionConfig?) {
+        guard let stored else { return }
+        let persisted = stored.protoSettings.fileFallbackSessionID
+        if persisted != fileFallbackSessionID {
+            fileFallbackSessionID = persisted
+        }
+    }
+
+    /// 用户显式关联/取消关联 SSH/SFTP 配置。
+    func linkFileFallbackSession(_ id: UUID?) {
+        guard id != fileFallbackSessionID else { return }
+        fileFallbackSessionID = id
+        onFileFallbackChange?(id)
+        if let id, let session = fallbackSessions.first(where: { $0.id == id }) {
+            connectLog.append(ConnectionProgressEntry(
+                "文件传输（SFTP）已关联：\(session.displayName)"))
+        } else {
+            connectLog.append(ConnectionProgressEntry("文件传输（SFTP）已取消关联"))
+        }
+    }
+
+    /// 切换分辨率策略（TF-VNC-D2：只有“保持原始 / 固定分辨率”，窗口尺寸不再驱动远端）。
     func setResolutionPolicy(_ policy: VNCResolutionPolicy) {
         guard policy != resolutionPolicy else { return }
         resolutionPolicy = policy
         onResolutionPolicyChange?(policy.persistedValue)
 
-        if case .keepRemote = policy {
-            resizeDebouncer.cancel()
-        }
         let capabilities = connection?.capabilities ?? VNCCapabilities()
         resolutionMode = .resolve(capabilities: capabilities,
                                   policy: policy,
                                   disabledReason: requestTracker.disabledReason)
 
-        // 切回“原始分辨率”时，如果此前已被动态改过，主动请求恢复一次初始尺寸
-        if case .keepRemote = policy {
+        switch policy {
+        case .keepRemote:
+            resizeDebouncer.cancel()
+            requestState = .idle
+
+            // 用户主动切回“原始分辨率”：如果此前被固定请求改过，恢复一次初始尺寸。
             let original = originalRemoteSize
             if capabilities.supportsExtendedDesktopSize,
+               !screenLayout.isMultiMonitor,
                original.width >= 1, original.height >= 1,
                Int(remoteSize.width) != Int(original.width)
                 || Int(remoteSize.height) != Int(original.height) {
                 resizeDebouncer.schedule(width: Int(original.width),
                                          height: Int(original.height))
             }
-            return
+
+        case .fixed:
+            requestState = .idle
+            scheduleFixedResolutionRequest()
         }
-        scheduleResolutionMatch()
     }
 
-    /// 进入/退出沉浸式全屏：auto 策略在两种显示区域之间切换
-    func setImmersiveFullScreen(_ active: Bool) {
-        isImmersiveFullScreen = active
-        scheduleResolutionMatch()
-    }
-
-    /// 容器内容区域尺寸变化（逻辑点；已排除标题栏/动作栏/状态栏）
-    private func contentSizeDidChange(_ size: CGSize) {
-        guard phase == .connected else { return }
-        scheduleResolutionMatch(contentSize: size)
-    }
-
-    private var effectiveResolutionPolicy: VNCResolutionPolicy {
-        // 进入全屏时 auto 自动升级为 matchDisplay
-        if isImmersiveFullScreen, resolutionPolicy == .matchWindow {
-            return .matchDisplay
-        }
-        return resolutionPolicy
-    }
-
-    private var displaySize: CGSize {
-        (displayContainer.window?.screen ?? NSScreen.main)?.frame.size
-            ?? displayContainer.bounds.size
-    }
-
-    /// 计算目标尺寸并进入防抖队列（最新请求优先）
-    private func scheduleResolutionMatch(contentSize: CGSize? = nil) {
+    /// 用户主动选择固定分辨率后，按防抖排队一次请求（最新请求优先）。
+    private func scheduleFixedResolutionRequest() {
         guard phase == .connected, let connection else { return }
         guard connection.capabilities.supportsExtendedDesktopSize else {
-            if case .compatibility = resolutionMode { return }
-            resolutionMode = .original
+            resolutionMode = .resolve(capabilities: connection.capabilities,
+                                      policy: resolutionPolicy,
+                                      disabledReason: requestTracker.disabledReason)
+            // 能力尚未经首帧确认时不提前报失败；确认后再如实说明
+            if didLogCapability {
+                requestState = .failed("服务端未声明 ExtendedDesktopSize")
+            }
             return
         }
-        guard requestTracker.canRequest else { return }
-
-        let policy = effectiveResolutionPolicy
-        guard let target = VNCResolutionMath.targetSize(policy: policy,
-                                                        contentSize: contentSize ?? displayContainer.bounds.size,
-                                                        displaySize: displaySize) else {
+        guard !screenLayout.isMultiMonitor else {
+            let reason = "远端为多屏布局，暂不支持调整单屏尺寸"
+            resolutionMode = .compatibility(reason)
+            requestState = .failed(reason)
             return
         }
-        guard requestTracker.shouldSend(width: target.width, height: target.height) else { return }
+        guard requestTracker.canRequest else {
+            if let reason = requestTracker.disabledReason {
+                requestState = .failed(reason)
+            }
+            return
+        }
+        guard let target = VNCResolutionMath.targetSize(policy: resolutionPolicy) else { return }
+        guard requestTracker.shouldSend(width: target.width, height: target.height) else {
+            if let known = requestTracker.lastApplied,
+               known.width == target.width, known.height == target.height {
+                resolutionMode = .resolve(capabilities: connection.capabilities,
+                                          policy: resolutionPolicy,
+                                          disabledReason: requestTracker.disabledReason)
+            } else if let reason = requestTracker.disabledReason {
+                requestState = .failed(reason)
+            }
+            return
+        }
         // 已经是目标尺寸：不产生无意义请求
         if Int(remoteSize.width) == target.width, Int(remoteSize.height) == target.height {
             requestTracker.handleApplied(width: target.width, height: target.height)
@@ -586,6 +864,13 @@ final class VNCWindowModel: NSObject, ObservableObject {
               let connection,
               requestTracker.canRequest,
               connection.capabilities.supportsExtendedDesktopSize else { return }
+        guard !screenLayout.isMultiMonitor else {
+            let reason = "远端为多屏布局，暂不支持调整单屏尺寸"
+            requestTracker.disable(reason: reason)
+            resolutionMode = .compatibility(reason)
+            requestState = .failed(reason)
+            return
+        }
         guard requestTracker.shouldSend(width: width, height: height) else { return }
         guard width > 0, height > 0, width <= 8192, height <= 8192 else { return }
 
@@ -595,11 +880,15 @@ final class VNCWindowModel: NSObject, ObservableObject {
                 let reason = "远端为多屏布局，暂不自动调整"
                 requestTracker.disable(reason: reason)
                 resolutionMode = .compatibility(reason)
+                requestState = .failed(reason)
                 connectLog.append(ConnectionProgressEntry(reason))
+            } else {
+                requestState = .failed("服务端未接受尺寸请求")
             }
             return
         }
         requestTracker.markRequested(width: width, height: height)
+        requestState = .requesting(width: width, height: height)
         resolutionMode = .resolve(capabilities: connection.capabilities,
                                   policy: resolutionPolicy,
                                   disabledReason: requestTracker.disabledReason)
@@ -615,6 +904,7 @@ final class VNCWindowModel: NSObject, ObservableObject {
             guard let pending = self.requestTracker.pending,
                   pending.width == width, pending.height == height else { return }
             self.requestTracker.markTimedOut()
+            self.requestState = .timedOut(width: width, height: height)
             if let reason = self.requestTracker.disabledReason {
                 self.resolutionMode = .compatibility(reason)
                 self.connectLog.append(ConnectionProgressEntry(
@@ -636,10 +926,13 @@ final class VNCWindowModel: NSObject, ObservableObject {
             requestTracker.handleFailure(result: update.result,
                                          width: Int(update.size.width),
                                          height: Int(update.size.height))
-            if let reason = requestTracker.disabledReason {
-                resolutionMode = .compatibility(reason)
+            let reason = requestTracker.disabledReason
+                ?? "服务端拒绝该尺寸（\(update.result)）"
+            requestState = .failed(reason)
+            if let disabled = requestTracker.disabledReason {
+                resolutionMode = .compatibility(disabled)
                 connectLog.append(ConnectionProgressEntry(
-                    "服务端拒绝调整分辨率：\(reason)；已降级为原始分辨率 + 本地缩放"))
+                    "服务端拒绝调整分辨率：\(disabled)；已降级为原始分辨率 + 本地缩放"))
             } else {
                 connectLog.append(ConnectionProgressEntry(
                     "服务端未接受目标尺寸（\(update.result)），已跳过该尺寸"))
@@ -649,6 +942,7 @@ final class VNCWindowModel: NSObject, ObservableObject {
 
         guard !update.isLegacyDesktopSize else {
             // 传统 DesktopSize 只能跟随服务端，不能主动请求
+            requestState = .idle
             resolutionMode = .resolve(capabilities: connection?.capabilities ?? VNCCapabilities(),
                                       policy: resolutionPolicy,
                                       disabledReason: requestTracker.disabledReason)
@@ -657,23 +951,16 @@ final class VNCWindowModel: NSObject, ObservableObject {
 
         let matched = requestTracker.handleApplied(width: Int(update.size.width),
                                                    height: Int(update.size.height))
+        if matched {
+            requestState = .idle
+        }
         resolutionMode = .resolve(capabilities: connection?.capabilities ?? VNCCapabilities(),
                                   policy: resolutionPolicy,
                                   disabledReason: requestTracker.disabledReason)
 
-        // 能力证据晚于首帧到达时也补做一次评估与目标匹配。
-        // 其他客户端的布局变更不抢回，避免两个客户端互相拉扯。
-        let shouldMatch: Bool
-        switch update.reason {
-        case .serverChanged, .clientRequested: shouldMatch = true
-        case .otherClientRequested, .unknown: shouldMatch = false
-        @unknown default: shouldMatch = false
-        }
-
+        // 其他客户端的布局变更不抢回；窗口尺寸变化不会触发任何新请求。
         if !didLogCapability {
             evaluateCapabilitiesIfNeeded()
-        } else if shouldMatch, resolutionPolicy != .keepRemote {
-            scheduleResolutionMatch()
         }
         if !matched,
            case .clientRequested = update.reason,
@@ -711,8 +998,7 @@ final class VNCWindowModel: NSObject, ObservableObject {
 
         if capabilities.supportsExtendedDesktopSize {
             connectLog.append(ConnectionProgressEntry(
-                "服务端支持 ExtendedDesktopSize，可动态调整分辨率", level: .success))
-            scheduleResolutionMatch()
+                "服务端支持 ExtendedDesktopSize，可由用户主动选择固定分辨率", level: .success))
         } else if capabilities.supportsDesktopSize {
             connectLog.append(ConnectionProgressEntry(
                 "服务端仅支持 DesktopSize（可通知尺寸变化，但客户端不能请求调整）"))
@@ -720,29 +1006,56 @@ final class VNCWindowModel: NSObject, ObservableObject {
             connectLog.append(ConnectionProgressEntry(
                 "服务端未声明动态分辨率扩展，保持原始分辨率 + 本地缩放"))
         }
-    }
 
-    // MARK: 编码/色深映射
+        // D4：多屏布局只认协议数据；布局不可信时退回单 Framebuffer 展示
+        if let reason = screenLayout.untrustedReason {
+            connectLog.append(ConnectionProgressEntry(
+                "服务端屏幕布局不可信（\(reason)），按单一 Framebuffer 显示"))
+        } else if screenLayout.isMultiMonitor {
+            let sizes = screenLayout.screens.map(\.sizeText).joined(separator: " + ")
+            connectLog.append(ConnectionProgressEntry(
+                "服务端多显示器布局：\(screenLayout.screens.count) 屏（\(sizes)）；不提供单屏尺寸调整",
+                level: .success))
+        }
 
-    private static func colorDepth(for quality: String) -> VNCConnection.Settings.ColorDepth {
-        switch quality {
-        case "high": return .depth24Bit
-        case "low": return .depth8Bit
-        default: return .depth16Bit
+        updateContinuousUpdatesSummary()
+
+        // 持久化的用户固定分辨率：能力确认后按用户选择应用一次（非窗口驱动）。
+        if case .fixed = resolutionPolicy, canAdjustRemoteResolution {
+            scheduleFixedResolutionRequest()
         }
     }
 
-    private static func frameEncodings(for quality: String) -> [VNCFrameEncodingType] {
-        switch quality {
-        case "high":
-            // 允许无损压缩优先
-            return [.tight, .zrle, .zlib, .hextile]
-        case "low":
-            // 低带宽：压缩率优先
-            return [.tight, .zlib]
-        default:
-            return VNCFrameEncodingType.defaultFrameEncodings
+    // MARK: - Continuous Updates 诊断
+
+    /// 状态变化回调（库保证主线程投递）
+    private func handleContinuousUpdatesStatus(_ status: VNCContinuousUpdatesStatus) {
+        guard phase == .connected else { return }
+
+        switch status {
+        case .awaitingEnable:
+            connectLog.append(ConnectionProgressEntry("服务端支持 Continuous Updates，正在启用"))
+        case .enabled:
+            connectLog.append(ConnectionProgressEntry(
+                "Continuous Updates 已启用（持续画面更新）", level: .success))
+        case .fellBack:
+            connectLog.append(ConnectionProgressEntry(
+                "Continuous Updates 被服务端终止，已回退传统更新请求"))
+        case .unavailable, .stopped:
+            break
+        @unknown default:
+            break
         }
+
+        updateContinuousUpdatesSummary()
+    }
+
+    /// 把当前 CU 状态并入能力摘要（只追加一次，避免重复文本）。
+    private func updateContinuousUpdatesSummary() {
+        guard let connection, connection.isContinuousUpdatesActive else { return }
+        guard !serverCapabilitySummary.isEmpty else { return }
+        guard !serverCapabilitySummary.contains("Continuous Updates 已启用") else { return }
+        serverCapabilitySummary += " · Continuous Updates 已启用"
     }
 
     fileprivate func installFramebuffer(_ framebuffer: VNCFramebuffer,
@@ -754,8 +1067,24 @@ final class VNCWindowModel: NSObject, ObservableObject {
         if originalRemoteSize == .zero, size.width > 0, size.height > 0 {
             originalRemoteSize = size
         }
-        requestTracker.handleApplied(width: Int(size.width), height: Int(size.height))
+        if requestTracker.handleApplied(width: Int(size.width), height: Int(size.height)) {
+            requestState = .idle
+        }
         resolutionText = "\(Int(size.width)) × \(Int(size.height))"
+
+        // D4：屏幕布局只认服务端协议数据；布局变化后校正单屏查看
+        let layout = VNCDesktopLayout.make(framebuffer: framebuffer)
+        if layout != screenLayout {
+            screenLayout = layout
+            if let id = selectedScreenID {
+                if let rect = layout.cropRect(forScreenID: id) {
+                    displayContainer.setScreenRegion(rect)
+                } else {
+                    selectedScreenID = nil
+                    displayContainer.setScreenRegion(nil)
+                }
+            }
+        }
 
         if let existing = currentFramebuffer, existing === framebuffer,
            displayContainer.framebufferView != nil {
@@ -1088,66 +1417,111 @@ struct VNCWorkspaceView: View {
                 }
             }
             model.start()
+            model.updateFallbackSessions(fallbackSessions)
+            model.syncFileFallbackLink(from: fallbackSessions.first { $0.id == model.config.id })
             DispatchQueue.main.async {
                 model.refreshDisplayForHostChange()
                 model.displayContainer.focusFramebufferIfNeeded()
             }
         }
+        .onChange(of: fallbackSessions.map(\.id)) { _ in
+            model.updateFallbackSessions(fallbackSessions)
+            model.syncFileFallbackLink(from: fallbackSessions.first { $0.id == model.config.id })
+        }
+        .onChange(of: fallbackSessions) { newValue in
+            // 会话编辑器修改关联字段时 id 列表不变，需按内容同步一次
+            model.updateFallbackSessions(newValue)
+            model.syncFileFallbackLink(from: newValue.first { $0.id == model.config.id })
+        }
         // 标签切换不停止连接——关闭标签由 AppState.close 统一 model.stop()
     }
 
-    // MARK: 文件传输（P8-G）
+    // MARK: 文件传输（D5：VNC 负责桌面，SFTP 负责文件）
 
     /// 能力检测输入：当前客户端未实现任何 VNC 文件通道（如实声明，不假装支持）
     private var capability: VNCFileTransferCapability {
-        VNCFileTransferProbe.evaluate(.currentClient)
+        model.fileTransferCapability
     }
 
     private var fallback: VNCFallbackResolver.Resolution {
-        VNCFallbackResolver.resolve(for: model.config, sessions: fallbackSessions)
+        model.fileFallbackResolution
     }
 
-    /// 只在连接成功且确实没有可用文件通道时出现；不占用桌面区域，不影响远程画面
+    /// 只在连接成功时出现；入口明确标注 SFTP，不出现 VNC 原生传输或虚假进度
     @ViewBuilder
     private var fileTransferBar: some View {
         if model.phase == .connected, capability.needsFallback {
             HStack(spacing: 8) {
-                Image(systemName: "folder.badge.questionmark")
+                Image(systemName: "folder.badge.gearshape")
                     .font(.system(size: 10))
                     .foregroundStyle(TermFlowPalette.statusWarn)
-                Text(capability.title)
+                Text("文件传输（SFTP）")
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(TermFlowPalette.textPrimary)
+
                 if let session = fallback.session {
-                    Text("文件传输通过 SSH/SFTP：\(session.displayName)")
+                    Text("经关联的 SSH/SFTP：\(session.displayName)")
                         .font(.system(size: 9.5))
                         .foregroundStyle(TermFlowPalette.textSecondary)
                         .lineLimit(1)
                     Spacer(minLength: 6)
-                    Button("打开文件工作区") {
+                    Button("打开文件传输（SFTP）") {
                         onOpenFallback?(session.id)
                     }
                     .buttonStyle(.borderless)
                     .font(.system(size: 10))
                     .foregroundStyle(TermFlowPalette.accent)
                     .clickableCursor()
+                    fallbackLinkMenu(title: "更改关联")
                 } else {
                     Text(fallback.brokenLink
-                         ? "已配置的备用连接不存在（可能已被删除），请重新指定"
-                         : "在 会话设置 › VNC › 文件传输备用连接 里指定一台 SSH/SFTP 服务器")
+                         ? "已关联的 SSH/SFTP 配置不存在（可能已被删除），请重新选择"
+                         : "VNC（RFB）没有标准文件传输通道；选择一台已有 SSH/SFTP 配置即可传输文件")
                         .font(.system(size: 9.5))
                         .foregroundStyle(TermFlowPalette.textTertiary)
                         .lineLimit(2)
                     Spacer(minLength: 6)
+                    fallbackLinkMenu(title: "选择关联的 SSH/SFTP…")
                 }
             }
             .padding(.horizontal, 10)
-            .frame(height: 26)
+            .frame(height: 28)
             .background(TermFlowPalette.statusWarn.opacity(0.10))
             .overlay(alignment: .top) {
                 Rectangle().fill(TermFlowPalette.divider).frame(height: 1)
             }
         }
+    }
+
+    /// 显式关联/取消关联：只列出用户已有 SSH 配置，绝按主机名自动匹配
+    @ViewBuilder
+    private func fallbackLinkMenu(title: String) -> some View {
+        Menu(title) {
+            if model.linkableFallbackSessions.isEmpty {
+                Text("没有可用的 SSH/SFTP 配置")
+            } else {
+                ForEach(model.linkableFallbackSessions) { session in
+                    Button {
+                        model.linkFileFallbackSession(session.id)
+                    } label: {
+                        if session.id == model.fileFallbackSessionID {
+                            Label("\(session.displayName)（\(session.host)）", systemImage: "checkmark")
+                        } else {
+                            Text("\(session.displayName)（\(session.host):\(String(session.port))）")
+                        }
+                    }
+                }
+            }
+            Divider()
+            Button("取消关联") {
+                model.linkFileFallbackSession(nil)
+            }
+            .disabled(model.fileFallbackSessionID == nil)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .font(.system(size: 10))
+        .fixedSize()
     }
 
     /// 独立窗口使用与 RDP 一致的隐藏标题栏样式：38pt 顶部条 + 左侧会话胶囊
@@ -1280,6 +1654,17 @@ struct VNCWorkspaceView: View {
             .fixedSize()
             .help(model.resolutionModeHelp)
             Menu {
+                screenMenuContent
+            } label: {
+                Text("· \(model.screenMenuTitle)")
+                    .font(.system(size: 10))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("远端显示器布局：只读取服务端协议数据；单屏查看不改变远端分辨率")
+            Menu {
                 ForEach(Self.displayModes, id: \.id) { option in
                     Button {
                         model.setDisplayScaleMode(option.id)
@@ -1312,23 +1697,12 @@ struct VNCWorkspaceView: View {
         }
     }
 
-    /// 分辨率策略菜单（不新增设置页；仅状态栏轻量入口）
+    /// 分辨率策略菜单（TF-VNC-D3：窗口尺寸不驱动远端；只有用户主动选择）
+    ///
+    /// 选项只来自协议证据（当前/初始 Framebuffer、服务端屏幕尺寸、上次选择），
+    /// RFB 没有模式列表，因此不展示凭空编造的预设分辨率。
     @ViewBuilder
     private var resolutionMenu: some View {
-        Button {
-            model.setResolutionPolicy(.matchWindow)
-        } label: {
-            if model.resolutionPolicy == .matchWindow {
-                Label("自动匹配窗口", systemImage: "checkmark")
-            } else {
-                Text("自动匹配窗口")
-            }
-        }
-        .disabled(!model.canAdjustRemoteResolution)
-        .help(model.canAdjustRemoteResolution
-              ? "远端分辨率跟随 VNC 内容区域变化"
-              : "服务端未声明 ExtendedDesktopSize，无法主动调整")
-
         Button {
             model.setResolutionPolicy(.keepRemote)
         } label: {
@@ -1338,38 +1712,87 @@ struct VNCWorkspaceView: View {
                 Text("保持远端原始分辨率")
             }
         }
+        .help("窗口缩放只调整本地显示比例，不改变远端分辨率")
 
         Divider()
 
-        Menu("固定分辨率") {
-            ForEach(Self.fixedResolutions, id: \.title) { option in
+        if model.availableResolutions.isEmpty {
+            Text("尚无服务端尺寸信息")
+        } else {
+            ForEach(model.availableResolutions) { option in
                 Button {
                     model.setResolutionPolicy(.fixed(width: option.width, height: option.height))
                 } label: {
                     if model.resolutionPolicy == .fixed(width: option.width, height: option.height) {
                         Label(option.title, systemImage: "checkmark")
                     } else {
-                        Text(option.title)
+                        Text(option.detail.map { "\(option.title)（\($0)）" } ?? option.title)
                     }
                 }
             }
+            .disabled(!model.canAdjustRemoteResolution)
         }
-        .disabled(!model.canAdjustRemoteResolution)
+
+        if !model.canAdjustRemoteResolution {
+            Divider()
+            Text(model.screenLayout.isMultiMonitor
+                 ? "多屏布局下不提供单屏尺寸调整"
+                 : "当前服务端不支持主动调整分辨率")
+        }
+
+        if let notice = model.resolutionRequestNotice {
+            Divider()
+            Text(notice)
+        }
     }
 
-    private static let fixedResolutions: [(title: String, width: Int, height: Int)] = [
-        ("1280 × 720", 1280, 720),
-        ("1366 × 768", 1366, 768),
-        ("1600 × 900", 1600, 900),
-        ("1920 × 1080", 1920, 1080),
-        ("2560 × 1440", 2560, 1440),
-        ("3840 × 2160", 3840, 2160),
-    ]
+    /// 多显示器（D4）：展示服务端真实布局，支持整屏/单屏查看
+    @ViewBuilder
+    private var screenMenuContent: some View {
+        Button {
+            model.selectScreen(nil)
+        } label: {
+            if model.selectedScreenID == nil {
+                Label("整个桌面", systemImage: "checkmark")
+            } else {
+                Text("整个桌面")
+            }
+        }
+
+        if let reason = model.screenLayout.untrustedReason {
+            Divider()
+            Text("布局不可信：\(reason)")
+            Text("已按单一 Framebuffer 显示")
+        } else if model.screenLayout.isMultiMonitor {
+            Divider()
+            ForEach(Array(model.screenLayout.screens.enumerated()), id: \.element.id) { index, screen in
+                Button {
+                    model.selectScreen(screen.id)
+                } label: {
+                    if model.selectedScreenID == screen.id {
+                        Label("屏幕 \(index + 1)：\(screen.sizeText) · \(screen.positionText)",
+                              systemImage: "checkmark")
+                    } else {
+                        Text("屏幕 \(index + 1)：\(screen.sizeText) · \(screen.positionText)")
+                    }
+                }
+            }
+            Divider()
+            Text("单屏查看只改变本地显示区域")
+            if model.screenLayout.hasGaps {
+                Text("服务端屏幕之间存在间隙")
+            }
+            Text("服务端未提供主屏标记")
+        } else {
+            Divider()
+            Text("服务端未声明多显示器布局")
+        }
+    }
 
     private static let displayModes: [(id: String, title: String)] = [
-        ("fit", "适应窗口（等比留边）"),
-        ("cover", "填满窗口（裁切留边）"),
-        ("actual", "原始大小（1:1）"),
+        ("fit", VNCDisplayScaleMode.fit.menuTitle),
+        ("sharp", VNCDisplayScaleMode.sharp.menuTitle),
+        ("actual", VNCDisplayScaleMode.actual.menuTitle),
     ]
 
     private var statusText: String {
@@ -1534,15 +1957,12 @@ final class VNCFullScreenController {
         window = win
         win.makeKeyAndOrderFront(nil)
         win.makeFirstResponder(model.displayContainer.framebufferView)
-        // 全屏：auto 策略切换为匹配显示区域
-        model.setImmersiveFullScreen(true)
+        // 全屏只改变本地显示区域，不触发远端分辨率调整（TF-VNC-D2）
         model.displayContainer.reportContentSizeIfNeeded(force: true)
     }
 
     func exit() {
         guard let win = window else { return }
-        let model = activeModel
-        model?.setImmersiveFullScreen(false)
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         keyMonitor = nil
         if let previousPresentationOptions {
@@ -1577,6 +1997,12 @@ final class VNCFullScreenController {
 
 // MARK: - 独立窗口（v0.33.1，可选承载；默认仍在主工作区标签）
 
+/// 独立窗口内的文件传输入口无法直接使用 SwiftUI `openWindow`；
+/// 通过通知交给主工作区打开 SFTP 浏览器（与标准入口一致）。
+extension Notification.Name {
+    static let termFlowOpenSFTPBrowserFromVNC = Notification.Name("termFlowOpenSFTPBrowserFromVNC")
+}
+
 @MainActor
 final class VNCDetachedWindowController: NSWindowController, NSWindowDelegate {
 
@@ -1587,7 +2013,9 @@ final class VNCDetachedWindowController: NSWindowController, NSWindowDelegate {
 
     init(model: VNCWindowModel,
          onReattach: @escaping () -> Void,
-         onUserClose: @escaping () -> Void) {
+         onUserClose: @escaping () -> Void,
+         fallbackSessions: [SessionConfig] = [],
+         onOpenFallback: ((UUID) -> Void)? = nil) {
         self.model = model
         self.onUserClose = onUserClose
 
@@ -1610,7 +2038,9 @@ final class VNCDetachedWindowController: NSWindowController, NSWindowDelegate {
         window.contentView = NSHostingView(rootView: VNCWorkspaceView(
             model: model,
             isDetached: true,
-            onToggleDetached: onReattach
+            onToggleDetached: onReattach,
+            fallbackSessions: fallbackSessions,
+            onOpenFallback: onOpenFallback
         ))
         window.center()
         super.init(window: window)

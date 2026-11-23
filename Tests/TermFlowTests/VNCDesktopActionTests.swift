@@ -1,4 +1,5 @@
 import XCTest
+import RoyalVNCKit
 @testable import TermFlow
 
 // MARK: - 命令中心测试 4：VNC 桌面动作与 Telnet/串口快捷栏发送语义
@@ -44,34 +45,34 @@ private final class MockKeySender: VNCKeySender, @unchecked Sendable {
 @MainActor
 final class VNCWorkspacePresentationTests: XCTestCase {
 
-    func testFitModeUsesContainerBounds() {
-        let frame = VNCDisplayContainer.framebufferFrame(
-            mode: "fit",
+    func testFitModeFillsViewportAndKeepsAspect() {
+        let rect = VNCFramebufferDisplayMath.contentRect(
+            mode: .fit,
             framebufferSize: CGSize(width: 1920, height: 1080),
-            containerBounds: CGRect(x: 0, y: 0, width: 1000, height: 700)
+            viewportSize: CGSize(width: 1000, height: 700),
+            backingScale: 2
         )
-        XCTAssertEqual(frame, CGRect(x: 0, y: 0, width: 1000, height: 700),
-                       "fit：交给 RoyalVNCKit 内部等比缩放，视图铺满容器")
+        XCTAssertEqual(rect.width, 1000, accuracy: 0.01, "fit：宽度铺满（允许缩小）")
+        XCTAssertEqual(rect.height, 562.5, accuracy: 0.01, "fit：保持 16:9，不裁切")
+        XCTAssertEqual(rect.minY, (700 - 562.5) / 2, accuracy: 0.01, "fit：垂直居中留边")
     }
 
-    func testCoverModeFillsWithoutBlackBars() {
-        let frame = VNCDisplayContainer.framebufferFrame(
-            mode: "cover",
-            framebufferSize: CGSize(width: 1920, height: 1080),
-            containerBounds: CGRect(x: 0, y: 0, width: 1600, height: 1000)
-        )
-        XCTAssertEqual(frame.height, 1000, accuracy: 0.01)
-        XCTAssertGreaterThan(frame.width, 1600, "cover：宽度超出容器，由容器裁切，不留黑边")
-        XCTAssertLessThan(frame.minX, 0)
+    func testLegacyCoverModeNormalizesToFit() {
+        XCTAssertEqual(VNCDisplayScaleMode.normalized("cover"), .fit,
+                       "旧配置 cover 归一化为适应窗口，不再做裁切填满")
+        XCTAssertEqual(VNCDisplayScaleMode.normalized("bogus"), .fit)
+        XCTAssertEqual(VNCDisplayScaleMode.normalized("sharp"), .sharp)
+        XCTAssertEqual(VNCDisplayScaleMode.normalized("actual"), .actual)
     }
 
-    func testActualModeKeepsOneToOneAndCenters() {
-        let frame = VNCDisplayContainer.framebufferFrame(
-            mode: "actual",
+    func testActualModeUsesOneRemotePixelPerPhysicalPixel() {
+        let documentSize = VNCFramebufferDisplayMath.documentSize(
+            mode: .actual,
             framebufferSize: CGSize(width: 1280, height: 720),
-            containerBounds: CGRect(x: 0, y: 0, width: 1600, height: 900)
+            backingScale: 2
         )
-        XCTAssertEqual(frame, CGRect(x: 160, y: 90, width: 1280, height: 720))
+        XCTAssertEqual(documentSize, CGSize(width: 640, height: 360),
+                       "actual：Retina 2x 下 1 远端像素 = 1 物理像素 = 0.5 点")
     }
 
     func testDesktopEnvironmentSelectionIsPersistedAndFiltersActions() {
@@ -148,6 +149,18 @@ final class VNCWorkspacePresentationTests: XCTestCase {
         window.close()
     }
 
+    func testContainerNormalizesLegacyModeWithoutRecursion() {
+        let container = VNCDisplayContainer(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
+        container.displayMode = "cover"
+        XCTAssertEqual(container.displayMode, "fit", "旧值 cover 归一化为 fit，且不产生递归")
+
+        container.displayMode = "sharp"
+        XCTAssertEqual(container.displayMode, "sharp")
+
+        container.displayMode = "actual"
+        XCTAssertEqual(container.displayMode, "actual")
+    }
+
     func testDisplayScaleModeUpdatesContainerAndPersists() {
         var config = SessionConfig(host: "vnc-host")
         config.proto = .vnc
@@ -156,15 +169,20 @@ final class VNCWorkspacePresentationTests: XCTestCase {
 
         var persisted: String?
         model.onDisplayScaleChange = { persisted = $0 }
-        model.setDisplayScaleMode("cover")
+        model.setDisplayScaleMode("sharp")
 
-        XCTAssertEqual(model.displayScaleMode, "cover")
-        XCTAssertEqual(model.displayContainer.displayMode, "cover")
-        XCTAssertEqual(model.displayModeLabel, "填满窗口")
-        XCTAssertEqual(persisted, "cover")
+        XCTAssertEqual(model.displayScaleMode, "sharp")
+        XCTAssertEqual(model.displayContainer.displayMode, "sharp")
+        XCTAssertEqual(model.displayModeLabel, "清晰优先")
+        XCTAssertEqual(persisted, "sharp")
+
+        // 旧值 cover 归一化为 fit（持久化也写归一化后的值）
+        model.setDisplayScaleMode("cover")
+        XCTAssertEqual(model.displayScaleMode, "fit")
+        XCTAssertEqual(persisted, "fit")
 
         model.setDisplayScaleMode("bogus")
-        XCTAssertEqual(model.displayScaleMode, "cover", "非法模式不得生效")
+        XCTAssertEqual(model.displayScaleMode, "fit", "非法模式不得生效")
     }
 }
 

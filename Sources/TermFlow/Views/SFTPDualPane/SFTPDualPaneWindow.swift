@@ -40,10 +40,11 @@ struct SFTPDualPaneWindow: View {
             }
         }
         .frame(minWidth: 940, minHeight: 560)
-        // 裸 ignoresSafeArea（与主窗口同论证）：内容铺满标题栏区，红绿灯浮于应用自身表面；
-        // 外观跟随设置的字体/颜色外观项（与主窗口一致，不再独自暗黑）
-        .ignoresSafeArea()
         .background(TermFlowPalette.windowBackground)
+        // 原生标题栏标题：红绿灯右侧显示「SFTP 浏览器」（NSWindow.title，
+        // 非内容区自绘）。主窗融合逻辑会把 titleVisibility 置为 hidden，
+        // 这里在其后重新应用 visible（与设置窗口同一套原生形态）。
+        .background(WindowNativeTitle(title: "SFTP 浏览器"))
         .preferredColorScheme(settings.colorScheme)
         .task { await load() }
         // 连接库变化时同步下拉候选（新增/改名/删除服务器都能即时反映）
@@ -138,7 +139,6 @@ struct DualPaneContent: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            header
             // 上方：双栏（各栏独立导航 / 选择 / 搜索 / 排序）
             HSplitView {
                 leftPane
@@ -153,11 +153,6 @@ struct DualPaneContent: View {
         }
         // Quick Look 加载/失败状态条（P8-E）：真实下载字节与可理解的错误，不覆盖面板
         .overlay(alignment: .bottom) { quickLookHUD }
-        // 顶部必须在这里再吃掉一次 safe area：窗口层的 ignoresSafeArea（SFTPDualPaneWindow.body）
-        // 只作用到 .inspector 外层，macOS 15 的 inspector 容器会把 28pt 标题栏 inset 重新下发，
-        // 表现为标题下方一条空白（红绿灯一行 + 空 28pt + 标题行）。放在 inspector 之前，
-        // 让栏体真正从 y=0 起铺，红绿灯浮在 header 的 84pt 让位区上。
-        .ignoresSafeArea()
         // 面板控制 responder（P8-E）：QLPreviewPanel 沿 responder 链找不到接受者会立刻
         // 收起（预览「闪现一下就消失」的根因）；此视图让本窗口接受面板控制
         .background(QuickLookPanelResponder(controller: quickLook))
@@ -583,25 +578,6 @@ struct DualPaneContent: View {
     }
 
     // MARK: 顶栏
-
-    /// 窗口顶部：只留标题（红绿灯让位后一排字），原来那行「来源说明 + 整体刷新」
-    /// 已删除 —— 每栏自己的工具条里都有来源下拉和刷新，重复展示只会白占 16pt 高度。
-    private var header: some View {
-        HStack(spacing: 0) {
-            // 红绿灯让位区（系统按钮浮于其上，宽度容纳三键 + 边距）
-            Color.clear.frame(width: 84)
-            Text("SFTP 浏览器")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(TermFlowPalette.textPrimary)
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 12)
-        .frame(height: 28)
-        // 与下方栏工具条（panelSubBackground）区分开：标题区用窗口底色 + 一条分隔线，
-        // 否则两块同色背景会连成一条 64pt 的「大条」，看起来像没去掉
-        .background(TermFlowPalette.panelBackground)
-        .overlay(alignment: .bottom) { Rectangle().fill(TermFlowPalette.divider).frame(height: 1) }
-    }
 
     // MARK: 冲突策略
 
@@ -2559,5 +2535,66 @@ private struct RemoteRelaySheet: View {
         }
         .frame(width: 380)
         .background(TermFlowPalette.panelBackground)
+    }
+}
+
+// MARK: - 原生窗口标题（SFTP 浏览器）
+
+/// 通过 AppKit 原生机制显示窗口标题：设置 `NSWindow.title` + `titleVisibility = .visible`，
+/// 不往内容区放任何 Text，也不改动标题栏高度/红绿灯位置。
+/// 主窗融合逻辑在窗口 becoming key 时会统一把标题隐藏，所以这里跟随重新应用。
+private struct WindowNativeTitle: NSViewRepresentable {
+    let title: String
+
+    func makeNSView(context: Context) -> WindowNativeTitleView {
+        let view = WindowNativeTitleView()
+        view.title = title
+        return view
+    }
+
+    func updateNSView(_ nsView: WindowNativeTitleView, context: Context) {
+        nsView.title = title
+        nsView.applyTitle()
+    }
+}
+
+final class WindowNativeTitleView: NSView {
+    var title = ""
+    private var keyObserver: NSObjectProtocol?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let keyObserver {
+            NotificationCenter.default.removeObserver(keyObserver)
+            self.keyObserver = nil
+        }
+        guard let window else { return }
+        applyTitle()
+        // SwiftUI/AppDelegate 的标题栏形态可能在上屏后才应用，延迟再兜底几次
+        for delay in [0.05, 0.3, 0.8] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                Task { @MainActor in self?.applyTitle() }
+            }
+        }
+        keyObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification,
+            object: window,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.applyTitle() }
+        }
+    }
+
+    func applyTitle() {
+        guard let window else { return }
+        window.title = title
+        // 标准不透明标题栏：标题独占标题栏区域（不悬浮、不与内容重叠）
+        window.titleVisibility = .visible
+        window.titlebarAppearsTransparent = false
+        window.titlebarSeparatorStyle = .line
+        window.styleMask.insert(.titled)
+        if window.styleMask.contains(.fullSizeContentView) {
+            window.styleMask.remove(.fullSizeContentView)
+        }
     }
 }

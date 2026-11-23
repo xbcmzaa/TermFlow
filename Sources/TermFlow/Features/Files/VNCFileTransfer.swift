@@ -114,7 +114,13 @@ enum VNCFallbackResolver {
 
     static func resolve(for config: SessionConfig,
                         sessions: [SessionConfig]) -> Resolution {
-        guard let linked = config.protoSettings.fileFallbackSessionID else {
+        resolve(linkedID: config.protoSettings.fileFallbackSessionID, sessions: sessions)
+    }
+
+    /// 供会话内即时编辑使用：关联变更后不必等待配置落库即可解析。
+    static func resolve(linkedID: UUID?,
+                        sessions: [SessionConfig]) -> Resolution {
+        guard let linked = linkedID else {
             return Resolution(session: nil)
         }
         if let match = sessions.first(where: { $0.id == linked && $0.proto == .ssh }) {

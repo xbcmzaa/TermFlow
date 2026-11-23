@@ -72,65 +72,53 @@ final class VNCDesktopSizeCodecTests: XCTestCase {
     }
 }
 
-// MARK: - 分辨率策略与尺寸换算
+// MARK: - 分辨率策略与尺寸换算（TF-VNC-D2）
 
 final class VNCResolutionPolicyTests: XCTestCase {
 
-    func testMatchWindowUsesContentAreaPoints() {
-        let target = VNCResolutionMath.targetSize(policy: .matchWindow,
-                                                  contentSize: CGSize(width: 1000, height: 700),
-                                                  displaySize: CGSize(width: 2560, height: 1440))
-        XCTAssertEqual(target?.width, 1000)
-        XCTAssertEqual(target?.height, 700, "matchWindow 只用内容区域，不用整个窗口/显示器")
+    func testDefaultPolicyKeepsRemoteResolution() {
+        XCTAssertEqual(VNCResolutionPolicy.default, .keepRemote,
+                       "D2 默认必须保持远端原始分辨率")
+        XCTAssertNil(VNCResolutionMath.targetSize(policy: .keepRemote),
+                     "keepRemote 不产生任何 SetDesktopSize 请求")
     }
 
-    func testMatchDisplayPrefersDisplaySize() {
-        let target = VNCResolutionMath.targetSize(policy: .matchDisplay,
-                                                  contentSize: CGSize(width: 900, height: 600),
-                                                  displaySize: CGSize(width: 1920, height: 1080))
-        XCTAssertEqual(target?.width, 1920)
-        XCTAssertEqual(target?.height, 1080)
-    }
-
-    func testKeepRemoteProducesNoRequest() {
-        XCTAssertNil(VNCResolutionMath.targetSize(policy: .keepRemote,
-                                                  contentSize: CGSize(width: 1000, height: 700),
-                                                  displaySize: CGSize(width: 1920, height: 1080)))
-    }
-
-    func testFixedResolutionIsClamped() {
-        XCTAssertEqual(VNCResolutionMath.targetSize(policy: .fixed(width: 1920, height: 1080),
-                                                    contentSize: .zero,
-                                                    displaySize: .zero)?.width, 1920)
-        XCTAssertEqual(VNCResolutionMath.targetSize(policy: .fixed(width: 99999, height: 100),
-                                                    contentSize: .zero,
-                                                    displaySize: .zero)?.width, 8192)
+    func testFixedResolutionIsClampedAndIndependentOfWindowSize() {
+        XCTAssertEqual(VNCResolutionMath.targetSize(policy: .fixed(width: 1920, height: 1080))?.width,
+                       1920)
+        XCTAssertEqual(VNCResolutionMath.targetSize(policy: .fixed(width: 99999, height: 100))?.height,
+                       200, "低于下限的固定尺寸被裁剪到 200")
+        XCTAssertEqual(VNCResolutionMath.targetSize(policy: .fixed(width: 99999, height: 100))?.width,
+                       8192)
+        XCTAssertNil(VNCResolutionMath.targetSize(policy: .fixed(width: 0, height: 0)))
     }
 
     func testMinimumAndMaximumClamping() {
-        XCTAssertEqual(VNCResolutionMath.targetSize(for: CGSize(width: 50, height: 40))?.width, 200)
-        XCTAssertEqual(VNCResolutionMath.targetSize(for: CGSize(width: 50, height: 40))?.height, 200)
-        XCTAssertEqual(VNCResolutionMath.targetSize(for: CGSize(width: 9000, height: 9000))?.width, 8192)
-        XCTAssertNil(VNCResolutionMath.targetSize(for: .zero))
+        XCTAssertEqual(VNCResolutionMath.clampedSize(for: CGSize(width: 50, height: 40))?.width, 200)
+        XCTAssertEqual(VNCResolutionMath.clampedSize(for: CGSize(width: 50, height: 40))?.height, 200)
+        XCTAssertEqual(VNCResolutionMath.clampedSize(for: CGSize(width: 9000, height: 9000))?.width, 8192)
+        XCTAssertNil(VNCResolutionMath.clampedSize(for: .zero))
     }
 
     func testRetinaDoesNotDoubleTargetSize() {
         // Retina 上 backingScaleFactor = 2，但布局/远端尺寸都使用逻辑点：
         // 1440×900 点应得到 1440×900 的远端尺寸，而不是 2880×1800。
         let retinaContent = CGSize(width: 1440, height: 900)
-        let target = VNCResolutionMath.targetSize(for: retinaContent)
+        let target = VNCResolutionMath.clampedSize(for: retinaContent)
         XCTAssertEqual(target?.width, 1440)
         XCTAssertEqual(target?.height, 900)
         XCTAssertNotEqual(target?.width, 2880, "不允许重复乘 Retina scale")
     }
 
-    func testPolicyPersistenceRoundTrip() {
-        XCTAssertEqual(VNCResolutionPolicy.fromPersistedValue("auto"), .matchWindow)
+    func testPolicyPersistenceFallsBackToKeepRemote() {
+        XCTAssertEqual(VNCResolutionPolicy.fromPersistedValue("auto"), .keepRemote,
+                       "旧版 auto 值必须回落，窗口不再驱动远端分辨率")
         XCTAssertEqual(VNCResolutionPolicy.fromPersistedValue("original"), .keepRemote)
+        XCTAssertEqual(VNCResolutionPolicy.fromPersistedValue(nil), .keepRemote)
         XCTAssertEqual(VNCResolutionPolicy.fromPersistedValue("fixed:1920x1080"),
                        .fixed(width: 1920, height: 1080))
-        XCTAssertEqual(VNCResolutionPolicy.fromPersistedValue("garbage"), .matchWindow)
-        XCTAssertEqual(VNCResolutionPolicy.matchDisplay.persistedValue, "auto")
+        XCTAssertEqual(VNCResolutionPolicy.fromPersistedValue("garbage"), .keepRemote)
+        XCTAssertEqual(VNCResolutionPolicy.keepRemote.persistedValue, "original")
         XCTAssertEqual(VNCResolutionPolicy.fixed(width: 1280, height: 720).persistedValue,
                        "fixed:1280x720")
     }
@@ -138,33 +126,23 @@ final class VNCResolutionPolicyTests: XCTestCase {
     func testCapabilityResolutionDowngradesWithoutExtendedDesktopSize() {
         let none = VNCCapabilities()
         XCTAssertEqual(VNCDynamicResolutionMode.resolve(capabilities: none,
-                                                        policy: .matchWindow,
+                                                        policy: .keepRemote,
                                                         disabledReason: nil),
-                       .original, "未确认 EDS 时必须降级（Apple VNC Server 场景）")
-
-        let legacyOnly = VNCCapabilities(supportsDesktopSize: true)
-        XCTAssertEqual(VNCDynamicResolutionMode.resolve(capabilities: legacyOnly,
-                                                        policy: .matchWindow,
-                                                        disabledReason: nil),
-                       .original, "仅 DesktopSize 只能跟随服务端，不能主动请求")
+                       .original)
 
         let extended = VNCCapabilities(supportsDesktopSize: true,
                                        supportsExtendedDesktopSize: true,
                                        supportsScreenLayout: true)
         XCTAssertEqual(VNCDynamicResolutionMode.resolve(capabilities: extended,
-                                                        policy: .matchWindow,
-                                                        disabledReason: nil),
-                       .dynamic)
-        XCTAssertEqual(VNCDynamicResolutionMode.resolve(capabilities: extended,
-                                                        policy: .keepRemote,
-                                                        disabledReason: nil),
-                       .original)
-        XCTAssertEqual(VNCDynamicResolutionMode.resolve(capabilities: extended,
                                                         policy: .fixed(width: 1280, height: 720),
                                                         disabledReason: nil),
                        .fixed(width: 1280, height: 720))
+        XCTAssertEqual(VNCDynamicResolutionMode.resolve(capabilities: none,
+                                                        policy: .fixed(width: 1280, height: 720),
+                                                        disabledReason: nil),
+                       .original, "服务端不支持 EDS 时固定分辨率降级为原始分辨率")
         XCTAssertEqual(VNCDynamicResolutionMode.resolve(capabilities: extended,
-                                                        policy: .matchWindow,
+                                                        policy: .fixed(width: 1280, height: 720),
                                                         disabledReason: "服务端禁止调整桌面尺寸"),
                        .compatibility("服务端禁止调整桌面尺寸"))
     }
@@ -172,7 +150,6 @@ final class VNCResolutionPolicyTests: XCTestCase {
     func testModeLabelsDoNotOverpromise() {
         XCTAssertEqual(VNCDynamicResolutionMode.original.label, "原始分辨率")
         XCTAssertEqual(VNCDynamicResolutionMode.compatibility("服务端禁止调整").label, "兼容模式")
-        XCTAssertEqual(VNCDynamicResolutionMode.dynamic.label, "动态分辨率")
         XCTAssertEqual(VNCDynamicResolutionMode.fixed(width: 1920, height: 1080).label,
                        "固定 1920×1080")
     }

@@ -104,6 +104,42 @@ struct TurnLifecycleReproTests {
         return parts.joined(separator: " || ")
     }
 
+    /// 自包含 Markdown 夹具（替代历史 /tmp/tf-msg.txt 外部依赖）：
+    /// 覆盖标题、表格、代码块、列表与长段落，规模足以触发布局/滚动路径。
+    static let markdownFixture = """
+    ## 端口监听诊断结果
+
+    当前主机共有 4 个对外监听端口，其中 2 个需要重点关注。
+
+    | 端口 | 协议 | 进程 | 暴露范围 | 风险 |
+    |---:|---|---|---|---|
+    | 22 | TCP | sshd | 0.0.0.0 | 低 |
+    | 80 | TCP | nginx | 0.0.0.0 | 低 |
+    | 5432 | TCP | postgres | 0.0.0.0 | 中（应限制内网） |
+    | 6379 | TCP | redis-server | 127.0.0.1 | 低 |
+
+    ### 检查命令
+
+    ```bash
+    ss -lntp
+    sudo ufw status verbose
+    ```
+
+    ### 观察
+
+    1. PostgreSQL 监听在 `0.0.0.0:5432`，建议改为仅内网地址或加防火墙白名单。
+    2. Redis 仅监听回环地址，当前无需调整。
+    3. `sshd` 与 `nginx` 的暴露符合预期。
+
+    ### 建议
+
+    先确认业务侧是否依赖公网访问数据库；若不需要，修改 `postgresql.conf` 的
+    `listen_addresses` 并重启服务，再验证应用连接。变更前请备份配置并选择维护窗口。
+
+    以上结论基于当前时刻的监听状态，不代表历史暴露情况。如需要，我可以继续检查
+    防火墙规则、连接来源分布与最近的认证失败记录。
+    """
+    
     @Test("真实流式生命周期各阶段：文档高度与内容高度是否同步")
     func turnLifecycleGeometry() throws {
         let model = TurnModel()
@@ -119,7 +155,7 @@ struct TurnLifecycleReproTests {
         window.display()
         RunLoop.main.run(until: Date().addingTimeInterval(0.3))
 
-        let realMarkdown = try String(contentsOfFile: "/tmp/tf-msg.txt", encoding: .utf8)
+        let realMarkdown = Self.markdownFixture
         let longReasoning = String(repeating: "思考过程：先确认监听端口工具的输出格式，再区分对外暴露与本机回环。", count: 40)
 
         // 阶段 1：思考中（reasoning 展开，正文空）

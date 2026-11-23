@@ -111,6 +111,8 @@ struct TerminalWorkspaceView: View {
     // workspaceID 由 MainWorkspaceView 持有（广播状态机同生命周期共用），本视图以 let 引用。
     let workspaceID: UUID
     @State private var layoutRegistry = SSHWorkspaceLayoutRegistry()
+    /// 文件页右键「广播此文件夹」：待广播的远程来源（sheet 展示广播向导）
+    @State private var remoteBroadcastSource: RemoteBroadcastSource?
 
     // MARK: 选择模型（context.activeServerID 统一承载终端/文件会话 UUID）
 
@@ -202,8 +204,16 @@ struct TerminalWorkspaceView: View {
                     session: files,
                     onConnectRestored: { appState.startRestoredFileBrowser(files) },
                     onFollowTerminalCWD: { terminalCWD(for: files.config.id) },
-                    onRevealInTerminal: { sendCD($0, for: files.config.id) }
+                    onRevealInTerminal: { sendCD($0, for: files.config.id) },
+                    onBroadcastFolder: { entry in
+                        remoteBroadcastSource = RemoteBroadcastSource(session: files, entry: entry)
+                    }
                 )
+                .sheet(item: $remoteBroadcastSource) { source in
+                    FileBroadcastView(appState: appState,
+                                      store: sessionStore,
+                                      remoteSource: source)
+                }
             } else if let rdp = activeRDPSession {
                 // Phase 2：RDP 原生 Tab（远程画面 + 状态条；键鼠直发）
                 RDPWorkspaceView(session: rdp)
@@ -272,6 +282,11 @@ struct TerminalWorkspaceView: View {
             appState.shellRegistry.releaseWorkspace(workspaceID)
             appState.unregisterWorkspaceBroadcast(for: workspaceID)
         } }
+        // D5：VNC 独立窗口内的“文件传输（SFTP）”入口转交主工作区打开 SFTP 浏览器
+        .onReceive(NotificationCenter.default.publisher(for: .termFlowOpenSFTPBrowserFromVNC)) { note in
+            guard let id = note.object as? UUID else { return }
+            openWindow(id: "sftp-dual", value: id)
+        }
     }
 
     /// 聚焦第 N 个 View；空位也算 View（⌘N 语义 = 布局位置，不是 Shell 序号）
@@ -302,77 +317,90 @@ struct TerminalWorkspaceView: View {
     // MARK: 一级标签：真实终端 + 文件会话（§4.2：状态 = 色点 + 文字 + 关闭）
 
     private var serverTabs: some View {
-        HStack(spacing: 2) {
-            ForEach(realSessions) { session in
-                RealSessionTab(
-                    session: session,
-                    isActive: session.id == context.activeServerID,
-                    isBroadcasting: broadcast.isEnabled,
-                    onSelect: { activateTerminalSession(session) },
-                    onActivate: { activateTerminalSession(session) },
-                    onClose: {
-                        appState.closeTab(id: session.id)
-                        if context.activeServerID == session.id { context.activeServerID = nil }
-                    },
-                    onNewSameLevel: { appState.connect(session.config) },
-                    onCloseOthers: { appState.closeOtherTabs(keeping: session.id) },
-                    onCloseServer: { appState.closeTerminalTabs(forConfig: session.config.id) },
-                    onToggleBroadcast: { broadcast.toggleBroadcastInput() }
-                )
-            }
-            ForEach(fileSessions) { session in
-                FileSessionTab(
-                    session: session,
-                    isActive: session.id == context.activeServerID,
-                    onSelect: {
-                        context.activeServerID = session.id
-                        context.activeTerminalID = session.id
-                    },
-                    onClose: {
-                        appState.closeTab(id: session.id)
-                        if context.activeServerID == session.id { context.activeServerID = nil }
+        VStack(spacing: 0) {
+            // 让出透明标题栏（红绿灯）高度：标签行若压在标题栏区域内，
+            // 拖动会被系统当作「拖窗口」处理。留 14pt 让标签尽量贴近顶部，
+            // 同时保证手柄中心落在标题栏区域之外。
+            Color.clear.frame(height: 14)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 2) {
+                    // 统一按 openTabs 顺序渲染：拖动手柄可跨类型调整标签顺序
+                    ForEach(appState.openTabs) { tab in
+                        SessionTabDropTarget(tabID: tab.id, appState: appState) {
+                            sessionTab(tab)
+                        }
                     }
-                )
+                    SessionTabEndDropTarget(appState: appState)
+                }
+                .padding(.horizontal, 8)
+                .frame(height: 32)
             }
-            // v0.28.19：RDP 原生 Tab 入标签行（Phase 2 接线遗漏——RDPSessionTab 视图
-            // 已就位但未在 serverTabs 渲染，导致连接成功后标签也不出现）
-            ForEach(rdpSessions) { session in
-                RDPSessionTab(
-                    session: session,
-                    isActive: session.id == context.activeServerID,
-                    onSelect: {
-                        context.activeServerID = session.id
-                        context.activeTerminalID = session.id
-                    },
-                    onClose: {
-                        appState.closeTab(id: session.id)
-                        if context.activeServerID == session.id { context.activeServerID = nil }
-                    }
-                )
-            }
-            // v0.33.0：VNC / Telnet / 串口一律作为工作区一级标签
-            ForEach(vncTabs + rawTabs) { tab in
-                ProtocolSessionTab(
-                    tab: tab,
-                    isActive: tab.id == context.activeServerID,
-                    onSelect: {
-                        context.activeServerID = tab.id
-                        context.activeTerminalID = tab.id
-                    },
-                    onClose: {
-                        appState.closeTab(id: tab.id)
-                        if context.activeServerID == tab.id { context.activeServerID = nil }
-                    }
-                )
-            }
+            .frame(height: 32)
         }
-        .padding(.horizontal, 8)
-        // 一行标签必须撑满并左对齐：移除右侧「新建会话」按钮后 HStack 变成固有宽度，
-        // 会被外层 VStack 居中（用户反馈「会话框集体跑到右边」）
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .frame(height: 32)
+        .frame(height: 46)
         .background(TermFlowPalette.panelBackground)
         .overlay(alignment: .bottom) { Rectangle().fill(TermFlowPalette.divider).frame(height: 1) }
+    }
+
+    @ViewBuilder
+    private func sessionTab(_ tab: OpenTab) -> some View {
+        switch tab {
+        case .terminal(let session):
+            RealSessionTab(
+                session: session,
+                isActive: session.id == context.activeServerID,
+                isBroadcasting: broadcast.isEnabled,
+                onSelect: { activateTerminalSession(session) },
+                onActivate: { activateTerminalSession(session) },
+                onClose: {
+                    appState.closeTab(id: session.id)
+                    if context.activeServerID == session.id { context.activeServerID = nil }
+                },
+                onNewSameLevel: { appState.connect(session.config) },
+                onCloseOthers: { appState.closeOtherTabs(keeping: session.id) },
+                onCloseServer: { appState.closeTerminalTabs(forConfig: session.config.id) },
+                onToggleBroadcast: { broadcast.toggleBroadcastInput() }
+            )
+        case .files(let session):
+            FileSessionTab(
+                session: session,
+                isActive: session.id == context.activeServerID,
+                onSelect: {
+                    context.activeServerID = session.id
+                    context.activeTerminalID = session.id
+                },
+                onClose: {
+                    appState.closeTab(id: session.id)
+                    if context.activeServerID == session.id { context.activeServerID = nil }
+                }
+            )
+        case .rdp(let session):
+            RDPSessionTab(
+                session: session,
+                isActive: session.id == context.activeServerID,
+                onSelect: {
+                    context.activeServerID = session.id
+                    context.activeTerminalID = session.id
+                },
+                onClose: {
+                    appState.closeTab(id: session.id)
+                    if context.activeServerID == session.id { context.activeServerID = nil }
+                }
+            )
+        case .vnc, .telnet, .serial:
+            ProtocolSessionTab(
+                tab: tab,
+                isActive: tab.id == context.activeServerID,
+                onSelect: {
+                    context.activeServerID = tab.id
+                    context.activeTerminalID = tab.id
+                },
+                onClose: {
+                    appState.closeTab(id: tab.id)
+                    if context.activeServerID == tab.id { context.activeServerID = nil }
+                }
+            )
+        }
     }
 
     // MARK: 真实会话二级标签：主会话 + 分屏 pane（§4.3/§4.4）+ 广播开关
@@ -567,7 +595,7 @@ struct TerminalWorkspaceView: View {
         if let bound = layout.views.first(where: { $0.shellID.map(sessionShells.contains) ?? false }) {
             focus(viewID: bound.id)
         } else if !session.isEnded && !occupiedByOtherShells.contains(session.id) {
-            applyLayout(layout.adding(shell: session.id))
+            applyLayout(layout.adding(shell: session.id, autoSplit: false))
             acquireOccupancy(session.id)
             // 主 Shell 未连接也可见（恢复引导 / 连接中）；焦点即该 Shell
             context.activeTerminalID = session.id
@@ -582,7 +610,7 @@ struct TerminalWorkspaceView: View {
         let sessionShells = Set(allPanes(of: session).map(\.id))
         guard !layout.views.contains(where: { $0.shellID.map(sessionShells.contains) ?? false }) else { return }
         if !session.isEnded && !occupiedByOtherShells.contains(session.id) {
-            applyLayout(layout.adding(shell: session.id))
+            applyLayout(layout.adding(shell: session.id, autoSplit: false))
             acquireOccupancy(session.id)
         }
     }
@@ -1356,6 +1384,8 @@ private struct RealSessionTab: View {
             title: session.config.displayName,
             leading: .dotSymbol(dot: dotColor, symbol: "terminal",
                                 tint: isActive ? TermFlowPalette.textSecondary : TermFlowPalette.textTertiary),
+            showsDragHandle: true,
+            dragPayload: "termflow-tab:\(session.id.uuidString)",
             badge: "\(1 + session.panes.count)",
             accessorySymbol: isBroadcasting ? "dot.radiowaves.left.and.right" : nil,
             accessoryTint: TermFlowPalette.accent,
@@ -1424,6 +1454,8 @@ private struct FileSessionTab: View {
         TermFlowTab(
             title: session.config.displayName,
             leading: .dotSymbol(dot: dotColor, symbol: "externaldrive.fill", tint: iconTint),
+            showsDragHandle: true,
+            dragPayload: "termflow-tab:\(session.id.uuidString)",
             isActive: isActive,
             help: "SFTP 文件管理 · \(session.config.displayName) · \(statusText)",
             closeHelp: "关闭文件会话",
@@ -1473,6 +1505,8 @@ private struct RDPSessionTab: View {
         TermFlowTab(
             title: session.config.displayName,
             leading: .dotSymbol(dot: dotColor, symbol: "display", tint: iconTint),
+            showsDragHandle: true,
+            dragPayload: "termflow-tab:\(session.id.uuidString)",
             isActive: isActive,
             help: "RDP 远程桌面 · \(session.config.displayName) · \(statusText)",
             closeHelp: "关闭远程桌面会话",
@@ -1526,6 +1560,8 @@ private struct ProtocolSessionTab: View {
             leading: .dotSymbol(dot: dotColor,
                                 symbol: tab.systemImage ?? "terminal",
                                 tint: iconTint),
+            showsDragHandle: true,
+            dragPayload: "termflow-tab:\(tab.id.uuidString)",
             isActive: isActive,
             help: "\(statusText) · \(tab.tabLabel)",
             closeHelp: "关闭会话",
@@ -1615,5 +1651,72 @@ private struct TerminalTab<MenuContent: View>: View {
             onClose: onClose,
             menu: menu
         )
+    }
+}
+
+// MARK: - 会话标签拖动落点（TF-SESSION-TAB-DRAG-REORDER）
+
+private let tabDragPrefix = "termflow-tab:"
+
+/// 单个标签的落点：拖到标签左半区 = 插到该标签之前；高亮左侧插入指示条。
+private struct SessionTabDropTarget<Content: View>: View {
+    let tabID: UUID
+    let appState: AppState
+    let content: Content
+    @State private var isTargeted = false
+
+    init(tabID: UUID, appState: AppState, @ViewBuilder content: () -> Content) {
+        self.tabID = tabID
+        self.appState = appState
+        self.content = content()
+    }
+
+    var body: some View {
+        content
+            .onDrag {
+                NSItemProvider(object: "\(tabDragPrefix)\(tabID.uuidString)" as NSString)
+            }
+            .overlay(alignment: .leading) {
+                if isTargeted {
+                    RoundedRectangle(cornerRadius: 1)
+                        .fill(TermFlowPalette.accent)
+                        .frame(width: 2)
+                        .padding(.vertical, 5)
+                        .offset(x: -1)
+                }
+            }
+            .dropDestination(for: String.self) { items, _ in
+                guard let raw = items.first, raw.hasPrefix(tabDragPrefix),
+                      let movingID = UUID(uuidString: String(raw.dropFirst(tabDragPrefix.count)))
+                else { return false }
+                appState.moveTab(id: movingID, before: tabID)
+                return true
+            } isTargeted: { isTargeted = $0 }
+    }
+}
+
+/// 标签行末尾的落点：拖到这里 = 移到最后一位。
+private struct SessionTabEndDropTarget: View {
+    let appState: AppState
+    @State private var isTargeted = false
+
+    var body: some View {
+        Color.clear
+            .frame(width: 18)
+            .overlay(alignment: .leading) {
+                if isTargeted {
+                    RoundedRectangle(cornerRadius: 1)
+                        .fill(TermFlowPalette.accent)
+                        .frame(width: 2)
+                        .padding(.vertical, 5)
+                }
+            }
+            .dropDestination(for: String.self) { items, _ in
+                guard let raw = items.first, raw.hasPrefix(tabDragPrefix),
+                      let movingID = UUID(uuidString: String(raw.dropFirst(tabDragPrefix.count)))
+                else { return false }
+                appState.moveTabToEnd(id: movingID)
+                return true
+            } isTargeted: { isTargeted = $0 }
     }
 }

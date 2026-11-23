@@ -31,7 +31,8 @@ final class AIConversationRepository {
             """
             SELECT id, title, createdAt, updatedAt, targetConfigID, approvalMode,
                    targetConfigIDs, planningMode, providerID, modelID,
-                   contextSummary, contextSummaryAt, contextSummaryCovered
+                   contextSummary, contextSummaryAt, contextSummaryCovered,
+                   ownerConfigID
             FROM ai_conversation
             ORDER BY updatedAt DESC, createdAt DESC
             """,
@@ -81,8 +82,9 @@ final class AIConversationRepository {
             INSERT INTO ai_conversation(id, title, createdAt, updatedAt, targetConfigID,
                                         approvalMode, targetConfigIDs, planningMode,
                                         providerID, modelID,
-                                        contextSummary, contextSummaryAt, contextSummaryCovered)
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                        contextSummary, contextSummaryAt, contextSummaryCovered,
+                                        ownerConfigID)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [.text(conversation.id.uuidString),
              .text(conversation.title),
@@ -96,7 +98,16 @@ final class AIConversationRepository {
              optionalText(conversation.modelID),
              .text(conversation.contextSummary),
              optionalReal(conversation.contextSummaryAt?.timeIntervalSince1970),
-             .int(Int64(conversation.contextSummaryCovered))]
+             .int(Int64(conversation.contextSummaryCovered)),
+             optionalText(conversation.ownerConfigID?.uuidString)]
+        )
+    }
+
+    /// 单独更新对话归属服务器（不触碰 targetConfigIDs，不改变执行授权）。
+    func updateConversationOwner(id: UUID, ownerConfigID: UUID?) throws {
+        try db.run(
+            "UPDATE ai_conversation SET ownerConfigID = ? WHERE id = ?",
+            [optionalText(ownerConfigID?.uuidString), .text(id.uuidString)]
         )
     }
 
@@ -359,6 +370,7 @@ final class AIConversationRepository {
             createdAt: Date(timeIntervalSince1970: row.double(2)),
             updatedAt: Date(timeIntervalSince1970: row.double(3)),
             targetConfigIDs: decodeTargets(row.text(6), fallback: legacyTarget),
+            ownerConfigID: Self.normalizedUUID(row.text(13)),
             approvalMode: AIApprovalMode(persisted: row.text(5)),
             planningMode: row.int(7) != 0,
             providerID: Self.normalizedUUID(row.text(8)),

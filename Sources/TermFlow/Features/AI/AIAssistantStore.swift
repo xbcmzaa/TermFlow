@@ -406,15 +406,30 @@ final class AIAssistantStore: ObservableObject {
             return
         }
         serverConversationMap[configID] = nil
-        if let match = conversations
-            .filter({ $0.targetConfigIDs.first == configID })
+        // 优先按持久化归属恢复；旧数据没有 ownerConfigID 时回退到历史目标服务器
+        let owned = conversations.filter { $0.ownerConfigID == configID }
+        let legacy = conversations.filter {
+            $0.ownerConfigID == nil && $0.targetConfigIDs.first == configID
+        }
+        if let match = (owned.isEmpty ? legacy : owned)
             .max(by: { $0.updatedAt < $1.updatedAt }) {
             serverConversationMap[configID] = match.id
             if match.id != activeConversationID { setActiveConversation(match.id) }
             return
         }
-        let conversation = Conversation()
+        // 归属与执行授权分离：新对话只记录归属，不自动填入 targetConfigIDs。
+        // 归属可跨重启恢复；是否允许 AI 操作该服务器仍由用户显式选择授权目标。
+        let conversation = Conversation(ownerConfigID: configID)
         conversations.insert(conversation, at: 0)
+        if let repository {
+            do {
+                try repository.insertConversation(conversation)
+                persistedConversationIDs.insert(conversation.id)
+            } catch {
+                debugLogPersistenceFailure(error, conversationID: conversation.id)
+                reportPersistenceFailure("本地历史保存失败")
+            }
+        }
         serverConversationMap[configID] = conversation.id
         setActiveConversation(conversation.id)
         draft = ""
@@ -640,6 +655,8 @@ final class AIAssistantStore: ObservableObject {
             // 最终文本仍写回当前对话的占位消息。
             injectedPayloads[conversationID] = nil
             stream = runner.run(conversationID: conversationID,
+                                assistantMessageID: assistant.id,
+                                generationID: generation,
                                 provider: provider,
                                 model: model,
                                 userText: text,

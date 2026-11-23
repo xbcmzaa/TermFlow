@@ -29,14 +29,12 @@ struct MainWorkspaceView: View {
     @State private var showCommandPalette = false
     /// ⌘K 全局快捷命令面板：所有工作区共用同一状态与语义
     @State private var showQuickCommandPanel = false
-    /// v0.28.9：传输中心浮层（左导航栏「传输」按钮触发；v0.28.132 改为系统 Popover）
-    /// P8-D7：Popover 先展示轻量摘要，点击任务/「打开传输中心」进入完整中心
+    /// 传输中心浮层（左导航栏「传输」按钮触发；直接展示完整任务列表）
     @State private var showTransferCenter = false
-    @State private var showTransferSummary = true
-    /// 从摘要点击任务时在完整中心定位的任务
-    @State private var focusedTransferJobID: UUID?
     /// v0.28.58：广播文件向导（左下角功能菜单触发）
     @State private var showFileBroadcast = false
+    /// 文件页右键「广播此文件夹」：远程来源（sheet 展示广播向导）
+    @State private var remoteBroadcastSource: RemoteBroadcastSource?
     /// 最近一次窗口内容宽度（空间保护重算用）
     @State private var lastWorkspaceWidth: CGFloat = 0
     /// 右侧面板因窗口过窄无法展开时的浮层提示
@@ -57,26 +55,6 @@ struct MainWorkspaceView: View {
                                  leftPanelVisible: context.layout.leftPanelVisible,
                                  onToggleLeftPanel: { context.toggleLeftPanel() },
                                  showsTransfers: $showTransferCenter,
-                                 transfersContent: {
-                                     // P8-D7：摘要（读 TransferManager.jobs）→ 完整中心，同一 Popover 内切换
-                                     if showTransferSummary {
-                                         AnyView(TransferSummaryView(
-                                             manager: .shared,
-                                             onOpenCenter: {
-                                                 focusedTransferJobID = nil
-                                                 showTransferSummary = false
-                                             },
-                                             onOpenJob: { id in
-                                                 focusedTransferJobID = id
-                                                 showTransferSummary = false
-                                             }))
-                                     } else {
-                                         AnyView(TransferCenterView(
-                                             appState: appState,
-                                             onClose: { showTransferCenter = false },
-                                             focusJobID: focusedTransferJobID))
-                                     }
-                                 },
                                  activeTransferCount: activeTransferCount,
                                  filesEnabled: !isRemoteDesktopActive,
                                  broadcastEnabled: broadcast.isEnabled,
@@ -110,12 +88,10 @@ struct MainWorkspaceView: View {
         // 裸 ignoresSafeArea（v0.8.1 修正：带 .container 参数时布局不扩展进标题栏，
         // 顶部会留 28pt 系统底色带；裸调用 + 顺序前置让工具栏真正从 y=0 铺满）
         .ignoresSafeArea()
-        // P8-D7：每次打开 Popover 从摘要层开始（关闭时重置上次停留在完整中心的状态）
-        .onChange(of: showTransferCenter) { _, shown in
-            if shown {
-                showTransferSummary = true
-                focusedTransferJobID = nil
-            }
+        // 传输中心与「新建会话」一致：居中 sheet，而非从导航按钮弹出
+        .sheet(isPresented: $showTransferCenter) {
+            TransferCenterView(appState: appState,
+                               onClose: { showTransferCenter = false })
         }
         .background(TermFlowPalette.windowBackground)
         .preferredColorScheme(settings.colorScheme)
@@ -146,6 +122,9 @@ struct MainWorkspaceView: View {
         }
         .sheet(isPresented: $showFileBroadcast) {
             FileBroadcastView(appState: appState, store: sessionStore)
+        }
+        .sheet(item: $remoteBroadcastSource) { source in
+            FileBroadcastView(appState: appState, store: sessionStore, remoteSource: source)
         }
         .alert("广播输入", isPresented: Binding(
             get: { broadcast.notice != nil },
@@ -345,7 +324,14 @@ struct MainWorkspaceView: View {
                                 },
                                 onOpenNewTerminal: { config in appState.connect(config) })
             case .files:
-                FileWorkspaceView(context: context, appState: appState, onOpenSFTP: openSFTPForActiveSession)
+                FileWorkspaceView(context: context,
+                                  appState: appState,
+                                  onOpenSFTP: openSFTPForActiveSession,
+                                  onRevealInTerminal: { cdInActiveTerminal($0) },
+                                  onBroadcastFolder: { session, entry in
+                                      remoteBroadcastSource = RemoteBroadcastSource(session: session,
+                                                                                    entry: entry)
+                                  })
             }
         }
         .frame(width: CGFloat(context.layout.leftPanelWidth))
@@ -585,6 +571,15 @@ struct MainWorkspaceView: View {
         guard let session = activeRealSessionForFill, session.phase == .connected else { return false }
         let target = activeRealPane(in: session) ?? session
         target.send(Array(command.utf8))   // 不带换行：填入不执行
+        return true
+    }
+
+    /// 文件页右键「在终端中打开（cd）」：向当前 SSH 终端发送 cd 命令并回车
+    private func cdInActiveTerminal(_ path: String) -> Bool {
+        guard let session = activeRealSessionForFill, session.phase == .connected else { return false }
+        let target = activeRealPane(in: session) ?? session
+        let quoted = "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        target.send(Array("cd \(quoted)\n".utf8))
         return true
     }
 

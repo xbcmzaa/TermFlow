@@ -6,6 +6,9 @@ final class SessionStore: ObservableObject {
     @Published private(set) var sessions: [SessionConfig] = []
 
     private let db: SQLiteDatabase
+    /// 底层数据库（供 AppState 让传输仓储与本次运行实例共用同一个库：
+    /// 生产为共享库；测试注入临时库时，传输任务也只写临时库，不污染用户数据）
+    var database: SQLiteDatabase { db }
     private var nextSortKey: Int64 = 0
     private var reloadObserver: NSObjectProtocol?
 
@@ -75,6 +78,40 @@ final class SessionStore: ObservableObject {
         write(copy, sortKey: nextSortKey)
         nextSortKey += 1
         return copy
+    }
+
+    /// 拖动排序：把 `id` 插到 `targetID` 之前（目标行所在分组即新分组），并持久化顺序。
+    /// sortKey 是展示顺序的唯一依据；只重写目标分组内的 sortKey，不影响其他分组。
+    @discardableResult
+    func move(id: UUID, before targetID: UUID) -> Bool {
+        guard id != targetID,
+              let source = sessions.first(where: { $0.id == id }),
+              let target = sessions.first(where: { $0.id == targetID }) else { return false }
+        let targetGroup = target.group.trimmingCharacters(in: .whitespacesAndNewlines)
+        if source.group.trimmingCharacters(in: .whitespacesAndNewlines) != targetGroup {
+            try? db.run(
+                "UPDATE session SET groupName = ?, groupID = ? WHERE id = ?",
+                [.text(targetGroup),
+                 .text(resolvedGroupID(for: targetGroup)),
+                 .text(id.uuidString)]
+            )
+        }
+        var order = sessions.filter {
+            $0.group.trimmingCharacters(in: .whitespacesAndNewlines) == targetGroup && $0.id != id
+        }.map(\.id)
+        let insertIndex = order.firstIndex(of: targetID) ?? order.count
+        order.insert(id, at: insertIndex)
+        let base = nextSortKey
+        for (offset, sessionID) in order.enumerated() {
+            try? db.run(
+                "UPDATE session SET sortKey = ? WHERE id = ?",
+                [.int(base + Int64(offset)), .text(sessionID.uuidString)]
+            )
+        }
+        nextSortKey = base + Int64(order.count)
+        load()
+        pruneEmptyGroups()
+        return true
     }
 
     func sessions(inGroup group: String) -> [SessionConfig] {

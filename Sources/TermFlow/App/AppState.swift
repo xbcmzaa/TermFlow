@@ -183,7 +183,9 @@ final class AppState: ObservableObject {
         // 广播状态机按 Workspace 隔离（TF-CODE-QUALITY Phase 1）：实例由窗口宿主持有并
         // 经 registerWorkspaceBroadcast 注册，AppState 不再持有全局实例
         // TF-FMTS：传输任务权威初始化（加载历史；上次未收尾任务标记 interrupted）
-        TransferManager.shared.bootstrap(repository: TransferRepository.sharedOrNil())
+        // 仓储必须与 AppState 自己的库一致：测试用临时库创建 AppState 时，
+        // 共享传输管理器只写临时库，避免测试任务落进用户正式库（历史缺陷）。
+        TransferManager.shared.bootstrap(repository: TransferRepository(db: store.database))
         // TF-FMTS：重启后恢复中断任务时按 configID 重建文件会话（等待连接就绪再交给传输层）
         TransferManager.shared.sessionProvider = { [weak self] configID in
             guard let self else { return nil }
@@ -486,6 +488,16 @@ final class AppState: ObservableObject {
                 config.protoSettings.vncResolutionPolicy = policy
             }
         }
+        // D5：文件传输（SFTP）关联回写；与 SSH 配置同一存储，不复制凭证
+        model.onFileFallbackChange = { [weak self] linkedID in
+            self?.persistSession(id: model.config.id) { config in
+                config.protoSettings.fileFallbackSessionID = linkedID
+            }
+        }
+        model.fallbackSessionsProvider = { [weak self] in
+            self?.store.sessions ?? []
+        }
+        model.updateFallbackSessions(store.sessions)
     }
 
     /// 以内存配置为准更新单个会话并落库（不改变连接顺序）
@@ -513,7 +525,12 @@ final class AppState: ObservableObject {
         let controller = VNCDetachedWindowController(
             model: model,
             onReattach: { [weak self] in self?.attachVNCTab(model: model) },
-            onUserClose: { [weak self] in self?.handleDetachedVNCClosed(model: model) }
+            onUserClose: { [weak self] in self?.handleDetachedVNCClosed(model: model) },
+            fallbackSessions: store.sessions,
+            onOpenFallback: { configID in
+                NotificationCenter.default.post(name: .termFlowOpenSFTPBrowserFromVNC,
+                                                object: configID)
+            }
         )
         vncDetachedWindows[model.id] = controller
         controller.showWindow(nil)
@@ -1790,6 +1807,35 @@ final class AppState: ObservableObject {
         close(tab)
     }
 
+    /// 一级标签拖动排序：把 `id` 插到 `targetID` 之前（顺序随 openTabs 持久化到工作区快照）
+    func moveTab(id: UUID, before targetID: UUID) {
+        let oldOrder = openTabs.map(\.id)
+        let newOrder = Self.reorderedIDs(oldOrder, moving: id, before: targetID)
+        guard newOrder != oldOrder else { return }
+        let lookup = Dictionary(uniqueKeysWithValues: openTabs.map { ($0.id, $0) })
+        openTabs = newOrder.compactMap { lookup[$0] }
+    }
+
+    /// 拖到标签栏末尾
+    func moveTabToEnd(id: UUID) {
+        guard let from = openTabs.firstIndex(where: { $0.id == id }),
+              from != openTabs.count - 1 else { return }
+        let tab = openTabs.remove(at: from)
+        openTabs.append(tab)
+    }
+
+    /// 纯排序计算（便于单测）：把 moving 移到 target 之前。
+    /// target 不存在 / 两者相同 / moving 不存在时原样返回。
+    static func reorderedIDs(_ ids: [UUID], moving id: UUID, before targetID: UUID) -> [UUID] {
+        guard id != targetID,
+              let from = ids.firstIndex(of: id),
+              let to = ids.firstIndex(of: targetID) else { return ids }
+        var result = ids
+        let item = result.remove(at: from)
+        result.insert(item, at: from < to ? to - 1 : to)
+        return result
+    }
+
     /// 关闭除指定标签外的所有标签（会话标签右键「关闭其他标签」）
     func closeOtherTabs(keeping id: UUID) {
         for tab in openTabs where tab.id != id {
@@ -2096,7 +2142,9 @@ final class AppState: ObservableObject {
 
     /// 窗口 / Workspace 关闭：只清理该 Workspace 的广播状态
     func unregisterWorkspaceBroadcast(for workspaceID: UUID) {
-        workspaceBroadcasts[workspaceID] = nil
+        guard let manager = workspaceBroadcasts.removeValue(forKey: workspaceID) else { return }
+        // 注销即清理：关闭的 Workspace 不得保留开关、目标或 Shell 枚举源
+        manager.detachWorkspace()
     }
 
     /// 本 Workspace 有权使用的 Shell = 被**本 Workspace 占用**的 Shell

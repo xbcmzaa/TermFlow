@@ -26,8 +26,9 @@ final class AITaskRepository {
                     targetUsername, targetPort, runtimeSessionID, connectionInstanceID,
                     providerID, providerName, modelID, modelName, approvalMode,
                     userRequest, planSummary, targetsJSON, state,
-                    createdAt, startedAt, finishedAt, cancelReason
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    createdAt, startedAt, finishedAt, cancelReason,
+                    assistantMessageID, generationID
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
                     .text(task.id.uuidString),
@@ -52,7 +53,9 @@ final class AITaskRepository {
                     .real(task.createdAt.timeIntervalSince1970),
                     optionalDate(task.startedAt),
                     optionalDate(task.finishedAt),
-                    .text(task.cancelReason)
+                    .text(task.cancelReason),
+                    optionalText(task.assistantMessageID?.uuidString),
+                    optionalText(task.generationID?.uuidString)
                 ]
             )
             for step in task.steps {
@@ -123,7 +126,8 @@ final class AITaskRepository {
                    targetUsername, targetPort, runtimeSessionID, connectionInstanceID,
                    providerID, providerName, modelID, modelName, approvalMode,
                    userRequest, planSummary, targetsJSON, state,
-                   createdAt, startedAt, finishedAt, cancelReason
+                   createdAt, startedAt, finishedAt, cancelReason,
+                   assistantMessageID, generationID
             FROM ai_task
             WHERE conversationID = ?
             ORDER BY createdAt DESC, rowid DESC
@@ -144,7 +148,8 @@ final class AITaskRepository {
                    targetUsername, targetPort, runtimeSessionID, connectionInstanceID,
                    providerID, providerName, modelID, modelName, approvalMode,
                    userRequest, planSummary, targetsJSON, state,
-                   createdAt, startedAt, finishedAt, cancelReason
+                   createdAt, startedAt, finishedAt, cancelReason,
+                   assistantMessageID, generationID
             FROM ai_task
             ORDER BY createdAt DESC, rowid DESC
             LIMIT ?
@@ -314,7 +319,9 @@ final class AITaskRepository {
             userRequest: row.text(14),
             planSummary: row.text(15),
             state: state,
-            createdAt: createdAt
+            createdAt: createdAt,
+            assistantMessageID: UUID(uuidString: row.text(22)),
+            generationID: UUID(uuidString: row.text(23))
         )
         task.startedAt = row.double(19) > 0 ? Date(timeIntervalSince1970: row.double(19)) : nil
         task.finishedAt = row.double(20) > 0 ? Date(timeIntervalSince1970: row.double(20)) : nil

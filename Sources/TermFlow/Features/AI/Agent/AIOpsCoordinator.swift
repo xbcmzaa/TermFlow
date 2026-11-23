@@ -267,6 +267,8 @@ final class AIOpsCoordinator: ObservableObject, AIExecutionBindingValidating, AI
     // MARK: 执行入口
 
     func run(conversationID: UUID,
+             assistantMessageID: UUID?,
+             generationID: UUID?,
              provider: AIProviderConfig,
              model: AIModelConfig,
              userText: String,
@@ -280,6 +282,8 @@ final class AIOpsCoordinator: ObservableObject, AIExecutionBindingValidating, AI
                     return
                 }
                 await self.execute(conversationID: conversationID,
+                                   assistantMessageID: assistantMessageID,
+                                   generationID: generationID,
                                    provider: provider,
                                    model: model,
                                    userText: userText,
@@ -390,6 +394,8 @@ final class AIOpsCoordinator: ObservableObject, AIExecutionBindingValidating, AI
     // MARK: 主循环
 
     private func execute(conversationID: UUID,
+                         assistantMessageID: UUID?,
+                         generationID: UUID?,
                          provider: AIProviderConfig,
                          model: AIModelConfig,
                          userText: String,
@@ -449,7 +455,9 @@ final class AIOpsCoordinator: ObservableObject, AIExecutionBindingValidating, AI
             modelName: model.displayName,
             approvalMode: mode,
             userRequest: userText,
-            state: .pending
+            state: .pending,
+            assistantMessageID: assistantMessageID,
+            generationID: generationID
         )
         insert(task: &task)
 

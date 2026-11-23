@@ -71,6 +71,9 @@ extension VNCConnection {
 
 		self.framebuffer = newFramebuffer
 
+		// 分辨率变化后刷新 Continuous Updates 区域（新 framebuffer 尺寸）
+		refreshContinuousUpdatesRegionIfNeeded()
+
 		notifyDelegateAboutFramebufferResize(newFramebuffer)
 	}
 }

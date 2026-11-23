@@ -2,42 +2,42 @@ import Foundation
 import CoreGraphics
 import RoyalVNCKit
 
-// MARK: - 分辨率策略
+// MARK: - 分辨率策略（TF-VNC-D2）
 //
-// 尺寸一律使用「逻辑点（point）」计算：
-// - 远端桌面 1 像素对应 1 逻辑点，Metal/CALayer 负责到物理像素的映射；
-// - 不在这里乘 backingScaleFactor，避免 Retina 下把远端分辨率放大 2 倍；
-// - 窗口布局与全屏计算都来自 AppKit 的点坐标系。
+// 产品行为：TermFlow 窗口大小、显示模式、backing scale 的变化一律不改变远端分辨率。
+// 远端分辨率只在用户主动选择固定分辨率时请求一次；服务端不支持时保持原始分辨率。
+//
+// 尺寸一律使用「逻辑点（point）」计算：远端桌面 1 像素对应 1 逻辑点，
+// 不在这里乘 backingScaleFactor，避免 Retina 下把远端分辨率放大 2 倍。
 
 enum VNCResolutionPolicy: Equatable {
-    /// 自动匹配 VNC 内容区域（默认）
-    case matchWindow
-    /// 匹配全屏显示区域（进入沉浸式全屏时自动启用）
-    case matchDisplay
-    /// 保持服务端原始分辨率（不支持动态分辨率时的降级策略）
+    /// 保持服务端原始分辨率（默认）
     case keepRemote
-    /// 固定分辨率
+    /// 用户主动选择固定分辨率
     case fixed(width: Int, height: Int)
 
-    /// 持久化字符串：auto / original / fixed:1920x1080
+    /// 新会话及历史值（含旧版 "auto"）的默认策略。
+    static let `default`: VNCResolutionPolicy = .keepRemote
+
+    /// 持久化字符串：original / fixed:1920x1080
     var persistedValue: String {
         switch self {
-        case .matchWindow, .matchDisplay: return "auto"
         case .keepRemote: return "original"
-        case .fixed(let w, let h): return "fixed:\(w)x\(h)"
+        case .fixed(let width, let height): return "fixed:\(width)x\(height)"
         }
     }
 
     static func fromPersistedValue(_ raw: String?) -> VNCResolutionPolicy {
-        guard let raw, !raw.isEmpty else { return .matchWindow }
-        if raw == "original" { return .keepRemote }
+        guard let raw, !raw.isEmpty else { return .default }
         if raw.hasPrefix("fixed:") {
             let parts = raw.dropFirst("fixed:".count).split(separator: "x")
-            if parts.count == 2, let w = Int(parts[0]), let h = Int(parts[1]), w > 0, h > 0 {
-                return .fixed(width: w, height: h)
+            if parts.count == 2, let width = Int(parts[0]), let height = Int(parts[1]),
+               width > 0, height > 0 {
+                return .fixed(width: width, height: height)
             }
         }
-        return .matchWindow
+        // "auto" 等旧值统一回落：窗口尺寸不再驱动远端分辨率。
+        return .default
     }
 }
 
@@ -49,45 +49,133 @@ enum VNCResolutionMath {
     static let minimumDimension = 200
     static let maximumDimension = 8192
 
-    /// 把内容区域尺寸换算为远端桌面目标尺寸。
-    /// - Parameter contentSize: 逻辑点尺寸（已排除标题栏/工具栏/状态栏）
-    static func targetSize(for contentSize: CGSize) -> (width: Int, height: Int)? {
-        guard contentSize.width.isFinite, contentSize.height.isFinite else { return nil }
-        let rawWidth = Int(contentSize.width.rounded())
-        let rawHeight = Int(contentSize.height.rounded())
-        guard rawWidth > 0, rawHeight > 0 else { return nil }
+    /// 固定分辨率请求前的取值范围裁剪。
+    static func clampedSize(width: Int, height: Int) -> (width: Int, height: Int)? {
+        guard width > 0, height > 0 else { return nil }
+        return (min(max(width, minimumDimension), maximumDimension),
+                min(max(height, minimumDimension), maximumDimension))
+    }
 
-        let width = min(max(rawWidth, minimumDimension), maximumDimension)
-        let height = min(max(rawHeight, minimumDimension), maximumDimension)
-        return (width, height)
+    /// 把临时尺寸换算进允许范围（诊断/测试用）。
+    static func clampedSize(for contentSize: CGSize) -> (width: Int, height: Int)? {
+        guard contentSize.width.isFinite, contentSize.height.isFinite else { return nil }
+        let width = Int(contentSize.width.rounded())
+        let height = Int(contentSize.height.rounded())
+        guard width > 0, height > 0 else { return nil }
+
+        return (min(max(width, minimumDimension), maximumDimension),
+                min(max(height, minimumDimension), maximumDimension))
     }
 
     /// 策略 → 目标尺寸；nil 表示“不发送调整请求”。
-    static func targetSize(policy: VNCResolutionPolicy,
-                           contentSize: CGSize,
-                           displaySize: CGSize) -> (width: Int, height: Int)? {
+    /// 窗口尺寸不参与计算：只有 fixed 策略会产生请求。
+    static func targetSize(policy: VNCResolutionPolicy) -> (width: Int, height: Int)? {
         switch policy {
         case .keepRemote:
             return nil
-        case .matchWindow:
-            return targetSize(for: contentSize)
-        case .matchDisplay:
-            return targetSize(for: displaySize) ?? targetSize(for: contentSize)
         case .fixed(let width, let height):
-            guard width > 0, height > 0 else { return nil }
-            return (min(width, maximumDimension), min(height, maximumDimension))
+            return clampedSize(width: width, height: height)
         }
+    }
+}
+
+// MARK: - 请求状态（TF-VNC-D3）
+
+/// 用户主动分辨率请求的可见状态。
+///
+/// 产品约束：请求发出后不能立刻宣称“固定分辨率已生效”，必须等服务端在
+/// ExtendedDesktopSize 中确认；失败/超时后保留当前画面并说明原因。
+enum VNCDesktopSizeRequestState: Equatable {
+    case idle
+    case requesting(width: Int, height: Int)
+    case failed(String)
+    case timedOut(width: Int, height: Int)
+
+    var isPending: Bool {
+        if case .requesting = self { return true }
+        return false
+    }
+
+    var statusText: String? {
+        switch self {
+        case .idle:
+            return nil
+        case .requesting(let width, let height):
+            return "正在请求 \(width)×\(height)…"
+        case .failed(let reason):
+            return "调整失败：\(reason)"
+        case .timedOut(let width, let height):
+            return "\(width)×\(height) 请求超时，已保留当前画面"
+        }
+    }
+}
+
+// MARK: - 可选分辨率（只来自协议证据）
+
+/// 可展示的分辨率选项。来源只允许四类：
+/// 当前 Framebuffer、连接初始 Framebuffer、服务端返回的屏幕尺寸、用户上次确认的固定值。
+/// RFB 的 ExtendedDesktopSize 不提供“模式列表”，因此不展示凭空编造的预设。
+struct VNCResolutionOption: Equatable, Identifiable {
+    enum Source: String, Equatable {
+        case current = "当前"
+        case original = "连接初始"
+        case screen = "服务端屏幕"
+        case persisted = "已选"
+    }
+
+    let width: Int
+    let height: Int
+    let sources: [Source]
+
+    var id: String { "\(width)x\(height)" }
+    var title: String { "\(width) × \(height)" }
+
+    var detail: String? {
+        let names = sources.map(\.rawValue).joined(separator: "、")
+        return names.isEmpty ? nil : "来源：\(names)"
+    }
+}
+
+enum VNCResolutionOptions {
+
+    /// 按证据生成选项；顺序固定（当前 → 已选 → 连接初始 → 屏幕），同尺寸合并。
+    static func evidenceBased(current: CGSize,
+                              original: CGSize,
+                              screens: [CGSize],
+                              persisted: (width: Int, height: Int)?) -> [VNCResolutionOption] {
+        var result: [VNCResolutionOption] = []
+
+        func add(_ size: CGSize, source: VNCResolutionOption.Source) {
+            let width = Int(size.width.rounded())
+            let height = Int(size.height.rounded())
+            guard width >= 1, height >= 1 else { return }
+            if let index = result.firstIndex(where: { $0.width == width && $0.height == height }) {
+                if !result[index].sources.contains(source) {
+                    result[index] = VNCResolutionOption(width: width,
+                                                        height: height,
+                                                        sources: result[index].sources + [source])
+                }
+                return
+            }
+            result.append(VNCResolutionOption(width: width, height: height, sources: [source]))
+        }
+
+        add(current, source: .current)
+        if let persisted {
+            add(CGSize(width: persisted.width, height: persisted.height), source: .persisted)
+        }
+        add(original, source: .original)
+        for screen in screens {
+            add(screen, source: .screen)
+        }
+        return result
     }
 }
 
 // MARK: - 会话内分辨率状态
 
 enum VNCDynamicResolutionMode: Equatable {
-    /// 尚未收到服务端能力证据
-    case detecting
-    /// ExtendedDesktopSize 已确认，可主动调整
-    case dynamic
-    /// 服务端未声明扩展能力：保持原始分辨率 + 本地缩放
+    /// 保持服务端原始分辨率 + 本地缩放
     case original
     /// 服务端拒绝调整（禁止/布局非法）→ 本会话不再尝试
     case compatibility(String)
@@ -96,11 +184,9 @@ enum VNCDynamicResolutionMode: Equatable {
 
     var label: String {
         switch self {
-        case .detecting: return "检测分辨率能力…"
-        case .dynamic: return "动态分辨率"
         case .original: return "原始分辨率"
         case .compatibility: return "兼容模式"
-        case .fixed(let w, let h): return "固定 \(w)×\(h)"
+        case .fixed(let width, let height): return "固定 \(width)×\(height)"
         }
     }
 
@@ -114,21 +200,20 @@ enum VNCDynamicResolutionMode: Equatable {
     }
 
     /// 由能力 + 策略推导模式（纯函数，便于验证降级规则）。
-    /// 未确认 ExtendedDesktopSize 时一律降级为原始分辨率，绝不让 UI 误报动态生效。
+    /// 未确认 ExtendedDesktopSize 时一律降级为原始分辨率，绝不让 UI 误报固定分辨率生效。
     static func resolve(capabilities: VNCCapabilities,
                         policy: VNCResolutionPolicy,
                         disabledReason: String?) -> VNCDynamicResolutionMode {
         if let disabledReason {
             return .compatibility(disabledReason)
         }
+
         switch policy {
         case .keepRemote:
             return .original
         case .fixed(let width, let height):
             return capabilities.supportsExtendedDesktopSize
                 ? .fixed(width: width, height: height) : .original
-        case .matchWindow, .matchDisplay:
-            return capabilities.supportsExtendedDesktopSize ? .dynamic : .original
         }
     }
 }

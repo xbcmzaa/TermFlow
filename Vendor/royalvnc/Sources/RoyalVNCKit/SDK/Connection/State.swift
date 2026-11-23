@@ -26,6 +26,9 @@ extension VNCConnection {
 		var areContinuousUpdatesSupported = false
 		var areContinuousUpdatesEnabled = false
 
+		/// Continuous Updates 生命周期（线程安全；UI 可读）
+		let continuousUpdates = VNCContinuousUpdatesState()
+
 		/// 动态分辨率能力与尺寸事件（加锁：网络线程写 / UI 线程读）
 		let desktopSize = VNCDesktopSizeState()
 	}

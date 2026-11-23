@@ -134,7 +134,7 @@ struct TransferCenterSnapshotTests {
         let png = try #require(render(
             TransferCenterView(appState: appState, onClose: {}, manager: manager)
                 .background(TermFlowPalette.panelBackground),
-            size: CGSize(width: 460, height: 340),
+            size: CGSize(width: 720, height: 340),
             scheme: .light
         ))
         #expect(png.count > 12_000, "空态渲染内容过少：\(png.count)")
@@ -148,7 +148,7 @@ struct TransferCenterSnapshotTests {
         let png = try #require(render(
             TransferCenterView(appState: appState, onClose: {}, manager: manager, initialScope: .active)
                 .background(TermFlowPalette.panelBackground),
-            size: CGSize(width: 460, height: 620),
+            size: CGSize(width: 720, height: 620),
             scheme: .light
         ))
         #expect(png.count > 25_000, "多任务渲染内容过少：\(png.count)")
@@ -162,7 +162,7 @@ struct TransferCenterSnapshotTests {
         let png = try #require(render(
             TransferCenterView(appState: appState, onClose: {}, manager: manager, initialScope: .active)
                 .background(TermFlowPalette.panelBackground),
-            size: CGSize(width: 460, height: 620),
+            size: CGSize(width: 720, height: 620),
             scheme: .dark
         ))
         #expect(png.count > 25_000, "深色渲染内容过少：\(png.count)")
@@ -187,7 +187,7 @@ struct TransferCenterSnapshotTests {
         let png = try #require(render(
             TransferCenterView(appState: appState, onClose: {}, manager: manager, initialScope: .active)
                 .background(TermFlowPalette.panelBackground),
-            size: CGSize(width: 460, height: 620),
+            size: CGSize(width: 720, height: 620),
             scheme: .light
         ))
         #expect(png.count > 20_000)
@@ -201,7 +201,7 @@ struct TransferCenterSnapshotTests {
         let png = try #require(render(
             TransferCenterView(appState: appState, onClose: {}, manager: manager, initialScope: .active)
                 .background(TermFlowPalette.panelBackground),
-            size: CGSize(width: 460, height: 280),
+            size: CGSize(width: 720, height: 280),
             scheme: .light
         ))
         #expect(png.count > 10_000)
@@ -221,40 +221,12 @@ struct TransferCenterSnapshotTests {
             let png = try #require(render(
                 TransferJobDetailView(job: failed)
                     .background(TermFlowPalette.panelBackground),
-                size: CGSize(width: 460, height: 420),
+                size: CGSize(width: 720, height: 420),
                 scheme: scheme
             ))
             #expect(png.count > 15_000, "\(scheme) 详情渲染内容过少")
             archive(png, name: "transfer-center-detail-\(scheme == .dark ? "dark" : "light").png")
         }
-    }
-
-    @Test("P8-D 主页传输摘要（多状态，浅色 + 深色）")
-    func snapshotSummary() throws {
-        let manager = makeManager(jobs: sampleJobs())
-        for scheme in [ColorScheme.light, .dark] {
-            let png = try #require(render(
-                TransferSummaryView(manager: manager, onOpenCenter: {}, onOpenJob: { _ in })
-                    .background(TermFlowPalette.panelBackground),
-                size: CGSize(width: 460, height: 480),
-                scheme: scheme
-            ))
-            #expect(png.count > 18_000, "\(scheme) 摘要渲染内容过少")
-            archive(png, name: "transfer-summary-\(scheme == .dark ? "dark" : "light").png")
-        }
-    }
-
-    @Test("P8-D 主页摘要空态（浅色）")
-    func snapshotSummaryEmpty() throws {
-        let manager = makeManager(jobs: [])
-        let png = try #require(render(
-            TransferSummaryView(manager: manager, onOpenCenter: {}, onOpenJob: { _ in })
-                .background(TermFlowPalette.panelBackground),
-            size: CGSize(width: 460, height: 320),
-            scheme: .light
-        ))
-        #expect(png.count > 8_000)
-        archive(png, name: "transfer-summary-empty.png")
     }
 
     @Test("P8-D 目录扫描活动行（浅色）")
@@ -266,7 +238,7 @@ struct TransferCenterSnapshotTests {
         let png = try #require(render(
             TransferCenterView(appState: try makeAppState(), onClose: {}, manager: manager, initialScope: .active)
                 .background(TermFlowPalette.panelBackground),
-            size: CGSize(width: 460, height: 480),
+            size: CGSize(width: 720, height: 480),
             scheme: .light
         ))
         #expect(png.count > 20_000)
@@ -376,7 +348,7 @@ struct TransferCenterSnapshotTests {
                                    initialScope: .workspace,
                                    workspaceRegistry: scopedRegistry())
                     .background(TermFlowPalette.panelBackground),
-                size: CGSize(width: 460, height: 460),
+                size: CGSize(width: 720, height: 460),
                 scheme: scheme
             ))
             #expect(png.count > 15_000, "\(label) 当前工作区渲染内容过少")
@@ -394,7 +366,7 @@ struct TransferCenterSnapshotTests {
                                    initialScope: .active,
                                    workspaceRegistry: scopedRegistry())
                     .background(TermFlowPalette.panelBackground),
-                size: CGSize(width: 460, height: 520),
+                size: CGSize(width: 720, height: 520),
                 scheme: scheme
             ))
             #expect(png.count > 18_000, "\(label) 全部活动渲染内容过少")
@@ -412,7 +384,7 @@ struct TransferCenterSnapshotTests {
                                    initialScope: .history,
                                    workspaceRegistry: scopedRegistry())
                     .background(TermFlowPalette.panelBackground),
-                size: CGSize(width: 460, height: 460),
+                size: CGSize(width: 720, height: 460),
                 scheme: scheme
             ))
             #expect(png.count > 15_000, "\(label) 历史渲染内容过少")
@@ -429,7 +401,7 @@ struct TransferCenterSnapshotTests {
                                initialScope: .workspace,
                                workspaceRegistry: TransferWorkspaceRegistry(current: nil))
                 .background(TermFlowPalette.panelBackground),
-            size: CGSize(width: 460, height: 380),
+            size: CGSize(width: 720, height: 380),
             scheme: .light
         ))
         #expect(png.count > 12_000)
@@ -460,7 +432,7 @@ struct TransferCenterSnapshotTests {
                                    initialScope: .workspace,
                                    workspaceRegistry: scopedRegistry())
                     .background(TermFlowPalette.panelBackground),
-                size: CGSize(width: 460, height: 380),
+                size: CGSize(width: 720, height: 380),
                 scheme: scheme
             ))
             #expect(png.count > 10_000, "\(label) 阶段任务渲染内容过少")

@@ -126,15 +126,39 @@ private extension VNCConnection {
 	func handleEndOfContinuousUpdatesMessage() async throws {
 		let first = !state.areContinuousUpdatesSupported
 
+		// EndOfContinuousUpdates 是服务端对 -313 的唯一“能力声明/停止通知”。
+		// 只有收到过它才允许发送 EnableContinuousUpdates，避免向不支持扩展的服务端
+		// 发送未知消息类型。
 		state.areContinuousUpdatesSupported = true
 		state.areContinuousUpdatesEnabled = false
 
 		if first {
 			logger.logDebug("Continuous Updates supported (server sent EndOfContinuousUpdates)")
 		} else {
-			logger.logDebug("Disabling Continuous Updates")
+			logger.logDebug("Server ended Continuous Updates")
 		}
 
-		try await sendFramebufferUpdateRequest()
+		let shouldEnable = state.continuousUpdates.noteServerSupportsContinuousUpdates()
+
+		if shouldEnable,
+		   framebuffer != nil {
+			state.continuousUpdates.noteEnableRequested()
+
+			do {
+				try await sendEnableContinuousUpdates()
+			} catch {
+				state.continuousUpdates.noteEnableFailed()
+				throw error
+			}
+
+			logger.logDebug("Continuous Updates enabled (region = full framebuffer)")
+		} else {
+			if state.continuousUpdates.status == .fellBack {
+				logger.logInfo("Continuous Updates fell back to classic FramebufferUpdateRequest")
+			}
+
+			// 传统模式：每帧后请求下一帧（既有行为）。
+			try await sendFramebufferUpdateRequest()
+		}
 	}
 }

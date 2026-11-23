@@ -106,7 +106,7 @@ struct RDPAuthP2Tests {
         let path = NSTemporaryDirectory() + "tfrdp-p2-trust-\(UUID().uuidString).sqlite"
         defer { removeSQLiteFixture(at: path) }
         let db = try AppDatabase.openDatabase(at: path)
-        #expect(try db.scalarInt("PRAGMA user_version") == 23, "schema 应升到 v23（transfer_job 增加协议与工作区归属列）")
+        #expect(try db.scalarInt("PRAGMA user_version") == 25, "schema 应升到当前版本 v25")
 
         let store = RDPCertificateTrustStore(database: db)
         store.trust(host: "192.0.2.10", port: 3389,

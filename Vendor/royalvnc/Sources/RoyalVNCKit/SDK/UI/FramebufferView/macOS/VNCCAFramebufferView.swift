@@ -44,52 +44,61 @@ public final class VNCCAFramebufferView: NSView, VNCFramebufferView {
 		}
 	}
 
-    @objc
-	public var scaleRatio: CGFloat {
-		let containerBounds = bounds
-		let fbSize = framebufferSize
-
-		guard containerBounds.width > 0,
-			  containerBounds.height > 0,
-			  fbSize.width > 0,
-			  fbSize.height > 0 else {
-			return 1
+	/// 显示比例模式（TF-VNC-D1）。由 TermFlow 容器设置。
+	/// - fit：适应窗口，等比铺满（可放大）
+	/// - sharp：清晰优先，1 远端像素最多 1 物理像素
+	/// - actual：1 远端像素 = 1 物理像素，超出部分由外层滚动容器处理
+	public var contentScaleMode: VNCContentScaleMode = .fit {
+		didSet {
+			guard oldValue != contentScaleMode else { return }
+			frameSizeDidChange(bounds.size)
+			requestRender()
 		}
-
-		let targetAspectRatio = containerBounds.width / containerBounds.height
-		let fbAspectRatio = fbSize.width / fbSize.height
-
-		let ratio: CGFloat
-
-		if fbAspectRatio >= targetAspectRatio {
-			ratio = containerBounds.width / framebufferSize.width
-		} else {
-			ratio = containerBounds.height / framebufferSize.height
-		}
-
-		// Only allow downscaling, no upscaling
-		guard ratio < 1 else { return 1 }
-
-		return ratio
 	}
 
-    @objc
+	/// 显示的远端区域（Framebuffer 像素，左上原点）。nil = 整个 Framebuffer。
+	///
+	/// TF-VNC-D4：多显示器“单屏查看”只渲染某一块远端显示器的矩形；
+	/// 缩放与鼠标映射都以该区域为原点计算，而不是把多块屏拼接后忽略间隙。
+	public var sourceRegion: CGRect? {
+		didSet {
+			guard oldValue != sourceRegion else { return }
+			frameSizeDidChange(bounds.size)
+			requestRender()
+		}
+	}
+
+	/// 实际显示的远端像素尺寸（单屏查看时为屏幕矩形尺寸）。
+	public var displayedSourceSize: CGSize {
+		sourceRegion?.size ?? framebufferSize
+	}
+
+	/// 显示区域左上角在 Framebuffer 中的像素坐标。
+	public var sourceOrigin: CGPoint {
+		sourceRegion?.origin ?? .zero
+	}
+
+	/// 当前屏幕的 backing scale；视图未进入窗口时按 1 处理。
+	private var backingScale: CGFloat {
+		window?.backingScaleFactor ?? 1
+	}
+
+	/// 每个远端像素占用的本地逻辑点数量（可能大于 1：fit 放大）。
+	@objc
+	public var scaleRatio: CGFloat {
+		VNCFramebufferDisplayMath.displayScale(mode: contentScaleMode,
+											   framebufferSize: displayedSourceSize,
+											   viewportSize: bounds.size,
+											   backingScale: backingScale)
+	}
+
+	/// 画面在视图内的显示矩形（逻辑点，居中）。
+	@objc
 	public var contentRect: CGRect {
-		let containerBounds = bounds
-		let scale = scaleRatio
-
-		var rect = CGRect(x: 0, y: 0,
-						  width: framebufferSize.width * scale, height: framebufferSize.height * scale)
-
-		if rect.size.width < containerBounds.size.width {
-			rect.origin.x = (containerBounds.size.width - rect.size.width) / 2.0
-		}
-
-		if rect.size.height < containerBounds.size.height {
-			rect.origin.y = (containerBounds.size.height - rect.size.height) / 2.0
-		}
-
-		return rect
+		VNCFramebufferDisplayMath.contentRect(mode: contentScaleMode,
+											  framebufferSize: displayedSourceSize,
+											  viewportSize: bounds.size,
+											  backingScale: backingScale)
 	}
 
     @objc
@@ -114,8 +123,10 @@ public final class VNCCAFramebufferView: NSView, VNCFramebufferView {
     
     private let renderQueue = DispatchQueue(label: "com.royalvnc.framebufferview.metal",
                                             qos: .userInteractive)
-    
-    private let renderSemaphore = DispatchSemaphore(value: 1)
+
+    /// 渲染合并：同一时刻最多排队一次渲染，保证最后一次更新不会被丢弃。
+    private let renderStateLock = NSLock()
+    private var isRenderQueued = false
 
     private var isMetalEnabled = false
     private var isMetalActive = false
@@ -205,11 +216,50 @@ public final class VNCCAFramebufferView: NSView, VNCFramebufferView {
 	deinit {
 		removeDisplayLink()
 
+		NotificationCenter.default.removeObserver(self)
+
 		deregisterHotKeys()
 	}
 
 	public override func viewDidMoveToWindow() {
 		addDisplayLink()
+		observeWindowBackingChanges()
+		frameSizeDidChange(bounds.size)
+	}
+
+	/// TF-VNC-D1：窗口在两个 backing scale 不同的屏幕之间移动时，重新计算渲染尺寸。
+	private func observeWindowBackingChanges() {
+		NotificationCenter.default.removeObserver(
+			self,
+			name: NSWindow.didChangeBackingPropertiesNotification,
+			object: nil
+		)
+		NotificationCenter.default.removeObserver(
+			self,
+			name: NSWindow.didChangeScreenNotification,
+			object: nil
+		)
+
+		guard let window else { return }
+
+		NotificationCenter.default.addObserver(
+			self,
+			selector: #selector(handleWindowBackingChange(_:)),
+			name: NSWindow.didChangeBackingPropertiesNotification,
+			object: window
+		)
+		NotificationCenter.default.addObserver(
+			self,
+			selector: #selector(handleWindowBackingChange(_:)),
+			name: NSWindow.didChangeScreenNotification,
+			object: window
+		)
+	}
+
+	@objc
+	private func handleWindowBackingChange(_ notification: Notification) {
+		frameSizeDidChange(bounds.size)
+		requestRender()
 	}
 
 	func removeDisplayLink() {
@@ -332,17 +382,24 @@ private extension VNCCAFramebufferView {
 		let viewRelativePosition = viewRelativePosition(of: event)
 
 		let contentRect = contentRect
+		let displayScale = scaleRatio
 
-		guard contentRect.contains(viewRelativePosition) else {
-            return nil
-        }
+		// TF-VNC-D1：统一走显示数学，缩放/滚动/Retina 下公式一致；
+		// 越界（黑边）返回 nil，不发送远端事件。
+		guard let remotePosition = VNCFramebufferDisplayMath.remotePixelPosition(
+			viewPoint: viewRelativePosition,
+			contentRect: contentRect,
+			displayScale: displayScale,
+			framebufferSize: framebufferSize,
+			sourceOrigin: sourceOrigin,
+			sourceSize: displayedSourceSize
+		) else {
+			return nil
+		}
 
-		let scaledPosition = CGPoint(x: (viewRelativePosition.x - contentRect.origin.x) / scaleRatio,
-									 y: (viewRelativePosition.y - contentRect.origin.y) / scaleRatio)
-
-        let scaledPositionUInt16 = UInt16Point(scaledPosition)
-
-        return scaledPositionUInt16
+		// 向下取整 + 数学层已 clamp，避免 UInt16 溢出。
+		return UInt16Point(x: UInt16(remotePosition.x.rounded(.down)),
+						   y: UInt16(remotePosition.y.rounded(.down)))
 	}
 
 	func viewRelativePosition(of event: NSEvent) -> CGPoint {
@@ -642,7 +699,7 @@ private extension VNCCAFramebufferView {
     func requestRender() {
         guard self.isMetalActive else {
             updateImage(self.framebuffer?.cgImage)
-            
+
             return
         }
 
@@ -650,27 +707,36 @@ private extension VNCCAFramebufferView {
               self.metalLayer != nil else {
             return
         }
-        
-        let renderSemaphore = self.renderSemaphore
 
-        guard renderSemaphore.wait(timeout: .now()) == .success else {
+        renderStateLock.lock()
+        if isRenderQueued {
+            // 已有一次渲染在排队；它会在结束时再次检查最新画面，足以覆盖这次更新。
+            renderStateLock.unlock()
             return
         }
-
-        let framebuffer = self.framebuffer
-        let framebufferSize = self.framebufferSize
+        isRenderQueued = true
+        renderStateLock.unlock()
 
         self.renderQueue.async { [weak self] in
-            defer {
-                renderSemaphore.signal()
-            }
-            
-            guard let self else {
-                return
-            }
+            guard let self else { return }
 
-            self.renderIOSurface(framebuffer: framebuffer,
-                                 framebufferSize: framebufferSize)
+            while true {
+                self.renderStateLock.lock()
+                self.isRenderQueued = false
+                self.renderStateLock.unlock()
+
+                // 每轮都读取最新 framebuffer：期间可能发生了尺寸变化或换帧。
+                self.renderIOSurface(framebuffer: self.framebuffer,
+                                     framebufferSize: self.framebufferSize)
+
+                self.renderStateLock.lock()
+                let hasPendingRequest = self.isRenderQueued
+                self.renderStateLock.unlock()
+
+                if !hasPendingRequest {
+                    break
+                }
+            }
         }
     }
 
@@ -685,8 +751,17 @@ private extension VNCCAFramebufferView {
         let width = Int(framebufferSize.width)
         let height = Int(framebufferSize.height)
 
+        let sourceRegion = self.sourceRegion
+        let visibleOrigin = MTLOrigin(x: Int(max(sourceRegion?.minX ?? 0, 0)),
+                                      y: Int(max(sourceRegion?.minY ?? 0, 0)),
+                                      z: 0)
+        let visibleWidth = Int((sourceRegion?.width ?? framebufferSize.width).rounded())
+        let visibleHeight = Int((sourceRegion?.height ?? framebufferSize.height).rounded())
+
         guard width > 0,
-              height > 0 else {
+              height > 0,
+              visibleWidth > 0,
+              visibleHeight > 0 else {
             return
         }
 
@@ -723,14 +798,20 @@ private extension VNCCAFramebufferView {
                                    y: 0,
                                    z: 0)
         
-        let sourceSize = MTLSize(width: width,
-                                 height: height,
+        let sourceSize = MTLSize(width: visibleWidth,
+                                 height: visibleHeight,
                                  depth: 1)
+
+        // 单屏查看：只拷贝该屏幕矩形（含显示器间隙/负坐标时也不会错位）
+        guard visibleOrigin.x + visibleWidth <= width,
+              visibleOrigin.y + visibleHeight <= height else {
+            return
+        }
 
         blitEncoder.copy(from: ioSurfaceTexture,
                          sourceSlice: 0,
                          sourceLevel: 0,
-                         sourceOrigin: zeroOrigin,
+                         sourceOrigin: visibleOrigin,
                          sourceSize: sourceSize,
                          to: drawable.texture,
                          destinationSlice: 0,
@@ -794,34 +875,45 @@ private extension VNCCAFramebufferView {
             return
         }
 
-        let targetFrame: CGRect
-
-        if settings.isScalingEnabled {
-            targetFrame = self.contentRect
-        } else {
-            let origin = CGPoint(x: (bounds.size.width - framebufferSize.width) / 2.0,
-                                 y: (bounds.size.height - framebufferSize.height) / 2.0)
-            
-            targetFrame = CGRect(origin: origin,
-                                 size: framebufferSize)
-        }
+        // TF-VNC-D1：layer frame 始终使用逻辑点坐标的 contentRect；
+        // drawable 保持远端像素尺寸，由 CAMetalLayer 在设备像素空间做缩放。
+        // contentsScale 与屏幕一致时，actual/sharp 在 1:1 情况下不发生重采样。
+        let targetFrame = contentRect
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         
         metalLayer.frame = targetFrame
-        metalLayer.drawableSize = framebufferSize
+        metalLayer.contentsScale = backingScale
+        metalLayer.drawableSize = displayedSourceSize
         
         CATransaction.commit()
     }
 
     func updateFallbackLayerLayout() {
-        guard settings.isScalingEnabled,
-              let layer else {
+        guard let layer else {
             return
         }
 
-        if frameSizeExceedsFramebufferSize(bounds.size) {
+        // 非 Metal 回退：保持 fit 语义；sharp/actual 在无法 1:1 时退化为等比。
+        layer.contentsScale = backingScale
+
+        // 单屏查看（D4）：CGImage 仍是完整 Framebuffer，用 contentsRect 裁出该屏。
+        if let sourceRegion, framebufferSize.width > 0, framebufferSize.height > 0 {
+            layer.contentsRect = CGRect(
+                x: max(0, sourceRegion.minX) / framebufferSize.width,
+                y: max(0, sourceRegion.minY) / framebufferSize.height,
+                width: min(sourceRegion.width, framebufferSize.width - max(0, sourceRegion.minX)) / framebufferSize.width,
+                height: min(sourceRegion.height, framebufferSize.height - max(0, sourceRegion.minY)) / framebufferSize.height
+            )
+        } else {
+            layer.contentsRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+        }
+
+        if contentScaleMode == .fit {
+            layer.contentsGravity = .resizeAspect
+        } else if bounds.width >= displayedSourceSize.width
+                    && bounds.height >= displayedSourceSize.height {
             layer.contentsGravity = .center
         } else {
             layer.contentsGravity = .resizeAspect

@@ -220,8 +220,11 @@ struct SSHWorkspaceLayout: Codable, Equatable, Sendable {
     }
 
     /// 把 Shell 加入布局：已绑定 → 只切焦点；未绑定 → 追加新 View（末位）。
-    /// 单视图下加入第二个 Shell：自动升级为网格，否则新 Shell 依旧看不见。
-    func adding(shell: UUID) -> SSHWorkspaceLayout {
+    /// - Parameter autoSplit: 显式分屏（新建 Shell / 点二级标签）传 true：
+    ///   单视图下加入第二个 Shell 自动升级为网格，否则新 Shell 看不见。
+    ///   切换一级会话标签时传 false：保持用户当前视图模式（默认单视图），
+    ///   只把新 Session 的主 Shell 设为焦点，不再擅自把窗口切成网格。
+    func adding(shell: UUID, autoSplit: Bool = true) -> SSHWorkspaceLayout {
         var next = self
         if let existing = next.view(binding: shell) {
             next.focusedViewID = existing.id
@@ -231,7 +234,7 @@ struct SSHWorkspaceLayout: Codable, Equatable, Sendable {
         let view = WorkspaceView(shellID: shell)
         next.views.append(view)
         next.focusedViewID = view.id
-        if next.mode == .single, next.views.count > 1 {
+        if autoSplit, next.mode == .single, next.views.count > 1 {
             next.mode = .grid
         }
         return next
@@ -345,7 +348,9 @@ struct SSHWorkspaceLayout: Codable, Equatable, Sendable {
 /// - C Shell 运行态（`TerminalSession`）：SSH 连接、PTY、VT 屏幕与 scrollback，从不序列化。
 struct SSHWorkspaceLayoutTemplate: Codable, Equatable, Sendable {
 
-    static let currentVersion = 1
+    /// v2：默认视图模式回到单视图。旧版（v1）模板可能因历史「加会话自动升网格」
+    /// 被写成网格，升级后一律按单视图重新播种（用户仍可手动切换并保存）。
+    static let currentVersion = 2
 
     var version: Int = SSHWorkspaceLayoutTemplate.currentVersion
     var mode: SSHWorkspacePaneMode = .single

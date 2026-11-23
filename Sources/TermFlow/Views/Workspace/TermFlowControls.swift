@@ -1262,6 +1262,10 @@ struct TermFlowTab<MenuContent: View>: View {
     let title: String
     var detail: String? = nil
     var leading: Leading = .none
+    /// 一级会话标签的拖动排序手柄（⠿）；二级标签不显示
+    var showsDragHandle: Bool = false
+    /// 拖动手柄的载荷（形如 termflow-tab:<uuid>；由标签行接收落点）
+    var dragPayload: String? = nil
     /// 右侧数量徽标（一级会话标签的分屏数量）
     var badge: String? = nil
     /// 附着在标题后的状态图标（如广播输入开启时的广播图标）
@@ -1283,6 +1287,8 @@ struct TermFlowTab<MenuContent: View>: View {
     init(title: String,
          detail: String? = nil,
          leading: Leading = .none,
+         showsDragHandle: Bool = false,
+         dragPayload: String? = nil,
          badge: String? = nil,
          accessorySymbol: String? = nil,
          accessoryTint: Color = TermFlowPalette.textTertiary,
@@ -1296,6 +1302,8 @@ struct TermFlowTab<MenuContent: View>: View {
         self.title = title
         self.detail = detail
         self.leading = leading
+        self.showsDragHandle = showsDragHandle
+        self.dragPayload = dragPayload
         self.badge = badge
         self.accessorySymbol = accessorySymbol
         self.accessoryTint = accessoryTint
@@ -1310,6 +1318,9 @@ struct TermFlowTab<MenuContent: View>: View {
 
     var body: some View {
         HStack(spacing: TermFlowControlTokens.gapXS) {
+            if showsDragHandle {
+                dragHandle
+            }
             Button(action: onSelect) {
                 HStack(spacing: TermFlowControlTokens.gapSM) {
                     leadingView
@@ -1341,7 +1352,7 @@ struct TermFlowTab<MenuContent: View>: View {
                     }
                 }
                 .foregroundStyle(isActive ? TermFlowPalette.textPrimary : TermFlowPalette.textSecondary)
-                .padding(.leading, 10)
+                .padding(.leading, showsDragHandle ? 2 : 10)
                 .frame(height: 28)
                 .contentShape(Rectangle())
             }
@@ -1374,6 +1385,35 @@ struct TermFlowTab<MenuContent: View>: View {
         .onHover { hovering = $0 }
         .help(help)
         .contextMenu { menu() }
+    }
+
+    /// 自绘 6 点拖动手柄（系统无 circle.grid.3x2 符号，避免手柄渲染为空）
+    @ViewBuilder
+    private var dragHandle: some View {
+        let dots = VStack(spacing: 1.5) {
+            ForEach(0..<2, id: \.self) { _ in
+                HStack(spacing: 1.5) {
+                    ForEach(0..<3, id: \.self) { _ in
+                        Circle()
+                            .fill(TermFlowPalette.textTertiary.opacity(isActive ? 0.9 : 0.55))
+                            .frame(width: 1.8, height: 1.8)
+                    }
+                }
+            }
+        }
+        .frame(width: 9, height: 10)
+
+        if let dragPayload {
+            // 用 AppKit 拖拽源：标签行与透明标题栏重叠，SwiftUI draggable 会被窗口拖动抢走
+            TabDragHandleView(payload: dragPayload)
+                .frame(width: 10, height: 18)
+                .padding(.leading, 6)
+                .help("拖动调整标签顺序")
+        } else {
+            dots
+                .padding(.leading, 6)
+                .help("拖动调整标签顺序")
+        }
     }
 
     @ViewBuilder
@@ -1423,5 +1463,98 @@ private struct TabFramesPreferenceKey: PreferenceKey {
 
     static func reduce(value: inout [Int: CGRect], nextValue: () -> [Int: CGRect]) {
         value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+// MARK: - 会话标签拖动手柄（AppKit 拖拽源）
+//
+// 标签行位于窗口透明标题栏区域，SwiftUI 的 .draggable / .onDrag 手势会被
+// 系统的窗口拖动抢走（用户实测：一拖整个窗口移动）。这里用 NSView 直接开启
+// NSDraggingSession，并覆写 mouseDownCanMoveWindow = false，彻底避免窗口被拖走。
+
+struct TabDragHandleView: NSViewRepresentable {
+    let payload: String
+
+    func makeNSView(context: Context) -> DragHandleNSView {
+        let view = DragHandleNSView()
+        view.payload = payload
+        return view
+    }
+
+    func updateNSView(_ nsView: DragHandleNSView, context: Context) {
+        nsView.payload = payload
+    }
+}
+
+final class DragHandleNSView: NSView, NSDraggingSource {
+    var payload = ""
+    private var pressedEvent: NSEvent?
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override var acceptsFirstResponder: Bool { true }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .openHand)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        NSColor.tertiaryLabelColor.setFill()
+        let center = NSPoint(x: bounds.midX, y: bounds.midY)
+        for row in 0..<2 {
+            for column in 0..<3 {
+                let x = center.x - 3.6 + CGFloat(column) * 3.6 - 0.9
+                let y = center.y + 1.8 - CGFloat(row) * 3.6 - 0.9
+                NSBezierPath(ovalIn: NSRect(x: x, y: y, width: 1.8, height: 1.8)).fill()
+            }
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        pressedEvent = event
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let start = pressedEvent else { return }
+        let dx = event.locationInWindow.x - start.locationInWindow.x
+        let dy = event.locationInWindow.y - start.locationInWindow.y
+        guard abs(dx) + abs(dy) > 3 else { return }
+        pressedEvent = nil
+
+        let item = NSPasteboardItem()
+        item.setString(payload, forType: .string)
+        let draggingItem = NSDraggingItem(pasteboardWriter: item)
+        let image = makeDragImage()
+        draggingItem.setDraggingFrame(
+            NSRect(origin: convert(event.locationInWindow, from: nil),
+                   size: image.size),
+            contents: image
+        )
+        beginDraggingSession(with: [draggingItem], event: event, source: self)
+    }
+
+    func draggingSession(_ session: NSDraggingSession,
+                         sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        .move
+    }
+
+    func ignoreModifierKeys(for session: NSDraggingSession) -> Bool { true }
+
+    private func makeDragImage() -> NSImage {
+        let size = NSSize(width: 36, height: 22)
+        let image = NSImage(size: size)
+        image.lockFocus()
+        NSColor.controlBackgroundColor.setFill()
+        NSBezierPath(roundedRect: NSRect(origin: .zero, size: size), xRadius: 5, yRadius: 5).fill()
+        NSColor.secondaryLabelColor.setFill()
+        for row in 0..<2 {
+            for column in 0..<3 {
+                let x = 12 + CGFloat(column) * 5
+                let y = 12 - CGFloat(row) * 5
+                NSBezierPath(ovalIn: NSRect(x: x, y: y, width: 2.4, height: 2.4)).fill()
+            }
+        }
+        image.unlockFocus()
+        return image
     }
 }

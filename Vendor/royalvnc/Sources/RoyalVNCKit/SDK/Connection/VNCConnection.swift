@@ -291,6 +291,8 @@ extension VNCConnection {
 		guard !state.disconnectRequested else { return }
 
 		state.disconnectRequested = true
+		state.areContinuousUpdatesEnabled = false
+		state.continuousUpdates.noteStopped()
 		updateConnectionState(.disconnecting)
 
 		connection.setStatusUpdateHandler(nil)

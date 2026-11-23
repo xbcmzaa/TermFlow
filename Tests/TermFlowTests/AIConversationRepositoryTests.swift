@@ -48,11 +48,82 @@ final class AIConversationRepositoryTests: XCTestCase {
                               modelID: modelID, modelName: modelName)
     }
 
+    // MARK: 任务归属 / 对话归属（v25）
+
+    func testTaskKeepsAssistantMessageAssociationAcrossReload() throws {
+        let (_, db) = try makeRepository()
+        let repository = AITaskRepository(database: db)
+        let conversationID = UUID()
+        let messageID = UUID()
+        let generationID = UUID()
+        var task = AITask(conversationID: conversationID,
+                          targets: [], providerID: nil, providerName: "",
+                          modelID: nil, modelName: "", approvalMode: .readOnly,
+                          userRequest: "",
+                          assistantMessageID: messageID,
+                          generationID: generationID)
+        try repository.insert(task)
+        task = try XCTUnwrap(repository.loadTasks(conversationID: conversationID).first)
+        XCTAssertEqual(task.assistantMessageID, messageID)
+        XCTAssertEqual(task.generationID, generationID)
+    }
+
+    func testLegacyTaskWithoutAssociationStaysNil() throws {
+        let (_, db) = try makeRepository()
+        let repository = AITaskRepository(database: db)
+        let task = AITask(conversationID: UUID(),
+                          targets: [], providerID: nil, providerName: "",
+                          modelID: nil, modelName: "", approvalMode: .readOnly,
+                          userRequest: "")
+        try repository.insert(task)
+        let loaded = try XCTUnwrap(repository.loadTasks(conversationID: task.conversationID).first)
+        XCTAssertNil(loaded.assistantMessageID, "旧任务不得被迁移逻辑伪造成某条消息")
+        XCTAssertNil(loaded.generationID)
+    }
+
+    func testV24ConversationOwnerBackfilledFromLegacyTarget() throws {
+        let configID = UUID()
+        let conversation = AIConversation(targetConfigID: configID)
+        do {
+            let db = try openDatabase()
+            try AIConversationRepository(database: db).insertConversation(conversation)
+            try db.exec("UPDATE ai_conversation SET ownerConfigID = NULL")
+            try db.exec("PRAGMA user_version = 24")
+        }
+        let migrated = try openDatabase()
+        let loaded = try XCTUnwrap(
+            try AIConversationRepository(database: migrated)
+                .loadConversationsOrThrow().first { $0.id == conversation.id }
+        )
+        XCTAssertEqual(loaded.ownerConfigID, configID, "旧库应以 targetConfigID 回填归属")
+        XCTAssertEqual(loaded.targetConfigIDs, [configID], "回填归属不得改变执行授权目标")
+    }
+
+    func testServerConversationOwnershipSurvivesRestartWithoutGrantingTargets() throws {
+        let (repository, _) = try makeRepository()
+        let configID = UUID()
+        let store = AIAssistantStore(repository: repository)
+        store.activateConversation(forServer: configID)
+        let conversationID = store.activeConversationID
+        XCTAssertEqual(store.activeConversation?.ownerConfigID, configID)
+        XCTAssertTrue(store.activeConversation?.targetConfigIDs.isEmpty == true,
+                      "归属不得自动授予执行目标")
+
+        // 模拟重启：新 store 从同一数据库恢复
+        let restarted = AIAssistantStore(repository: repository)
+        restarted.activateConversation(forServer: configID)
+        XCTAssertEqual(restarted.activeConversationID, conversationID,
+                       "重启后应恢复同一服务器对话")
+        XCTAssertTrue(restarted.activeConversation?.targetConfigIDs.isEmpty == true)
+        XCTAssertEqual(restarted.activeConversation?.approvalMode, .readOnly,
+                       "恢复归属不得扩大授权")
+    }
+
     // MARK: 迁移
 
     func testFreshDatabaseUsesSchemaV12AndCreatesChatTables() throws {
         let db = try openDatabase()
-        XCTAssertEqual(try db.scalarInt("PRAGMA user_version"), 23)
+        XCTAssertEqual(try db.scalarInt("PRAGMA user_version"), 25)
 
         let tables = try db.query(
             "SELECT name FROM sqlite_master WHERE type = 'table'",
@@ -84,7 +155,7 @@ final class AIConversationRepositoryTests: XCTestCase {
         try makeV9Database(at: databasePath)
 
         let db = try openDatabase()
-        XCTAssertEqual(try db.scalarInt("PRAGMA user_version"), 23)
+        XCTAssertEqual(try db.scalarInt("PRAGMA user_version"), 25)
 
         let name = try db.query(
             "SELECT name FROM session WHERE id = 'legacy-session'",
@@ -96,21 +167,21 @@ final class AIConversationRepositoryTests: XCTestCase {
 
         // 迁移前快照必须存在
         let files = try FileManager.default.contentsOfDirectory(atPath: directory.path)
-        XCTAssertTrue(files.contains { $0.hasPrefix("termflow.sqlite.pre-v23-") },
-                      "v9 → v23 迁移前应生成备份快照")
+        XCTAssertTrue(files.contains { $0.hasPrefix("termflow.sqlite.pre-v25-") },
+                      "迁移前应生成带当前 schema 版本号的备份快照")
     }
 
     func testReopenMigratedDatabaseDoesNotCreateAnotherBackup() throws {
         try makeV9Database(at: databasePath)
         _ = try openDatabase()
         let firstBackups = try FileManager.default.contentsOfDirectory(atPath: directory.path)
-            .filter { $0.hasPrefix("termflow.sqlite.pre-v23-") }
+            .filter { $0.hasPrefix("termflow.sqlite.pre-v25-") }
         XCTAssertEqual(firstBackups.count, 1)
 
         _ = try openDatabase()
         let secondBackups = try FileManager.default.contentsOfDirectory(atPath: directory.path)
-            .filter { $0.hasPrefix("termflow.sqlite.pre-v23-") }
-        XCTAssertEqual(secondBackups.count, 1, "已是 v23 时不应重复备份")
+            .filter { $0.hasPrefix("termflow.sqlite.pre-v25-") }
+        XCTAssertEqual(secondBackups.count, 1, "已是当前版本时不应重复备份")
     }
 
     func testV10DatabaseAddsTargetConfigColumnWithoutLosingConversations() throws {
@@ -145,7 +216,7 @@ final class AIConversationRepositoryTests: XCTestCase {
         try db.run("PRAGMA user_version = 10")
 
         let migrated = try openDatabase()
-        XCTAssertEqual(try migrated.scalarInt("PRAGMA user_version"), 23)
+        XCTAssertEqual(try migrated.scalarInt("PRAGMA user_version"), 25)
         let columns = try migrated.query(
             "SELECT name FROM pragma_table_info('ai_conversation')",
             map: { $0.text(0) }

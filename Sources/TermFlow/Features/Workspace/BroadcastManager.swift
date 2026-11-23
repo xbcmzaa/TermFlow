@@ -173,6 +173,17 @@ final class BroadcastManager: ObservableObject {
 
     // MARK: 生命周期收敛
 
+    /// Workspace 注销（窗口关闭）：清空全部广播状态并断开 Shell 枚举源。
+    /// 目的：即使宿主视图被系统延迟释放，已关闭 Workspace 的 Manager 也不会
+    /// 保留目标集合 / 开关 / 对 Shell 的引用，更不可能继续分发输入。
+    func detachWorkspace() {
+        isEnabled = false
+        targets.removeAll()
+        notice = nil
+        shellsProvider = nil
+        onMutate = nil
+    }
+
     /// 清理已不存在 / 已移出工作区的目标；目标全失效则自动退出广播。
     ///
     /// 只在**生命周期事件**（关闭、移出视图、相位变化）触发，不在每次按键时触发，

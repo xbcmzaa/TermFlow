@@ -246,7 +246,7 @@ final class AISecurityAuditTests: XCTestCase {
     func testSchemaVersionAndAuditTable() throws {
         let db = try openDatabase()
         let version = try db.query("PRAGMA user_version") { $0.int(0) }.first ?? 0
-        XCTAssertEqual(version, 23)
+        XCTAssertEqual(version, 25)
         let tables = try db.query("SELECT name FROM sqlite_master WHERE type='table'") { $0.text(0) }
         XCTAssertTrue(tables.contains("ai_security_audit_event"))
         // 任务与对话表仍在，迁移未破坏既有结构

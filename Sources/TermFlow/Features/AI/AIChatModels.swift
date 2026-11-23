@@ -70,6 +70,9 @@ struct AIConversation: Identifiable, Equatable, Sendable {
     /// 可随对话持久化；内存中的服务器身份绑定绝不随对话恢复。
     /// 第一项为「主执行目标」：受既有身份绑定架构限制，工具执行只作用于该服务器。
     var targetConfigIDs: [UUID]
+    /// 对话归属的服务器（仅用于会话跟随/分组，**不授予任何执行权限**）。
+    /// 与 targetConfigIDs 分离：归属可持久化恢复，授权仍由用户显式选择决定。
+    var ownerConfigID: UUID?
     /// 本对话的 AI 访问模式（Phase 7）。可持久化；默认只读。
     var approvalMode: AIApprovalMode
     /// 计划模式：只读分析并输出方案，禁止任何变更执行。可持久化。
@@ -95,6 +98,7 @@ struct AIConversation: Identifiable, Equatable, Sendable {
          updatedAt: Date = Date(),
          targetConfigID: UUID? = nil,
          targetConfigIDs: [UUID] = [],
+         ownerConfigID: UUID? = nil,
          approvalMode: AIApprovalMode = .readOnly,
          planningMode: Bool = false,
          providerID: UUID? = nil,
@@ -110,6 +114,7 @@ struct AIConversation: Identifiable, Equatable, Sendable {
         self.targetConfigIDs = targetConfigIDs.isEmpty
             ? [targetConfigID].compactMap { $0 }
             : targetConfigIDs
+        self.ownerConfigID = ownerConfigID
         self.approvalMode = approvalMode
         self.planningMode = planningMode
         self.providerID = providerID

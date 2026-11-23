@@ -7,10 +7,28 @@ import AppKit
 //   2) 选择 SSH 服务器 + 统一目标目录，逐台通过 SFTP 上传
 // 仅面向 SSH 会话（SFTP 依赖 SSH）；RDP/VNC/Telnet/串口不出现在目标列表。
 
+// MARK: - 广播来源
+
+/// 远程文件夹广播来源（右键「广播此文件夹」）
+struct RemoteBroadcastSource: Identifiable {
+    let session: SFTPSession
+    let entry: RemoteEntry
+    var id: String { entry.absolutePath }
+}
+
 struct FileBroadcastView: View {
     @ObservedObject var appState: AppState
     @ObservedObject var store: SessionStore
+    /// 远程文件夹来源；nil = 本地文件向导（默认入口）
+    var remoteSource: RemoteBroadcastSource?
     @Environment(\.dismiss) private var dismiss
+
+    init(appState: AppState, store: SessionStore, remoteSource: RemoteBroadcastSource? = nil) {
+        _appState = ObservedObject(wrappedValue: appState)
+        _store = ObservedObject(wrappedValue: store)
+        self.remoteSource = remoteSource
+        _step = State(initialValue: remoteSource == nil ? .pickFile : .pickServers)
+    }
 
     private enum Step { case pickFile, pickServers }
     private enum ServerFilter: Hashable {
@@ -24,7 +42,7 @@ struct FileBroadcastView: View {
     )
     @StateObject private var runner = FileBroadcastRunner()
 
-    @State private var step: Step = .pickFile
+    @State private var step: Step
     @State private var selectedFile: LocalEntry?
     @State private var fileSearch = ""
     @State private var sortAscending = true
@@ -52,12 +70,17 @@ struct FileBroadcastView: View {
 
     // MARK: 头部
 
+    private var headerTitle: String {
+        if remoteSource != nil { return "广播文件夹" }
+        return step == .pickFile ? "广播文件" : "文件分发"
+    }
+
     private var header: some View {
         HStack(spacing: 8) {
             Image(systemName: step == .pickFile ? "dot.radiowaves.left.and.right" : "paperplane")
                 .font(.system(size: 14, weight: .medium))
                 .foregroundStyle(TermFlowPalette.accent)
-            Text(step == .pickFile ? "广播文件" : "文件分发")
+            Text(headerTitle)
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(TermFlowPalette.textPrimary)
             Spacer()
@@ -219,7 +242,24 @@ struct FileBroadcastView: View {
 
     private var pickServersStep: some View {
         VStack(spacing: 0) {
-            if let file = selectedFile {
+            if let remote = remoteSource {
+                HStack(spacing: 8) {
+                    Image(systemName: "folder.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(TermFlowPalette.accent)
+                    Text(remote.entry.name)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(TermFlowPalette.textPrimary)
+                    Text(remote.entry.absolutePath)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 38)
+            } else if let file = selectedFile {
                 HStack(spacing: 8) {
                     Image(systemName: "doc.fill")
                         .font(.system(size: 12))
@@ -297,13 +337,15 @@ struct FileBroadcastView: View {
                         .foregroundStyle(failed > 0 ? TermFlowPalette.statusError : TermFlowPalette.statusOK)
                 }
                 Spacer()
-                secondaryButton("上一步") {
-                    if !runner.isSending {
-                        runner.reset()
-                        step = .pickFile
+                if remoteSource == nil {
+                    secondaryButton("上一步") {
+                        if !runner.isSending {
+                            runner.reset()
+                            step = .pickFile
+                        }
                     }
+                    .disabled(runner.isSending)
                 }
-                .disabled(runner.isSending)
                 secondaryButton(runner.finished ? "关闭" : "取消") {
                     if !runner.isSending { dismiss() }
                 }
@@ -488,12 +530,21 @@ struct FileBroadcastView: View {
     }
 
     private func startBroadcast() {
-        guard let file = selectedFile else { return }
         let targets = selectedIDs.compactMap { id -> (SessionConfig, String)? in
             guard let config = sshServers.first(where: { $0.id == id }) else { return nil }
             return (config, directories[id] ?? uniformDirectory)
         }
         guard !targets.isEmpty else { return }
+        if let remote = remoteSource {
+            Task {
+                await runner.sendRemoteFolder(entry: remote.entry,
+                                              source: remote.session,
+                                              targets: targets,
+                                              appState: appState)
+            }
+            return
+        }
+        guard let file = selectedFile else { return }
         Task {
             await runner.send(fileURL: file.url, targets: targets, appState: appState)
         }
@@ -580,6 +631,102 @@ final class FileBroadcastRunner: ObservableObject {
 
         isSending = false
         finished = true
+    }
+
+    /// 远程文件夹广播：把源会话中的目录按目标逐台跨主机复制（目录递归由 TransferManager 展开）
+    func sendRemoteFolder(entry: RemoteEntry,
+                          source: SFTPSession,
+                          targets: [(SessionConfig, String)],
+                          appState: AppState) async {
+        guard !isSending else { return }
+        isSending = true
+        finished = false
+        states = Dictionary(uniqueKeysWithValues: targets.map { ($0.0.id, .queued) })
+
+        for chunk in targets.chunked(into: 3) {
+            await withTaskGroup(of: Void.self) { group in
+                for (config, directory) in chunk {
+                    group.addTask {
+                        await self.sendRemoteOne(config: config,
+                                                 directory: directory,
+                                                 entry: entry,
+                                                 source: source,
+                                                 appState: appState)
+                    }
+                }
+            }
+        }
+
+        isSending = false
+        finished = true
+    }
+
+    private func sendRemoteOne(config: SessionConfig,
+                               directory: String,
+                               entry: RemoteEntry,
+                               source: SFTPSession,
+                               appState: AppState) async {
+        let id = config.id
+        states[id] = .connecting
+        guard let target = await appState.windowFiles(for: id) else {
+            states[id] = .failed("无法获取登录凭据")
+            return
+        }
+
+        let connectDeadline = Date().addingTimeInterval(60)
+        connectWait: while true {
+            switch target.phase {
+            case .connected:
+                break connectWait
+            case .failed(let message):
+                states[id] = .failed(message)
+                return
+            case .closed:
+                states[id] = .failed("连接已关闭")
+                return
+            default:
+                if Date() > connectDeadline {
+                    states[id] = .failed("连接超时")
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+        }
+
+        let jobIDs = await TransferManager.shared.enqueueRemoteToRemote(entries: [entry],
+                                                                       from: source,
+                                                                       to: target,
+                                                                       targetDir: directory)
+        guard !jobIDs.isEmpty else {
+            states[id] = .failed("没有可分发的文件")
+            return
+        }
+        states[id] = .uploading(0)
+
+        let deadline = Date().addingTimeInterval(900)
+        while true {
+            let jobs = jobIDs.compactMap { TransferManager.shared.job($0) }
+            if let failed = jobs.first(where: { $0.state.isFailed }) {
+                if case .failed(let message) = failed.state {
+                    states[id] = .failed(message)
+                } else {
+                    states[id] = .failed("分发失败")
+                }
+                return
+            }
+            if jobs.count == jobIDs.count, jobs.allSatisfy({ $0.state == .done }) {
+                states[id] = .done
+                return
+            }
+            let total = jobs.compactMap(\.totalBytes).reduce(0, +)
+            let transferred = jobs.reduce(0) { $0 + $1.transferredBytes }
+            states[id] = .uploading(total > 0 ? min(Double(transferred) / Double(total), 1) : 0)
+            if Date() > deadline {
+                states[id] = .failed("分发超时")
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(300))
+        }
     }
 
     private func sendOne(config: SessionConfig, directory: String, fileURL: URL,

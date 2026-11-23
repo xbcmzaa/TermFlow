@@ -479,6 +479,28 @@ struct BroadcastMultiShellTests {
                 "已注销 Workspace 的 Shell 不得再分发广播")
     }
 
+    @Test("注销 Workspace 会清空 Manager 的开关、目标与 Shell 枚举源")
+    func unregisterDetachesManagerState() throws {
+        let fixture = try makeFixture()
+        defer { teardown(fixture) }
+        let appState = AppState(store: fixture.store)
+
+        let manager = BroadcastManager()
+        let wsID = UUID()
+        appState.registerWorkspaceBroadcast(manager, for: wsID)
+        manager.shellsProvider = { [] }
+        manager.isEnabled = true
+        manager.setTarget(UUID(), isOn: true)
+        #expect(manager.targetCount == 1)
+
+        appState.unregisterWorkspaceBroadcast(for: wsID)
+
+        #expect(appState.workspaceBroadcasts[wsID] == nil)
+        #expect(!manager.isEnabled, "注销后开关必须关闭")
+        #expect(manager.targetCount == 0, "注销后目标必须清空")
+        #expect(manager.shellsProvider == nil, "注销后不得再持有 Shell 枚举源")
+    }
+
     @Test("Shell 断开后：引用它的 Workspace 目标全部被清理（reconcile 遍历全部 Workspace）")
     func disconnectedShellPrunedFromAllWorkspaces() throws {
         let fixture = try makeFixture()

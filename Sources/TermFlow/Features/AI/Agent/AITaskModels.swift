@@ -182,9 +182,42 @@ struct AITaskStep: Identifiable, Equatable, Sendable {
     }
 }
 
+/// 任务 ↔ 助手消息关联（纯函数，便于测试）。
+///
+/// 新任务按 `assistantMessageID` 精确归属；旧任务（无 ID）只有兼容降级：
+/// 取创建时间最近的助手消息，绝不静默挂到「最后一条」。
+enum AITaskAssociation {
+    static func group(tasks: [AITask],
+                      messages: [AIConversationMessage]) -> [UUID: [AITask]] {
+        let assistantMessages = messages.filter { $0.role == .assistant }
+        guard !assistantMessages.isEmpty else { return [:] }
+        let knownIDs = Set(assistantMessages.map(\.id))
+        var result: [UUID: [AITask]] = [:]
+        for task in tasks.sorted(by: { $0.createdAt < $1.createdAt }) {
+            if let messageID = task.assistantMessageID, knownIDs.contains(messageID) {
+                result[messageID, default: []].append(task)
+                continue
+            }
+            let nearest = assistantMessages.min {
+                abs($0.createdAt.timeIntervalSince(task.createdAt))
+                    < abs($1.createdAt.timeIntervalSince(task.createdAt))
+            }
+            if let nearest {
+                result[nearest.id, default: []].append(task)
+            }
+        }
+        return result
+    }
+}
+
 struct AITask: Identifiable, Equatable, Sendable {
     let id: UUID
     let conversationID: UUID
+    /// 归属的助手消息（创建任务时确定，稳定不变）。
+    /// 旧数据为 nil：视图层才回退到「创建时间之后的第一条助手消息」。
+    var assistantMessageID: UUID?
+    /// 创建任务时的生成批次（同一轮用户请求的多次任务共享）。
+    var generationID: UUID?
     var targets: [AITaskTarget]
     var providerID: UUID?
     var providerName: String
@@ -211,9 +244,13 @@ struct AITask: Identifiable, Equatable, Sendable {
          userRequest: String,
          planSummary: String = "",
          state: AITaskState = .pending,
-         createdAt: Date = Date()) {
+         createdAt: Date = Date(),
+         assistantMessageID: UUID? = nil,
+         generationID: UUID? = nil) {
         self.id = id
         self.conversationID = conversationID
+        self.assistantMessageID = assistantMessageID
+        self.generationID = generationID
         self.targets = targets
         self.providerID = providerID
         self.providerName = providerName

@@ -52,10 +52,10 @@ struct ProtocolSettings: Codable, Hashable, Sendable {
     var gateway: String = ""
 
     // VNC
-    /// fit / cover / actual
+    /// fit（适应窗口）/ sharp（清晰优先）/ actual（原始大小，1:1 物理像素 + 滚动）；旧值 cover 视为 fit
     var displayMode: String = "fit"
     /// 动态分辨率策略（v0.35.0）：auto（匹配窗口/全屏） / original / fixed:1920x1080
-    var vncResolutionPolicy: String = "auto"
+    var vncResolutionPolicy: String = "original"
     /// high / balanced / low
     var quality: String = "balanced"
     var viewOnly: Bool = false
@@ -223,7 +223,13 @@ struct SessionConfig: Codable, Identifiable, Hashable {
             let base = username.isEmpty ? endpoint : "\(username)@\(endpoint)"
             return "RDP · \(base)"
         case .vnc:
-            return "VNC · \(endpoint) · \(protoSettings.displayMode == "actual" ? "实际大小" : "适应窗口")"
+            let displayMode: String
+            switch protoSettings.displayMode {
+            case "actual": displayMode = "原始大小"
+            case "sharp": displayMode = "清晰优先"
+            default: displayMode = "适应窗口"
+            }
+            return "VNC · \(endpoint) · \(displayMode)"
         case .serial:
             return "串口 · \(protoSettings.baudRate) bps"
         }

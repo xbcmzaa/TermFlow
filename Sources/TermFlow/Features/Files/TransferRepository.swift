@@ -26,12 +26,6 @@ final class TransferRepository {
         self.db = db
     }
 
-    /// 生产库（打开失败时为 nil；调用方降级为内存态，不阻塞传输）
-    static func sharedOrNil() -> TransferRepository? {
-        guard let db = try? AppDatabase.shared() else { return nil }
-        return TransferRepository(db: db)
-    }
-
     // MARK: - 写
 
     /// 插入或全量覆盖（按 id）

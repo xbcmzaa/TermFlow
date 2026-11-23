@@ -421,7 +421,7 @@ final class AISecurityManagementRepositoryTests: XCTestCase {
     }
 
     func testSchemaVersionAndPolicyTable() throws {
-        XCTAssertEqual(try db.scalarInt("PRAGMA user_version"), 23)
+        XCTAssertEqual(try db.scalarInt("PRAGMA user_version"), 25)
         let columns = try db.query("SELECT name FROM pragma_table_info('ai_security_policy')") {
             $0.text(0)
         }

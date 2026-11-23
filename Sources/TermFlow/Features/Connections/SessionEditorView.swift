@@ -576,9 +576,10 @@ struct SessionEditorView: View {
                     fieldLabel("显示模式")
                     Menu {
                         Button("适应窗口") { model.config.protoSettings.displayMode = "fit" }
-                        Button("实际大小") { model.config.protoSettings.displayMode = "actual" }
+                        Button("清晰优先") { model.config.protoSettings.displayMode = "sharp" }
+                        Button("原始大小") { model.config.protoSettings.displayMode = "actual" }
                     } label: {
-                        TermFlowMenuLabel(title: model.config.protoSettings.displayMode == "actual" ? "实际大小" : "适应窗口")
+                        TermFlowMenuLabel(title: Self.displayModeLabel(model.config.protoSettings.displayMode))
                     }
                     .menuStyle(.button).buttonStyle(.plain)
                     .menuIndicator(.hidden).clickableCursor()
@@ -1543,6 +1544,14 @@ struct SessionEditorView: View {
         case "high": return "高质量"
         case "low": return "低带宽"
         default: return "均衡"
+        }
+    }
+
+    private static func displayModeLabel(_ value: String) -> String {
+        switch value {
+        case "actual": return "原始大小"
+        case "sharp": return "清晰优先"
+        default: return "适应窗口"
         }
     }
 }

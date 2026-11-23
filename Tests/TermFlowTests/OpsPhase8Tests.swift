@@ -55,7 +55,7 @@ final class OpsPhase8Tests: XCTestCase {
 
     func testSchemaV15CreatesOpsTables() throws {
         let db = try AppDatabase.openDatabase(at: databasePath)
-        XCTAssertEqual(try db.scalarInt("PRAGMA user_version"), 23)
+        XCTAssertEqual(try db.scalarInt("PRAGMA user_version"), 25)
         let tables = try db.query("SELECT name FROM sqlite_master WHERE type = 'table'",
                                   map: { $0.text(0) })
         for table in ["monitor_sample", "monitor_rollup", "alert_event", "automation_task",

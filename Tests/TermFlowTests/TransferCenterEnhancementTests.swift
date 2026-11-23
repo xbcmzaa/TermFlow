@@ -56,6 +56,14 @@ struct TransferFilterMappingTests {
         #expect(!TransferFilter.attention.matches(job(.done)))
     }
 
+    @Test("简化后界面只展示六项筛选且顺序符合任务书")
+    func simplifiedVisibleFilters() {
+        #expect(TransferFilter.visibleCases.map(\.rawValue)
+                == ["全部", "传输中", "等待中", "已完成", "失败", "已取消"])
+        #expect(!TransferFilter.visibleCases.contains(.attention),
+                "「需要关注」不再占用主界面入口")
+    }
+
     @Test("筛选并集覆盖全部九种状态（不丢任务）")
     func unionCoversAll() {
         let states: [TransferJob.State] = [.queued, .running, .pausing, .cancelling,

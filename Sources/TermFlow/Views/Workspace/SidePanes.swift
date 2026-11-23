@@ -39,6 +39,8 @@ struct ConnectionsPane: View {
     @State private var showBatchSheet = false
     /// 拖动会话时高亮的目标分组
     @State private var dropTargetGroup: String?
+    /// 拖动会话时高亮的目标会话（插到该行之前）
+    @State private var dropTargetSessionID: UUID?
 
     /// 分组展示键：空 group → 「未分组」
     static let ungroupedLabel = "未分组"
@@ -66,11 +68,9 @@ struct ConnectionsPane: View {
             return a.localizedStandardCompare(b) == .orderedAscending
         }
         .map { name in
-            let items = (byGroup[name] ?? []).sorted {
-                if $0.isFavorite != $1.isFavorite { return $0.isFavorite }
-                return $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending
-            }
-            return (name, items)
+            // 组内顺序以用户拖动结果为准（sortKey 顺序，SessionStore 已按此加载）；
+            // 收藏只保留星标，不再改变排序，避免拖动结果被「收藏置顶」覆盖。
+            (name, byGroup[name] ?? [])
         }
         // 拖动会话移出分组时需要一个放置目标：无「未分组」项时补一个空组头
         if context.sessionSearchText.trimmingCharacters(in: .whitespaces).isEmpty,
@@ -144,8 +144,22 @@ struct ConnectionsPane: View {
                                         )
                                     }
                                     .dropDestination(for: String.self) { items, _ in
-                                        // 拖到组内任意会话上 = 加入该会话所在分组
-                                        moveSessions(items, toGroup: groupKey(for: config))
+                                        // 拖到某一行 = 插到该行之前（同组内排序；跨组时一并移组）
+                                        moveSessions(items, before: config)
+                                    } isTargeted: { targeted in
+                                        if targeted {
+                                            dropTargetSessionID = config.id
+                                        } else if dropTargetSessionID == config.id {
+                                            dropTargetSessionID = nil
+                                        }
+                                    }
+                                    .overlay(alignment: .top) {
+                                        if dropTargetSessionID == config.id {
+                                            Rectangle()
+                                                .fill(TermFlowPalette.accent)
+                                                .frame(height: 2)
+                                                .padding(.horizontal, 6)
+                                        }
                                     }
                                 }
                             }
@@ -372,10 +386,24 @@ struct ConnectionsPane: View {
               : "分组「\(name)」（点击折叠/展开；可把会话拖到这里移入）")
     }
 
-    /// 会话实际分组键（空分组 → 「未分组」）
-    private func groupKey(for config: SessionConfig) -> String {
-        let group = config.group.trimmingCharacters(in: .whitespaces)
-        return group.isEmpty ? Self.ungroupedLabel : group
+    /// 把拖入的会话插到目标会话之前（同组排序；跨组时顺带移入目标分组）
+    private func moveSessions(_ items: [String], before target: SessionConfig) -> Bool {
+        guard !isBatchMode else { return false }
+        var moved = 0
+        for raw in items {
+            guard let id = UUID(uuidString: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  id != target.id else { continue }
+            if sessionStore.move(id: id, before: target.id) { moved += 1 }
+        }
+        dropTargetSessionID = nil
+        if moved > 0 {
+            hint = moved == 1 ? "已调整会话顺序" : "已调整 \(moved) 个会话顺序"
+            Task {
+                try? await Task.sleep(for: .seconds(2))
+                withAnimation { hint = nil }
+            }
+        }
+        return moved > 0
     }
 
     /// 把拖入的会话移动到目标分组（持久化 group 字段）

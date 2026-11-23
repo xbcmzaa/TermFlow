@@ -14,10 +14,8 @@ struct GlobalNavigationRail: View {
     var leftPanelVisible: Bool = true
     var onToggleLeftPanel: () -> Void = {}
     @Environment(\.openWindow) private var openWindow
-    /// v0.28.132：传输中心改用系统 Popover（与功能菜单完全同一机制）：
-    /// 由工作台持有展示状态，内容经闭包注入（内容需要 appState）
+    /// 传输中心：由工作台持有展示状态，以居中 sheet 呈现（与「新建会话」同一机制）
     @Binding var showsTransfers: Bool
-    var transfersContent: () -> AnyView = { AnyView(EmptyView()) }
     /// v0.28.9：进行中的传输任务数（角标；>0 时显示）
     var activeTransferCount: Int = 0
     /// 文件页仅面向 SSH 会话：RDP 等远程桌面标签下点击给出提示，而不是直接禁用
@@ -87,7 +85,7 @@ struct GlobalNavigationRail: View {
         .accessibilityLabel("TermFlow")
     }
 
-    /// 左下角传输：打开传输中心 Popover（非导航项，永不选中）
+    /// 左下角传输：打开传输中心（居中 sheet，非导航项，永不选中）
     private var transfersButton: some View {
         Button { showsTransfers.toggle() } label: {
             VStack(spacing: 3) {
@@ -116,10 +114,6 @@ struct GlobalNavigationRail: View {
         }
         .buttonStyle(.plain).clickableCursor()
         .help("传输中心（SFTP 上传/下载任务与实时进度）")
-        // 与功能菜单同一套系统 Popover：向右弹出、带指向按钮的小箭头与系统展开动画
-        .popover(isPresented: $showsTransfers, arrowEdge: .trailing) {
-            transfersContent()
-        }
     }
 
     /// 左下角功能菜单：明暗主题 + 广播输入（按示意放在导航栏底部）

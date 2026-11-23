@@ -124,6 +124,29 @@ public extension VNCConnection {
 	}
 }
 
+public extension VNCConnection.Settings.ColorDepth {
+	/// RFB `bits-per-pixel` derived from the requested color depth.
+	///
+	/// `depth24Bit` maps to 32bpp RGB888 (little-endian) — the only format that keeps
+	/// Tight/ZRLE available and lets `VNCFramebuffer` take its direct-copy fast path.
+	var bitsPerPixel: UInt8 {
+		switch self {
+		case .depth8Bit: return 8
+		case .depth16Bit: return 16
+		case .depth24Bit: return 32
+		}
+	}
+
+	var bytesPerPixel: UInt8 {
+		bitsPerPixel / 8
+	}
+
+	/// `true` when the negotiated format is direct color (8bpp requests use a color map).
+	var isTrueColor: Bool {
+		self != .depth8Bit
+	}
+}
+
 public extension VNCConnection.Settings {
 #if canImport(ObjectiveC)
 	@objc(VNCInputMode)

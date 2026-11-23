@@ -435,4 +435,51 @@ final class AITaskRepositoryTests: XCTestCase {
         try repository.deleteAllTasks()
         XCTAssertTrue(try repository.loadRecentTasks().isEmpty)
     }
+
+    private func makeAssociationTask(conversationID: UUID,
+                                     createdAt: TimeInterval,
+                                     messageID: UUID?,
+                                     generationID: UUID? = nil) -> AITask {
+        AITask(conversationID: conversationID,
+               targets: [],
+               providerID: nil, providerName: "", modelID: nil, modelName: "",
+               approvalMode: .readOnly,
+               userRequest: "",
+               createdAt: Date(timeIntervalSince1970: createdAt),
+               assistantMessageID: messageID,
+               generationID: generationID)
+    }
+
+    func testTaskAssociationUsesStableMessageIDAndSupportsMultipleTasks() {
+        let conversationID = UUID()
+        let m1 = AIConversationMessage(role: .assistant, content: "第一轮",
+                                       createdAt: Date(timeIntervalSince1970: 100))
+        let m2 = AIConversationMessage(role: .assistant, content: "第二轮",
+                                       createdAt: Date(timeIntervalSince1970: 200))
+        // 任务创建时间晚于 m1（按旧逻辑会被错误挂到 m2），但显式 ID 指向 m1
+        let t1 = makeAssociationTask(conversationID: conversationID, createdAt: 150,
+                                     messageID: m1.id, generationID: UUID())
+        let t2 = makeAssociationTask(conversationID: conversationID, createdAt: 160,
+                                     messageID: m1.id, generationID: UUID())
+
+        let grouped = AITaskAssociation.group(tasks: [t2, t1], messages: [m1, m2])
+
+        XCTAssertEqual(grouped[m1.id]?.map(\.id), [t1.id, t2.id], "同一条消息可承载多个任务")
+        XCTAssertNil(grouped[m2.id], "不得因时间更近而串到下一轮")
+    }
+
+    func testLegacyTaskFallsBackToNearestMessageInsteadOfLast() {
+        let conversationID = UUID()
+        let m1 = AIConversationMessage(role: .assistant, content: "早",
+                                       createdAt: Date(timeIntervalSince1970: 0))
+        let m2 = AIConversationMessage(role: .assistant, content: "晚",
+                                       createdAt: Date(timeIntervalSince1970: 1000))
+        let legacy = makeAssociationTask(conversationID: conversationID, createdAt: 10,
+                                         messageID: nil)
+
+        let grouped = AITaskAssociation.group(tasks: [legacy], messages: [m1, m2])
+
+        XCTAssertEqual(grouped[m1.id]?.map(\.id), [legacy.id])
+        XCTAssertNil(grouped[m2.id], "旧任务不得静默挂到最后一条助手消息")
+    }
 }

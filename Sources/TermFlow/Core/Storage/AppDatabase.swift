@@ -8,7 +8,7 @@ import Foundation
 /// - 测试路径 `openDatabase(at:legacyJSONDir:)` 显式注入，绝不触碰真实用户数据
 enum AppDatabase {
 
-    private static let schemaVersion: Int64 = 24
+    private static let schemaVersion: Int64 = 25
 
     /// 惰性单例（生产路径）
     nonisolated(unsafe) private static var cached: SQLiteDatabase?
@@ -861,6 +861,35 @@ enum AppDatabase {
             try addColumnIfMissing(db, table: "ai_message",
                                    column: "reasoning",
                                    definition: "TEXT NOT NULL DEFAULT ''")
+        }
+
+        // v25：AI 任务稳定归属 + 对话服务器归属（归属 ≠ 执行授权）
+        //
+        // - ai_task.assistantMessageID / generationID：任务创建时确定归属，重启后仍有效；
+        //   旧任务为 NULL，视图层保留时间回退策略。
+        // - ai_conversation.ownerConfigID：对话属于哪台服务器，仅用于会话跟随与分组，
+        //   不参与 AI 执行目标（targetConfigIDs 仍是唯一授权来源）。
+        //   旧数据用 targetConfigID 回填，保持历史归属连续。
+        if current < 25 {
+            try db.exec("BEGIN IMMEDIATE")
+            do {
+                try addColumnIfMissing(db, table: "ai_task",
+                                       column: "assistantMessageID", definition: "TEXT")
+                try addColumnIfMissing(db, table: "ai_task",
+                                       column: "generationID", definition: "TEXT")
+                try addColumnIfMissing(db, table: "ai_conversation",
+                                       column: "ownerConfigID", definition: "TEXT")
+                try db.exec("""
+                UPDATE ai_conversation
+                SET ownerConfigID = targetConfigID
+                WHERE (ownerConfigID IS NULL OR ownerConfigID = '')
+                  AND targetConfigID IS NOT NULL AND targetConfigID <> ''
+                """)
+                try db.exec("COMMIT")
+            } catch {
+                try? db.exec("ROLLBACK")
+                throw error
+            }
         }
 
         // v22 表结构补齐：针对「transfer_job 已建但缺 temp_path」的半迁移库

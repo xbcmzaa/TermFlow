@@ -279,9 +279,9 @@ struct AIAssistantView: View {
                     if let conversation = store.activeConversation, conversation.messages.isEmpty {
                         emptyState
                     } else if let conversation = store.activeConversation {
-                        let taskByMessage = taskAssociations(for: conversation)
+                        let tasksByMessage = taskAssociations(for: conversation)
                         ForEach(conversation.messages) { message in
-                            messageRow(message, task: taskByMessage[message.id])
+                            messageRow(message, tasks: tasksByMessage[message.id] ?? [])
                                 .id(message.id)
                         }
                     }
@@ -436,26 +436,17 @@ struct AIAssistantView: View {
         }
     }
 
-    /// 任务 ↔ 助手消息关联（把命令执行过程融进「思考过程」块，TF-AI-REASONING-TASKS）：
-    /// 任务归属其创建时间之后的第一条助手消息；多个任务取最近一个；
-    /// 晚于全部消息的任务（执行中、回复未开始）归属最后一条助手消息。
-    private func taskAssociations(for conversation: AIAssistantStore.Conversation) -> [UUID: AITask] {
+    /// 任务 ↔ 助手消息关联（把命令执行过程融进「思考过程」块）。
+    ///
+    /// 新任务：使用创建时写入的 `assistantMessageID`（稳定，不受排序/时间影响）。
+    /// 旧任务（无 ID）：仅作兼容降级——取创建时间最近的助手消息（不再盲挂最后一条）。
+    private func taskAssociations(for conversation: AIAssistantStore.Conversation) -> [UUID: [AITask]] {
         let tasks = ops.taskHistory(conversationID: conversation.id)
-        guard !tasks.isEmpty, !conversation.messages.isEmpty else { return [:] }
-        var result: [UUID: AITask] = [:]
-        for task in tasks.sorted(by: { $0.createdAt < $1.createdAt }) {
-            let target = conversation.messages.first(where: {
-                $0.role == .assistant && $0.createdAt >= task.createdAt
-            }) ?? conversation.messages.last(where: { $0.role == .assistant })
-            guard let target else { continue }
-            if let existing = result[target.id], existing.createdAt >= task.createdAt { continue }
-            result[target.id] = task
-        }
-        return result
+        return AITaskAssociation.group(tasks: tasks, messages: conversation.messages)
     }
 
     @ViewBuilder
-    private func messageRow(_ message: AIAssistantStore.Message, task: AITask?) -> some View {
+    private func messageRow(_ message: AIAssistantStore.Message, tasks: [AITask]) -> some View {
         switch message.role {
         case .user:
             HStack {
@@ -481,11 +472,11 @@ struct AIAssistantView: View {
                     // 思考与执行过程（reasoning_content + 工具调用步骤）：
                     // 思考中/执行中自动展开，出正文且任务结束后自动折叠
                     let thinking = message.state == .streaming && message.content.isEmpty
-                    if !message.reasoning.isEmpty || thinking || task != nil {
+                    if !message.reasoning.isEmpty || thinking || !tasks.isEmpty {
                         AIReasoningBlock(reasoning: message.reasoning,
                                          thinking: thinking,
-                                         steps: task?.steps ?? [],
-                                         taskRunning: task.map { !$0.state.isTerminal } ?? false)
+                                         steps: tasks.flatMap(\.steps),
+                                         taskRunning: tasks.contains { !$0.state.isTerminal })
                     }
                     if message.content.isEmpty, message.reasoning.isEmpty, message.state == .streaming {
                         Text("正在生成…")
@@ -782,7 +773,8 @@ struct AIAssistantView: View {
                 .font(.system(size: 9))
                 .foregroundStyle(TermFlowPalette.textTertiary)
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 5)
+                // 上下等距：让提示文字在「输入卡片底边 ↔ 面板底边」之间视觉居中
+                .padding(.vertical, 7)
                 .background(TermFlowPalette.panelBackground)
         }
     }
@@ -841,7 +833,7 @@ struct AIAssistantView: View {
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 10)
-            .padding(.top, 6)
+            .padding(.top, 2)
 
             // 输入卡片
             VStack(spacing: 6) {
@@ -882,8 +874,7 @@ struct AIAssistantView: View {
                     )
             )
             .padding(.horizontal, 10)
-            .padding(.top, 8)
-            .padding(.bottom, 10)
+            .padding(.top, 6)
         }
         // v0.28.100：输入区不再铺灰底，与 AI 面板白色底连成一片
         .background(TermFlowPalette.panelBackground)

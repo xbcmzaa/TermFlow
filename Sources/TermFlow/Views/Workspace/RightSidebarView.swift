@@ -18,12 +18,44 @@ struct RightSidebarView: View {
     var onOpenPalette: () -> Void = {}
 
     @ObservedObject private var settings = TerminalSettings.shared
+    /// 不支持实时监控时的提示文案（点击监控入口直接说明，不打开空页面）
+    @State private var monitorUnsupportedMessage: String?
 
     private var page: RightSidebarPage? {
         guard let rendered = sidebar.renderedPage else { return nil }
         // 设置中关闭 AI 助手后，右侧面板不再展示 AI 页面
         if rendered == .assistant, !settings.aiAssistantEnabled { return .monitor }
         return rendered
+    }
+
+    /// 与 MonitorWorkspaceView 相同的活动标签解析口径
+    private var monitorMode: MonitorPanelMode {
+        MonitorPanelMode.resolve(activeID: context.activeServerID ?? appState.activeTabID,
+                                 tabs: appState.openTabs)
+    }
+
+    private var monitorSupported: Bool {
+        if case .ssh = monitorMode { return true }
+        return false
+    }
+
+    private var monitorUnsupportedText: String {
+        switch monitorMode {
+        case .ssh:
+            return ""
+        case .files:
+            return "当前是文件会话，不支持实时监控。请切换到 SSH 终端会话。"
+        case .remoteDesktop:
+            return "远程桌面会话不支持实时监控。请切换到 SSH 终端会话。"
+        case .none:
+            return "当前没有打开的会话。请先连接一台 SSH 服务器。"
+        }
+    }
+
+    /// 切到不支持监控的会话时，自动收起已展开的监控面板
+    private func collapseMonitorIfUnsupported() {
+        guard !monitorSupported, sidebar.renderedPage == .monitor else { return }
+        sidebar.userCollapse()
     }
 
     var body: some View {
@@ -65,6 +97,11 @@ struct RightSidebarView: View {
             RightSidebarRail(selection: page ?? sidebar.activePage,
                              contentVisible: sidebar.contentVisible,
                              onSelect: { target in
+                                 // 不支持实时监控的会话：直接提示，不打开无意义的空页面
+                                 if target == .monitor, !monitorSupported {
+                                     monitorUnsupportedMessage = monitorUnsupportedText
+                                     return
+                                 }
                                  // v0.28.93：点已展开的页面 = 收起；点其他页面 = 切换/展开
                                  if sidebar.contentVisible, page == target {
                                      sidebar.userCollapse()
@@ -78,6 +115,18 @@ struct RightSidebarView: View {
         }
         .frame(width: (page == nil ? 0 : contentWidth) + 10 + TermFlowPalette.rightRailWidth)
         .frame(maxHeight: .infinity)
+        .onAppear { collapseMonitorIfUnsupported() }
+        .onChange(of: monitorMode) { _, _ in
+            collapseMonitorIfUnsupported()
+        }
+        .alert("无法打开实时监控", isPresented: Binding(
+            get: { monitorUnsupportedMessage != nil },
+            set: { if !$0 { monitorUnsupportedMessage = nil } }
+        )) {
+            Button("知道了", role: .cancel) {}
+        } message: {
+            Text(monitorUnsupportedMessage ?? "")
+        }
     }
 }
 

@@ -69,7 +69,7 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleVersion</key>
-	<string>211</string>
+	<string>230</string>
 	<key>CFBundleShortVersionString</key>
 	<string>0.39.0</string>
 	<key>LSMinimumSystemVersion</key>

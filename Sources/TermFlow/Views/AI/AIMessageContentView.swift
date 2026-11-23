@@ -535,12 +535,27 @@ struct AIMessageContentView: View {
 
     // MARK: 行内 Markdown
 
+    /// 行内 Markdown 解析结果缓存。
+    /// 历史消息文本不变，但流式更新会频繁重算 body；无缓存时每条静态消息都会被反复解析。
+    /// 有界 NSCache（线程安全）：只缓存纯函数结果，不影响渲染语义。
+    private static let inlineMarkdownCache: NSCache<NSString, NSAttributedString> = {
+        let cache = NSCache<NSString, NSAttributedString>()
+        cache.countLimit = 4096
+        return cache
+    }()
+
     /// 行内格式（粗体 / 行内代码 / 链接）交给系统解析；失败时回退为原文
     private func attributed(_ text: String) -> AttributedString {
+        let key = text as NSString
+        if let cached = Self.inlineMarkdownCache.object(forKey: key) {
+            return AttributedString(cached)
+        }
         var options = AttributedString.MarkdownParsingOptions()
         options.interpretedSyntax = .inlineOnlyPreservingWhitespace
         options.failurePolicy = .returnPartiallyParsedIfPossible
-        return (try? AttributedString(markdown: text, options: options))
+        let parsed = (try? AttributedString(markdown: text, options: options))
             ?? AttributedString(text)
+        Self.inlineMarkdownCache.setObject(NSAttributedString(parsed), forKey: key)
+        return parsed
     }
 }

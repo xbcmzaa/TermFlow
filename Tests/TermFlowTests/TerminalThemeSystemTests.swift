@@ -31,6 +31,22 @@ struct TerminalThemeSystemTests {
         #expect(defaults.string(forKey: "terminal.theme.mode.v1") == "alwaysDark")
     }
 
+    @Test("跟随系统解析为显式深浅：不返回 nil，避免切换延迟")
+    func followSystemResolvesExplicitScheme() {
+        #expect(TerminalSettings.resolvedColorScheme(appearance: "dark", system: .light) == .dark)
+        #expect(TerminalSettings.resolvedColorScheme(appearance: "light", system: .dark) == .light)
+        #expect(TerminalSettings.resolvedColorScheme(appearance: "system", system: .light) == .light)
+        #expect(TerminalSettings.resolvedColorScheme(appearance: "system", system: .dark) == .dark)
+        // 旧值/未知值按跟随系统处理，同样给出具体值
+        #expect(TerminalSettings.resolvedColorScheme(appearance: "legacy", system: .dark) == .dark)
+
+        let (defaults, suite) = makeDefaults("theme-follow-system")
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = TerminalSettings(defaults: defaults)
+        settings.appearance = "system"
+        #expect(settings.colorScheme != nil)
+    }
+
     @Test("应用外观与终端外观解耦：切换应用深浅色不覆盖终端主题")
     func appAppearanceDoesNotOverrideTerminalTheme() {
         let (defaults, suite) = makeDefaults("theme-decouple")

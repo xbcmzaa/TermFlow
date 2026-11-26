@@ -16,6 +16,9 @@ final class TerminalSettings: ObservableObject {
 #endif
 
     private let defaults: UserDefaults
+    /// 系统外观观察 token（跟随系统模式下刷新 systemColorScheme）。
+    /// nonisolated(unsafe)：仅在初始化/deinit 中读写，deinit 需要跨隔离清理。
+    nonisolated(unsafe) private var appearanceObservers: [NSObjectProtocol] = []
 
     @Published var fontName: String {
         didSet { defaults.set(fontName, forKey: "terminal.fontName") }
@@ -26,6 +29,13 @@ final class TerminalSettings: ObservableObject {
     /// 旧全局主题键（v0.15–v0.30）：保留读写，兼容旧配置与会话菜单
     @Published var themeID: String {
         didSet { defaults.set(themeID, forKey: "terminal.themeID") }
+    }
+
+    deinit {
+        for token in appearanceObservers {
+            DistributedNotificationCenter.default().removeObserver(token)
+            NotificationCenter.default.removeObserver(token)
+        }
     }
 
     // MARK: - 终端外观模式（Phase 13）
@@ -119,6 +129,16 @@ final class TerminalSettings: ObservableObject {
     @Published var appearance: String {
         didSet { defaults.set(appearance, forKey: "app.appearance") }
     }
+
+    /// 系统当前深浅（"跟随系统"时用于给出**显式**颜色方案）。
+    ///
+    /// 为什么不让 SwiftUI 用 `preferredColorScheme(nil)` 跟随系统：
+    /// nil 依赖 AppKit 自行刷新窗口 appearance，实测从「强制深色」切回「跟随系统」
+    /// 时各页面需要等下一次重绘才变色（尤其多标签/多窗口）；而切到显式的
+    /// dark/light 是一次性环境刷新，几乎瞬时。因此这里把系统外观解析成具体值，
+    /// 让「深色 → 跟随系统」走与「深色 → 浅色」相同的快速路径。
+    @Published private(set) var systemColorScheme: ColorScheme =
+        TerminalSettings.currentSystemColorScheme()
 
     // MARK: - 通用与连接（v0.28.14 macOS 27 原生设置页新增；旧键全部不动，零迁移成本）
 
@@ -282,11 +302,26 @@ final class TerminalSettings: ObservableObject {
         #else
         let raw = appearance
         #endif
+        // 始终返回具体深浅：跟随系统也解析为当前系统值，
+        // 避免 `preferredColorScheme(nil)` 在 macOS 上延迟刷新（见 systemColorScheme 注释）。
+        return Self.resolvedColorScheme(appearance: raw, system: systemColorScheme)
+    }
+
+    /// 把外观设置解析为具体颜色方案（纯函数，可单测）
+    nonisolated static func resolvedColorScheme(appearance raw: String,
+                                                system: ColorScheme) -> ColorScheme {
         switch raw {
         case "dark": return .dark
         case "light": return .light
-        default: return nil
+        default: return system
         }
+    }
+
+    /// 读取 macOS 当前系统深浅（不依赖窗口 appearance 覆盖）
+    @MainActor
+    static func currentSystemColorScheme() -> ColorScheme {
+        NSApplication.shared.effectiveAppearance
+            .bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .dark : .light
     }
 
     /// SwiftUI 场景 tint：「跟随系统」时不覆盖（nil 保持系统强调色），
@@ -494,6 +529,35 @@ final class TerminalSettings: ObservableObject {
         aiContextWindowTokens = contextWindow > 0 ? contextWindow : 8_000
         sshIdleDisconnectMinutes = defaults.object(forKey: "terminal.ssh.idleDisconnectMinutes") as? Int ?? 0
         sshMaxReconnectAttempts = defaults.object(forKey: "terminal.ssh.maxReconnectAttempts") as? Int ?? 0
+
+        observeSystemAppearance()
+    }
+
+    /// 跟随系统时，系统深浅变化需要主动刷新（否则显式 scheme 会停留在旧值）。
+    /// 主题切换由 DistributedNotificationCenter 广播；回到前台时再兜底校准一次，
+    /// 避免极端情况下漏掉通知。
+    private func observeSystemAppearance() {
+        let themeChange = DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("AppleInterfaceThemeChangedNotification"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.refreshSystemColorScheme() }
+        }
+        let becameActive = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.refreshSystemColorScheme() }
+        }
+        appearanceObservers = [themeChange, becameActive]
+    }
+
+    private func refreshSystemColorScheme() {
+        let next = Self.currentSystemColorScheme()
+        guard next != systemColorScheme else { return }
+        systemColorScheme = next
     }
 
     /// 供后台传输线程读取（不走 MainActor）

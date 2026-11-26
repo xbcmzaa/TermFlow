@@ -16,8 +16,6 @@ enum AppDatabase {
     static func shared() throws -> SQLiteDatabase {
         if let cached { return cached }
         let dir = URL.applicationSupportDir
-        // v0.28.90：更名前的 xterm.sqlite 在目录里就地改名，历史会话/主机密钥不丢
-        LegacyRenameMigration.migrateDatabaseFileIfNeeded(in: dir)
         let path = dir.appendingPathComponent("termflow.sqlite").path
         let db = try openDatabase(at: path, legacyJSONDir: dir)
         cached = db

@@ -82,7 +82,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ## 三、ISC License（OpenBSD）
 
-适用于：`Sources/XTermCBcrypt/bcrypt.c`、`bcrypt-kdf.c` 及 OpenSSH `bcrypt_pbkdf` 派生实现。
+适用于：`Sources/TermFlowCBcrypt/bcrypt.c`、`bcrypt-kdf.c` 及 OpenSSH `bcrypt_pbkdf` 派生实现。
 
 版权声明：
 
@@ -111,7 +111,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 ## 四、BSD 4-Clause License（Blowfish，`blf.c`）
 
-适用于：`Sources/XTermCBcrypt/blf.c`（OpenBSD Blowfish 实现）。
+适用于：`Sources/TermFlowCBcrypt/blf.c`（OpenBSD Blowfish 实现）。
 
 ```
 Blowfish block cipher for OpenBSD
@@ -401,7 +401,7 @@ TermFlow 的 RDP 会话由内置的 `sdl-freerdp`（`Contents/Resources/freerdp/
    - 基于 SwiftTerm 1.99.2 定制：新增语义高亮渲染扩展（`TerminalSemanticHighlighting` 等钩子），
      用于在不修改终端缓冲区的前提下按需着色，详见 `Vendor/SwiftTerm/README.md`。
    - 构建接入方式改为 SwiftPM target + 构建信息插件；未改变终端模拟核心行为。
-2. **bcrypt_pbkdf / bcrypt / Blowfish**（`Sources/XTermCBcrypt`）
+2. **bcrypt_pbkdf / bcrypt / Blowfish**（`Sources/TermFlowCBcrypt`）
    - 由 OpenBSD 源码内置；为与 Citadel 自带的同名符号隔离，导出符号统一加 `xt_` 前缀
      （见 `xt_kdf_shim.c`），算法实现未改动。
 3. 其余依赖均以 Swift Package Manager 原样引用，未修改源码。

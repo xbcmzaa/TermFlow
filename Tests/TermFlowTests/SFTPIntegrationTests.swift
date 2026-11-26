@@ -401,7 +401,7 @@ struct SFTPIntegrationTests {
             .appendingPathComponent("xt-sftp-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: nil)
         defer { try? FileManager.default.removeItem(at: root) }
-        try "hello xterm".data(using: .utf8)!.write(to: root.appendingPathComponent("readme.txt"))
+        try "hello termflow".data(using: .utf8)!.write(to: root.appendingPathComponent("readme.txt"))
         try FileManager.default.createDirectory(at: root.appendingPathComponent("work"), withIntermediateDirectories: true, attributes: nil)
 
         let (server, port) = try await startServer(with: root)
@@ -421,7 +421,7 @@ struct SFTPIntegrationTests {
             #expect(work.isDirectory)
         }
         if let readme = session.entries.first(where: { $0.name == "readme.txt" }) {
-            #expect(readme.size == UInt64("hello xterm".utf8.count))
+            #expect(readme.size == UInt64("hello termflow".utf8.count))
             #expect(!readme.isDirectory)
         }
 

@@ -441,8 +441,6 @@ extension URL {
 #endif
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let dir = base.appendingPathComponent("TermFlow", isDirectory: true)
-        // v0.28.90：更名前数据在 .../XTerm，逐项搬入 TermFlow（目标已有 master.key/rdp）
-        LegacyRenameMigration.migrateSupportDirectoryIfNeeded(base: base, target: dir)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }

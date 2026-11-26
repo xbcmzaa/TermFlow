@@ -12,10 +12,8 @@ import LocalAuthentication
 /// 不再触碰这些条目；本文件只保留迁移读取与测试所需的 legacy 读写/删除。
 enum KeychainStore {
     static let service = "com.termflow.mac"
-    /// v0.28.90：工程更名前（XTerm）的钥匙串 service——仅作旧条目迁移读取源，绝不写入
-    static let legacyService = "com.xterm.mac"
-    /// 查询顺序：新 → 旧（老用户升级后仍能搬走未迁移的旧条目）
-    private static let services = [service, legacyService]
+    /// 查询顺序：仅当前 service（旧品牌条目不参与）
+    private static let services = [service]
 
     enum KeychainError: Error {
         case unexpectedStatus(OSStatus)

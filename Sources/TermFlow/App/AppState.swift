@@ -2332,19 +2332,19 @@ final class AppState: ObservableObject {
         )
     }
 
-    // MARK: - 调试：环境变量自动连接（XTERM_AUTOCONNECT="host|port|user|password"）
+    // MARK: - 调试：环境变量自动连接（TERMFLOW_AUTOCONNECT="host|port|user|password"）
 
     private var didAutoConnect = false
 
     func autoConnectForDebugIfRequested() {
         guard !didAutoConnect else { return }
         didAutoConnect = true
-        guard let spec = ProcessInfo.processInfo.environment["XTERM_AUTOCONNECT"] else { return }
+        guard let spec = ProcessInfo.processInfo.environment["TERMFLOW_AUTOCONNECT"] else { return }
         // 不打 spec 原文（含密码），只确认通道触发（真机排查观测点）
-        NSLog("TermFlow 调试：XTERM_AUTOCONNECT 已触发（段数=%d）", spec.split(separator: "|").count)
+        NSLog("TermFlow 调试：TERMFLOW_AUTOCONNECT 已触发（段数=%d）", spec.split(separator: "|").count)
         let parts = spec.split(separator: "|").map(String.init)
         guard parts.count >= 4, let port = Int(parts[1]) else {
-            NSLog("TermFlow 调试：XTERM_AUTOCONNECT 格式应为 host|port|user|password[|proto]")
+            NSLog("TermFlow 调试：TERMFLOW_AUTOCONNECT 格式应为 host|port|user|password[|proto]")
             return
         }
         var config = SessionConfig()

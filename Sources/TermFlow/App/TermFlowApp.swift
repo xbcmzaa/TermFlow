@@ -622,9 +622,6 @@ final class TermFlowAppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct TermFlowApp: App {
     @NSApplicationDelegateAdaptor(TermFlowAppDelegate.self) var appDelegate
-    /// v0.28.90：XTerm → TermFlow 更名迁移。必须早于任何 UserDefaults 读取；
-    /// Swift 按声明顺序求值属性默认值，故置于下方 @StateObject/@ObservedObject 之前。
-    private let legacyNamingMigrated = LegacyRenameMigration.migrateUserDefaultsIfNeeded()
     @StateObject private var appState = AppState(aiAssistant: .shared)
     /// 全局共享实例 —— 主工作台与 Telnet/串口独立窗口的快捷命令栏看到**同一份**命令库
     @StateObject private var snippetStore = SnippetStore.shared
@@ -729,7 +726,7 @@ struct TermFlowApp: App {
                             }
                         }
                     }
-                    // 调试：XTERM_AUTOCONNECT="host|port|user|password[|proto]" 启动后自动连接
+                    // 调试：TERMFLOW_AUTOCONNECT="host|port|user|password[|proto]" 启动后自动连接
                     //      （真机全链路排查通道——RDP 走探针/证书/askpass 完整编排）
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
                         appState.autoConnectForDebugIfRequested()

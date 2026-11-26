@@ -1,5 +1,5 @@
-#ifndef XTERM_CBCRYPT_H
-#define XTERM_CBCRYPT_H
+#ifndef TERMFLOW_CBCRYPT_H
+#define TERMFLOW_CBCRYPT_H
 
 #include <stddef.h>
 #include <stdint.h>

@@ -58,6 +58,13 @@ final class TerminalSurfaceRegistry {
 
     private var records: [UUID: Record] = [:]
 
+    /// 当前已挂载到窗口的终端视图（命令编辑器关闭后恢复键盘焦点用）
+    func attachedView(for sessionID: UUID) -> TermFlowTerminalView? {
+        records.values.first {
+            $0.sessionID == sessionID && $0.isAttached && $0.view.window != nil
+        }?.view
+    }
+
     private init() {}
 
     /// 当前仍存活（已建立或曾建立 Surface）的会话，用于主题删除前的引用检查

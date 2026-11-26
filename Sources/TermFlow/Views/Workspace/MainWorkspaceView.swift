@@ -693,7 +693,10 @@ struct MainWorkspaceView: View {
         guard !command.isEmpty, let target = quickCommandTarget else { return false }
         switch target {
         case .ssh(let session, let pane):
-            (pane ?? session).send(Array(command.utf8))   // 只填入，不追加换行
+            let targetSession = pane ?? session
+            // 多行编辑器可见时插入编辑器（不绕过本地编辑直接写远端）
+            if targetSession.insertIntoCommandEditor(command) { return true }
+            targetSession.send(Array(command.utf8))   // 只填入，不追加换行
         case .raw(_, let session):
             session.send(Array(command.utf8))
         }

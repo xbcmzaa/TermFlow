@@ -94,8 +94,13 @@ final class AppState: ObservableObject {
     let aiProviders: AIProviderStore
     /// AI 运维任务协调器（Phase 7）：工具循环、审批、执行记录（不重写聊天/Provider/连接层）
     let aiOps: AIOpsCoordinator
-    /// 运维中心（Phase 8）：监控历史、健康分析、告警、自动化、部署、报告、多服务器
-    let ops: OpsCenterStore
+    /// 运维中心（Phase 8）：主产品已撤下（TF-OPS-PARK）。
+    /// 代码、模型与数据库表完整保留在独立支线；主产品不再构造或启动它，
+    /// 因此启动时不会加载告警、调度任务、采集定时器，也不会解密部署命令。
+    /// 未来恢复时访问此惰性入口即可（恢复步骤见 docs/audit）。
+    private(set) lazy var ops: OpsCenterStore = self.makeOpsCenterStore()
+    /// 是否因显式访问而初始化过运维中心（仅用于退出时安全收尾）
+    private var didInitializeOps = false
     /// Workspace Shell Registry（TF-WORKSPACE-MULTISESSION Phase 2）：
     /// ShellID → Session 归属 / Workspace 占用 / 展示顺序的弱引用索引。
     /// 索引变更经 onMutate 转发本对象 objectWillChange（init 接线）。
@@ -168,16 +173,13 @@ final class AppState: ObservableObject {
          secretVault: SecretVault = SecretStore.shared,
          aiProviders: AIProviderStore? = nil,
          aiAssistant: AIAssistantStore? = nil,
-         aiOps: AIOpsCoordinator? = nil,
-         ops: OpsCenterStore? = nil) {
+         aiOps: AIOpsCoordinator? = nil) {
         self.store = store
         self.knownHosts = knownHosts
         self.secretVault = secretVault
         self.aiProviders = aiProviders ?? AIProviderStore.shared
         self.aiAssistant = aiAssistant ?? AIAssistantStore()
         self.aiOps = aiOps ?? AIOpsCoordinator.shared
-        self.ops = ops ?? OpsCenterStore(monitor: monitor,
-                                         database: try? AppDatabase.shared())
         // Workspace Shell Registry：索引变更 → AppState objectWillChange（驱动选择器/面板刷新）
         shellRegistry.onMutate = { [weak self] in self?.objectWillChange.send() }
         // 广播状态机按 Workspace 隔离（TF-CODE-QUALITY Phase 1）：实例由窗口宿主持有并
@@ -303,8 +305,15 @@ final class AppState: ObservableObject {
 #if DEBUG
         self.aiAssistant.seedDemoIfRequested()
 #endif
-        // Phase 8：运维中心解析闭包（持有 weak self，避免循环）
-        self.ops.configure(
+        // TF-OPS-PARK：运维中心不再在启动时构造/配置/启动。
+        // 其解析闭包迁移到 makeOpsCenterStore()，只有未来显式访问 ops 时才生效。
+    }
+
+    /// 运维中心的惰性构造（TF-OPS-PARK）：保留完整接线，主产品默认不触发。
+    private func makeOpsCenterStore() -> OpsCenterStore {
+        let store = OpsCenterStore(monitor: monitor,
+                                   database: try? AppDatabase.shared())
+        store.configure(
             resolveConfig: { [weak self] configID in
                 self?.store.sessions.first { $0.id == configID }
             },
@@ -326,7 +335,8 @@ final class AppState: ObservableObject {
             },
             providerStore: self.aiProviders
         )
-        self.ops.start()
+        didInitializeOps = true
+        return store
     }
 
     deinit {
@@ -1927,7 +1937,10 @@ final class AppState: ObservableObject {
         // 正常退出前 flush 流式节流窗口内的聊天内容（重启后仍会按 interrupted 恢复）
         aiAssistant.flushPendingWrites()
         monitor.shutdown()
-        ops.stop()
+        // TF-OPS-PARK：未初始化过运维中心时不做任何收尾（也不触发其惰性构造）
+        if didInitializeOps {
+            ops.stop()
+        }
         // TF-FMTS D-4：传输管理器的所有者是 AppState（应用级），**只在这里**停机。
         // 关窗/关标签都不调用它 —— 否则会误停其他窗口正在用的共享管理器。
         // 语义：停止接收新任务 + 运行中任务落库为 interrupted（下次启动可续），

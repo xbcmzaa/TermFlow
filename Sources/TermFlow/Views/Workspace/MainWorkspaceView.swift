@@ -416,9 +416,7 @@ struct MainWorkspaceView: View {
         if env["TERMFLOW_VERIFY_USER_COLLAPSE"] == "1" {
             appState.rightSidebar.userCollapse()
         }
-        if env["TERMFLOW_VERIFY_OPEN_OPS"] == "1" {
-            appState.rightSidebar.userShow(.ops)
-        }
+        // TF-OPS-PARK：TERMFLOW_VERIFY_OPEN_OPS 已随运维模块撤下（旧入口不再响应）
         // 命令面板外观核对（无遮罩后背景应保持原亮度）
         if env["TERMFLOW_VERIFY_OPEN_PALETTE"] == "1" {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { showCommandPalette = true }

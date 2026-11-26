@@ -78,10 +78,8 @@ struct RightSidebarView: View {
                     .allowsHitTesting(page == .assistant)
                     .accessibilityHidden(page != .assistant)
 
-                OpsCenterView(store: appState.ops, appState: appState)
-                    .opacity(page == .ops ? 1 : 0)
-                    .allowsHitTesting(page == .ops)
-                    .accessibilityHidden(page != .ops)
+                // TF-OPS-PARK：运维中心已从主产品撤下，不再构建其视图，
+                // 也不再触发 AppState.ops 的惰性初始化。
             }
             .frame(width: page == nil ? 0 : contentWidth)
             .frame(maxHeight: .infinity)
@@ -110,8 +108,7 @@ struct RightSidebarView: View {
                                  }
                              },
                              onOpenPalette: onOpenPalette,
-                             aiOps: appState.aiOps,
-                             ops: appState.ops)
+                             aiOps: appState.aiOps)
         }
         .frame(width: (page == nil ? 0 : contentWidth) + 10 + TermFlowPalette.rightRailWidth)
         .frame(maxHeight: .infinity)
@@ -141,7 +138,6 @@ private struct RightSidebarRail: View {
     var onOpenPalette: () -> Void = {}
     /// AI 后台任务关注标记的数据源（只读观察，不触发执行）
     @ObservedObject var aiOps: AIOpsCoordinator
-    @ObservedObject var ops: OpsCenterStore
     @ObservedObject private var settings = TerminalSettings.shared
     /// v0.37.0：订阅快捷键注册表，改绑后命令面板提示即时同步
     @ObservedObject private var shortcuts = ShortcutStore.shared
@@ -206,7 +202,7 @@ private struct RightSidebarRail: View {
             }
             .overlay(alignment: .topTrailing) {
                 if item == .assistant && settings.aiAssistantEnabled {
-                    RailAttentionBadge(aiOps: aiOps, ops: ops)
+                    RailAttentionBadge(aiOps: aiOps)
                 }
             }
         }
@@ -215,14 +211,14 @@ private struct RightSidebarRail: View {
     }
 }
 
-/// 右栏 AI 入口的关注标记：面板收起后仍能发现运行中 / 等待审批的 AI 与运维任务。
+/// 右栏 AI 入口的关注标记：面板收起后仍能发现运行中 / 等待审批的 AI 任务。
 /// 数据只读自现有协调器，不新增轮询、不触发任何执行。
+/// TF-OPS-PARK：运维任务的待审批数不再计入（模块已撤下，不启动其运行时）。
 private struct RailAttentionBadge: View {
     @ObservedObject var aiOps: AIOpsCoordinator
-    @ObservedObject var ops: OpsCenterStore
 
     private var awaitingApproval: Int {
-        aiOps.approvals.pendingRequests.count + ops.runtime.pendingApprovals.count
+        aiOps.approvals.pendingRequests.count
     }
 
     private var running: Int {

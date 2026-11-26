@@ -10,7 +10,8 @@ import SwiftUI
 enum RightSidebarPage: String, CaseIterable, Identifiable {
     case monitor
     case assistant
-    case ops
+    // TF-OPS-PARK：运维模块已从主产品撤下，代码与数据保留在 feature/ops-module-parked。
+    // 旧的持久化值 "ops" 会因无法匹配而回落到默认页（见 loadPersisted）。
 
     var id: String { rawValue }
 
@@ -19,7 +20,6 @@ enum RightSidebarPage: String, CaseIterable, Identifiable {
         switch self {
         case .monitor: return "监控"
         case .assistant: return "AI"
-        case .ops: return "运维"
         }
     }
 
@@ -27,7 +27,6 @@ enum RightSidebarPage: String, CaseIterable, Identifiable {
         switch self {
         case .monitor: return "waveform.path.ecg"
         case .assistant: return "sparkles"
-        case .ops: return "wrench.and.screwdriver"
         }
     }
 
@@ -35,7 +34,6 @@ enum RightSidebarPage: String, CaseIterable, Identifiable {
         switch self {
         case .monitor: return "实时监控"
         case .assistant: return "AI 助手"
-        case .ops: return "运维中心（健康、告警、自动化、部署、知识库）"
         }
     }
 

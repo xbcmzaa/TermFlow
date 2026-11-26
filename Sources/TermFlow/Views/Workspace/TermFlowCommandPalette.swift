@@ -146,12 +146,6 @@ struct TermFlowCommandPalette: View {
             action: { appState.rightSidebar.userShow(.monitor) }
         ))
         list.append(PaletteEntry(
-            group: "工作区", icon: "wrench.and.screwdriver",
-            title: "打开运维中心", subtitle: "健康分析、告警、自动化、部署与知识库",
-            shortcut: nil, disabledNote: nil,
-            action: { appState.rightSidebar.userShow(.ops) }
-        ))
-        list.append(PaletteEntry(
             group: "工作区", icon: "terminal",
             title: "快捷命令设置", subtitle: "在设置中管理命令库与命令补全行为",
             shortcut: nil, disabledNote: nil,

@@ -8,7 +8,7 @@ import SwiftTerm
 //
 // 验证对象：网络提示符形态切分通道（PromptModeDetector.networkInputContext）——
 // 生产控制器网络分支与本验证共用同一条代码路径（结论直接代表生产行为）。
-// OSC 133 通道对网络设备不适用（设备不发 133 序列），场景 0 先证伪。
+// 不依赖远端 Shell Integration / OSC 133。
 //
 // 十类场景（§2.6）逐一验证；验证不通过的场景将阻断 Phase B 挂载（门控）。
 // 本文件为验证基建（测试 target），不进生产二进制、不挂任何补全 UI。
@@ -101,25 +101,13 @@ extension Array {
     }
 }
 
-// MARK: - Phase A 场景集（§2.6 十类 + OSC 133 通道证伪）
+// MARK: - Phase A 场景集（§2.6 十类）
 
 @Suite("Phase A·Raw 输入重建逐场景验证（十类，产出结论表）")
 @MainActor
 struct RawInputReconstructionProbeTests {
 
     private var probe: RawInputReconstructionProbe { RawInputReconstructionProbe() }
-
-    // MARK: 场景 0：OSC 133 通道对网络设备不适用（证伪——Raw 场景只有启发式一条路）
-
-    @Test("OSC 133 通道：网络设备字节流不激活语义输入（Raw 场景唯一重建路径为提示符切分）")
-    func osc133NotActiveForNetworkStreams() {
-        let probe = self.probe
-        probe.feed("<H1> display version\r\n11:00:00\r\n<H1> ")
-        #expect(probe.view.termFlowSemanticInputActive == false,
-                "网络设备不发 OSC 133——语义输入恒不激活（Raw 场景只有提示符切分通道）")
-        #expect(probe.view.termFlowInputContext() == nil,
-                "OSC 133 精确重建在网络流上必须不可用（不得猜测）")
-    }
 
     // MARK: 场景 ①：正常回显
 

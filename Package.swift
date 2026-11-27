@@ -89,8 +89,6 @@ let package = Package(
                 .process("Resources/CommandSpecs"),
                 // 网络设备补全知识库（v0.32.0：四厂商独立维护，不与 Shell 命令库合并）
                 .process("Resources/NetworkCommandSpecs"),
-                // 服务商官方 Logo（128pt PNG，仅用于「模型管理」的服务商宫格）
-                .process("Resources/ProviderLogos"),
                 // Phase 9：页签栏液态玻璃透镜的折射着色器（编译为 default.metallib）
                 .process("Resources/Shaders.metal")
             ]

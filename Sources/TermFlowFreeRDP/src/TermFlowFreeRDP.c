@@ -140,6 +140,7 @@ struct TFRDPEngine {
 	uint64_t pendingResizeSinceMs;
 	int32_t lastSentW, lastSentH;
 	uint32_t lastSentScale;
+	BOOL forceResize; /* 手动兜底：跳过 lastSent 去重，允许同目标重试 */
 
 	/* 剪贴板（Phase 3：首版仅 UTF-8 文本双向）：cliprdr 通道上下文。
 	   生命周期：RDP 线程通道 connected/disconnected 事件在 clipMutex 内写；
@@ -1489,7 +1490,7 @@ static void tf_flush_input(TFRDPEngine* e) {
 	}
 }
 
-/* ---------- 动态分辨率（RDP 线程侧：500ms 去抖 + 尺寸去重） ---------- */
+/* ---------- 动态分辨率（RDP 线程侧：500ms 静默去抖 + 尺寸/缩放去重） ---------- */
 
 static void tf_process_resize(TFRDPEngine* e) {
 	if (!e->disp || e->pendingResizeW <= 0 || e->pendingResizeH <= 0)
@@ -1504,7 +1505,7 @@ static void tf_process_resize(TFRDPEngine* e) {
 	const BOOL firstOfConnection = (e->lastSentW == 0 && e->lastSentH == 0);
 	if (firstOfConnection && e->dispReadyMs != 0 && now - e->dispReadyMs < 300)
 		return;
-	/* SDL 客户端 RESIZE_MIN_DELAY=500ms：拖动结束后才发，避免连续 resize 风暴 */
+	/* 500ms 静默窗口：目标最后一次变化后 500ms 才发，避免拖动中反复 resize */
 	if (!firstOfConnection && now - e->pendingResizeSinceMs < 500)
 		return;
 	/* v0.28.43：服务器把桌面尺寸对齐到偶数，视图测量常带 ±1px 抖动。把待发尺寸
@@ -1521,8 +1522,10 @@ static void tf_process_resize(TFRDPEngine* e) {
 			}
 		}
 	}
-	/* 去重含 scale：仅缩放档变化（同尺寸）也必须下发（v0.28.38） */
-	if (e->pendingResizeW == e->lastSentW && e->pendingResizeH == e->lastSentH
+	/* 去重含 scale：仅缩放档变化（同尺寸）也必须下发（v0.28.38）。
+	   forceResize=TRUE 时跳过，允许用户手动重试相同目标。 */
+	if (!e->forceResize
+	    && e->pendingResizeW == e->lastSentW && e->pendingResizeH == e->lastSentH
 	    && e->pendingScalePercent == e->lastSentScale) {
 		e->pendingResizeW = 0;
 		e->pendingResizeH = 0;
@@ -1557,20 +1560,33 @@ static void tf_process_resize(TFRDPEngine* e) {
 	e->pendingResizeW = 0;
 	e->pendingResizeH = 0;
 	e->pendingResizeSinceMs = 0;
+	e->forceResize = FALSE;
 }
 
-void tfrdp_engine_request_resize(TFRDPEngine* engine, int32_t width, int32_t height,
-                                 uint32_t desktop_scale_percent) {
+void tfrdp_engine_request_resize_ex(TFRDPEngine* engine, int32_t width, int32_t height,
+                                    uint32_t desktop_scale_percent, bool force) {
 	if (!engine || width <= 0 || height <= 0)
 		return;
 	/* 输入队列锁复用为待发尺寸锁（两者均为低频主线程写入，RDP 线程 10ms 轮询） */
 	pthread_mutex_lock(&engine->inputMutex);
-	if (engine->pendingResizeW == 0)
+	/* 静默去抖：目标每次变化都重新计时；只有尺寸/缩放稳定 500ms 后才发送一次。
+	   重复上报同一目标不重置计时，避免拖动期间每 500ms 发一轮。 */
+	const BOOL targetChanged = engine->pendingResizeW != width
+		|| engine->pendingResizeH != height
+		|| engine->pendingScalePercent != desktop_scale_percent;
+	if (engine->pendingResizeW == 0 || targetChanged)
 		engine->pendingResizeSinceMs = GetTickCount64();
 	engine->pendingResizeW = width;
 	engine->pendingResizeH = height;
 	engine->pendingScalePercent = desktop_scale_percent;
+	if (force)
+		engine->forceResize = TRUE;
 	pthread_mutex_unlock(&engine->inputMutex);
+}
+
+void tfrdp_engine_request_resize(TFRDPEngine* engine, int32_t width, int32_t height,
+                                 uint32_t desktop_scale_percent) {
+	tfrdp_engine_request_resize_ex(engine, width, height, desktop_scale_percent, FALSE);
 }
 
 /* ---------- 剪贴板公共 API（主线程；持 clipMutex 防通道断开竞态） ---------- */

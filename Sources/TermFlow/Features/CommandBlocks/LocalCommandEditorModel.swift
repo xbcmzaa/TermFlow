@@ -1,7 +1,7 @@
 import Foundation
 import Combine
 
-// MARK: - 本地多行命令编辑器模型（TF-SSH-COMMAND-BLOCKS 功能 A）
+// MARK: - 本地多行命令编辑器模型（纯本地能力，不依赖远端 Shell Integration）
 //
 // 输入先在本地完成，按 Enter 时一次性提交整段文本给 SSH 通道；
 // 不由客户端拆分命令、不添加 bash -c 包装、不修改换行。

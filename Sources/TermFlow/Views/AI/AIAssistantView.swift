@@ -1138,7 +1138,7 @@ struct AIAssistantView: View {
 
     // MARK: 模型按钮视觉（厂商徽标 + 模型简称）
 
-    /// 按钮内徽标：优先用模型管理页同款官方厂商 logo（Resources/ProviderLogos），
+    /// 按钮内徽标：预设服务商使用品牌色 + 字标（`ProviderMark`），
     /// 预设未匹配（自定义服务商）时退回字母方块
     private var modelBadge: some View {
         Group {

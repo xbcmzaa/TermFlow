@@ -140,6 +140,10 @@ final class RDPLauncher {
     @discardableResult
     func launch(password: String, mode: LaunchMode = .session(pinnedFingerprintSHA256: nil)) -> String? {
         guard let executable = injectedExecutableURL ?? Self.executableURL else {
+            DiagnosticLog.warning(.rdp, event: "rdp_engine_missing",
+                                  message: "FreeRDP engine not found",
+                                  errorCode: "engine_missing",
+                                  correlation: config.id)
             return "未检测到 FreeRDP 引擎"
         }
         if let process, process.isRunning {
@@ -148,6 +152,11 @@ final class RDPLauncher {
         }
 
         let legacy = Self.isLegacyModeEnabled && mode != .probe
+        DiagnosticLog.info(.rdp, event: "rdp_launch_started",
+                           message: "RDP launch started",
+                           correlation: config.id,
+                           fields: [.publicValue("mode", mode == .probe ? "probe" : "session"),
+                                    .publicValue("legacy", legacy ? "true" : "false")])
         let process = Process()
         process.executableURL = executable
         switch mode {
@@ -226,6 +235,10 @@ final class RDPLauncher {
             cleanupProbeTemp()
             askpassServer?.stop()
             askpassServer = nil
+            DiagnosticLog.error(.rdp, event: "rdp_launch_failed",
+                                message: "FreeRDP process launch failed",
+                                errorCode: "process_start_failed",
+                                correlation: config.id)
             return "无法启动 FreeRDP：\(error.localizedDescription)"
         }
         self.process = process
@@ -241,6 +254,8 @@ final class RDPLauncher {
 
         // 退出分类（terminationHandler 后台线程 → 切主线程落状态）
         let isProbe = mode == .probe
+        let diagnosticSessionID = config.id
+        let diagnosticLaunchTime = launchedAt ?? Date()
         process.terminationHandler = { [weak self] finished in
             let lines = capture.snapshot
             let outcome = Self.classify(terminationReason: finished.terminationReason,
@@ -248,6 +263,15 @@ final class RDPLauncher {
                                         stderrLines: lines,
                                         isProbe: isProbe)
             let errorLines = Self.errorDetail(from: lines)
+            let diagnosticDuration = Date().timeIntervalSince(diagnosticLaunchTime)
+            DiagnosticLog.log(isProbe ? .info : .notice,
+                              module: .rdp,
+                              event: isProbe ? "rdp_probe_ended" : "rdp_session_ended",
+                              message: isProbe ? "RDP probe ended" : "RDP session ended",
+                              errorCode: nil,
+                              correlation: diagnosticSessionID,
+                              fields: [.publicValue("outcome", Self.diagnosticOutcomeToken(outcome)),
+                                       .publicValue("duration_seconds", String(format: "%.1f", diagnosticDuration))])
             Task { @MainActor in
                 guard let self else { return }
                 // probe：收割 PEM → 清理临时目录 → 唤醒 runProbe
@@ -545,6 +569,17 @@ final class RDPLauncher {
             return .securityNegotiationFailed
         }
         return .connectFailed
+    }
+
+    /// 退出分类的稳定诊断标识（不包含任何错误原文）。
+    nonisolated static func diagnosticOutcomeToken(_ outcome: RDPConnectionOutcome) -> String {
+        switch outcome {
+        case .exitedCleanly: return "exited_cleanly"
+        case .credentialsRejected: return "credentials_rejected"
+        case .securityNegotiationFailed: return "security_negotiation_failed"
+        case .connectFailed: return "connect_failed"
+        case .cancelled: return "cancelled"
+        }
     }
 
     /// 分类依据的关键行（ERROR 级，尾部 3 行——P1 认证 UI 展示原文）

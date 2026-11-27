@@ -324,6 +324,16 @@ final class SFTPSession: ObservableObject, Identifiable {
     private var pendingListPath: String?
     private var activeListPath: String?
     private var listingRequestID = 0
+    /// 手动刷新：跳过缓存直接读远端
+    private var pendingForceRefresh = false
+    /// 登录后 realpath(".") 的结果（`list(".")` 用它直接命中缓存，避免每次都走网络）
+    private var homePath: String?
+
+    /// 当前展示内容来自过期缓存、后台刷新尚未收尾（Phase 3）。
+    /// 只作提示，不把旧缓存伪装成最新远端数据。
+    @Published private(set) var isShowingStaleDirectory = false
+    /// 本会话最近 256 次目录展示耗时（诊断/性能报告用）
+    private(set) var directoryLoadTimings: [DirectoryLoadTiming] = []
 
     /// 连接代号：每次成功建立连接 +1。
     /// 用途（D-3）：目标隔离解除必须能证明「旧的传输通道已经不存在」——
@@ -360,16 +370,30 @@ final class SFTPSession: ObservableObject, Identifiable {
     func connect() {
         guard phase == .idle, !userClosed else { return }
         phase = .connecting
+        DiagnosticLog.info(.sftp, event: "sftp_connect_started",
+                           message: "SFTP session connecting",
+                           correlation: id)
         operationTask = Task {
             do {
                 let home = try await performConnect()
+                homePath = home
                 connectionGeneration = SessionGenerationRegistry.next(for: config.id)
                 phase = .connected
+                isShowingStaleDirectory = false
+                DiagnosticLog.info(.sftp, event: "sftp_connected",
+                                   message: "SFTP session established",
+                                   correlation: id)
                 await list(preferredInitialPath ?? home)
             } catch {
+                // 连接失败：清掉可能残留的目录缓存/预加载，避免下次连上后展示旧连接的内容
+                DirectoryCacheCleanup.purge(sessionID: id)
                 phase = .failed(error is HostKeyRejected
                     ? "主机密钥校验失败：连接被拒绝"
                     : error.localizedDescription)
+                DiagnosticLog.error(.sftp, event: "sftp_connect_failed",
+                                    message: "SFTP session failed",
+                                    errorCode: TerminalSession.diagnosticErrorCode(for: error),
+                                    correlation: id)
             }
         }
     }
@@ -382,9 +406,16 @@ final class SFTPSession: ObservableObject, Identifiable {
         listTask = nil
         pendingListPath = nil
         activeListPath = nil
+        pendingForceRefresh = false
         listing = false
+        isShowingStaleDirectory = false
+        // 缓存与预加载属于数据层：断线即清理，绝不让旧会话数据污染下一次连接
+        DirectoryCacheCleanup.purge(sessionID: id)
         Task { await self.performDisconnectClose() }
         phase = .closed
+        DiagnosticLog.info(.sftp, event: "sftp_disconnected_by_user",
+                           message: "SFTP session closed by user",
+                           correlation: id)
     }
 
     /// 关闭动作整体在 nonisolated 域执行，避免 non-Sendable 客户端引用跨域发送
@@ -418,45 +449,131 @@ final class SFTPSession: ObservableObject, Identifiable {
     // MARK: - 远程目录操作（MainActor 入口 → nonisolated 执行域）
 
     func list(_ path: String) {
+        list(path, forceRefresh: false)
+    }
+
+    /// 打开目录。缓存优先（Phase 3）：
+    ///  - 有效缓存：立即展示，不发网络请求；
+    ///  - 过期缓存：先展示旧内容，再后台刷新（不闪屏、不把旧内容当最新数据）；
+    ///  - 未命中：走原有远端加载流程，成功后写入缓存。
+    func list(_ path: String, forceRefresh: Bool) {
         guard !userClosed else { return }
+        let resolvedRequest = (path == "." && homePath != nil) ? homePath! : path
+        let canonical = RemotePathCanonicalizer.canonical(resolvedRequest)
         // D-9：不再「正在列举就丢弃本次请求」。策略是**最新请求优先**：
         //  - 同目录重复刷新合并到在途请求里（不产生额外往返）；
         //  - 跨目录切换排队，旧请求的结果不会覆盖新目录（按请求号判定）。
-        if listing, path == activeListPath { return }
-        pendingListPath = path
+        if !forceRefresh, listing, canonical == activeListPath { return }
+        pendingListPath = canonical
+        if forceRefresh { pendingForceRefresh = true }
         listingRequestID += 1
         startListingIfIdle()
     }
 
     private func startListingIfIdle() {
-        guard !listing, let path = pendingListPath else { return }
+        guard !listing, let requested = pendingListPath else { return }
         pendingListPath = nil
+        let forceRefresh = pendingForceRefresh
+        pendingForceRefresh = false
         listing = true
         statusMessage = nil
-        activeListPath = path
+        activeListPath = requested
         let requestID = listingRequestID
+        let startedAt = ContinuousClock.now
+        let sessionID = id
+        let generation = connectionGeneration
+
+        if !forceRefresh {
+            switch RemoteDirectoryCache.shared.lookup(sessionID: sessionID, path: requested) {
+            case .fresh(let snapshot):
+                if requestID == listingRequestID {
+                    currentPath = snapshot.path
+                    entries = snapshot.entries
+                    isShowingStaleDirectory = false
+                    scheduleVisiblePrefetch(path: snapshot.path, entries: snapshot.entries)
+                }
+                noteDirectoryApplied(kind: .cacheHit, path: snapshot.path, startedAt: startedAt)
+                finishListing()
+                return
+
+            case .stale(let snapshot):
+                // 先展示缓存，再后台刷新；失败时保留旧内容并如实提示
+                if requestID == listingRequestID {
+                    currentPath = snapshot.path
+                    entries = snapshot.entries
+                    isShowingStaleDirectory = true
+                }
+                noteDirectoryApplied(kind: .cacheStale, path: snapshot.path, startedAt: startedAt)
+                listTask = Task { [weak self] in
+                    guard let self else { return }
+                    defer { self.finishListing() }
+                    do {
+                        let result = try await self.loadDirectoryFromRemote(requested)
+                        // 会话身份校验：旧连接/已断线的结果绝不能写回当前页面
+                        guard generation == self.connectionGeneration, self.phase == .connected else { return }
+                        RemoteDirectoryCache.shared.store(sessionID: sessionID,
+                                                          path: result.resolvedPath,
+                                                          entries: result.entries,
+                                                          token: result.writeToken)
+                        self.noteDirectoryApplied(kind: .staleRevalidated,
+                                                  path: result.resolvedPath,
+                                                  startedAt: startedAt)
+                        guard requestID == self.listingRequestID else { return }
+                        self.currentPath = result.resolvedPath
+                        self.entries = result.entries
+                        self.isShowingStaleDirectory = false
+                        self.scheduleVisiblePrefetch(path: result.resolvedPath, entries: result.entries)
+                    } catch {
+                        guard requestID == self.listingRequestID else { return }
+                        // 后台刷新失败：旧缓存继续展示，明确标记失败状态，可手动重试
+                        self.isShowingStaleDirectory = true
+                        self.statusMessage = "后台刷新失败，当前显示的是缓存内容：\(error.localizedDescription)"
+                        RemoteDirectoryCache.shared.recordFailure()
+                    }
+                }
+                return
+
+            case .miss:
+                break
+            }
+        }
+
         listTask = Task { [weak self] in
             guard let self else { return }
+            defer { self.finishListing() }
             do {
-                let (resolved, items) = try await self.performList(path)
+                let result = try await self.loadDirectoryFromRemote(requested)
+                guard generation == self.connectionGeneration, self.phase == .connected else { return }
+                RemoteDirectoryCache.shared.store(sessionID: sessionID,
+                                                  path: result.resolvedPath,
+                                                  entries: result.entries,
+                                                  token: result.writeToken)
+                self.noteDirectoryApplied(kind: .network,
+                                          path: result.resolvedPath,
+                                          startedAt: startedAt)
                 // 只有最新一次请求可以落到 UI 上：旧请求晚到也不能覆盖新目录
-                if requestID == self.listingRequestID {
-                    self.currentPath = resolved
-                    self.entries = items
-                }
+                guard requestID == self.listingRequestID else { return }
+                self.currentPath = result.resolvedPath
+                self.entries = result.entries
+                self.isShowingStaleDirectory = false
+                self.scheduleVisiblePrefetch(path: result.resolvedPath, entries: result.entries)
             } catch {
-                if requestID == self.listingRequestID {
-                    self.statusMessage = "读取目录失败：\(error.localizedDescription)"
-                }
+                guard requestID == self.listingRequestID else { return }
+                self.statusMessage = "读取目录失败：\(error.localizedDescription)"
+                RemoteDirectoryCache.shared.recordFailure()
             }
-            self.listing = false
-            self.activeListPath = nil
-            self.startListingIfIdle()
         }
     }
 
+    private func finishListing() {
+        listing = false
+        activeListPath = nil
+        startListingIfIdle()
+    }
+
     func refresh() {
-        list(currentPath)
+        // 手动刷新：强制重新读取远端（跳过缓存），旧内容保留到新结果到达
+        list(currentPath, forceRefresh: true)
     }
 
     func enter(_ entry: RemoteEntry) {
@@ -470,6 +587,94 @@ final class SFTPSession: ObservableObject, Identifiable {
         list(parent.isEmpty ? "/" : parent)
     }
 
+    // MARK: - 预加载与缓存联动（TF-SFTP-DIRECTORY-PREFETCH）
+
+    /// 远端列目录（用户请求走统一调度器：与同键在途预加载合并，避免重复往返）
+    private func loadDirectoryFromRemote(_ path: String) async throws -> DirectoryListingResult {
+        try await DirectoryPrefetchScheduler.shared.fetch(self, path: path, priority: .user)
+    }
+
+    /// 当前目录展示完成后，预加载可见区域内的子文件夹（不递归孙级）。
+    /// 有效缓存由调度器直接跳过，不会重复请求。
+    private func scheduleVisiblePrefetch(path: String, entries: [RemoteEntry]) {
+        guard phase == .connected, !userClosed else { return }
+        let limit = Self.visiblePrefetchLimit
+        var scheduled = 0
+        for entry in entries where entry.isDirectory {
+            guard scheduled < limit else { break }
+            scheduled += 1
+            DirectoryPrefetchScheduler.shared.prefetch(self,
+                                                       path: entry.absolutePath,
+                                                       priority: .visible)
+        }
+    }
+
+    /// 悬停/键盘选中文件夹时的意图预加载（防抖由调度器统一处理）
+    func prefetchIntent(_ entry: RemoteEntry) {
+        guard entry.isDirectory, phase == .connected, !userClosed else { return }
+        DirectoryPrefetchScheduler.shared.scheduleIntent(self, path: entry.absolutePath)
+    }
+
+    /// 单目录缓存失效：同时取消该目录尚未开始的预加载，避免旧结果回填
+    private func invalidateDirectory(_ path: String) {
+        let canonical = RemotePathCanonicalizer.canonical(path)
+        RemoteDirectoryCache.shared.invalidate(sessionID: id, path: canonical)
+        DirectoryPrefetchScheduler.shared.cancel(self, path: canonical)
+    }
+
+    /// 目录子树失效（删除/重命名文件夹）
+    private func invalidateDirectorySubtree(_ path: String) {
+        let canonical = RemotePathCanonicalizer.canonical(path)
+        RemoteDirectoryCache.shared.invalidateSubtree(sessionID: id, path: canonical)
+        DirectoryPrefetchScheduler.shared.cancel(self, path: canonical)
+    }
+
+    /// 外部已确认远端目录发生变化（如 remoteToRemote 的目标端写入）时失效缓存。
+    /// 只处理数据层，不改变当前页面展示，也不取消任何真实传输任务。
+    func invalidateRemoteDirectoryCache(_ path: String, includeSubtree: Bool = false) {
+        if includeSubtree {
+            invalidateDirectorySubtree(path)
+        } else {
+            invalidateDirectory(path)
+        }
+    }
+
+    private func elapsedSeconds(since start: ContinuousClock.Instant) -> TimeInterval {
+        let duration = ContinuousClock.now - start
+        return Double(duration.components.seconds)
+            + Double(duration.components.attoseconds) / 1_000_000_000_000_000_000
+    }
+
+    /// 记录一次目录展示（全局缓存指标 + 本会话耗时日志）
+    private func noteDirectoryApplied(kind: DirectoryLoadKind,
+                                      path: String,
+                                      startedAt: ContinuousClock.Instant) {
+        let seconds = elapsedSeconds(since: startedAt)
+        RemoteDirectoryCache.shared.recordLoad(kind: kind, latency: seconds)
+        directoryLoadTimings.append(DirectoryLoadTiming(path: path, kind: kind, seconds: seconds))
+        if directoryLoadTimings.count > 256 {
+            directoryLoadTimings.removeFirst(directoryLoadTimings.count - 256)
+        }
+        // 目录读取结果：只记录来源与耗时，不记录完整远端路径
+        let source: String
+        switch kind {
+        case .cacheHit: source = "cache_hit"
+        case .cacheStale: source = "cache_stale"
+        case .network: source = "network"
+        case .staleRevalidated: source = "stale_revalidated"
+        }
+        DiagnosticLog.info(.sftp, event: "sftp_directory_listed",
+                           message: "Directory listing completed",
+                           correlation: id,
+                           fields: [.publicValue("listing_source", source),
+                                    .count("entries", entries.count),
+                                    .duration("duration", milliseconds: Int(seconds * 1000))])
+    }
+
+    /// 单次目录展示最多预加载多少个子文件夹（近似「可见区域」；
+    /// 精确视口未接线，按展示顺序取前 N 个，见已知限制）
+    private static let visiblePrefetchLimit = 8
+
     func makeDirectory(named name: String, in parent: String? = nil) {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
@@ -477,8 +682,16 @@ final class SFTPSession: ObservableObject, Identifiable {
         operationTask = Task {
             do {
                 try await performMkdir(target)
+                DiagnosticLog.info(.sftp, event: "sftp_directory_created",
+                                   message: "Remote directory created",
+                                   correlation: self.id)
+                invalidateDirectory(parent ?? currentPath)
                 await refresh()
             } catch {
+                DiagnosticLog.error(.sftp, event: "sftp_directory_create_failed",
+                                    message: "Remote directory creation failed",
+                                    errorCode: "operation_failed",
+                                    correlation: self.id)
                 statusMessage = "新建文件夹失败：\(error.localizedDescription)"
             }
         }
@@ -492,8 +705,16 @@ final class SFTPSession: ObservableObject, Identifiable {
         operationTask = Task {
             do {
                 try await performCreateFile(target)
+                DiagnosticLog.info(.sftp, event: "sftp_file_created",
+                                   message: "Remote file created",
+                                   correlation: self.id)
+                invalidateDirectory(parent ?? currentPath)
                 await refresh()
             } catch {
+                DiagnosticLog.error(.sftp, event: "sftp_file_create_failed",
+                                    message: "Remote file creation failed",
+                                    errorCode: "operation_failed",
+                                    correlation: self.id)
                 statusMessage = "新建文件失败：\(error.localizedDescription)"
             }
         }
@@ -505,7 +726,21 @@ final class SFTPSession: ObservableObject, Identifiable {
             for entry in entries {
                 do {
                     try await performDelete(entry)
+                    DiagnosticLog.info(.sftp, event: "sftp_delete_completed",
+                                       message: "Remote item deleted",
+                                       correlation: self.id,
+                                       fields: [.publicValue("is_directory",
+                                                             entry.isDirectory ? "true" : "false")])
+                    // 父目录内容变化；目录子树缓存一并失效（Phase 4）
+                    invalidateDirectory(RemotePathCanonicalizer.parent(of: entry.absolutePath))
+                    if entry.isDirectory {
+                        invalidateDirectorySubtree(entry.absolutePath)
+                    }
                 } catch {
+                    DiagnosticLog.error(.sftp, event: "sftp_delete_failed",
+                                        message: "Remote item deletion failed",
+                                        errorCode: "operation_failed",
+                                        correlation: self.id)
                     statusMessage = "删除 \(entry.name) 失败：\(error.localizedDescription)"
                 }
             }
@@ -520,8 +755,22 @@ final class SFTPSession: ObservableObject, Identifiable {
         operationTask = Task {
             do {
                 try await performRename(entry.absolutePath, to: target)
+                DiagnosticLog.info(.sftp, event: "sftp_rename_completed",
+                                   message: "Remote item renamed",
+                                   correlation: self.id)
+                // 跨目录重命名：源目录与目标目录都要失效
+                invalidateDirectory(RemotePathCanonicalizer.parent(of: entry.absolutePath))
+                invalidateDirectory(RemotePathCanonicalizer.parent(of: target))
+                if entry.isDirectory {
+                    invalidateDirectorySubtree(entry.absolutePath)
+                    invalidateDirectorySubtree(target)
+                }
                 await refresh()
             } catch {
+                DiagnosticLog.error(.sftp, event: "sftp_rename_failed",
+                                    message: "Remote item rename failed",
+                                    errorCode: "operation_failed",
+                                    correlation: self.id)
                 statusMessage = "重命名失败：\(error.localizedDescription)"
             }
         }
@@ -536,6 +785,9 @@ final class SFTPSession: ObservableObject, Identifiable {
     func upload(local url: URL, to remoteDir: String? = nil,
                 origin: TransferOrigin = .unattributed) {
         let targetDir = remoteDir ?? currentPath
+        DiagnosticLog.info(.sftp, event: "sftp_upload_requested",
+                           message: "Upload requested",
+                           correlation: id)
         // D-6：目录枚举在后台执行，入队本身是异步的
         Task { await TransferManager.shared.enqueueUpload(local: url, to: targetDir,
                                                          session: self, origin: origin) }
@@ -544,6 +796,10 @@ final class SFTPSession: ObservableObject, Identifiable {
     /// 下载远程条目到本地目录（目录递归展开）
     func download(_ entries: [RemoteEntry], to localDir: URL,
                   origin: TransferOrigin = .unattributed) {
+        DiagnosticLog.info(.sftp, event: "sftp_download_requested",
+                           message: "Download requested",
+                           correlation: id,
+                           fields: [.count("items", entries.count)])
         Task { [weak self] in
             guard let self else { return }
             await TransferManager.shared.enqueueDownload(entries: entries,
@@ -562,10 +818,15 @@ final class SFTPSession: ObservableObject, Identifiable {
     /// 旧视图（SFTPBrowserView / TransferQueueBar）继续读 `transfers`，无需同步改造。
     /// 禁止在此之外直接写 `transfers`。
     func applyMirror(_ job: TransferJob) {
+        let previousState = transfers.first(where: { $0.id == job.id })?.state
         if let idx = transfers.firstIndex(where: { $0.id == job.id }) {
             transfers[idx] = job
         } else {
             transfers.append(job)
+        }
+        // 传输进入终态：只有远端实际变化时才失效对应目录缓存（不取消任何真实传输）
+        if Self.isRemoteMutationTerminal(job.state), previousState != job.state {
+            handleRemoteMutation(job)
         }
         // 滚动清理：终态任务最多保留 200 条，避免长会话内存增长
         if transfers.count > 200 {
@@ -574,6 +835,38 @@ final class SFTPSession: ObservableObject, Identifiable {
                 let keep = Set(terminal.suffix(150).map(\.id))
                 transfers.removeAll { $0.isTerminal && !keep.contains($0.id) }
             }
+        }
+    }
+
+    /// 缓存一致性终态判定（含 interrupted：退出/断线时可能已写入部分内容）
+    private static func isRemoteMutationTerminal(_ state: TransferJob.State) -> Bool {
+        switch state {
+        case .done, .failed, .cancelled, .interrupted: return true
+        default: return false
+        }
+    }
+
+    /// 传输终止后的远端缓存一致性处理（Phase 4 + TF-SFTP-PREFETCH-CONSISTENCY）。
+    /// - 下载/本机复制不改变远端；
+    /// - 上传成功一定改变目标目录；上传失败/取消/中断若已写入字节，可能留下临时文件或部分内容；
+    /// - 跨主机 remoteToRemote 由 TransferManager 按目标会话分别失效（见 `targetSessions`）。
+    private func handleRemoteMutation(_ job: TransferJob) {
+        switch job.kind {
+        case .upload:
+            guard let target = job.targetPath ?? job.remotePath else { return }
+            switch job.state {
+            case .done:
+                invalidateDirectory(RemotePathCanonicalizer.parent(of: target))
+            case .failed, .cancelled, .interrupted:
+                // 已写入过字节说明远端可能发生实际变化（临时文件/部分内容）
+                if job.transferredBytes > 0 {
+                    invalidateDirectory(RemotePathCanonicalizer.parent(of: target))
+                }
+            default:
+                break
+            }
+        case .download, .localCopy, .remoteToRemote:
+            break
         }
     }
 
@@ -634,6 +927,9 @@ final class SFTPSession: ObservableObject, Identifiable {
                     $0.bytesPerSecond = 0
                 }
                 speedSamples[jobID] = nil
+                if job.kind == .upload, let remotePath = job.remotePath {
+                    invalidateDirectory(RemotePathCanonicalizer.parent(of: remotePath))
+                }
                 await refresh()
             } catch {
                 updateJob(jobID) { $0.state = .failed(error.localizedDescription); $0.bytesPerSecond = 0 }
@@ -647,6 +943,8 @@ final class SFTPSession: ObservableObject, Identifiable {
         operationTask = Task {
             do {
                 try await performChmod(entry.absolutePath, mode: mode)
+                // 权限位属于目录列表内容：失效所在目录，避免下次打开读到旧权限
+                invalidateDirectory(RemotePathCanonicalizer.parent(of: entry.absolutePath))
                 await refresh()
             } catch {
                 statusMessage = "修改权限失败：\(error.localizedDescription)"
@@ -1063,6 +1361,32 @@ extension SFTPSession {
         } else {
             _ = try? await sftpClient.remove(at: path)
         }
+    }
+}
+
+// MARK: - 目录预加载数据源（TF-SFTP-DIRECTORY-PREFETCH）
+
+extension SFTPSession: DirectoryListingSource {
+
+    var directorySourceID: UUID { id }
+
+    var isDirectorySourceConnected: Bool { phase == .connected && !userClosed }
+
+    /// 有正在排队/传输中的任务时暂停后台预加载，优先保障用户主动发起的 SFTP 操作
+    var allowsDirectoryPrefetch: Bool {
+        guard phase == .connected, !userClosed else { return false }
+        return !transfers.contains { job in
+            switch job.state {
+            case .queued, .running, .pausing, .paused: return true
+            default: return false
+            }
+        }
+    }
+
+    /// 供统一调度器调用：只做远端读取，不触碰当前目录状态
+    func directoryListing(path: String) async throws -> DirectoryListingResult {
+        let (resolved, items) = try await performList(path)
+        return DirectoryListingResult(resolvedPath: resolved, entries: items)
     }
 }
 

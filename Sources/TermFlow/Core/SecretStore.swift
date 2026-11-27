@@ -217,17 +217,29 @@ final class SecretVault: @unchecked Sendable {
         } catch {
             NSLog("TermFlow 凭据库：读取 %@ 失败（主密钥不可用）：%@",
                   account, String(describing: error))
+            DiagnosticLog.error(.secretStore, event: "secret_store_read_failed",
+                                message: "Credential read failed",
+                                errorCode: "read_failed")
             return nil
         }
     }
 
     /// 保存（加密整库重写；主密钥缓存未命中时会同步访问钥匙串）
     func save(_ secret: String, account: String) throws {
-        try withLock {
-            let key = try loadOrCreateMasterKeyLocked()
-            var dict = try secretsDictLocked(key: key)
-            dict[account] = secret
-            try writeSecretsLocked(dict, key: key)
+        do {
+            try withLock {
+                let key = try loadOrCreateMasterKeyLocked()
+                var dict = try secretsDictLocked(key: key)
+                dict[account] = secret
+                try writeSecretsLocked(dict, key: key)
+            }
+            DiagnosticLog.info(.secretStore, event: "secret_store_save_succeeded",
+                               message: "Credential save succeeded")
+        } catch {
+            DiagnosticLog.error(.secretStore, event: "secret_store_save_failed",
+                                message: "Credential save failed",
+                                errorCode: "save_failed")
+            throw error
         }
     }
 
@@ -244,8 +256,13 @@ final class SecretVault: @unchecked Sendable {
                 guard dict.removeValue(forKey: account) != nil else { return }
                 try writeSecretsLocked(dict, key: key)
             }
+            DiagnosticLog.info(.secretStore, event: "secret_store_delete_succeeded",
+                               message: "Credential delete succeeded")
         } catch {
             NSLog("TermFlow 凭据库：删除 %@ 失败：%@", account, String(describing: error))
+            DiagnosticLog.error(.secretStore, event: "secret_store_delete_failed",
+                                message: "Credential delete failed",
+                                errorCode: "delete_failed")
         }
     }
 
@@ -287,9 +304,15 @@ final class SecretVault: @unchecked Sendable {
             do {
                 try mergeIntoVault(moved)
                 NSLog("TermFlow 凭据库：已迁移 %d 条旧钥匙串密码", moved.count)
+                DiagnosticLog.info(.secretStore, event: "secret_store_migration_succeeded",
+                                   message: "Legacy credentials migrated",
+                                   fields: [.count("migrated", moved.count)])
             } catch {
                 NSLog("TermFlow 凭据库：迁移写入失败（旧条目保留）：%@",
                       String(describing: error))
+                DiagnosticLog.error(.secretStore, event: "secret_store_migration_failed",
+                                    message: "Legacy credential migration failed",
+                                    errorCode: "migration_failed")
             }
         }
         defaults.set(true, forKey: Self.migratedDefaultsKey)

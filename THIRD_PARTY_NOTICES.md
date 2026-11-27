@@ -5,6 +5,12 @@ TermFlow（以下简称“本项目”）在开发与分发过程中使用了下
 
 本项目自身代码版权归 TermFlow 项目作者所有；第三方组件版权归各自作者所有，均按原许可证条款使用。
 
+> ⚠️ **更正与补充（TF-PUBLIC-SOURCE-02，2026-11-27）**：本文件下方“组件清单”为早期版本。
+> 经核实：**FFmpeg 实际为 GPL 构建**（其 `libavcodec` 链接 x264/x265，仅 `--enable-gpl` 时成立），
+> 并非 LGPL-2.1；另有多项随包二进制与传递依赖此前未列出（CryptoSwift、Cstb、glib、lame、mpg123、
+> libusb、gettext 等）。请以文末 **“八、公开源码补充清单与更正”** 为准，并在对外分发二进制前完成核实。
+> 标记 `PENDING VERIFICATION` 的项目尚未取得对应版本许可证全文或最终结论，不得视为已合规。
+
 ---
 
 ## 一、组件清单
@@ -16,7 +22,7 @@ TermFlow（以下简称“本项目”）在开发与分发过程中使用了下
 | SwiftTerm（含本项目定制扩展） | 1.99.2（vendored） | MIT | 终端模拟器（VT 解析、渲染、选区、链接识别） | https://github.com/migueldeicaza/SwiftTerm |
 | Citadel | 0.12.1 | MIT | Swift SSH 客户端协议栈（会话、认证、SFTP） | https://github.com/orlandos-nl/Citadel |
 | SwiftNIO | 2.104.0 | Apache-2.0 | 异步事件驱动网络框架 | https://github.com/apple/swift-nio |
-| swift-nio-ssh | 0.3.7（Wellz26 fork） | Apache-2.0 | SSH 传输层协议实现 | https://github.com/apple/swift-nio-ssh |
+| swift-nio-ssh | 0.3.7（Wellz26 fork，上游 apple/swift-nio-ssh） | Apache-2.0 | SSH 传输层协议实现 | https://github.com/Wellz26/swift-nio-ssh |
 | Swift Crypto | 3.15.1 | Apache-2.0 | 跨平台加密算法实现 | https://github.com/apple/swift-crypto |
 | bcrypt_pbkdf / bcrypt / Blowfish（vendored） | OpenBSD 版本 | ISC（`blf.c` 为 BSD 4 条款） | OpenSSH 加密私钥的密钥派生与口令校验 | https://github.com/openbsd/src |
 | RoyalVNCKit | main 分支（无 tag） | MIT | VNC/RFB 协议、认证与 macOS 帧缓冲渲染 | https://github.com/royalapplications/royalvnc |
@@ -32,7 +38,7 @@ TermFlow（以下简称“本项目”）在开发与分发过程中使用了下
 | swift-collections | 1.7.5 | Apache-2.0 | 常用数据结构 | https://github.com/apple/swift-collections |
 | swift-log | 1.16.2 | Apache-2.0 | 日志 API | https://github.com/apple/swift-log |
 | swift-system | 1.8.1 | Apache-2.0 | 系统调用封装 | https://github.com/apple/swift-system |
-| FFmpeg（libavcodec/avformat/avfilter/avutil/swscale/swresample/avdevice） | 9.0.2 | LGPL-2.1 | H.264 等视频解码（FreeRDP 运行时依赖） | https://ffmpeg.org |
+| FFmpeg（libavcodec/avformat/avfilter/avutil/swscale/swresample/avdevice） | 9.0.2 | **GPL-3.0-or-later（PENDING VERIFICATION）** | H.264 等视频解码（FreeRDP 运行时依赖；实际为 GPL 构建，详见第八节） | https://ffmpeg.org |
 | x264 | r3222 | GPL-2.0 | H.264 编解码（FFmpeg 链接组件） | https://www.videolan.org/developers/x264.html |
 | x265 | 4.3 | GPL-2.0 | HEVC 编解码（FFmpeg 链接组件） | https://www.videolan.org/developers/x265.html |
 | SDL3 / SDL3_ttf | 3.4.20 / 3.2.2 | Zlib | 内置 FreeRDP 客户端的窗口、输入与文字渲染 | https://github.com/libsdl-org/SDL |
@@ -383,7 +389,8 @@ TermFlow 的 RDP 会话由内置的 `sdl-freerdp`（`Contents/Resources/freerdp/
 
 - **FreeRDP 3.33.0**：Apache-2.0。二进制取自 Homebrew bottle，未修改源代码，
   仅用 `install_name_tool` 将动态库依赖重写为 `@loader_path` 以实现应用内自包含。
-- **FFmpeg 9.0.2**：LGPL-2.1。以动态库形式随包分发，未修改源码；用户可用兼容版本替换
+- **FFmpeg 9.0.2**：**GPL-3.0-or-later（PENDING VERIFICATION）**。以动态库形式随包分发，未修改源码；
+  经链接关系核实为 GPL 构建（`libavcodec` 依赖 x264/x265）。用户可用兼容版本替换
   `Contents/Resources/freerdp/lib/` 下的同名动态库。
 - **x264 / x265**：GPL-2.0。作为 FFmpeg 的链接组件随包分发。
 - 其余依赖（SDL3、OpenSSL、FreeType、HarfBuzz、libpng、jansson、libusb、libfido2 等）
@@ -404,7 +411,113 @@ TermFlow 的 RDP 会话由内置的 `sdl-freerdp`（`Contents/Resources/freerdp/
 2. **bcrypt_pbkdf / bcrypt / Blowfish**（`Sources/TermFlowCBcrypt`）
    - 由 OpenBSD 源码内置；为与 Citadel 自带的同名符号隔离，导出符号统一加 `xt_` 前缀
      （见 `xt_kdf_shim.c`），算法实现未改动。
-3. 其余依赖均以 Swift Package Manager 原样引用，未修改源码。
+3. **RoyalVNCKit**（`Vendor/royalvnc`，基于 github.com/royalapplications/royalvnc，MIT）
+   - 在保留上游全部实现的前提下，增量补充 SetDesktopSize(251)、能力推断与
+     ExtendedDesktopSize 结果回传（上游 main 分支无这些能力）；相关文件：
+     `VNCDesktopSizeCodec.swift`、`SetDesktopSize.swift`、`VNCConnection+DesktopSize.swift`、
+     `VNCCapabilities.swift`、`VNCCAFramebufferView.swift`。
+   - 上游未发布可用于固定的版本 tag，本地副本的上游基线版本**无法精确确认**（见 8.2）。
+4. 其余依赖均以 Swift Package Manager 原样引用，未修改源码。
+
+---
+
+## 八、公开源码补充清单与更正（TF-PUBLIC-SOURCE-02）
+
+> 本节为 2026-11-27 复核结果，用于**公开源码**阶段的完整性补充。标注 `PENDING VERIFICATION`
+> 的条目表示尚未取得对应版本的许可证全文或最终法律结论，**不得视为已合规**。
+> 本节仅用于源码仓库声明；随 DMG 分发二进制时的义务（尤其 GPL 源码提供）见文末说明。
+
+### 8.1 第三方代码的许可证边界
+
+- TermFlow 自有代码采用 **TSAL 1.1（候选版，`Copyright (c) 2026 xbcmzaa`）**，详见 `LICENSE`。
+- **TSAL 不适用于下列第三方组件**；它们按各自许可证授权，TSAL 不改变、不限制、也不再授权。
+- 下文“随源码发布”指组件源码是否进入公开 Git 仓库；“随 DMG”指是否进入安装包。
+
+### 8.2 直接依赖与 vendored 包
+
+| 组件 | 上游 | 版本/Commit | 许可证 | 修改 | 随源码 | 随 DMG | 备注 |
+|---|---|---|---|---|---|---|---|
+| SwiftTerm | github.com/migueldeicaza/SwiftTerm | 1.99.2 (a183c15) | MIT | 是（语义高亮） | 是 | 是 | 保留原版权头 |
+| Citadel | github.com/orlandos-nl/Citadel | 0.12.1 (ae8562f) | MIT | 否 | 否（SPM 拉取） | 是（静态） | — |
+| SwiftNIO | github.com/apple/swift-nio | 2.104.0 | Apache-2.0 | 否 | 否 | 是 | 需 NOTICE |
+| swift-nio-ssh | github.com/Wellz26/swift-nio-ssh（上游 apple/swift-nio-ssh） | 0.3.7 (d88989f) | Apache-2.0 | 否 | 否 | 是 | fork 原因待记录 |
+| Swift Crypto | github.com/apple/swift-crypto | 3.15.1 | Apache-2.0 | 否 | 否 | 是 | 需 NOTICE |
+| **RoyalVNCKit** | github.com/royalapplications/royalvnc | **本地 Vendor 副本；上游未固定 tag（基线版本无法精确确认）** | MIT（本地 `Vendor/royalvnc/LICENSE`，Copyright 2025 Royal Apps） | 是（SetDesktopSize 等，见第七节） | 是 | 是（dylib） | **许可证已确认；上游版本不可证实，仅记录、不编造** |
+| **CryptoSwift** | github.com/royalapplications/CryptoSwift | **branch: foundationessentials (a59b4d9)** | CryptoSwift License（zlib 风格，**强制署名**） | 否 | 否 | 是 | 此前遗漏，已补署名 |
+| Cstb | github.com/troughton/Cstb | 1.0.6 (a47f4ec) | **MIT 或 Public Domain（二选一，见本地 LICENSE）** | 否 | 否 | **否（macOS 不编译）** | 已确认 |
+
+**CryptoSwift 强制署名（必须保留）：**
+> This product includes software developed by the "Marcin Krzyzanowski".
+
+### 8.3 OpenBSD 手工引入代码
+
+| 组件 | 文件 | 许可证 | 义务 |
+|---|---|---|---|
+| bcrypt_pbkdf / bcrypt | `Sources/TermFlowCBcrypt/bcrypt.c` | ISC | 保留版权与许可声明 |
+| Blowfish | `Sources/TermFlowCBcrypt/blf.c`、`include/blf.h` | **BSD-4-Clause** | **须保留广告条款署名**：`This product includes software developed by Niels Provos.` |
+
+### 8.4 FreeRDP：头文件 vs 运行时（两种分发方式）
+
+| 形式 | 位置 | 许可证 | 随源码 | 随 DMG |
+|---|---|---|---|---|
+| FreeRDP 头文件 | `Sources/TermFlowFreeRDP/vendor/**` | Apache-2.0 | 是 | 编译期 |
+| FreeRDP 运行时 | `Vendor/FreeRDP/`（`.gitignore` 未入库） | Apache-2.0 | **否** | 是（`sdl-freerdp` + dylib） |
+
+### 8.5 随 DMG 的运行时二进制（未入库，需在分发时履行）
+
+以下组件**不在源码仓库中**（`Vendor/FreeRDP/` 被忽略），仅在发布 DMG 时随包：
+
+| 组件 | 许可证 | 义务 | 状态 |
+|---|---|---|---|
+| FreeRDP 3.33.0 | Apache-2.0 | 保留声明 | 已附 LICENSE |
+| **FFmpeg 9.0.2** | **GPL-3.0-or-later** | **附 GPL-3.0 全文 + 源码要约** | **PENDING VERIFICATION** |
+| **x264 r3222** | GPL-2.0-or-later | **附 GPL-2.0 全文 + 源码要约** | **PENDING VERIFICATION** |
+| **x265 4.3** | GPL-2.0-or-later | **附 GPL-2.0 全文 + 源码要约** | **PENDING VERIFICATION** |
+| **gettext / libintl 1.0** | GPL-3.0+ AND LGPL-2.1+ | GPL 部分源码要约 | **PENDING VERIFICATION** |
+| glib 2.90.2 | LGPL-2.1+ | LGPL 全文 + 可替换声明 | **PENDING VERIFICATION** |
+| lame 4.0 | LGPL-2.0+ | 同上 | **PENDING VERIFICATION** |
+| mpg123 1.33.7 | LGPL-2.1-only | 同上 | **PENDING VERIFICATION** |
+| libusb 1.0.30 | LGPL-2.1+ | 同上 | **PENDING VERIFICATION** |
+| SDL3 / SDL3_ttf | Zlib | 声明 | 待补全文 |
+| OpenSSL 4.1.0 | Apache-2.0 | 声明 | 待补全文 |
+| libvmaf / SVT-AV1 / dav1d / libvpx / opus / pcre2 / libfido2 / uriparser | BSD | 声明 | 待补全文 |
+| jansson / harfbuzz / libcbor / brotli / graphite2 / libX11 等 | MIT | 声明 | 待补全文 |
+| libpng | libpng-2.0 | 声明 | 待补全文 |
+| FreeType | FTL（或 GPL-2.0+，按 FTL） | FTL 声明 | 待确认分支 |
+| liblzma | 0BSD | 建议致谢 | — |
+
+> **LGPL 说明**：上述 LGPL 组件以独立动态库形式随包，用户可替换 `Contents/Resources/freerdp/lib/`
+> 下的同名库；分发时仍须附 LGPL 全文、版权声明与源码获取方式。动态链接本身不自动免除声明义务。
+
+> **GPL 说明**：FFmpeg 因链接 x264/x265 而构成 GPL 构建。若对外分发包含这些组件的二进制，
+> 须提供对应源码或有效书面要约，并附 GPL 全文。**源码仓库本身不包含这些二进制**，
+> 因此公开源码不因该条受阻；但不解决该问题即不得公开分发 DMG。
+
+### 8.6 资源与知识库
+
+| 资源 | 性质 | 状态 |
+|---|---|---|
+| `Sources/TermFlow/Resources/ProviderLogos/` | ~~第三方 AI 服务商商标图片~~ | **已移除（TF-PUBLIC-RELEASE-03）**：改为品牌色 + 字标，不再包含任何第三方 Logo 图片；未取得授权的素材不随源码发布 |
+| `Resources/CommandSpecs/*.json` | 项目整理的命令补全数据 | 说明文字来源待补；命令语法为事实性信息 |
+| `Resources/NetworkCommandSpecs/*.json`（cisco / huawei / h3c / ruijie） | 项目原创整理的**事实性命令参考**；文件中 `knowledge_source` 已标注“官方文档整理（未实机核实）”，`verified` 全部为 `false` | **已分类并保留**；未添加或伪造任何来源链接；厂商与平台字段已在 JSON 中标注；官方支持门户见下方 |
+| `Scripts/AppIcon.png` / `Shaders.metal` | 项目自有 | 无第三方授权问题 |
+| 字体 | 无第三方字体 | — |
+
+网络设备知识库的**厂商官方支持门户**（仅作来源说明，非逐条命令链接，避免伪造深层链接）：
+
+- Cisco: https://www.cisco.com/c/en/us/support/index.html
+- Huawei: https://support.huawei.com/
+- H3C: https://www.h3c.com/
+- Ruijie: https://www.ruijie.com.cn/
+
+> 上述 JSON 均为项目原创整理的事实性命令参考，`verified` 保持 `false`（未实机核实）。
+> 若后续发现某条内容复制自第三方文档且无法确认再分发权，应将该条隔离到非公开目录并记录，而非补造来源。
+
+### 8.7 TSAL 与第三方许可证不混用
+
+- `LICENSE`（TSAL）仅覆盖 TermFlow 自有代码。
+- 本文件所列第三方组件不适用 TSAL；任何将第三方代码标注为“TermFlow 自有/TSAL 授权”的做法均属错误。
+- 修改过的第三方代码（SwiftTerm、RoyalVNCKit）继续按其原 MIT 许可证授权，并保留修改说明。
 
 ---
 

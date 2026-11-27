@@ -149,6 +149,11 @@ final class TransferManager: ObservableObject {
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { return [] }
         var created: [UUID] = []
+        DiagnosticLog.info(.transfer, event: "transfer_enqueue_requested",
+                           message: "Upload enqueue requested",
+                           correlation: session.id,
+                           fields: [.publicValue("kind", "upload"),
+                                    .publicValue("is_directory", isDir.boolValue ? "true" : "false")])
 
         if isDir.boolValue {
             // D-7：目录重命名必须作用于**实际目标根目录**，子项相对路径都基于它
@@ -244,6 +249,11 @@ final class TransferManager: ObservableObject {
         ensureBootstrap()
         guard acceptsNewJobs else { return [] }
         var created: [UUID] = []
+        DiagnosticLog.info(.transfer, event: "transfer_enqueue_requested",
+                           message: "Download enqueue requested",
+                           correlation: session.id,
+                           fields: [.publicValue("kind", "download"),
+                                    .count("items", entries.count)])
         for entry in entries {
             created.append(contentsOf: await expandDownload(entry, into: localDir,
                                                             session: session, origin: origin))
@@ -306,6 +316,10 @@ final class TransferManager: ObservableObject {
                                targetName: String? = nil,
                                origin: TransferOrigin = .unattributed) -> UUID {
         ensureBootstrap()
+        DiagnosticLog.info(.transfer, event: "transfer_enqueue_requested",
+                           message: "Remote-to-remote enqueue requested",
+                           correlation: source.id,
+                           fields: [.publicValue("kind", "remote_to_remote")])
         let finalName = targetName ?? entry.name
         let targetPath = join(targetDir, finalName)
         var job = makeJob(kind: .remoteToRemote,
@@ -395,6 +409,10 @@ final class TransferManager: ObservableObject {
         ensureBootstrap()
         guard acceptsNewJobs else { return [] }
         var created: [UUID] = []
+        DiagnosticLog.info(.transfer, event: "transfer_enqueue_requested",
+                           message: "Local copy enqueue requested",
+                           fields: [.publicValue("kind", "local_copy"),
+                                    .count("items", urls.count)])
 
         for (offset, url) in urls.enumerated() {
             let name = targetNames.flatMap { $0.count > offset ? $0[offset] : nil }
@@ -1816,6 +1834,7 @@ final class TransferManager: ObservableObject {
 
     private func transition(_ id: UUID, _ mutate: (inout TransferJob) -> Void) {
         guard let index = index(of: id) else { return }
+        let previous = allJobs[index]
         mutate(&allJobs[index])
         // 阶段只在运行期有意义：任务一进终态就清空，避免失败/完成的任务还挂着
         // 「正在远端解压」这类过期文案
@@ -1824,9 +1843,96 @@ final class TransferManager: ObservableObject {
             allJobs[index].stageNote = nil
         }
         let job = allJobs[index]
+        logStateTransition(previous: previous, job: job)
         persist(job)
         publish(force: true)
         mirrorToSession(job)
+        invalidateRemoteToRemoteCaches(previous: previous, job: job)
+    }
+
+    /// 传输状态变化的统一诊断记录：只含任务类型、字节数与状态，绝不含文件名或路径。
+    private func logStateTransition(previous: TransferJob, job: TransferJob) {
+        guard previous.state != job.state else { return }
+        let correlation = job.sessionID ?? job.id
+        var fields: [DiagnosticField] = [.publicValue("kind", Self.transferKindToken(job.kind))]
+        if let total = job.totalBytes {
+            fields.append(.count("total_bytes", Int(min(total, UInt64(Int.max)))))
+        }
+        fields.append(.publicValue("is_directory", job.isDirectory ? "true" : "false"))
+
+        switch job.state {
+        case .running:
+            DiagnosticLog.info(.transfer, event: "transfer_started",
+                               message: "Transfer started",
+                               correlation: correlation, fields: fields)
+        case .done:
+            DiagnosticLog.info(.transfer, event: "transfer_completed",
+                               message: "Transfer completed",
+                               correlation: correlation, fields: fields)
+        case .failed:
+            DiagnosticLog.error(.transfer, event: "transfer_failed",
+                                message: "Transfer failed",
+                                errorCode: "transfer_failed",
+                                correlation: correlation, fields: fields)
+        case .cancelled:
+            DiagnosticLog.notice(.transfer, event: "transfer_cancelled",
+                                 message: "Transfer cancelled",
+                                 correlation: correlation, fields: fields)
+        case .interrupted:
+            DiagnosticLog.warning(.transfer, event: "transfer_interrupted",
+                                  message: "Transfer interrupted",
+                                  correlation: correlation, fields: fields)
+        case .paused:
+            DiagnosticLog.info(.transfer, event: "transfer_paused",
+                               message: "Transfer paused",
+                               correlation: correlation, fields: fields)
+        case .queued, .cancelling, .pausing:
+            break
+        }
+    }
+
+    private static func transferKindToken(_ kind: TransferJob.Kind) -> String {
+        switch kind {
+        case .upload: return "upload"
+        case .download: return "download"
+        case .remoteToRemote: return "remote_to_remote"
+        case .localCopy: return "local_copy"
+        }
+    }
+
+    /// 跨主机远端到远端：目标目录缓存必须按「目标 Session + 规范化目标路径」失效，
+    /// 绝不能使用源会话的 Key；源端是复制语义（远端未变化），不失效。
+    /// 失败/取消/中断时仅当已写入字节或目录任务（可能已 mkdir）才视为远端实际变化。
+    private func invalidateRemoteToRemoteCaches(previous: TransferJob, job: TransferJob) {
+        guard job.kind == .remoteToRemote,
+              Self.isTerminalForRemoteMutation(job.state),
+              previous.state != job.state,
+              let targetSession = targetSessions[job.id] else { return }
+
+        let remoteChanged: Bool
+        switch job.state {
+        case .done:
+            remoteChanged = true
+        case .failed, .cancelled, .interrupted:
+            remoteChanged = job.transferredBytes > 0 || job.isDirectory
+        default:
+            remoteChanged = false
+        }
+        guard remoteChanged else { return }
+
+        let targetPath = job.targetPath ?? job.destination
+        targetSession.invalidateRemoteDirectoryCache(
+            RemotePathCanonicalizer.parent(of: targetPath),
+            includeSubtree: job.isDirectory
+        )
+    }
+
+    /// 缓存一致性使用的终态判定：包含 `interrupted`（应用退出/断线时可能已写入部分内容）。
+    static func isTerminalForRemoteMutation(_ state: TransferJob.State) -> Bool {
+        switch state {
+        case .done, .failed, .cancelled, .interrupted: return true
+        default: return false
+        }
     }
 
     private func persist(_ job: TransferJob) {

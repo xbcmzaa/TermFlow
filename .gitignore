@@ -10,8 +10,11 @@ Vendor/FreeRDP/
 .trae/
 .trae-html-share-packages/
 
-# 开发文档与截图：仅本地保留，不进入 GitHub 源码仓库
-docs/
+# 开发文档与截图：默认仅本地保留，不进入 GitHub 源码仓库
+# 例外：面向公开仓库的许可说明目录 docs/licensing/ 需要入库。
+docs/*
+!docs/licensing/
+!docs/licensing/**
 
 # agent 本地工作日志：纯本地数据，不上源码仓库
 .workbuddy/

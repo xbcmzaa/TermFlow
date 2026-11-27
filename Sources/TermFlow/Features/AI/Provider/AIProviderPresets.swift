@@ -39,7 +39,7 @@ struct AIProviderPreset: Identifiable, Hashable {
     /// 一行说明，用于卡片/菜单的浅色描述
     let note: String
 
-    /// 品牌色/字标：仅在官方 logo 资源缺失时兜底使用
+    /// 品牌色/字标：服务商识别展示用（不使用第三方 Logo 图片）
     var brand: (color: UInt32, mark: String) {
         let map: [String: (UInt32, String)] = [
             "anthropic": (0xD97757, "A"),
@@ -207,7 +207,7 @@ struct AIProviderPreset: Identifiable, Hashable {
 
 extension AIProviderPreset {
     /// 由已配置的服务商反查预设：与模型管理页 existingProvider 同一匹配约定
-    /// （kind + 归一化 baseURL 优先，仅 baseURL 兜底）。用于复用官方 logo 等品牌资源。
+    /// （kind + 归一化 baseURL 优先，仅 baseURL 兜底）。用于匹配预设的品牌色/字标。
     static func preset(matching config: AIProviderConfig) -> AIProviderPreset? {
         let normalized = config.normalizedBaseURL
         guard !normalized.isEmpty else { return nil }

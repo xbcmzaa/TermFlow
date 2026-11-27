@@ -355,22 +355,17 @@ extension AIModelNamingTests {
     }
 }
 
-// MARK: 官方厂商 logo 资源（AI 面板与模型管理页共用 ProviderLogos bundle 素材）
+// MARK: 服务商徽标（品牌色 + 字标，不使用第三方 Logo 图片）
 extension AIModelNamingTests {
-    @Test("官方厂商 logo：预设厂商资源可加载，ProviderMark 渲染非空")
-    func providerLogoAssetsLoadable() throws {
-        let ids = ["deepseek", "openai", "anthropic", "kimi", "bigmodel"]
-        var loaded = 0
-        for id in ids where ProviderLogoAssets.image(for: id) != nil {
-            loaded += 1
-        }
-        #expect(loaded >= 3, "至少 3 家预设厂商有官方 logo 资源，实际 \\(loaded)/\\(ids.count)")
+    @Test("服务商徽标：品牌色 + 字标渲染非空，预设反查正确")
+    func providerMarkRendersBrandBadge() throws {
         // 反查预设：DeepSeek baseURL 精确匹配
         let config = AIProviderConfig(kind: .openAICompatible,
                                       baseURL: "https://api.deepseek.com")
         #expect(AIProviderPreset.preset(matching: config)?.id == "deepseek")
-        // ProviderMark 渲染
+        // ProviderMark 渲染（品牌色圆角底 + 字标，不依赖任何 Logo 图片资源）
         if let preset = AIProviderPreset.all.first(where: { $0.id == "deepseek" }) {
+            #expect(!preset.brand.mark.isEmpty, "服务商字标不应为空")
             let png = try #require(
                 renderPNG(ProviderMark(preset: preset, size: 14),
                           scheme: .light, size: CGSize(width: 40, height: 40)),

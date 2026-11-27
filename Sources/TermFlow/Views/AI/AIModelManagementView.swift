@@ -1310,51 +1310,23 @@ private struct CustomModelFormView: View {
     }
 }
 
-/// 服务商官方 Logo（来自各厂商官网 / 品牌资源，打包在 Resources/ProviderLogos）。
-/// internal：AI 面板模型按钮等处共用同一套官方品牌素材。
-@MainActor
-enum ProviderLogoAssets {
-    static var cache: [String: NSImage] = [:]
-
-    static func image(for id: String) -> NSImage? {
-        if let cached = cache[id] { return cached }
-        let name = "provider-\(id)"
-        let url = Bundle.module.url(forResource: name, withExtension: "png")
-            ?? Bundle.module.url(forResource: name, withExtension: "png",
-                                 subdirectory: "ProviderLogos")
-        guard let url, let image = NSImage(contentsOf: url) else { return nil }
-        cache[id] = image
-        return image
-    }
-}
-
+/// 服务商徽标：统一使用品牌色圆角底 + 字标（`preset.brand.mark`）。
+/// 不使用厂商官方 Logo 图片，避免引入未确认授权的第三方品牌素材；
+/// 品牌名称仅用于必要的服务商识别，不表示官方合作或商标授权。
 struct ProviderMark: View {
     let preset: AIProviderPreset
     var size: CGFloat = 28
 
     var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
-                .fill(TermFlowPalette.cardBackground)
-            if let image = ProviderLogoAssets.image(for: preset.id) {
-                Image(nsImage: image)
-                    .resizable()
-                    .interpolation(.high)
-                    .aspectRatio(contentMode: .fit)
-                    .padding(size * 0.1)
-            } else {
-                // 兜底：官方素材缺失时用品牌色 + 字标
-                RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
-                    .fill(Color(hex: preset.brand.color))
-                    .overlay {
-                        Text(preset.brand.mark)
-                            .font(.system(size: size * 0.46, weight: .bold, design: .rounded))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.6)
-                    }
+        RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
+            .fill(Color(hex: preset.brand.color))
+            .overlay {
+                Text(preset.brand.mark)
+                    .font(.system(size: size * 0.46, weight: .bold, design: .rounded))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
             }
-        }
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: size * 0.26, style: .continuous))
     }

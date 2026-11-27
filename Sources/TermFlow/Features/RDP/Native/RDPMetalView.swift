@@ -21,6 +21,7 @@ final class RDPMetalView: NSView, @preconcurrency NSTextInputClient {
     private var device: MTLDevice
     private var commandQueue: MTLCommandQueue?
     private var texture: MTLTexture?
+    private var initialResolutionSynced = false
     private var pipeline: MTLRenderPipelineState?
     private var lastDesktopSize = CGSize.zero
 
@@ -213,12 +214,7 @@ final class RDPMetalView: NSView, @preconcurrency NSTextInputClient {
 
     private func consumeFrame() {
         guard commandQueue != nil else { return }
-        // v0.28.37：首帧即同步动态分辨率。视图首个 layout() 可能发生在 bounds 仍为 0
-        // 的时刻（requestDesktopResolution 守卫拒绝，且此后不再有布局事件触发重发）
-        // → 桌面永远停在连接初始尺寸（v0.28.36 时间轴实证：27 分钟 desktop=3072x1857
-        // 未收敛、wlog 无 DEACTIVATE；对照拖出独立窗口——引擎已连接、layout 带真实
-        // bounds → 请求即达服务器并完成 reactivation）。首帧到达=连接全激活，
-        // 此处按真实视图尺寸补发一次；同尺寸由 requestDesktopResolution 守卫跳过。
+        // 首帧到达=连接全激活：按真实视图尺寸补发一次（布局事件早于 bounds 就绪时兜底）
         if !initialResolutionSynced {
             initialResolutionSynced = true
             requestDesktopResolution()
@@ -311,7 +307,7 @@ final class RDPMetalView: NSView, @preconcurrency NSTextInputClient {
     private(set) var debugFullFrameUploads = 0
     private(set) var debugPartialUploads = 0
     /// v0.28.37：首帧分辨率同步标志（每视图实例一次）
-    private var initialResolutionSynced = false
+
     /// v0.28.39：纹理尺寸与远程帧尺寸不一致次数（验收不变量观测点）
     private(set) var debugTextureSizeMismatch = 0
 
@@ -967,7 +963,11 @@ final class RDPMetalView: NSView, @preconcurrency NSTextInputClient {
         if texture != nil { draw() }
     }
 
-    // MARK: - 尺寸变化 → 请求动态分辨率
+    // MARK: - 尺寸变化 → 自动同步远端分辨率
+    //
+    // 产品要求：独立窗口与嵌入工作区都必须跟随窗口尺寸自动调整远端桌面。
+    // 抖动抑制由 C 层完成（500ms 去抖 + 尺寸/缩放去重），这里只负责在
+    // layout / frame / backingScale / 跨屏变化时上报最新目标。
 
     override func viewDidEndLiveResize() {
         requestDesktopResolution()
@@ -975,24 +975,19 @@ final class RDPMetalView: NSView, @preconcurrency NSTextInputClient {
 
     override func layout() {
         super.layout()
-        // 每次布局（含全屏切换）都请求（引擎侧 500ms 去抖 + 尺寸/缩放去重）
         requestDesktopResolution()
     }
 
-    /// v0.28.39：SwiftUI 以 frame 方式驱动尺寸时 layout() 不保证被调用（实测
-    /// 首次连接后视图拿到最终 bounds 但无布局事件 → 必须拖动窗口才触发
-    /// viewDidEndLiveResize）。这里在 frame 变化时直接补发分辨率同步，
-    /// 引擎侧 500ms 去抖 + 尺寸去重保证不会引发 resize 风暴。
+    /// SwiftUI 以 frame 驱动尺寸时 layout() 不保证被调用；frame 变化直接补发。
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
         requestDesktopResolution()
     }
 
-    /// v0.28.39：跨屏移动/缩放倍率变化（2x ↔ 1x）——dpi 与像素尺寸都要重算
+    /// 跨屏移动/缩放倍率变化（2x ↔ 1x）：dpi 与像素尺寸都要重算
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
         requestDesktopResolution()
-        // 倍率变化后 drawable 尺寸随 layer.contentsScale 更新，立即重绘避免模糊帧
         if texture != nil { draw() }
     }
 
@@ -1001,19 +996,13 @@ final class RDPMetalView: NSView, @preconcurrency NSTextInputClient {
 
     private func requestDesktopResolution() {
         guard bounds.width > 50, bounds.height > 50 else { return }
-        // v0.28.38：四域换算经 RDPGeometryMath（唯一事实源）；自动档缩放取窗口
-        // 当前屏 backingScaleFactor（跨显示器移动时由 didChangeScreenNotification
-        // 触发重算——用户批复一.5）
         let backingScale = window?.backingScaleFactor ?? 2
         let option = RDPGeometryMath.UIScaleOption(rawValue: TerminalSettings.shared.rdpUIScalePercent) ?? .auto
         let target = RDPGeometryMath.remoteTarget(logical: bounds.size,
                                                   backingScale: backingScale,
                                                   option: option)
-        // 去重：与服务器当前桌面一致且缩放无未确认请求 → 跳过（避免同参重发引发
-        // 无意义 reactivation 闪烁）；服务器拒绝尺寸时（desktopSize 不更新）布局
-        // 事件自然重试（与 v0.28.37 行为一致）
-        // 服务器尺寸尚未回调（desktopSize=0，PostConnect 与 onResize 之间的窄窗口）时，
-        // 以首次请求尺寸（initialRemoteSize）为准去重——避免首帧挂载时把同尺寸再发一次
+        // 去重：与服务器当前桌面一致且缩放无未确认请求 → 跳过。
+        // 服务器拒绝尺寸时（desktopSize 不更新），后续布局事件会再次上报。
         let currentSize = engine.desktopSize == .zero
             ? (engine.initialRemoteSize ?? .zero) : engine.desktopSize
         if target.size == currentSize,
@@ -1045,16 +1034,14 @@ final class RDPMetalView: NSView, @preconcurrency NSTextInputClient {
         if window.firstResponder !== self {
             window.makeFirstResponder(self)
         }
-        // v0.28.39：视图（重新）挂载到窗口——独立窗口 ↔ 工作区切换后从引擎暂存帧
-        // 立即重绘一次（不依赖服务器发新帧），同时校正分辨率
+        // 视图（重新）挂载到窗口：先从引擎暂存帧立即重绘一次，再按新窗口校正远端目标
         engine.requestRepaint()
         requestDesktopResolution()
         screenChangeObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.didChangeScreenNotification, object: window, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                // 窗口移至其他显示器：backingScaleFactor 可能变化（如 2x → 1x）——
-                // 远程尺寸与自动档缩放一并重算
+                // 窗口移至其他显示器：backingScale 变化后重算远端尺寸/缩放
                 self?.requestDesktopResolution()
             }
         }

@@ -23,7 +23,7 @@ struct QuickCommandPanel: View {
     let canFill: Bool
     /// 面板关闭后恢复焦点的会话 ID（SSH pane / Telnet / Serial）；nil = 无终端目标
     let focusSessionID: UUID?
-    /// 读取当前终端输入行（SSH=OSC 133；Telnet/Serial=提示符启发式）
+    /// 读取当前终端输入行（SSH/Telnet/Serial 均为提示符启发式，不依赖 Shell Integration）
     let currentInputLine: () -> String
     /// 清除当前输入行（Ctrl+U，用于"替换"分支）
     let clearInputLine: () -> Void

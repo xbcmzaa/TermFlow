@@ -490,7 +490,8 @@ final class TerminalSettings: ObservableObject {
         // RDP 显示（v0.28.38）
         rdpUIScalePercent = defaults.object(forKey: "app.rdp.uiScale") as? Int ?? 0
         rdpZoomMode = defaults.string(forKey: "app.rdp.zoom") ?? "fit"
-        rdpKeyboardMode = defaults.string(forKey: "app.rdp.keyboardMode") ?? "mac"
+        // 默认物理键位：Command→Win、Control→Control，避免把 macOS Command 直接当远端 Control
+        rdpKeyboardMode = defaults.string(forKey: "app.rdp.keyboardMode") ?? "windows"
 
         // 智能命令补全（任务书 §8.4；设置页 UI 在 P6）
         suggestionEnabled = defaults.object(forKey: "terminal.suggest.enabled") as? Bool ?? true

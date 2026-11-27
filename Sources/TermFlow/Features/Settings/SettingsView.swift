@@ -583,9 +583,6 @@ struct SettingsView: View {
 
     // MARK: 终端增强
 
-    /// Shell 集成安装片段的目标 shell（bash / zsh）
-    @State private var integrationShell: String = "bash"
-
     private var enhancementsPane: some View {
         VStack(alignment: .leading, spacing: 22) {
             SettingsGroup("语义高亮") {
@@ -612,27 +609,7 @@ struct SettingsView: View {
 
             // 命令补全配置已迁至独立分区「终端与命令 → 命令补全」（见 CommandCompletionSettingsPane）。
             // 命令内容管理已迁至独立分区「终端与命令 → 快捷命令」（见 QuickCommandsSettingsPane）。
-
-            SettingsGroup("Shell 集成") {
-                SettingsRow("目标 Shell",
-                            subtitle: ShellIntegrationScript.installHint(forShell: integrationShell)) {
-                    SettingsPopup(items: ["bash", "zsh"], selection: $integrationShell) { value in
-                        value == "zsh" ? "Zsh" : "Bash"
-                    }
-                }
-                SettingsRow("集成片段", subtitle: "仅在 TermFlow 会话内生效",
-                            showsDivider: false) {
-                    Button {
-                        let script = ShellIntegrationScript.script(forShell: integrationShell)
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(script, forType: .string)
-                    } label: {
-                        Label("复制片段", systemImage: "doc.on.doc")
-                    }
-                    .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
-                    .controlSize(.regular)
-                }
-            }
+            // SSH 终端不依赖远端 Shell Integration，因此不提供集成片段/安装入口。
         }
     }
 
@@ -684,9 +661,10 @@ struct SettingsView: View {
                 SettingsRow("文件剪贴板", subtitle: "允许 Mac 与 Windows 之间复制文件") {
                     toggle($settings.rdpFileClipboardEnabled)
                 }
-                SettingsRow("键盘映射", showsDivider: false) {
-                    SettingsPopup(items: ["mac", "windows"], selection: $settings.rdpKeyboardMode) { value in
-                        value == "windows" ? "Windows 物理键位" : "Mac 习惯"
+                SettingsRow("键盘映射", subtitle: "默认 ⌘→Win、⌃→Ctrl；Mac 习惯为可选兼容模式",
+                            showsDivider: false) {
+                    SettingsPopup(items: ["windows", "mac"], selection: $settings.rdpKeyboardMode) { value in
+                        value == "windows" ? "Windows 物理键位（⌘→Win）" : "Mac 习惯（⌘→Ctrl）"
                     }
                 }
             }
@@ -890,6 +868,8 @@ struct SettingsView: View {
                         .foregroundStyle(TermFlowPalette.textSecondary)
                 }
             }
+
+            DiagnosticLogPane()
 
             HStack {
                 Spacer()

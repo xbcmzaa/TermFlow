@@ -41,13 +41,18 @@ final class WorkspaceContextModel: ObservableObject {
     init() {
         if let data = UserDefaults.standard.data(forKey: Self.storageKey),
            let state = try? JSONDecoder().decode(WorkspaceLayoutState.self, from: data) {
-            // Phase 1：右侧内容区范围调整为 320–560，旧持久化值需夹取到新范围
+            // 右侧内容区范围 300–560，旧持久化值需夹取到新范围
             var loaded = state
             loaded.leftPanelWidth = min(max(loaded.leftPanelWidth, Double(TermFlowPalette.leftPanelMin)),
                                         Double(TermFlowPalette.leftPanelMax))
             // v0.28.139：默认宽度 300 → 272；旧持久化里仍是老默认值时按新默认收敛
             if abs(loaded.leftPanelWidth - 300) < 0.5 {
                 loaded.leftPanelWidth = Double(TermFlowPalette.leftPanelIdeal)
+            }
+            // 右栏默认宽度 360 → 300（实时监控 / AI 面板收窄）；
+            // 已是老默认值的持久化数据随新默认收敛，其余用户手动宽度保持不变。
+            if abs(loaded.rightPanelWidth - 360) < 0.5 {
+                loaded.rightPanelWidth = Double(TermFlowPalette.rightPanelIdeal)
             }
             loaded.rightPanelWidth = min(max(loaded.rightPanelWidth, Double(TermFlowPalette.rightPanelMin)),
                                          Double(TermFlowPalette.rightPanelMax))

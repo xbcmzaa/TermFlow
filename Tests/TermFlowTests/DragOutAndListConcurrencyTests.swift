@@ -131,6 +131,11 @@ struct DragOutAndListConcurrencyTests {
 
         // 先等连接时的初始列举落定，否则它可能计入「刷新次数」的差值里
         _ = await TransferWait.until(timeout: 10) { !h.session.listing }
+        // TF-SFTP-DIRECTORY-PREFETCH：该目录可能已被「可见区域预加载」读取。
+        // 先等预加载收尾再失效缓存，确保本用例测的是**无缓存时**同目录重复刷新合并。
+        await DirectoryPrefetchScheduler.shared.drain(timeout: 10)
+        RemoteDirectoryCache.shared.invalidate(sessionID: h.session.id, path: dir.path)
+        DirectoryPrefetchScheduler.shared.cancel(h.session, path: dir.path)
         let before = h.faults.callCount(.list)
         h.session.list(dir.path)
         h.session.list(dir.path)

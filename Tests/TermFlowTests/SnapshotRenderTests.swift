@@ -290,7 +290,7 @@ struct SnapshotRenderTests {
             switch proto {
             case .telnet:
                 config.name = "核心交换机 Console"
-                config.host = "10.20.30.40"
+                config.host = "192.0.2.40"
                 config.port = 23
                 config.username = "admin"
             case .serial:
@@ -298,13 +298,13 @@ struct SnapshotRenderTests {
                 config.protoSettings.serialPath = "/dev/cu.usbserial-1420"
             case .rdp:
                 config.name = "办公 Windows"
-                config.host = "10.20.30.50"
+                config.host = "192.0.2.50"
                 config.port = 3389
                 config.username = "administrator"
                 config.protoSettings.domain = "CORP"
             case .vnc:
                 config.name = "测试机桌面"
-                config.host = "10.20.30.60"
+                config.host = "192.0.2.60"
                 config.port = 5900
             case .ssh:
                 break
@@ -1305,7 +1305,7 @@ struct SnapshotRenderTests {
         func authCardModel() -> RDPAuthFormModel {
             var config = SessionConfig()
             config.name = "渲染机"
-            config.host = "192.0.2.10"
+            config.host = "192.0.2.4"
             config.port = 3389
             config.username = "Administrator"
             config.proto = .rdp
@@ -1338,7 +1338,7 @@ struct SnapshotRenderTests {
         let errorModel = RDPAuthFormModel(
             config: {
                 var config = SessionConfig()
-                config.host = "192.0.2.10"
+                config.host = "192.0.2.4"
                 config.port = 3389
                 config.username = "Administrator"
                 config.proto = .rdp
@@ -1399,7 +1399,7 @@ struct SnapshotRenderTests {
         // 首连信任 · 深色
         let firstUseDark = try #require(
             renderViewPNG(certCard(
-                RDPCertCardModel(mode: .firstUse, hostDisplay: "192.0.2.10:3389", cert: cert),
+                RDPCertCardModel(mode: .firstUse, hostDisplay: "192.0.2.4:3389", cert: cert),
                 scheme: .dark), size: CGSize(width: 500, height: 560)),
             "证书卡（首连·深色）渲染失败"
         )
@@ -1408,7 +1408,7 @@ struct SnapshotRenderTests {
         // 首连信任 · 浅色
         let firstUseLight = try #require(
             renderViewPNG(certCard(
-                RDPCertCardModel(mode: .firstUse, hostDisplay: "192.0.2.10:3389", cert: cert),
+                RDPCertCardModel(mode: .firstUse, hostDisplay: "192.0.2.4:3389", cert: cert),
                 scheme: .light), size: CGSize(width: 500, height: 560)),
             "证书卡（首连·浅色）渲染失败"
         )
@@ -1418,7 +1418,7 @@ struct SnapshotRenderTests {
         let changedPNG = try #require(
             renderViewPNG(certCard(
                 RDPCertCardModel(mode: .changed(oldFingerprint: "aabbccddeeff00112233"),
-                                  hostDisplay: "192.0.2.10:3389", cert: cert),
+                                  hostDisplay: "192.0.2.4:3389", cert: cert),
                 scheme: .dark), size: CGSize(width: 500, height: 620)),
             "证书卡（变更警告）渲染失败"
         )
@@ -1426,7 +1426,7 @@ struct SnapshotRenderTests {
 
         // askpass 重认证卡（§7.3：来源标注 + 不保存凭据说明）
         var config = SessionConfig()
-        config.host = "192.0.2.10"
+        config.host = "192.0.2.4"
         config.port = 3389
         config.username = "Administrator"
         config.proto = .rdp
@@ -1466,7 +1466,7 @@ struct SnapshotRenderTests {
 
         func authCard() -> some View {
             var config = SessionConfig()
-            config.host = "192.0.2.10"
+            config.host = "192.0.2.4"
             config.port = 3389
             config.username = "Administrator"
             config.proto = .rdp
@@ -1499,7 +1499,7 @@ struct SnapshotRenderTests {
         )
         func certCard() -> some View {
             RDPCertificateView(
-                model: RDPCertCardModel(mode: .firstUse, hostDisplay: "192.0.2.10:3389", cert: cert),
+                model: RDPCertCardModel(mode: .firstUse, hostDisplay: "192.0.2.4:3389", cert: cert),
                 onTrust: {}, onDeny: {}
             )
             .background(TermFlowPalette.windowBackground)

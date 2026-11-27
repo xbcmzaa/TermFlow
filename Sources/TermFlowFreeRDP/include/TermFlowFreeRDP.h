@@ -130,6 +130,9 @@ void tfrdp_engine_send_unicode_key(TFRDPEngine* engine, bool down, uint16_t code
 /// 自动档 = 窗口当前屏 backingScale×100。DeviceScaleFactor 恒 100 不受此参数影响）。
 void tfrdp_engine_request_resize(TFRDPEngine* engine, int32_t width, int32_t height,
                                  uint32_t desktop_scale_percent);
+/* force=TRUE：跳过“与上次已发送目标相同”去重，用于用户手动兜底重试。 */
+void tfrdp_engine_request_resize_ex(TFRDPEngine* engine, int32_t width, int32_t height,
+                                    uint32_t desktop_scale_percent, bool force);
 
 /// ---- 剪贴板（主线程调用） ----
 /// Mac 剪贴板内容变化 → 向服务器通告格式（hasText：CF_UNICODETEXT / 清空通告）。

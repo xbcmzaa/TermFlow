@@ -705,9 +705,16 @@ struct MainWorkspaceView: View {
         guard let target = quickCommandTarget else { return "" }
         switch target {
         case .ssh(let session, let pane):
+            // 不依赖远端 Shell Integration：光标行 + 提示符启发式；无法可靠切分时返回空，
+            // 宁可让快捷命令走「追加」分支，也不猜测并覆盖用户输入。
             let id = pane?.id ?? session.id
-            return TerminalSurfaceRegistry.shared.surfaceViews(for: id)
-                .first?.termFlowInputContext()?.commandLine ?? ""
+            guard let view = TerminalSurfaceRegistry.shared.surfaceViews(for: id).first,
+                  let snapshot = view.termFlowCursorLineSnapshot(),
+                  let promptEnd = SuggestionController.promptEndColumn(in: snapshot.lineText),
+                  snapshot.cursorColumn > promptEnd else { return "" }
+            let line = snapshot.lineText
+            let start = line.utf16.index(line.startIndex, offsetBy: promptEnd)
+            return String(line[start...])
         case .raw(let id, _):
             return Self.rawInputLine(id: id)
         }

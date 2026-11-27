@@ -7,10 +7,8 @@ import os
 // 每个终端格（RealTerminalPane）一个实例，随视图生命周期存在——
 // 分屏与多服务器天然隔离（任务书验收：多终端各自维护上下文）。
 //
-// 输入来源（Phase 0 审计选型）：
-//   L1 精确：vendored SwiftTerm 的 OSC 133 输入重建（termFlowInputContext）
-//   L0 降级：光标行启发式（termFlowCursorLineSnapshot + prompt 检测 + 输出空闲检查）
-//   ——两条路径都失败/不可信 → 不显示（宁可不出，不出错弹）
+// 输入来源：光标行启发式（termFlowCursorLineSnapshot + prompt 检测 + 输出空闲检查）
+//   ——不依赖远端 Shell Integration / OSC 133；不可信 → 不显示（宁可不出，不出错弹）
 //
 // 键盘原则（任务书 §3.3 / §9.2）：
 //   Enter/Tab 只填入不执行；光标不在行尾不接管；IME 合成期不接管；
@@ -27,8 +25,8 @@ import os
 final class SuggestionController: ObservableObject {
 
     enum InputMode: Hashable {
-        case integrated   // OSC 133（shell integration 已激活）
-        case heuristic    // 光标行启发式（默认 bash/zsh 无集成时）
+        /// 光标行启发式（唯一输入重建路径，不依赖远端 Shell Integration）
+        case heuristic
         case none
     }
 
@@ -92,8 +90,6 @@ final class SuggestionController: ObservableObject {
         hide()
     }
 
-    /// 集成状态收集（P3：OSC 133 vs 启发式；P6 设置页展示用）
-    let integration = ShellIntegrationManager()
     /// 降级判活：最近一次「命令输出级」PTY 输出的时间（150ms 内视为 shell 忙，不弹窗）。
     /// 击键回显（小包）不重置——否则打字回显会永远把自己挡在 150ms 守卫外
     /// （v0.27.2 修复：回显即输出，输出即触发 refresh，守卫必然失败且停手后无后续驱动，
@@ -129,11 +125,6 @@ final class SuggestionController: ObservableObject {
 
     init(engine: CommandSuggestionEngine) {
         self.engine = engine
-        // 集成状态跟踪（heuristic→integrated 只升不降）
-        $inputMode
-            .dropFirst()
-            .sink { [weak self] mode in self?.integration.observe(mode) }
-            .store(in: &cancellables)
         // 关键设置变化即时刷新（候选上限 / 总开关 / 最少字符数）
         Publishers.CombineLatest3(settings.$maxSuggestions,
                                   settings.$suggestionEnabled,
@@ -339,7 +330,7 @@ final class SuggestionController: ObservableObject {
         // 用户侧诊断锚点（v0.27.3）：实机若仍不见弹窗，此日志区分「控制器已呈现」
         //（视图层问题）与「未呈现」（触发链问题）——Console.app 按 subsystem 过滤
         if changed {
-            Self.log.notice("补全弹窗呈现 \(suggestions.count) 条（模式 \(self.inputMode == .integrated ? "集成" : "启发式", privacy: .public)）")
+            Self.log.notice("补全弹窗呈现 \(suggestions.count) 条（模式 启发式）")
         }
         updateAnchor()
     }
@@ -532,24 +523,15 @@ final class SuggestionController: ObservableObject {
         }
     }
 
-    /// 解析当前输入上下文：网络分支（提示符形态切分）→ L1 精确 → L0 启发式 → nil
+    /// 解析当前输入上下文：网络分支（提示符形态切分）→ 光标行启发式 → nil
     private func resolveInputContext() -> (context: CommandContext, mode: InputMode)? {
         guard let view else { return nil }
         // v0.32.0 网络分支：网络设备提示符（<主机名> / [主机名] / 主机名>#）由
-        // 检测器形态解析切分——Shell 启发式标记（$ % # ➜ ❯）不覆盖网络形态；
-        // OSC 133 对网络设备不激活。Shell 路径（L1/L0）零改动。
+        // 检测器形态解析切分——Shell 启发式标记（$ % # ➜ ❯）不覆盖网络形态。
         if isNetworkMode {
             return resolveNetworkInputContext()
         }
-        // L1：OSC 133 已激活（shell 发过 133 序列）
-        if view.termFlowSemanticInputActive,
-           let input = view.termFlowInputContext(),
-           !input.commandLine.isEmpty || input.cursorOffset > 0 {
-            let context = CommandContextParser.parse(line: input.commandLine,
-                                                      cursorOffset: input.cursorOffset)
-            return (context, .integrated)
-        }
-        // L0：光标行启发式（无 shell 集成）
+        // 光标行启发式（唯一 Shell 输入路径；不依赖 Shell Integration）
         // 条件：shell 空闲（150ms 无输出）+ 光标行命中 prompt 标记 + 光标在 prompt 之后
         guard Date().timeIntervalSince(lastOutputAt) > 0.15,
               let snapshot = view.termFlowCursorLineSnapshot(),

@@ -2,9 +2,7 @@ import Foundation
 
 // MARK: - 命令行上下文解析（P1 建立；P5+ 补强引号感知）
 //
-// 输入来源（Phase 0 审计结论）：
-//   - shell integration 模式：OSC 133 input 标记重建的命令行 + terminal buffer 光标列
-//   - 降级模式：光标行启发式切分 + buffer 光标列
+// 输入来源：光标行启发式切分 + terminal buffer 光标列（不依赖远端 Shell Integration）。
 // 解析器本身只面对「纯文本 + UTF-16 光标偏移」，与来源解耦，可单测。
 //
 // 语义：

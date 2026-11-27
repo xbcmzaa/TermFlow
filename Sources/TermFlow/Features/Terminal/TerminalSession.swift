@@ -98,6 +98,10 @@ final class TerminalSession: ObservableObject, Identifiable {
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var title: String
     @Published private(set) var currentDirectory: String?
+    /// 终端是否处于备用屏（vim/top/less 等全屏程序）。
+    /// 由 SwiftTerm 通用 VT 状态驱动，与远端 Shell Integration 无关；
+    /// 本地命令编辑器据此让出键盘焦点，避免按键进入编辑器而不是交互程序。
+    @Published private(set) var isAlternateScreen = false
     /// 当前终端尺寸（状态栏显示用）
     @Published private(set) var columns = 100
     @Published private(set) var rows = 30
@@ -145,9 +149,6 @@ final class TerminalSession: ObservableObject, Identifiable {
     @Published private(set) var idleDisconnectedMessage: String?
     /// 会话彻底结束（正常退出/失败且不重连）
     var onEnded: ((TerminalSession) -> Void)?
-    /// 命令块引擎（TF-SSH-COMMAND-BLOCKS）：归属 Shell，不属于任何视图。
-    /// 仅观察输出与输入字节，不接管 PTY、不修改命令。
-    let commandBlocks = CommandBlockEngine()
     /// 多行本地命令编辑（按会话开关，默认关闭；开启时输入先进入本地编辑器）
     @Published var commandEditorEnabled = false
     /// 命令编辑器可见时由视图注册：快捷命令等入口应先插入编辑器，而不是直写远端
@@ -183,7 +184,6 @@ final class TerminalSession: ObservableObject, Identifiable {
         self.hostKeyDecider = hostKeyDecider
         self.jumpPlan = jumpPlan
         self.title = config.displayName
-        self.commandBlocks.shellID = id
         // P5：远程补全 exec 代理（常量：运行时经句柄动态判连接，无连接立即返回 nil）
         let handle = execHandle
         self.remoteExecProxy = { command in
@@ -302,8 +302,10 @@ final class TerminalSession: ObservableObject, Identifiable {
         idleMonitorTask?.cancel()
         idleMonitorTask = nil
         idleWarningMessage = nil
-        commandBlocks.shutdown()
         phase = .closed
+        DiagnosticLog.notice(.ssh, event: "ssh_disconnected_by_user",
+                             message: "SSH session closed by user",
+                             correlation: config.id)
         for pane in panes {
             pane.disconnect()
         }
@@ -314,22 +316,10 @@ final class TerminalSession: ObservableObject, Identifiable {
 
     func send(_ data: [UInt8]) {
         guard !data.isEmpty else { return }
-        // 命令块文本重建：使用本地输入流，不依赖远端回显
-        commandBlocks.noteUserInput(data)
         // 用户活动（键盘/粘贴）：重置空闲计时并清除预警（服务器输出 emit 不走这里）
         lastUserActivityAt = Date()
         idleWarningMessage = nil
         Task { await pump.write(data) }
-    }
-
-    /// 每次建连/重连尝试开启新的命令块代次（旧块不再接收新输出）
-    private func beginCommandBlockEpoch() {
-        commandBlocks.beginConnection()
-    }
-
-    /// 连接中断：结束运行中的块，且不把后续输出归入旧块
-    private func endCommandBlockEpoch() {
-        commandBlocks.markDisconnected()
     }
 
     func resize(cols: Int, rows: Int) {
@@ -349,6 +339,12 @@ final class TerminalSession: ObservableObject, Identifiable {
         currentDirectory = dir
     }
 
+    /// Surface 上报通用备用屏状态（SwiftTerm VT 能力；不依赖 Shell Integration）
+    func setAlternateScreen(_ active: Bool) {
+        guard isAlternateScreen != active else { return }
+        isAlternateScreen = active
+    }
+
     /// 若多行编辑器处于可见/可用状态，把文本插入编辑器并返回 true
     func insertIntoCommandEditor(_ text: String) -> Bool {
         guard commandEditorEnabled, let handler = commandEditorInsertHandler else { return false }
@@ -361,6 +357,8 @@ final class TerminalSession: ObservableObject, Identifiable {
     private func beginConnectTrace() {
         connectStep = .starting
         connectStartedAt = Date()
+        // 新连接从主屏开始：清掉上一轮可能残留的备用屏状态
+        isAlternateScreen = false
     }
 
     /// 步骤推进（只前进不后退；重试重新从 starting 走）
@@ -402,7 +400,6 @@ final class TerminalSession: ObservableObject, Identifiable {
         while await shouldContinue() {
             do {
                 await setPhase(attempt == 0 ? .connecting : .reconnecting(attempt: attempt))
-                await beginCommandBlockEpoch()
                 await setFailureNeedsCredentials(false)
                 if attempt > 0 {
                     await resetConnectTraceForRetry()
@@ -412,6 +409,11 @@ final class TerminalSession: ObservableObject, Identifiable {
                     await recordConnectLog("连接开始 → \(self.config.host):\(self.config.port)")
                 }
                 Self.log.notice("连接开始 → \(self.config.host, privacy: .public):\(self.config.port)")
+                let attemptStartedAt = Date()
+                DiagnosticLog.info(.ssh, event: "ssh_connect_started",
+                                   message: "SSH connection started",
+                                   correlation: self.config.id,
+                                   fields: [.count("attempt", attempt)])
 
                 let targetHop = SSHHop(config: config, credentials: credentials, hostKeyDecider: hostKeyDecider)
                 await recordStep(.connecting)
@@ -419,6 +421,11 @@ final class TerminalSession: ObservableObject, Identifiable {
                 let conn = try await SSHConnectionFactory.connect(target: targetHop, plan: jumpPlan)
                 activeConnection = conn
                 Self.log.notice("TCP+认证成功，请求 PTY")
+                DiagnosticLog.info(.ssh, event: "ssh_connected",
+                                   message: "SSH connection established",
+                                   correlation: self.config.id,
+                                   fields: [.duration("duration",
+                                                      milliseconds: Int(Date().timeIntervalSince(attemptStartedAt) * 1000))])
                 await recordStep(.authenticated)
                 await recordConnectLog("SSH 连接建立，身份认证成功", level: .success)
                 await recordStep(.launchingShell)
@@ -503,16 +510,23 @@ final class TerminalSession: ObservableObject, Identifiable {
                 // withPTY 正常返回 = 远端 shell 退出（exit/logout）
                 pump.clearWriter()
                 execHandle.client = nil
-                await endCommandBlockEpoch()
                 try? await conn.close()
                 await setPhase(.closed)
                 await fireEnded()
+                DiagnosticLog.notice(.ssh, event: "ssh_disconnected",
+                                     message: "SSH session closed",
+                                     correlation: self.config.id)
                 return nil
             } catch {
                 pump.clearWriter()
                 execHandle.client = nil
-                await endCommandBlockEpoch()
                 Self.log.error("连接失败: \(String(describing: error), privacy: .public)")
+                DiagnosticLog.error(.ssh,
+                                    event: Self.isCredentialFailure(error)
+                                        ? "ssh_auth_failed" : "ssh_connection_failed",
+                                    message: "SSH connection failed",
+                                    errorCode: Self.diagnosticErrorCode(for: error),
+                                    correlation: self.config.id)
                 let message = Self.userFacingMessage(for: error)
                 await recordConnectLog("连接失败：\(message)", level: .failure)
 
@@ -635,6 +649,29 @@ final class TerminalSession: ObservableObject, Identifiable {
 
     // MARK: - MainActor 桥（后台流程 → UI 状态）
 
+    /// 诊断日志错误码：只给稳定分类，不记录原始错误文本（可能包含主机/用户名）。
+    nonisolated static func diagnosticErrorCode(for error: Error) -> String {
+        if error is CancellationError { return "cancelled" }
+        if error is HostKeyRejected { return "host_key_rejected" }
+        if let sshError = error as? SSHClientError {
+            switch sshError {
+            case .allAuthenticationOptionsFailed:
+                return "authentication_failed"
+            case .unsupportedPasswordAuthentication:
+                return "unsupported_password_auth"
+            case .unsupportedPrivateKeyAuthentication:
+                return "unsupported_private_key_auth"
+            case .unsupportedHostBasedAuthentication:
+                return "unsupported_host_based_auth"
+            case .channelCreationFailed:
+                return "channel_creation_failed"
+            @unknown default:
+                return "ssh_protocol_error"
+            }
+        }
+        return "connection_error"
+    }
+
     private func setPhase(_ newPhase: Phase) { phase = newPhase }
     private func setFailureNeedsCredentials(_ value: Bool) { failureNeedsCredentials = value }
     private func shouldContinue() -> Bool { !userClosed }
@@ -702,6 +739,10 @@ final class TerminalSession: ObservableObject, Identifiable {
         idleDisconnectedMessage = "空闲超时（\(max(minutes, 1)) 分钟无输入），已自动断开"
         recordConnectLog("空闲超时，已自动断开连接", level: .failure)
         Self.log.notice("空闲自动断开 \(self.config.host, privacy: .public)")
+        DiagnosticLog.notice(.ssh, event: "ssh_idle_timeout",
+                             message: "SSH session disconnected after idle timeout",
+                             correlation: config.id,
+                             fields: [.count("idle_minutes", max(minutes, 1))])
         runTask?.cancel()
         pump.clearWriter()
         execHandle.client = nil
@@ -714,8 +755,6 @@ final class TerminalSession: ObservableObject, Identifiable {
         }
     }
     private func emit(_ bytes: [UInt8]) {
-        // 命令块：无论是否有视图订阅都观察输出（OSC 133/7 解析）
-        commandBlocks.consume(bytes)
         guard !outputSinks.isEmpty else {
             // 无订阅者（Surface 尚未挂载/全部释放）：缓存 head 输出
             //（片段数 + 字节数双重上限，防高频 cat 大文件等场景内存失控）

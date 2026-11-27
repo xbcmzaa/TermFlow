@@ -343,7 +343,16 @@ private final class MockDirectoryHandle: SFTPDirectoryHandle {
                 attributes: a
             ))
         }
-        return [SFTPFileListing(path: components)]
+        // 与真实 sftp-server 一致：大目录分多批返回条目。
+        // Citadel 测试服务端的单条 NAME 响应受 NIO 出站缓冲（512 字节量级）限制，
+        // 超过会触发 ByteBuffer 断言，因此按 8 条一批返回；客户端会拼接为完整目录。
+        let chunkSize = 8
+        if components.count <= chunkSize {
+            return [SFTPFileListing(path: components)]
+        }
+        return stride(from: 0, to: components.count, by: chunkSize).map { start in
+            SFTPFileListing(path: Array(components[start..<min(start + chunkSize, components.count)]))
+        }
     }
 }
 

@@ -318,10 +318,10 @@ struct TerminalWorkspaceView: View {
 
     private var serverTabs: some View {
         VStack(spacing: 0) {
-            // 让出透明标题栏（红绿灯）高度：标签行若压在标题栏区域内，
-            // 拖动会被系统当作「拖窗口」处理。留 14pt 让标签尽量贴近顶部，
-            // 同时保证手柄中心落在标题栏区域之外。
-            Color.clear.frame(height: 14)
+            // 让出透明标题栏（红绿灯）高度：标签行若整个压进标题栏区域，
+            // 拖动会被系统当作「拖窗口」处理。留 6pt 即可让标签贴近顶部，
+            // 手柄中心仍落在标题栏区域之外（面板上边距 10 + 6 + 15 = 31 > 28）。
+            Color.clear.frame(height: 6)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 2) {
                     // 统一按 openTabs 顺序渲染：拖动手柄可跨类型调整标签顺序
@@ -333,11 +333,11 @@ struct TerminalWorkspaceView: View {
                     SessionTabEndDropTarget(appState: appState)
                 }
                 .padding(.horizontal, 8)
-                .frame(height: 32)
+                .frame(height: 30)
             }
-            .frame(height: 32)
+            .frame(height: 30)
         }
-        .frame(height: 46)
+        .frame(height: 36)
         .background(TermFlowPalette.panelBackground)
         .overlay(alignment: .bottom) { Rectangle().fill(TermFlowPalette.divider).frame(height: 1) }
     }
@@ -595,7 +595,7 @@ struct TerminalWorkspaceView: View {
         if let bound = layout.views.first(where: { $0.shellID.map(sessionShells.contains) ?? false }) {
             focus(viewID: bound.id)
         } else if !session.isEnded && !occupiedByOtherShells.contains(session.id) {
-            applyLayout(layout.adding(shell: session.id, autoSplit: false))
+            applyLayout(layout.adding(shell: session.id))
             acquireOccupancy(session.id)
             // 主 Shell 未连接也可见（恢复引导 / 连接中）；焦点即该 Shell
             context.activeTerminalID = session.id
@@ -610,7 +610,7 @@ struct TerminalWorkspaceView: View {
         let sessionShells = Set(allPanes(of: session).map(\.id))
         guard !layout.views.contains(where: { $0.shellID.map(sessionShells.contains) ?? false }) else { return }
         if !session.isEnded && !occupiedByOtherShells.contains(session.id) {
-            applyLayout(layout.adding(shell: session.id, autoSplit: false))
+            applyLayout(layout.adding(shell: session.id))
             acquireOccupancy(session.id)
         }
     }
@@ -642,6 +642,7 @@ struct TerminalWorkspaceView: View {
 
     /// 新建 Shell：归属指定 Session（复用 splitTerminal 的连接管理，不新建 PTY 体系）。
     /// 新 Shell 追加为末位 View 并聚焦；**默认不加入广播目标**（splitTerminal 只订阅相位）。
+    /// 不改视图模式：单视图下新增 Shell 仍保持单视图，是否分屏由用户主动切换。
     private func addShell(to sessionID: UUID) {
         guard let session = realSessions.first(where: { $0.id == sessionID }) else { return }
         guard appState.splitTerminal(session), let pane = session.panes.last else { return }

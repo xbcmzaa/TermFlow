@@ -1138,13 +1138,14 @@ struct RealProcessTab: View {
 
     // MARK: 表头与行
 
+    // 300pt 窄面板下仍要保留可读的进程名：压缩排名/PID/指标列，把余量留给命令列。
     private var header: some View {
-        HStack(spacing: 5) {
-            Color.clear.frame(width: 16, height: 1)
+        HStack(spacing: 4) {
+            Color.clear.frame(width: 14, height: 1)
             Text("PID")
                 .font(.system(size: 8, weight: .semibold))
                 .foregroundStyle(TermFlowPalette.textTertiary)
-                .frame(width: 40, alignment: .leading)
+                .frame(width: 36, alignment: .leading)
             Text("进程")
                 .font(.system(size: 8, weight: .semibold))
                 .foregroundStyle(TermFlowPalette.textTertiary)
@@ -1152,26 +1153,26 @@ struct RealProcessTab: View {
             Text("CPU ↓")
                 .font(.system(size: 8, weight: .semibold))
                 .foregroundStyle(TermFlowPalette.chartBlue.opacity(0.85))
-                .frame(width: 80, alignment: .trailing)
+                .frame(width: 64, alignment: .trailing)
             Text("内存")
                 .font(.system(size: 8, weight: .semibold))
                 .foregroundStyle(TermFlowPalette.textTertiary)
-                .frame(width: 80, alignment: .trailing)
+                .frame(width: 64, alignment: .trailing)
         }
         .padding(.horizontal, 5)
     }
 
     private func processRow(_ p: MonitorSession.ProcessSample, rank: Int) -> some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 4) {
             Text("\(rank)")
                 .font(.system(size: 9, weight: rank <= 3 ? .semibold : .regular,
                               design: .monospaced))
                 .foregroundStyle(rankColor(rank))
-                .frame(width: 16, alignment: .trailing)
+                .frame(width: 14, alignment: .trailing)
             Text(String(p.pid))
                 .font(.system(size: 9, design: .monospaced))
                 .foregroundStyle(TermFlowPalette.textTertiary)
-                .frame(width: 40, alignment: .leading)
+                .frame(width: 36, alignment: .leading)
             Text(p.command)
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(p.cpu > 0 || p.mem > 0
@@ -1179,6 +1180,7 @@ struct RealProcessTab: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .help(p.command)
             metricMeter(value: p.cpu, color: cpuColor(p.cpu))
             metricMeter(value: p.mem, color: memColor(p.mem))
         }
@@ -1189,7 +1191,7 @@ struct RealProcessTab: View {
         .accessibilityLabel("第 \(rank) 名，\(p.command)，PID \(p.pid)，CPU \(String(format: "%.1f", p.cpu))%，内存 \(String(format: "%.1f", p.mem))%")
     }
 
-    /// 指标条：长度表达相对占用，数值仍保留精确到 0.1%
+    /// 指标条：长度表达相对占用，数值仍保留精确到 0.1%（窄面板压缩到 64pt）
     private func metricMeter(value: Double, color: Color) -> some View {
         HStack(spacing: 4) {
             GeometryReader { geo in
@@ -1203,13 +1205,15 @@ struct RealProcessTab: View {
                     }
                 }
             }
-            .frame(width: 45, height: 4)
+            .frame(width: 31, height: 4)
             Text(String(format: "%.1f", value))
                 .font(.system(size: 9, design: .monospaced))
                 .foregroundStyle(value > 0 ? color : TermFlowPalette.textTertiary)
-                .frame(width: 31, alignment: .trailing)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .frame(width: 29, alignment: .trailing)
         }
-        .frame(width: 80, alignment: .trailing)
+        .frame(width: 64, alignment: .trailing)
     }
 
     private func footer(_ list: [MonitorSession.ProcessSample]) -> some View {

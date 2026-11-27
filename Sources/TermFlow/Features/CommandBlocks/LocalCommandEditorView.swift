@@ -1,7 +1,7 @@
 import SwiftUI
 import AppKit
 
-// MARK: - 本地命令编辑器（TF-SSH-COMMAND-BLOCKS 功能 A）
+// MARK: - 本地命令编辑器（纯本地能力，不依赖远端 Shell Integration）
 
 /// NSTextView 子类：只改写与命令提交相关的按键，其余（选择、复制、粘贴、
 /// 输入法、光标移动、撤销）全部沿用 AppKit 原生行为。
@@ -220,6 +220,9 @@ struct CommandEditorBar: View {
     let onInterrupt: () -> Void
     let onEndOfFile: () -> Void
     let onClearScreen: () -> Void
+    /// 提交后把键盘焦点还给终端：没有可靠的命令结束信号时，
+    /// sudo 密码、嵌套 SSH、交互程序等 prompt 必须直接收到后续按键。
+    let onSubmitted: () -> Void
 
     private var statusText: String {
         switch model.state {
@@ -287,10 +290,10 @@ struct CommandEditorBar: View {
     }
 
     private func submit() {
-        model.submit(isConnected: isConnected) { bytes in
-            send(bytes)
-        }
-        // 提交后让编辑器继续持有焦点，便于连续输入
+        guard model.submit(isConnected: isConnected, send: { bytes in send(bytes) }) else { return }
+        // 提交后立即交还键盘焦点，避免远端 prompt（sudo 密码/嵌套 SSH 等）收不到输入；
+        // 需要继续本地编辑时点击编辑器即可重新获得焦点。
+        onSubmitted()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
             model.acknowledgeSubmitted()
         }

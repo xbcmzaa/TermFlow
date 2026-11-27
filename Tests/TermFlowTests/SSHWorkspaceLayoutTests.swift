@@ -139,13 +139,13 @@ struct SSHWorkspaceLayoutTests {
 
     // MARK: 增删（View 与 Shell 两条独立路径）
 
-    @Test("添加 Shell：单视图自动升级网格，焦点跟随新格；重复添加只切焦点")
+    @Test("添加 Shell 不改变视图模式：默认保持单视图；重复添加只切焦点")
     func addingShell() {
         let list = shells(2)
-        var layout = SSHWorkspaceLayout()           // 默认空 View
+        var layout = SSHWorkspaceLayout()           // 默认空 View + 单视图
         layout = layout.adding(shell: list[0])
         layout = layout.adding(shell: list[1])
-        #expect(layout.mode == .grid, "单视图下加入新 Shell 必须让它可见")
+        #expect(layout.mode == .single, "新增 Shell 不得自动升级为网格/分屏")
         #expect(boundIDs(layout) == [list[0], list[1]])
         #expect(layout.focusedShellID == list[1])
 
@@ -153,6 +153,13 @@ struct SSHWorkspaceLayoutTests {
         layout = layout.adding(shell: list[0])
         #expect(boundIDs(layout) == [list[0], list[1]])
         #expect(layout.focusedShellID == list[0])
+
+        // 用户主动切到网格后继续新增 Shell：必须保持用户选择，不得强行切回单视图
+        let extra = shells(3)[2]
+        let grid = layout.switching(to: .grid, shells: list, focusShellID: list[0])
+            .adding(shell: extra)
+        #expect(grid.mode == .grid, "用户主动选择的多视图必须保持")
+        #expect(grid.boundShellIDs.contains(extra))
     }
 
     @Test("移除 View：Shell 保留（可重新放入），焦点回落，其他 View 身份不变")
@@ -367,6 +374,14 @@ struct SSHWorkspaceLayoutTests {
                   forKey: "termflow.pane.template.\(configID.uuidString)")
         #expect(SSHWorkspaceLayoutStore.loadTemplate(configID: configID, defaults: suite)
                 == SSHWorkspaceLayoutTemplate(), "损坏数据回落默认模板，不能崩")
+
+        // 旧版（v2）模板可能来自历史「加 Shell 自动升网格」，升级后必须回落单视图，
+        // 否则恢复会话会再次自动进入多视图。
+        let legacy = #"{"version":2,"mode":"grid","splitRatio":0.5,"columnRatio":0.5,"rowRatio":0.5}"#
+        suite.set(Data(legacy.utf8),
+                  forKey: "termflow.pane.template.\(configID.uuidString)")
+        let migrated = SSHWorkspaceLayoutStore.loadTemplate(configID: configID, defaults: suite)
+        #expect(migrated.mode == .single, "旧版模板不得在恢复时自动进入多视图")
     }
 
     @Test("模板只含模式与比例：不落盘任何 View/Shell/运行时字段")

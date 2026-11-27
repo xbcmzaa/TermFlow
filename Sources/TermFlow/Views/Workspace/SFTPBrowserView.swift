@@ -160,6 +160,12 @@ struct SFTPBrowserView: View {
                 Spacer(minLength: 4)
 
                 if session.listing { ProgressView().controlSize(.small) }
+                if session.isShowingStaleDirectory {
+                    Text("缓存")
+                        .font(.system(size: 9))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                        .help("当前先显示缓存内容，正在后台刷新远端目录")
+                }
 
                 Button {
                     let pb = NSPasteboard.general
@@ -392,6 +398,10 @@ struct SFTPBrowserView: View {
         }
         .clickableCursor()
         .contextMenu { entryMenu(entry) }
+        .onHover { hovering in
+            // 悬停意图预加载（调度器内做防抖，快速掠过不会产生请求风暴）
+            if hovering, entry.isDirectory { session.prefetchIntent(entry) }
+        }
         .help(entry.longname.isEmpty ? entry.absolutePath : entry.longname)
     }
 

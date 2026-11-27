@@ -172,6 +172,10 @@ final class RDPNativeEngine: ObservableObject {
         phase = .connecting
         advance(to: .securing,
                 log: "按工作区实际尺寸 \(w)×\(h) 发起连接")
+        DiagnosticLog.info(.rdp, event: "rdp_connecting",
+                           message: "RDP native engine connecting",
+                           correlation: config.id,
+                           fields: [.count("width", w), .count("height", h)])
 
         var params = TFRDPConnectionParams()
         let cHost = RDPNativeEngine.cStringCopy(config.host)
@@ -267,6 +271,10 @@ final class RDPNativeEngine: ObservableObject {
     private func fail(_ message: String) {
         phase = .failed(message)
         appendLog(message, level: .failure)
+        DiagnosticLog.error(.rdp, event: "rdp_connect_failed",
+                            message: "RDP native engine failed to start",
+                            errorCode: "engine_start_failed",
+                            correlation: config.id)
     }
 
     // MARK: - C 回调（RDP 线程 → 跳主线程；nonisolated 防隔离断言）
@@ -290,6 +298,9 @@ final class RDPNativeEngine: ObservableObject {
         case 4:
             // 首个通道连接：安全协商已完成（真实事件，非计时）
             advance(to: .desktop, log: "安全协商完成，虚拟通道已连接")
+            DiagnosticLog.notice(.rdp, event: "rdp_negotiation_completed",
+                                 message: "RDP security negotiation completed",
+                                 correlation: config.id)
         case 1:
             // PostConnect：GDI 就绪、桌面尺寸确定
             phase = .connected
@@ -307,18 +318,35 @@ final class RDPNativeEngine: ObservableObject {
             }
             advance(to: .syncing)
             startPasteboardPolling()
+            var connectedFields: [DiagnosticField] = []
+            if desktopSize.width > 0, desktopSize.height > 0 {
+                connectedFields = [.count("width", Int(desktopSize.width)),
+                                   .count("height", Int(desktopSize.height))]
+            }
+            DiagnosticLog.info(.rdp, event: "rdp_connected",
+                               message: "RDP session connected",
+                               correlation: config.id,
+                               fields: connectedFields)
         case 2:
             closed = true
             phase = .disconnected
             appendLog("连接已断开")
             stopPasteboardPolling()
             destroyEngine()
+            DiagnosticLog.notice(.rdp, event: "rdp_disconnected",
+                                 message: "RDP session disconnected",
+                                 correlation: config.id)
         case 3:
             closed = true
             phase = .failed(RDPNativeEngine.errorName(lastError))
             appendLog("连接失败：\(RDPNativeEngine.errorName(lastError))", level: .failure)
             stopPasteboardPolling()
             destroyEngine()
+            DiagnosticLog.error(.rdp, event: "rdp_connection_failed",
+                                message: "RDP connection failed",
+                                errorCode: "freerdp_error",
+                                correlation: config.id,
+                                fields: [.count("freerdp_error_code", Int(lastError))])
         default:
             break
         }
@@ -360,6 +388,10 @@ final class RDPNativeEngine: ObservableObject {
         pasteboard.setString(text, forType: .string)
         pasteboardChangeBaseline = pasteboard.changeCount
         Self.rdpLog.notice("rdp: 远程剪贴板文本已同步到本地（\(text.count) 字符）")
+        DiagnosticLog.info(.rdp, event: "rdp_clipboard_text_received",
+                           message: "Remote clipboard text synchronized",
+                           correlation: config.id,
+                           fields: [.count("characters", text.count)])
     }
 
     /// 服务器请求本地剪贴板数据（远程用户粘贴）：读 NSPasteboard → 回应；
@@ -381,12 +413,21 @@ final class RDPNativeEngine: ObservableObject {
     func handleRemoteFilesAvailable(_ count: Int) {
         pasteboardChangeBaseline = NSPasteboard.general.changeCount
         Self.rdpLog.notice("rdp: 远程文件已在粘贴板（顶层 \(count) 项，粘贴时下载内容）")
+        DiagnosticLog.info(.rdp, event: "rdp_clipboard_files_received",
+                           message: "Remote files offered to clipboard",
+                           correlation: config.id,
+                           fields: [.count("items", count)])
         onFileClipboardAvailable?(count)
     }
 
     /// 本地文件已通告服务器（远程粘贴时才会实际传输）
     func handleLocalFilesCopied(_ count: Int, totalBytes: UInt64) {
         Self.rdpLog.notice("rdp: 本地文件已通告（顶层 \(count) 项，共 \(totalBytes) 字节）")
+        DiagnosticLog.info(.rdp, event: "rdp_clipboard_files_advertised",
+                           message: "Local files advertised to remote",
+                           correlation: config.id,
+                           fields: [.count("items", count),
+                                    .count("total_bytes", Int(min(totalBytes, UInt64(Int.max))))])
         onLocalFilesCopied?(count, totalBytes)
     }
 
@@ -440,6 +481,11 @@ final class RDPNativeEngine: ObservableObject {
         let hasText = (pasteboard.string(forType: .string)?.isEmpty == false)
         tfrdp_engine_notify_clipboard_changed(engine, hasText)
         if hasText { Self.rdpLog.notice("rdp: 本地剪贴板变化已通告服务器（含文本）") }
+        if hasText {
+            DiagnosticLog.info(.rdp, event: "rdp_clipboard_text_advertised",
+                               message: "Local clipboard text advertised",
+                               correlation: config.id)
+        }
     }
 
     /// 测试桥：直接通告服务器格式列表（cliprdr 未协商/引擎已销毁均为 C 层安全
@@ -581,6 +627,20 @@ final class RDPNativeEngine: ObservableObject {
         tfrdp_engine_send_key(engine, down, scancode.code, scancode.extended)
     }
 
+    /// 发送 Ctrl+Alt+Delete（Secure Attention Sequence）。
+    /// 使用 scancode 直发，不依赖本地修饰键状态；Delete 使用扩展键 0x53。
+    func sendCtrlAltDelete() {
+        let ctrl = RDPKeymap.Scancode(0x1D)
+        let alt = RDPKeymap.Scancode(0x38)
+        let delete = RDPKeymap.Scancode(0x53, true)
+        sendKey(down: true, scancode: ctrl)
+        sendKey(down: true, scancode: alt)
+        sendKey(down: true, scancode: delete)
+        sendKey(down: false, scancode: delete)
+        sendKey(down: false, scancode: alt)
+        sendKey(down: false, scancode: ctrl)
+    }
+
     /// Unicode 键事件（Phase 3：IME 输入/未映射字符；UTF-16 码元）
     func sendUnicodeKey(down: Bool, codeUnit: UInt16) {
         debugUnicodeKeyEvents += 1
@@ -597,12 +657,12 @@ final class RDPNativeEngine: ObservableObject {
     @Published private(set) var uiScaleEffective: Int = 100
     @Published private(set) var uiScaleRequestPending: Int?
 
-    func requestResize(_ size: CGSize, uiScalePercent: Int) {
+    func requestResize(_ size: CGSize, uiScalePercent: Int, force: Bool = false) {
         guard let engine else { return }
         let clampedScale = min(max(uiScalePercent, 100), 500)
         let clampedSize = CGSize(width: max(200, min(8192, Int(size.width))),
                                  height: max(150, min(8192, Int(size.height))))
-        // 日志去重：只在目标变化时记录（拖动窗口期间 500ms 去抖由 C 层负责）
+        // 日志去重：只在目标变化时记录（C 层负责 500ms 静默去抖 + 发送去重）
         if clampedSize != lastRequestedResize || clampedScale != lastRequestedScale {
             appendLog("请求远程分辨率 \(Int(clampedSize.width))×\(Int(clampedSize.height))"
                       + "（UI 缩放 \(clampedScale)%）")
@@ -610,10 +670,11 @@ final class RDPNativeEngine: ObservableObject {
             lastRequestedScale = clampedScale
         }
         uiScaleRequestPending = clampedScale
-        tfrdp_engine_request_resize(engine,
-                                     Int32(clampedSize.width),
-                                     Int32(clampedSize.height),
-                                     UInt32(clampedScale))
+        tfrdp_engine_request_resize_ex(engine,
+                                        Int32(clampedSize.width),
+                                        Int32(clampedSize.height),
+                                        UInt32(clampedScale),
+                                        force)
     }
 }
 

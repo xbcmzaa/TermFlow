@@ -4,10 +4,11 @@ import AppKit
 import SwiftTerm
 @testable import TermFlow
 
-// MARK: - 补全桥与控制器 P2/P3：OSC 133 重建 / 光标行启发式 / 填入字节
+// MARK: - 补全桥与控制器：光标行启发式 / 填入字节
 //
 // 桥测试直接实例化 TerminalView（无 SSH、无窗口，与 SnapshotRenderTests 同模式），
 // feed 真实 Shell 字节流验证 TermFlow fork 桥的行为契约。
+// 不依赖远端 Shell Integration / OSC 133（TF-SSH-REMOVE-SHELL-INTEGRATION）。
 
 @Suite("补全桥·vendored TermFlow 桥")
 @MainActor
@@ -50,42 +51,10 @@ struct InputContextBridgeTests {
         view.feed(byteArray: Array(text.utf8)[...])
     }
 
-    @Test("OSC133 激活后输入上下文重建（含光标偏移）")
-    func integratedInputContext() throws {
-        let view = makeView()
-        feed(view, "\u{1b}]133;A\u{7}user@host ~ % \u{1b}]133;B\u{7}ls")
-        #expect(view.termFlowSemanticInputActive, "OSC 133 后应处于集成输入态")
-        let ctx = try #require(view.termFlowInputContext())
-        #expect(ctx.commandLine == "ls")
-        #expect(ctx.cursorOffset == 2, "光标应在 ls 之后")
-        // ← 左移一格：光标停在 l 与 s 之间
-        feed(view, "\u{1b}[D")
-        let moved = try #require(view.termFlowInputContext())
-        #expect(moved.commandLine == "ls", "光标右侧内容不丢失")
-        #expect(moved.cursorOffset == 1)
-    }
-
-    @Test("退格残影 trim 与 ZLE 整行重绘")
-    func backspaceAndRedraw() throws {
-        let view = makeView()
-        feed(view, "\u{1b}]133;A\u{7}% \u{1b}]133;B\u{7}ls")
-        // 行尾退格：BS+空格+BS 留下 input 标记的空格残影 → 重建应为 "l"
-        feed(view, "\u{8} \u{8}")
-        let afterBS = try #require(view.termFlowInputContext())
-        #expect(afterBS.commandLine == "l")
-        // ZLE 清行重绘 + 新 133 组
-        feed(view, "\u{1b}[2K\r\u{1b}]133;A\u{7}% \u{1b}]133;B\u{7}git stat")
-        let redrawn = try #require(view.termFlowInputContext())
-        #expect(redrawn.commandLine == "git stat")
-        #expect(redrawn.cursorOffset == 8)
-    }
-
-    @Test("无 shell 集成：精确重建不可用 → 光标行快照可读")
+    @Test("光标行快照可读并驱动启发式解析")
     func heuristicFallback() throws {
         let view = makeView()
         feed(view, "user@host:~$ ls")
-        #expect(!view.termFlowSemanticInputActive, "无 OSC 133 不应判为集成态")
-        #expect(view.termFlowInputContext() == nil, "无集成时精确重建应返回 nil")
         // 快照为整行定宽文本（尾部空 cell 输出空格）——启发式/解析器按空白切分，无影响
         let snapshot = try #require(view.termFlowCursorLineSnapshot())
         #expect(snapshot.lineText.trimmingCharacters(in: .whitespaces) == "user@host:~$ ls")
@@ -100,25 +69,15 @@ struct InputContextBridgeTests {
         #expect(parsed.isAtCommandPosition)
     }
 
-    @Test("全屏程序：alternate screen 检测")
+    @Test("全屏程序：alternate screen 检测（通用 VT 状态，不依赖 OSC 133）")
     func alternateScreen() {
         let view = makeView()
-        feed(view, "\u{1b}]133;A\u{7}% \u{1b}]133;B\u{7}vim")
+        feed(view, "user@host:~$ vim")
         #expect(!view.termFlowIsAlternateScreen)
         feed(view, "\u{1b}[?1049h")
         #expect(view.termFlowIsAlternateScreen, "进入 vim 应检测到 alternate screen")
         feed(view, "\u{1b}[?1049l")
         #expect(!view.termFlowIsAlternateScreen)
-    }
-
-    @Test("多行续行：重建跨行内容")
-    func continuation() throws {
-        let view = makeView()
-        feed(view, "\u{1b}]133;A\u{7}% \u{1b}]133;B\u{7}echo a \\\r\n")
-        feed(view, "\u{1b}]133;A;k=s\u{7}> \u{1b}]133;B\u{7}b")
-        let ctx = try #require(view.termFlowInputContext())
-        #expect(ctx.commandLine.hasPrefix("echo a \\"), "续行内容应保留：\(ctx.commandLine)")
-        #expect(ctx.commandLine.hasSuffix("b"))
     }
 }
 
@@ -242,8 +201,5 @@ struct SuggestionControllerTests {
         #expect(SuggestionController.inputFingerprint(context: ctx, mode: .heuristic,
                                                       dismissedToken: nil, suggestionEnabled: true,
                                                       minChars: 1, maxSuggestions: 8, remoteEnabled: true) != base)
-        #expect(SuggestionController.inputFingerprint(context: ctx, mode: .integrated,
-                                                      dismissedToken: nil, suggestionEnabled: true,
-                                                      minChars: 1, maxSuggestions: 10, remoteEnabled: true) != base)
     }
 }

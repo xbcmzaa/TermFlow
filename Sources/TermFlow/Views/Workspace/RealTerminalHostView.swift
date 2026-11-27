@@ -13,6 +13,8 @@ import SwiftTerm
 // - 尺寸：delegate.sizeChanged → session.resize（PTY 侧同步）
 // - OSC 0/2：SwiftTerm 解析 → setTerminalTitle → session.setTitle（标签标题随远端变化）
 // - OSC 7：SwiftTerm 解析 → hostCurrentDirectoryUpdate → session.setCurrentDirectory（SFTP/文件栏跟随）
+// - 备用屏：SwiftTerm 通用 VT 状态 → session.setAlternateScreen（本地编辑器让出焦点）
+// - Shell Integration / OSC 133：不使用（TF-SSH-REMOVE-SHELL-INTEGRATION）
 
     /// 真实终端格：SwiftTerm 宿主 + 连接状态浮层 + 补全弹窗。
     /// v0.27.2：移除原格内状态栏行（色点/标题/OSC7 目录/尺寸/主题菜单）——信息已由
@@ -32,12 +34,8 @@ struct RealTerminalPane: View {
     @Environment(\.colorScheme) private var colorScheme
     /// 本格独立的补全控制器（P2：分屏/多服务器上下文隔离）
     @StateObject private var suggestion: SuggestionController
-    /// 命令块引擎归属 Shell（同一 Shell 多视图共享）
-    @ObservedObject private var commandBlocks: CommandBlockEngine
-    /// 本地多行编辑器与折叠状态属于视图
+    /// 本地多行编辑器（纯本地能力，不依赖远端 Shell Integration）
     @StateObject private var editor = LocalCommandEditorModel()
-    @StateObject private var fold = CommandBlockFoldController()
-    @State private var showsCommandBlocks = false
 
     init(session: TerminalSession, appState: AppState, onConnectRestored: (() -> Void)? = nil,
          onViewFocusGained: (() -> Void)? = nil,
@@ -46,7 +44,6 @@ struct RealTerminalPane: View {
         self.appState = appState
         self.onConnectRestored = onConnectRestored
         self.onViewFocusGained = onViewFocusGained
-        _commandBlocks = ObservedObject(wrappedValue: session.commandBlocks)
         // StateObject wrappedValue 为 autoclosure：首次 body 访问时才建控制器；
         // 测试可注入已呈现候选的实例（v0.27.3 弹窗挂载层级渲染回归测试），生产不传
         _suggestion = StateObject(wrappedValue: suggestion ?? SuggestionController(engine: .shared))
@@ -61,49 +58,38 @@ struct RealTerminalPane: View {
     var body: some View {
         // 读取 colorScheme 触发系统外观变化时的重算（followSystem 模式）
         let _ = colorScheme
-        ZStack {
-            if showsCommandBlocks {
-                CommandBlocksPaneView(
-                    engine: commandBlocks,
-                    fold: fold,
+        VStack(spacing: 0) {
+            // SwiftTerm 从视图左上角起笔，默认文本紧贴 pane 边缘。
+            // 内边距加在宿主上（而非外层 ZStack）：背景用当前主题色铺满避免色带，
+            // 补全弹窗与状态浮层仍以整个 pane 为锚点，不受内边距影响。
+            ZStack {
+                RealTerminalSurface(
+                    session: session,
+                    appState: appState,
+                    settings: settings,
                     theme: effectiveTheme,
-                    onShowTerminal: { showsCommandBlocks = false }
+                    suggestionController: suggestion,
+                    onViewFocusGained: onViewFocusGained
                 )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                VStack(spacing: 0) {
-                    // SwiftTerm 从视图左上角起笔，默认文本紧贴 pane 边缘。
-                    // 内边距加在宿主上（而非外层 ZStack）：背景用当前主题色铺满避免色带，
-                    // 补全弹窗与状态浮层仍以整个 pane 为锚点，不受内边距影响。
-                    ZStack {
-                        RealTerminalSurface(
-                            session: session,
-                            appState: appState,
-                            settings: settings,
-                            theme: effectiveTheme,
-                            suggestionController: suggestion,
-                            onViewFocusGained: onViewFocusGained
-                        )
-                        .padding(.horizontal, 14)
-                        .background(Color(nsColor: effectiveTheme.nsBackgroundColor))
-                        stateOverlay
-                    }
-                    if editorVisible {
-                        CommandEditorBar(
-                            model: editor,
-                            theme: effectiveTheme,
-                            isConnected: session.phase == .connected,
-                            send: { bytes in session.send(bytes) },
-                            onInterrupt: {
-                                session.send([0x03])
-                                editor.cancel()
-                            },
-                            onEndOfFile: { session.send([0x04]) },
-                            onClearScreen: { session.send([0x0C]) }
-                        )
-                        .transition(.opacity)
-                    }
-                }
+                .padding(.horizontal, 14)
+                .background(Color(nsColor: effectiveTheme.nsBackgroundColor))
+                stateOverlay
+            }
+            if editorVisible {
+                CommandEditorBar(
+                    model: editor,
+                    theme: effectiveTheme,
+                    isConnected: session.phase == .connected,
+                    send: { bytes in session.send(bytes) },
+                    onInterrupt: {
+                        session.send([0x03])
+                        editor.cancel()
+                    },
+                    onEndOfFile: { session.send([0x04]) },
+                    onClearScreen: { session.send([0x0C]) },
+                    onSubmitted: { focusTerminalView() }
+                )
+                .transition(.opacity)
             }
         }
         // P2：补全弹窗（左上原点 overlay，不抢焦点；终端保持 first responder）。
@@ -113,7 +99,7 @@ struct RealTerminalPane: View {
         // 就绪，弹窗却不可见（用户实机 v0.27.2 仍不弹的根因；端到端测试只断言控制器
         // 状态，视图层挂载回归漏检——已补整格渲染差分回归测试）。
         .overlay(alignment: .topLeading) {
-            if suggestion.isVisible, !showsCommandBlocks {
+            if suggestion.isVisible {
                 CommandSuggestionPopup(controller: suggestion)
             }
         }
@@ -124,11 +110,6 @@ struct RealTerminalPane: View {
         .background(TermFlowPalette.terminalBackground)
         .onChange(of: editorVisible) { visible in
             if !visible { focusTerminalView() }
-        }
-        .onChange(of: showsCommandBlocks) { showing in
-            if !showing {
-                DispatchQueue.main.async { focusTerminalView() }
-            }
         }
         .onAppear {
             let model = editor
@@ -143,29 +124,17 @@ struct RealTerminalPane: View {
         }
     }
 
-    /// 多行编辑器可见条件：连接中、用户已开启、Shell 不在执行命令、未进入备用屏
+    /// 多行编辑器可见条件：连接中、用户已开启、未进入备用屏（vim/top 等交互程序）。
+    /// 备用屏状态来自 SwiftTerm 通用 VT 状态，不依赖远端 Shell Integration。
     private var editorVisible: Bool {
-        !showsCommandBlocks
-            && session.phase == .connected
+        session.phase == .connected
             && session.commandEditorEnabled
-            && !commandBlocks.isAlternateScreen
-            && !commandBlocks.isCommandRunning
+            && !session.isAlternateScreen
     }
 
-    /// 右上角最小控件：终端/命令块切换、命令编辑开关（不占用终端布局）
+    /// 右上角最小控件：命令编辑开关（不占用终端布局）
     private var paneModeControls: some View {
         HStack(spacing: 4) {
-            Button {
-                showsCommandBlocks.toggle()
-            } label: {
-                Image(systemName: showsCommandBlocks ? "terminal" : "square.stack.3d.up")
-                    .font(.system(size: 9.5, weight: .medium))
-                    .frame(width: 18, height: 18)
-            }
-            .buttonStyle(.plain)
-            .help(showsCommandBlocks ? "返回终端" : "查看命令块")
-            .clickableCursor()
-
             Button {
                 session.commandEditorEnabled.toggle()
             } label: {
@@ -174,13 +143,13 @@ struct RealTerminalPane: View {
                     .frame(width: 18, height: 18)
             }
             .buttonStyle(.plain)
-            .disabled(session.phase != .connected || showsCommandBlocks)
+            .disabled(session.phase != .connected)
             .help(session.commandEditorEnabled
                   ? "关闭多行命令编辑（输入直接进入终端）"
                   : "开启多行命令编辑（Enter 执行整段，⇧Enter 换行）")
             .clickableCursor()
         }
-        .foregroundStyle(session.commandEditorEnabled && !showsCommandBlocks
+        .foregroundStyle(session.commandEditorEnabled
                          ? TermFlowPalette.accent : TermFlowPalette.textTertiary)
         .padding(.horizontal, 4)
         .padding(.vertical, 3)
@@ -194,8 +163,7 @@ struct RealTerminalPane: View {
     }
 
     private func focusTerminalView() {
-        guard !showsCommandBlocks,
-              let view = TerminalSurfaceRegistry.shared.attachedView(for: session.id) else { return }
+        guard let view = TerminalSurfaceRegistry.shared.attachedView(for: session.id) else { return }
         view.window?.makeFirstResponder(view)
     }
 
@@ -455,8 +423,11 @@ struct RealTerminalSurface: NSViewRepresentable {
         nonisolated func scrolled(source: TerminalView, position: Double) {}
 
         nonisolated func rangeChanged(source: TerminalView, startY: Int, endY: Int) {
-            // P2：buffer 变化（含键盘回显）驱动补全重建（控制器内部有频控/守卫）
+            // 通用备用屏状态（CSI ?1049h/l 等）：驱动本地编辑器让出键盘焦点。
+            // 与远端 Shell Integration / OSC 133 无关。
             Task { @MainActor in
+                self.session.setAlternateScreen(source.termFlowIsAlternateScreen)
+                // P2：buffer 变化（含键盘回显）驱动补全重建（控制器内部有频控/守卫）
                 self.suggestionController.refresh()
             }
         }

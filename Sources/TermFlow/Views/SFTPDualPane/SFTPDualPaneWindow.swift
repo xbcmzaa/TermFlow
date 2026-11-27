@@ -1598,7 +1598,15 @@ private struct RemotePane: View {
             selection.clear()
         }
         .onChange(of: orderedIDs) { _, new in selection.prune(to: new) }
-        .onChange(of: selection) { _, _ in reportSelectionInfo() }
+        .onChange(of: selection) { _, _ in
+            reportSelectionInfo()
+            // 键盘选中/焦点移到文件夹时的意图预加载（防抖由数据层统一处理）
+            if let id = selection.selected.first,
+               let entry = session.entries.first(where: { $0.id == id }),
+               entry.isDirectory {
+                session.prefetchIntent(entry)
+            }
+        }
         .onChange(of: listFocused) { _, focused in
             if focused { onFocus() }
         }
@@ -1701,6 +1709,12 @@ private struct RemotePane: View {
             }
             if session.listing {
                 ProgressView().controlSize(.small)
+            }
+            if session.isShowingStaleDirectory {
+                Text("缓存")
+                    .font(.system(size: 9))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                    .help("当前先显示缓存内容，正在后台刷新远端目录")
             }
 
             FilePaneQueryControls(query: $display.query, viewMode: $display.viewMode)
@@ -1980,6 +1994,9 @@ private struct RemotePane: View {
                 selection.click(entry.id, in: orderedIDs, modifiers: currentClickModifiers)
             }
             .clickableCursor()
+            .onHover { hovering in
+                if hovering, entry.isDirectory { session.prefetchIntent(entry) }
+            }
             // 拖出（P8-F）：每个选中项一个 pasteboard item，由 FileDragOutHub 统一起会话
             .contextMenu {
                 if selection.count > 1, isSelected {

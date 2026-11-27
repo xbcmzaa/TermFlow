@@ -1,0 +1,141 @@
+# TermFlow Source Available License (TSAL) 1.1 — CANDIDATE FOR FINAL LEGAL REVIEW
+
+Copyright (c) 2026 xbcmzaa. All rights reserved.
+
+> Note: This is the TSAL 1.1 candidate text prepared for final review by the
+> Copyright Holder. It has NOT yet been reviewed or approved by legal counsel.
+> Only the governing-law / jurisdiction and venue provisions remain to be
+> determined; all other terms are intended as the final license text.
+
+## 1. Definitions
+
+1.1 **"Software"** means the source code, documentation and assets owned by the
+Copyright Holder in the TermFlow repository, excluding Third-Party Components.
+
+1.2 **"Third-Party Components"** means code, binaries, assets or trademarks
+included in or used with the Software and licensed by their respective owners,
+as listed in `THIRD_PARTY_NOTICES.md`.
+
+1.3 **"Personal Use"** means use by a natural person, in their personal capacity,
+for non-commercial purposes, on devices they personally control.
+
+1.4 **"Organization"** means any company, partnership, government body,
+non-profit, or other legal or non-legal entity.
+
+1.5 **"Internal Use"** means use by an Organization's personnel, in the course of
+their work, to manage servers, network devices, or other systems owned or operated
+by that Organization, provided such use does not constitute Commercial Use.
+
+1.6 **"Commercial Use"** means any use for direct or indirect commercial advantage,
+including: selling, licensing, renting or sublicensing the Software; incorporating
+the Software into a product or service offered for a fee; providing the Software
+or its functionality as a hosted or managed service; distributing the Software
+with hardware or as part of a commercial solution; or any use primarily intended
+to generate revenue.
+
+## 2. Grant for Personal Use
+
+Subject to this License, the Copyright Holder grants each natural person a
+non-exclusive, non-transferable, revocable license to:
+
+(a) use, reproduce and run the Software for Personal Use;
+(b) modify the Software for Personal Use;
+(c) share modified versions for non-commercial purposes, provided that the
+    sharer: (i) retains all copyright and license notices; (ii) clearly marks
+    the version as modified and unofficial; (iii) does not imply endorsement by
+    the Copyright Holder; and (iv) does not remove or circumvent this License.
+
+## 3. Grant for Internal Use by Organizations
+
+Subject to this License, the Copyright Holder grants each Organization a
+non-exclusive, non-transferable, revocable license to use, reproduce and modify
+the Software for Internal Use, including by employees managing the Organization's
+servers and network devices in the course of their work.
+
+Internal Use by an Organization, including internal IT administration, is not
+automatically Commercial Use. Non-commercial organizations such as schools,
+charities and public research institutions may use the Software under this
+Section for their non-commercial purposes.
+
+Non-commercial sharing of modified versions by an Organization is permitted on
+the same conditions as Section 2(c).
+
+## 4. No Commercial Use
+
+4.1 This License does **not** grant any right to Commercial Use.
+
+4.2 Commercial Use requires a separate written commercial license from the
+Copyright Holder. Requests: https://github.com/xbcmzaa/TermFlow
+
+## 5. Third-Party Components
+
+5.1 This License applies only to the Software and does not apply to
+Third-Party Components.
+
+5.2 Third-Party Components are governed solely by their respective licenses.
+This License does not alter, restrict, or re-license them.
+
+5.3 In case of conflict, the license of the relevant Third-Party Component
+prevails for that component.
+
+## 6. Trademarks
+
+This License grants no trademark rights. The name "TermFlow", its logos, and
+associated marks may not be used to brand a modified version or to imply
+official status or endorsement without prior written permission.
+
+## 7. Contributions
+
+External contributions are accepted only under the project's separate Contributor
+License Agreement (CLA). No contribution is accepted, and no rights are granted
+to the Copyright Holder, unless the contributor has agreed to that CLA. Agreeing
+to the CLA does not grant the contributor any commercial rights in the Software.
+
+## 8. No Obligation to Enforce
+
+8.1 The Copyright Holder reserves the sole discretion to decide whether to take
+legal action in response to any violation of this License.
+
+8.2 The Copyright Holder has no obligation to actively monitor use of the
+Software or to pursue enforcement against any particular person or entity.
+
+## 9. Disclaimer of Warranty; Limitation of Liability
+
+9.1 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE, TITLE AND NON-INFRINGEMENT.
+
+9.2 TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, THE COPYRIGHT HOLDER SHALL
+NOT BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY OR
+CONSEQUENTIAL DAMAGES, OR FOR ANY LOSS OF DATA, PROFITS OR BUSINESS, ARISING FROM
+OR RELATED TO THE SOFTWARE OR THIS LICENSE, WHETHER IN CONTRACT, TORT OR
+OTHERWISE.
+
+9.3 Nothing in this License excludes or limits any liability that cannot be
+excluded or limited under applicable law.
+
+9.4 The Copyright Holder provides no maintenance, support, updates or
+availability commitments.
+
+## 10. Termination
+
+Any violation of this License automatically terminates the rights granted to the
+violating party. Upon termination, that party must stop using the Software and
+destroy copies in its possession, without prejudice to the rights of third
+parties under Third-Party Component licenses.
+
+## 11. Source Available, Not Open Source
+
+The Software is made available under a source-available model. It is **not**
+licensed under an OSI-approved open source license, and must not be described as
+"open source" in the OSI sense.
+
+## 12. Governing Law
+
+[GOVERNING LAW / JURISDICTION — TO BE DETERMINED BY THE COPYRIGHT HOLDER PENDING
+LEGAL REVIEW]. [VENUE / DISPUTE RESOLUTION — TO BE DETERMINED].
+
+---
+
+*TSAL 1.1 candidate text — prepared for TF-PUBLIC-RELEASE-03. Not yet reviewed or
+approved by legal counsel.*

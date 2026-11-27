@@ -211,7 +211,7 @@ final class RightSidebarState: ObservableObject {
             spaceCollapsed = true
         } else if spaceCollapsed {
             // 动态恢复阈值：正常情况下 560（保留 40pt 迟滞）；
-            // 若当前布局的最大可达宽度不足 560（如 1024pt 窗口 + 360 内容区 = 558），
+            // 若当前布局的最大可达宽度不足 560（如 900pt 窗口 + 300 内容区 ≈ 496），
             // 以最大可达宽度为阈值，避免合法布局下永远无法恢复。
             let ceiling = maximum ?? available
             let restoreThreshold = max(520, min(560, ceiling))

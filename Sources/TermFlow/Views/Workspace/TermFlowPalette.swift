@@ -85,8 +85,10 @@ enum TermFlowPalette {
     static let leftPanelIdeal: CGFloat = 272    // 272–320
     static let leftPanelMin: CGFloat = 220
     static let leftPanelMax: CGFloat = 460
-    static let rightPanelIdeal: CGFloat = 360   // Phase 1：右侧内容区 320–560
-    static let rightPanelMin: CGFloat = 320
+    // 右侧内容区 300–560：默认取可用的最窄宽度，把空间留给中央终端。
+    // 300 已按监控进程表 / AI 输入卡片的最小可用布局校准（见 MonitorWorkspaceView 行宽）。
+    static let rightPanelIdeal: CGFloat = 300
+    static let rightPanelMin: CGFloat = 300
     static let rightPanelMax: CGFloat = 560
     static let toolbarHeight: CGFloat = 44      // v0.14.0：单行 unified toolbar（红绿灯同排）
     static let bottomBarHeight: CGFloat = 28    // 状态栏：紧凑、不抢内容

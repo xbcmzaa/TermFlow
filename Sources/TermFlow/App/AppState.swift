@@ -174,6 +174,7 @@ final class AppState: ObservableObject {
          aiProviders: AIProviderStore? = nil,
          aiAssistant: AIAssistantStore? = nil,
          aiOps: AIOpsCoordinator? = nil) {
+        DiagnosticLog.appLaunch()
         self.store = store
         self.knownHosts = knownHosts
         self.secretVault = secretVault

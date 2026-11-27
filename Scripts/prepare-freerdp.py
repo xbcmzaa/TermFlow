@@ -19,6 +19,7 @@
 """
 
 import glob
+import hashlib
 import os
 import re
 import shutil
@@ -29,7 +30,13 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CACHE = os.path.expanduser("~/Library/Caches/Homebrew/downloads")
 WORK = os.path.join(ROOT_DIR, ".temp", "freerdp-deps")
 FREERDP_FORMULA = "freerdp"
+FREERDP_VERSION = "3.33.0"  # 目标版本；升级需同步 Package.swift / THIRD_PARTY_NOTICES.md
 OUT = os.path.join(ROOT_DIR, "Vendor", "FreeRDP")
+
+# TF-PUBLIC-SOURCE-02：可选 bottle 校验清单（格式：<sha256>  <bottle 文件名>）。
+# 未提供该文件时仅告警，不伪造上游校验值。
+BOTTLE_CHECKSUM_FILE = os.path.join(ROOT_DIR, "Scripts", "freerdp-bottle.sha256")
+USED_BOTTLES = {}
 
 # sdl-freerdp 的直接依赖（其余由脚本递归发现）
 FORMULAE = [
@@ -40,6 +47,40 @@ FORMULAE = [
 
 def run(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+def sha256_of(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def expected_checksums():
+    table = {}
+    if os.path.exists(BOTTLE_CHECKSUM_FILE):
+        with open(BOTTLE_CHECKSUM_FILE, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split()
+                if len(parts) >= 2:
+                    table[parts[-1]] = parts[0].lower()
+    return table
+
+
+def verify_bottle(path):
+    name = os.path.basename(path)
+    actual = sha256_of(path)
+    expected = expected_checksums().get(name)
+    if expected is None:
+        print(f"  [warn] {name}: 未在 Scripts/freerdp-bottle.sha256 中找到校验值，跳过校验")
+    elif actual != expected:
+        sys.exit(f"校验失败：{name}\n  期望 {expected}\n  实际 {actual}")
+    else:
+        print(f"  [ok] {name} sha256={actual[:12]}…")
 
 
 def bottle_file(formula):
@@ -62,6 +103,8 @@ def extract(formula):
     if not bottle:
         print(f"  [skip] {formula}: 无可用 bottle")
         return None
+    USED_BOTTLES[formula] = bottle
+    verify_bottle(bottle)
     os.makedirs(dest, exist_ok=True)
     subprocess.run(["tar", "-xzf", bottle, "-C", dest], check=True)
     open(os.path.join(dest, ".ok"), "w").close()
@@ -180,6 +223,14 @@ def main():
     license_src = os.path.join(freerdp_root, "LICENSE")
     if os.path.exists(license_src):
         shutil.copy2(license_src, os.path.join(OUT, "LICENSE"))
+
+    # TF-PUBLIC-SOURCE-02：记录实际使用的 bottle 与 SHA-256，供分发审计与可复现核对
+    manifest = os.path.join(OUT, "BUILD-DEPENDENCIES.txt")
+    with open(manifest, "w", encoding="utf-8") as fh:
+        fh.write(f"# FreeRDP runtime bottles (target FreeRDP {FREERDP_VERSION})\n")
+        for formula in sorted(USED_BOTTLES):
+            bottle = USED_BOTTLES[formula]
+            fh.write(f"{formula}\t{os.path.basename(bottle)}\t{sha256_of(bottle)}\n")
 
     print("== ad-hoc 签名 ==")
     for lib in glob.glob(os.path.join(OUT, "lib", "*.dylib")):

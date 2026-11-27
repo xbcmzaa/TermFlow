@@ -211,7 +211,11 @@ struct RDPWorkspaceView: View {
                                   countStyle: .file)
     }
 
-    /// 首次连接前上报实际工作区尺寸（逻辑点）→ 会话按 backing 像素启动引擎
+    /// 首次连接前上报实际工作区尺寸（逻辑点）→ 会话按 backing 像素启动引擎。
+    ///
+    /// 产品要求：无论 RDP 在独立窗口还是嵌入工作区，窗口尺寸变化都要自动
+    /// 调整远端分辨率。C 侧 500ms 去抖 + 尺寸/缩放去重保证拖动期间只发最后
+    /// 一次；状态条「应用窗口尺寸」保留为手动兜底。
     private func reportLayout(_ size: CGSize) {
         lastLayoutSize = size
         guard size.width > 50, size.height > 50 else { return }
@@ -225,10 +229,7 @@ struct RDPWorkspaceView: View {
             session.startIfNeeded(remoteSize: target.size,
                                   uiScalePercent: target.desktopScaleFactor)
         case .connecting, .connected:
-            // v0.28.41：连接中/已连接都要跟随布局。SwiftUI 以 frame 驱动尺寸时
-            // Metal 视图不一定收到 setFrameSize/layout（v0.28.39 已踩过一次），
-            // 只在 .connecting 处理会让"首连后布局落定"这一步丢失，表现为必须
-            // 手动拖窗口才缩放。C 侧 500ms 去抖 + 尺寸/缩放去重保证无风暴。
+            // 已连接/连接中跟随布局；C 层负责 500ms 去抖与重复请求抑制
             if session.hasStartedEngine {
                 session.engine.requestResize(target.size,
                                              uiScalePercent: target.desktopScaleFactor)
@@ -236,6 +237,21 @@ struct RDPWorkspaceView: View {
         default:
             break
         }
+    }
+
+    /// 用户显式触发：把当前窗口尺寸/缩放档应用到远端桌面。
+    /// 这是连接建立后唯一允许修改远端分辨率的入口。
+    private func applyRemoteResolutionNow() {
+        guard session.phase == .connected || session.phase == .connecting,
+              lastLayoutSize.width > 50, lastLayoutSize.height > 50 else { return }
+        let option = RDPGeometryMath.UIScaleOption(rawValue: settings.rdpUIScalePercent) ?? .auto
+        let target = RDPGeometryMath.remoteTarget(logical: lastLayoutSize,
+                                                  backingScale: displayScale,
+                                                  option: option)
+        // 手动兜底：允许相同目标重试（force 跳过 C 层 lastSent 去重）
+        session.engine.requestResize(target.size,
+                                     uiScalePercent: target.desktopScaleFactor,
+                                     force: true)
     }
 
     private func closeCurrentTab() {
@@ -303,15 +319,30 @@ struct RDPWorkspaceView: View {
                 Text("\(Int(session.engine.desktopSize.width))×\(Int(session.engine.desktopSize.height))")
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(TermFlowPalette.textSecondary)
+                // 远端分辨率只能由用户显式触发（本地窗口缩放不自动改远端）
+                Button {
+                    applyRemoteResolutionNow()
+                } label: {
+                    Label("应用窗口尺寸", systemImage: "rectangle.dashed")
+                        .font(.system(size: 11))
+                }
+                .buttonStyle(.borderless).clickableCursor()
+                .fixedSize()
+                .foregroundStyle(TermFlowPalette.textSecondary)
+                .help("把当前窗口尺寸/缩放档应用到远端桌面；本地拖动窗口本身不会修改远端分辨率")
                 // v0.28.38：Windows UI 缩放档（菜单标题=用户选择；后随文本=远端实际生效，
-                // 二者必须区分展示——用户批复二.4）
+                // 二者必须区分展示——用户批复二.4）。选择后由用户动作显式下发。
                 Menu {
-                    Button("自动（跟随显示器 Retina 倍率）") {
+                    Button("自动（当前显示器 Retina 倍率）") {
                         settings.rdpUIScalePercent = RDPGeometryMath.UIScaleOption.auto.rawValue
+                        applyRemoteResolutionNow()
                     }
                     Divider()
                     ForEach([125, 150, 175, 200], id: \.self) { percent in
-                        Button("\(percent)%") { settings.rdpUIScalePercent = percent }
+                        Button("\(percent)%") {
+                            settings.rdpUIScalePercent = percent
+                            applyRemoteResolutionNow()
+                        }
                     }
                 } label: {
                     Label(uiScaleMenuLabel, systemImage: "arrow.up.left.and.arrow.down.right")
@@ -320,7 +351,7 @@ struct RDPWorkspaceView: View {
                 .menuIndicator(.hidden).clickableCursor()
                 .fixedSize()
                 .foregroundStyle(TermFlowPalette.textSecondary)
-                .help("Windows UI 缩放（经 Display Control 下发）。自动 = 当前显示器 Retina 倍率（2x 屏即 200%）")
+                .help("Windows UI 缩放（经 Display Control 下发）。自动 = 当前显示器 Retina 倍率（2x 屏即 200%）；选择后立即显式应用")
                 Text(uiScaleEffectiveText)
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(session.engine.uiScaleRequestPending != nil
@@ -338,7 +369,17 @@ struct RDPWorkspaceView: View {
                 .menuIndicator(.hidden).clickableCursor()
                 .fixedSize()
                 .foregroundStyle(TermFlowPalette.textSecondary)
-                .help("本地画面缩放模式：Fit 保持比例完整显示 / Fill 填满裁切 / 100% 原始像素。不影响远程分辨率。")
+                .help("本地画面缩放模式：Fit 保持比例完整显示 / Fill 填满裁切 / 100% 原始像素。只影响本地呈现，不修改远程分辨率。")
+                Button {
+                    session.engine.sendCtrlAltDelete()
+                } label: {
+                    Label("Ctrl+Alt+Del", systemImage: "power")
+                        .font(.system(size: 11))
+                }
+                .buttonStyle(.borderless).clickableCursor()
+                .fixedSize()
+                .foregroundStyle(TermFlowPalette.textSecondary)
+                .help("向远端发送 Ctrl+Alt+Delete（Secure Attention Sequence）")
             }
             Spacer()
             // v0.28.41：本地 → 远程文件传输进度（真实字节累计，非模拟）
@@ -472,7 +513,7 @@ struct RDPMetalRepresentable: NSViewRepresentable {
     }
 
     func updateNSView(_ view: RDPMetalView, context: Context) {
-        // 画面模式即时切换（无新帧也重绘）；缩放档变更重算远程目标（去重内置）
+        // 画面模式即时切换（无新帧也重绘）；缩放档/设置变化后按当前窗口重算远端目标
         view.applyZoomMode(RDPGeometryMath.ZoomMode(rawValue: settings.rdpZoomMode) ?? .fit)
         view.refreshRemoteResolution()
     }

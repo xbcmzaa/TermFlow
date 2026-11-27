@@ -3,14 +3,16 @@ import Foundation
 
 /// RDP 尺寸四域换算层（v0.28.38，用户批复方案——本文件为唯一事实源）。
 ///
-/// 域定义与关系（方案：远程桌面 = backing 像素，保持像素完美）：
+/// 域定义与关系：
 /// - L Logical：macOS 逻辑点（`NSView.bounds`）
 /// - B Backing：macOS 物理像素（L × backingScaleFactor）
-/// - R Remote：Windows 远程桌面像素（= B）
+/// - R Remote：Windows 远程桌面像素（连接建立或用户显式应用时确定的会话尺寸）
 /// - T Texture：Metal 纹理像素（= R，1:1 重建，见 RDPMetalView.rebuildTexture）
 ///
-/// 呈现：T → drawable(=B) 经画面缩放模式（Fit/Fill/100%）映射（本地呈现层，
-/// 不触碰远程分辨率）。
+/// 呈现：T → drawable(=当前 B) 经画面缩放模式（Fit/Fill/100%）映射（本地呈现层）。
+/// 窗口缩放/全屏/跨屏 backingScale 变化会自动重算 R 并请求远端调整；
+/// C 层 500ms 去抖 + 尺寸/缩放去重保证拖动期间只发最后一次。
+/// 状态条「应用窗口尺寸」保留为手动兜底。
 ///
 /// Windows 逻辑像素 = R ÷ (DesktopScaleFactor/100)；物理观感目标：
 /// 1 个 Windows 逻辑像素 ≈ 1 个 Mac 逻辑点 ⇔ DesktopScaleFactor = backingScale×100。
@@ -18,8 +20,7 @@ import Foundation
 /// `DeviceScaleFactor` = 设备物理 DPI，恒 100（与 UI 缩放无关，不得混用）。
 ///
 /// 自动档按 **RDP 窗口当前所在显示器** 的 backingScaleFactor 计算
-/// （NSWindow.backingScaleFactor 随窗口所在屏变化——跨显示器移动后由
-/// RDPMetalView 的 didChangeScreenNotification 触发重算）。
+/// （NSWindow.backingScaleFactor 随窗口所在屏变化）。
 enum RDPGeometryMath {
     // MARK: - 域转换
 
@@ -78,7 +79,8 @@ enum RDPGeometryMath {
                      deviceScaleFactor: 100)
     }
 
-    // MARK: - 初始连接估算（连接期无视图尺寸——中央区占比估计，连上后首帧即精化）
+    // MARK: - 初始连接估算（连接期无视图尺寸——中央区占比估计）
+    // 连接建立后首帧/布局会按真实视图尺寸自动精化。
 
     /// 0.6/0.7 = 主工作区中央区占比（Phase 2 起的估计系数，收敛于此处统一管理）
     static func initialRemoteEstimate(visibleFrame: CGRect, backingScale: CGFloat) -> CGSize {

@@ -535,6 +535,9 @@ final class VNCWindowModel: NSObject, ObservableObject {
                                   disabledReason: nil)
         connectLog.append(ConnectionProgressEntry("画质策略：\(VNCQualityProfile.summary(for: config.protoSettings.quality))"))
         connectLog.append(ConnectionProgressEntry("开始 TCP 连接 \(config.host):\(config.port == 0 ? 5900 : config.port)"))
+        DiagnosticLog.info(.vnc, event: "vnc_connect_started",
+                           message: "VNC connection started",
+                           correlation: config.id)
 
         let settings = VNCConnection.Settings(
             isDebugLoggingEnabled: false,
@@ -569,6 +572,11 @@ final class VNCWindowModel: NSObject, ObservableObject {
         connection?.setDesktopSizeEventHandler(nil)
         connection?.setContinuousUpdatesStatusChangeHandler(nil)
         connection?.disconnect()
+        if connection != nil {
+            DiagnosticLog.info(.vnc, event: "vnc_disconnected_by_user",
+                               message: "VNC connection stopped",
+                               correlation: config.id)
+        }
         connection = nil
         remoteSize = .zero
         screenLayout = .empty
@@ -1245,6 +1253,9 @@ extension VNCWindowModel: VNCConnectionDelegate {
                     self.connectLog.append(ConnectionProgressEntry("RFB 认证完成，等待首帧画面", level: .success))
                 }
                 self.startFirstFrameFallback()
+                DiagnosticLog.info(.vnc, event: "vnc_connected",
+                                   message: "VNC authentication completed",
+                                   correlation: self.config.id)
             case .disconnecting:
                 break
             case .disconnected:
@@ -1255,8 +1266,15 @@ extension VNCWindowModel: VNCConnectionDelegate {
                     self.connectStage = 2
                     self.connectLog.append(ConnectionProgressEntry("连接失败：\(message)", level: .failure))
                     self.phase = .failed(message)
+                    DiagnosticLog.error(.vnc, event: "vnc_connection_failed",
+                                        message: "VNC connection failed",
+                                        errorCode: "connection_failed",
+                                        correlation: self.config.id)
                 } else {
                     self.phase = .disconnected
+                    DiagnosticLog.notice(.vnc, event: "vnc_disconnected",
+                                         message: "VNC connection disconnected",
+                                         correlation: self.config.id)
                 }
             }
         }

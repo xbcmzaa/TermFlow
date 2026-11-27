@@ -1,13 +1,20 @@
 #!/bin/bash
-# TermFlow 打包：swift build → 组 .app → ad-hoc 签名
+# TermFlow 打包：swift build → 组 .app（临时）→ ad-hoc 签名 → 生成 drag-to-Applications DMG
 # 用法: Scripts/package-app.sh [release|debug]
+# 默认产物: build/TermFlow-<版本>-macOS.dmg；独立 .app 不再作为交付物
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 CONFIG="${1:-release}"
+BUILD_DIR="$ROOT/build"
+mkdir -p "$BUILD_DIR"
+# 旧版独立 .app 不再交付；清理历史产物，避免被误当作安装包分发
+rm -rf "$BUILD_DIR/TermFlow.app"
 
-# GitHub 直连不通时注入镜像重写（已 resolve 过则不产生网络请求）
-if [ -f "$ROOT/.temp/git-mirror.gitconfig" ] && ! git config --global --get url.https://github.com/.insteadof >/dev/null 2>&1; then
+# TF-PUBLIC-SOURCE-02：默认使用官方 GitHub 直连；仅在用户显式设置
+# TERMFLOW_GIT_MIRROR 时复用 .temp/git-mirror.gitconfig，不强制第三方代理。
+if [ -n "${TERMFLOW_GIT_MIRROR:-}" ] && [ -f "$ROOT/.temp/git-mirror.gitconfig" ] \
+   && ! git config --global --get url.https://github.com/.insteadof >/dev/null 2>&1; then
     export GIT_CONFIG_GLOBAL="$ROOT/.temp/git-mirror.gitconfig"
 fi
 
@@ -17,8 +24,10 @@ swift build --disable-sandbox -c "$CONFIG" --product TermFlow
 BIN="$(swift build --disable-sandbox -c "$CONFIG" --show-bin-path)/TermFlow"
 LIBDIR="$(swift build --disable-sandbox -c "$CONFIG" --show-bin-path)"
 
-APP="$ROOT/build/TermFlow.app"
-rm -rf "$APP"
+# .app 只在临时目录中组装，用于生成 DMG；不再落到 build/ 作为独立交付物
+STAGE="$BUILD_DIR/.dmg-stage"
+rm -rf "$STAGE"
+APP="$STAGE/TermFlow.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 # v0.11.0：可执行文件统一名 TermFlow（v0.28.90 起 Swift 模块/产品名同步为 TermFlow）
 cp "$BIN" "$APP/Contents/MacOS/TermFlow"
@@ -136,6 +145,42 @@ if [ -f "$ROOT/THIRD_PARTY_NOTICES.md" ]; then
     cp "$ROOT/THIRD_PARTY_NOTICES.md" "$APP/Contents/Resources/THIRD_PARTY_NOTICES.md"
 fi
 
+# TF-PUBLIC-SOURCE-02：随包附带自有许可证、商业授权说明、NOTICE 与第三方许可证全文目录（如存在）
+for f in LICENSE COMMERCIAL-LICENSING.md NOTICE; do
+    if [ -f "$ROOT/$f" ]; then
+        cp "$ROOT/$f" "$APP/Contents/Resources/$f"
+    fi
+done
+if [ -d "$ROOT/THIRD_PARTY_LICENSES" ]; then
+    cp -R "$ROOT/THIRD_PARTY_LICENSES" "$APP/Contents/Resources/THIRD_PARTY_LICENSES"
+fi
+
+# TF-PUBLIC-SOURCE-02：生成随包依赖清单，作为分发审计证据（不改变链接关系）
+DEPS_MANIFEST="$APP/Contents/Resources/BUILD_DEPENDENCIES.txt"
+{
+    echo "# TermFlow build dependencies"
+    echo "# generated: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "# git HEAD: $(git rev-parse HEAD 2>/dev/null || echo unknown)"
+    echo
+    echo "## Swift packages (Package.resolved)"
+    if [ -f "$ROOT/Package.resolved" ]; then
+        python3 - "$ROOT/Package.resolved" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    data = json.load(fh)
+for pin in data.get("pins", []):
+    state = pin.get("state", {})
+    version = state.get("version") or ("branch:" + str(state.get("branch")))
+    print(f"{pin.get('identity')} {version} {state.get('revision', '')}")
+PY
+    fi
+    echo
+    echo "## Bundled FreeRDP runtime dylibs"
+    if [ -d "$APP/Contents/Resources/freerdp/lib" ]; then
+        find "$APP/Contents/Resources/freerdp/lib" -name '*.dylib' -exec basename {} \; | sort
+    fi
+} > "$DEPS_MANIFEST"
+
 # v0.26.0：内置 FreeRDP 运行时（sdl-freerdp + 精简 dylib 闭包，Apache-2.0）
 # 由 Scripts/prepare-freerdp.py 生成，路径已重写为 @loader_path
 if [ -x "$ROOT/Vendor/FreeRDP/sdl-freerdp" ]; then
@@ -175,5 +220,11 @@ if [ ! -f "$PKG_RESOURCES/CommandSpecs/core.json" ] && [ ! -f "$PKG_RESOURCES/co
     echo "❌ 校验失败：缺少 SPM 资源 bundle（TermFlow_TermFlow.bundle），禁止分发"
     exit 1
 fi
-echo "✅ 打包完成: $APP"
-echo "   双击运行或: open $APP"
+# 交付物统一为 DMG：根目录放 TermFlow.app + Applications 软链，打开后直接拖入即可覆盖安装
+VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
+DMG="$BUILD_DIR/TermFlow-${VERSION:-0.0.0}-macOS.dmg"
+ln -s /Applications "$STAGE/Applications"
+hdiutil create -volname "TermFlow" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
+rm -rf "$STAGE"
+echo "✅ 打包完成: $DMG"
+echo "   打开 DMG，将 TermFlow.app 拖入 Applications 即可覆盖安装"

@@ -46,3 +46,22 @@
 ## 6. 与生产代码的边界
 
 上述约定只约束测试代码。**不改变**任何生产连接行为、协议参数或默认配置。
+
+## 7. 前置构建产物与本机环境
+
+部分套件需要额外的本地产物或硬件能力；缺失时应显式跳过，而不是记为失败。
+
+| 套件 | 前置条件 | 缺失时行为 |
+|---|---|---|
+| `AIExecTransportIntegrationTests` | 先构建 `MockSSHServer`：`swift build --product MockSSHServer` | `.enabled(if:)` 整组跳过（`swift test` 不会自动构建该可执行产物） |
+| `IronRDPEngineIntegrationTests` | `Rust/termflow-rdp/build/libtermflow_rdp.dylib` 存在（`Scripts/build-ironrdp.sh release`） | `.enabled(if:)` 整组跳过 |
+| `TermFlowIronRDPTests`（XCTest） | IronRDP 产物 + Metal 设备 | 无 Metal 时各用例 `XCTSkip` |
+| `Phase6AcceptanceTests` | `TF_ACCEPT_*` 环境变量 | `.enabled(if:)` 整组跳过 |
+| `StabilityStressTests` | `TF_STABILITY_SECONDS` | 使用默认短时长，不访问外部服务 |
+
+补充说明：
+
+- `Package.swift` 将 IronRDP 动态库视为硬依赖，产物缺失时 manifest 直接失败；
+  此时应先运行 `Scripts/build-ironrdp.sh release`，不存在"测试内跳过可绕过构建"的情况。
+- `MockSSHServer` 仅监听 `127.0.0.1`，测试使用随机端口并在结束时终止进程；
+  不要把它暴露到局域网/公网（详见 `Sources/MockSSHServer/README.md`）。

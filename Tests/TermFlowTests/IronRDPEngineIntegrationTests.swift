@@ -3,10 +3,23 @@ import CoreGraphics
 import Testing
 @testable import TermFlow
 
+/// IronRDP 运行前置：Rust 动态库产物存在时才执行本套件。
+/// 产物缺失时 Package.swift 本会拒绝构建；此门控用于在已构建但产物被清理的环境中显式跳过。
+enum IronRDPTestPrereqs {
+    static var artifactsPresent: Bool {
+        var root = URL(fileURLWithPath: #filePath)
+        root.deleteLastPathComponent()   // 文件名
+        root.deleteLastPathComponent()   // TermFlowTests
+        root.deleteLastPathComponent()   // Tests
+        return FileManager.default.fileExists(
+            atPath: root.appendingPathComponent("Rust/termflow-rdp/build/libtermflow_rdp.dylib").path)
+    }
+}
+
 /// IronRDP 正式会话入口：不访问网络；验证无指纹明确失败、失败原因可见、
 /// 未实现能力如实为空。
 @MainActor
-@Suite("IronRDP 正式会话入口")
+@Suite("IronRDP 正式会话入口", .enabled(if: IronRDPTestPrereqs.artifactsPresent))
 struct IronRDPEngineIntegrationTests {
     @Test("无指纹：明确失败，不回退")
     func explicitIronEntryFailsWithoutFingerprint() async throws {

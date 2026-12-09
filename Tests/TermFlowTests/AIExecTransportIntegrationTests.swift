@@ -21,6 +21,9 @@ final class MockSSHTestServer {
         self.process = process
     }
 
+    /// MockSSHServer 已构建时才运行（swift test 不会自动构建该可执行产物）。
+    static var isAvailable: Bool { binaryPath() != nil }
+
     /// 找不到已构建的 MockSSHServer 时返回 nil（调用方 skip）
     static func start() -> MockSSHTestServer? {
         guard let binary = binaryPath() else { return nil }
@@ -121,7 +124,8 @@ private func makeRequest(_ target: AIExecutionTarget,
 
 // MARK: 测试
 
-@Suite("AI 执行通道 · 真实 SSH 链路", .serialized)
+@Suite("AI 执行通道 · 真实 SSH 链路", .serialized,
+       .enabled(if: MockSSHTestServer.isAvailable))
 struct AIExecTransportIntegrationTests {
 
     @Test("正常执行：stdout / stderr 分离 + 退出码 0")

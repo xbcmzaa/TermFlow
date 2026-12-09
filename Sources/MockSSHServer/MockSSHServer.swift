@@ -15,6 +15,16 @@ enum MockSSHServerMain {
     static func main() async throws {
         let port = Int(ProcessInfo.processInfo.environment["MOCK_SSH_PORT"] ?? "2222") ?? 2222
 
+        // 安全边界提示：本工具能执行命令与转发流量，只能用于本机开发。
+        FileHandle.standardError.write(Data("""
+        ⚠️  MockSSHServer 仅限本机开发调试，请勿用于生产或共享环境
+            · 仅绑定 127.0.0.1:\(port)，不要通过端口转发/反向代理暴露到局域网或公网
+            · 认证固定 test/test，且公钥认证接受任意密钥
+            · shell / exec 通道会以当前本机用户身份执行任意命令
+            · 测试请使用动态端口，用完立即退出
+
+        """.utf8))
+
         let server = try await SSHServer.host(
             host: "127.0.0.1",
             port: port,

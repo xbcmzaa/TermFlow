@@ -149,7 +149,8 @@ let package = Package(
                 .product(name: "NIOFoundationCompat", package: "swift-nio"),
                 .product(name: "Crypto", package: "swift-crypto"),
             ],
-            path: "Sources/MockSSHServer"
+            path: "Sources/MockSSHServer",
+            exclude: ["README.md"]
         ),
         .testTarget(
             name: "TermFlowTests",

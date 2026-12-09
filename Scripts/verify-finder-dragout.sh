@@ -5,8 +5,8 @@
 #       而不是靠肉眼看 Finder 里多了几个文件。
 #
 # 用法：
-#   scripts/verify-finder-dragout.sh --src /远端/目录 [--ssh user@host] --dst ~/Desktop/落点
-#   scripts/verify-finder-dragout.sh --src /本地/目录 --dst ~/Desktop/落点
+#   Scripts/verify-finder-dragout.sh --src /远端/目录 [--ssh user@host] --dst ~/Desktop/落点
+#   Scripts/verify-finder-dragout.sh --src /本地/目录 --dst ~/Desktop/落点
 #
 # 判定：相对路径集合一致、目录（含空目录）齐全、每个文件大小与 SHA-256 一致、
 #       落点无 .termflow-part-* / .termflow-drag-* 残片。

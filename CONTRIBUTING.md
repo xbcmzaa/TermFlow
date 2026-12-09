@@ -30,6 +30,34 @@
 - Add or update tests for behavioral changes where practical.
 - Follow the existing code style and Chinese UI copy conventions.
 
+## Scripts
+
+The `Scripts/` directory holds the build/packaging helpers and the quality and
+security gates. Run them from the repository root.
+
+Build and packaging:
+
+- `bootstrap-deps.sh` — resolve SwiftPM dependencies (set `TERMFLOW_GIT_MIRROR`
+  only if your network needs a mirror).
+- `build-ironrdp.sh` — build the Rust IronRDP protocol core. Its artifacts are a
+  hard dependency of `Package.swift`, so run this before building a clean checkout.
+  Pass `debug` for a debug build; `release` is the default.
+- `package-app.sh` — build, assemble the `.app`, ad-hoc sign it, and produce the
+  drag-to-Applications DMG under `build/`. Takes `release` (default) or `debug`.
+
+Quality and security gates:
+
+- `guard-release-build.sh` — force a Release `swift build` so Debug-only failures
+  cannot slip through to a release.
+- `guard-auto-execution-grant.sh` — verify that the auto-execution credential
+  (`AutoExecutionGrant`) remains uninhabited, non-serializable, and has no
+  construction or authorization entry points.
+- `verify-auto-execution-grant-negative.sh` — compile-time negative checks proving
+  the credential cannot be constructed; invoked by the guard above.
+- `verify-finder-dragout.sh` — compare a Finder drag-out destination against its
+  source (paths, directories, sizes, SHA-256) and report missing, extra, or
+  mismatched items.
+
 ## Third-party code and dependencies
 
 - Do **not** paste code from other projects without recording its origin, license,

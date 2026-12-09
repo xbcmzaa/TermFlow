@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # 构建 TermFlow 的 IronRDP Rust 协议核心，并把产物放到 Rust/termflow-rdp/build/。
 #
-# 为什么需要先跑这个脚本：SwiftPM 不会执行 cargo。只有产物存在时，
-# Package.swift 才会加入 TermFlowIronRDP target（避免干净检出直接构建失败）。
+# 为什么需要先跑这个脚本：SwiftPM 不会执行 cargo。Package.swift 把 Rust 产物
+# 作为硬依赖：产物缺失时 manifest 直接报错退出，不做静默回退，因此干净检出
+# 必须先运行本脚本再构建。
 #
 # 用法：
 #   Scripts/build-ironrdp.sh           # release（默认，SwiftPM 链接用）

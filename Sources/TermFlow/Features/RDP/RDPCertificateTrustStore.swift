@@ -1,16 +1,12 @@
 import Foundation
 
-// MARK: - RDP 服务器证书信任库（P2：TermFlow 自有信任决策，替代 FreeRDP 侧 TOFU 自动信任）
+// MARK: - RDP 服务器证书信任库（TermFlow 自有信任决策）
 //
-// 语义（需求 §3.5「保存服务器身份与证书指纹」+ 用户 P0 决策「必须移除 /cert:ignore 改为
-// 明确证书策略」）：
+// 语义（需求 §3.5「保存服务器身份与证书指纹」）：
 // - 键为 host:port（服务器身份字面语义；与 SSH KnownHosts 同模式）
-// - 值为证书 DER 的 SHA256 指纹（小写十六进制无分隔符——与 /cert:fingerprint:sha256:
-//   <hex> 参数格式一致，compare_fingerprint_all 大小写/分隔符不敏感但本方统一规范形）
+// - 值为证书 DER 的 SHA256 指纹（小写十六进制无分隔符）
 // - 同一 host:port 只保留最近一次信任的指纹（覆盖式，与 KnownHostsStore 一致）
-// - 真实会话经 /cert:fingerprint:sha256:<指纹>,deny 钉死：命中即穿透 deny 静默放行
-//   （tls.c is_accepted_fingerprint 在 deny 判定之前）；未命中被 deny 干净拒绝，
-//   不再出现英文 SDL 证书窗
+// - 真实会话以该指纹钉死 TLS 叶子证书：命中则放行，未命中直接拒绝
 //
 // 存储模式参照 KnownHostsStore（SQLite 表 + Codable 记录 + upsert，路径可注入便于测试）。
 

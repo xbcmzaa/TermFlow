@@ -15,8 +15,7 @@ struct LocalEntry: Identifiable, Hashable {
     var id: String { url.path }
 
     var sizeLabel: String {
-        guard let size, !isDirectory else { return "—" }
-        return ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)
+        FileSizeFormatter.string(size, isDirectory: isDirectory)
     }
 }
 

@@ -33,6 +33,9 @@ struct AIConversationMessage: Identifiable, Equatable, Sendable {
     var providerName: String
     var modelID: String?
     var modelName: String
+    /// RDP 读屏截图：仅内存展示与本次会话使用，不写入数据库/磁盘。
+    /// 重启后历史消息只剩文本，图片自然消失。
+    var imagePNG: Data?
 
     init(id: UUID = UUID(),
          role: AIChatRole,
@@ -44,7 +47,8 @@ struct AIConversationMessage: Identifiable, Equatable, Sendable {
          providerID: UUID? = nil,
          providerName: String = "",
          modelID: String? = nil,
-         modelName: String = "") {
+         modelName: String = "",
+         imagePNG: Data? = nil) {
         self.id = id
         self.role = role
         self.content = content
@@ -56,6 +60,7 @@ struct AIConversationMessage: Identifiable, Equatable, Sendable {
         self.providerName = providerName
         self.modelID = modelID
         self.modelName = modelName
+        self.imagePNG = imagePNG
     }
 }
 

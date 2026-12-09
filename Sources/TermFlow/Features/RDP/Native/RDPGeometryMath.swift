@@ -71,12 +71,20 @@ enum RDPGeometryMath {
         let deviceScaleFactor: Int    // 恒 100（设备物理 DPI，非 UI 缩放）
     }
 
-    /// L + 档位 → R + 缩放请求（动态分辨率唯一入口）
+    /// L + 档位 → R + 缩放请求（动态分辨率唯一入口）。
+    /// `maxDimension > 0` 时按长边等比限制远端像素，用于动态自适应的清晰度取舍。
     static func remoteTarget(logical: CGSize, backingScale: CGFloat,
-                             option: UIScaleOption) -> RemoteTarget {
-        RemoteTarget(size: clampRemote(size: backingSize(logical: logical, backingScale: backingScale)),
-                     desktopScaleFactor: desktopScaleFactor(option: option, backingScale: backingScale),
-                     deviceScaleFactor: 100)
+                             option: UIScaleOption,
+                             maxDimension: Int = 0) -> RemoteTarget {
+        var size = backingSize(logical: logical, backingScale: backingScale)
+        let longEdge = max(size.width, size.height)
+        if maxDimension > 0, longEdge > CGFloat(maxDimension) {
+            let scale = CGFloat(maxDimension) / longEdge
+            size = CGSize(width: size.width * scale, height: size.height * scale)
+        }
+        return RemoteTarget(size: clampRemote(size: size),
+                            desktopScaleFactor: desktopScaleFactor(option: option, backingScale: backingScale),
+                            deviceScaleFactor: 100)
     }
 
     // MARK: - 初始连接估算（连接期无视图尺寸——中央区占比估计）
@@ -92,24 +100,9 @@ enum RDPGeometryMath {
     // MARK: - 画面缩放模式（本地呈现，不影响远程分辨率）
 
     enum ZoomMode: String, CaseIterable, Identifiable {
-        case fit       // 保持比例完整显示（letterbox，默认）
-        case fill      // 填满视图并裁切（cover）
-        case original  // 100%：按原始像素 1:1（超出 drawable 居中裁剪）
+        case fit       // 适应窗口：保持比例完整显示（letterbox，默认本地模式）
+        case fill      // 拉伸填充：填满视图并裁切（cover）
+        case original  // 1:1 原始尺寸：按原始像素 1:1（超出 drawable 居中裁剪）
         var id: String { rawValue }
-        var label: String {
-            switch self {
-            case .fit: return "Fit 等比完整"
-            case .fill: return "Fill 填满裁切"
-            case .original: return "100% 原始像素"
-            }
-        }
-        /// 状态栏菜单标题用短标签
-        var shortLabel: String {
-            switch self {
-            case .fit: return "Fit"
-            case .fill: return "Fill"
-            case .original: return "100%"
-            }
-        }
     }
 }

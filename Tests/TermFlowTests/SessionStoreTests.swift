@@ -424,7 +424,7 @@ struct SessionStoreTests {
         )
         let version = try db2.scalarInt("PRAGMA user_version")
         #expect(migrated == 1, "迁移后应补 osName 列")
-        #expect(version == 25, "schema 版本应升到 25（v24 之后新增 AI 任务归属与对话归属列）")
+        #expect(version == 26, "schema 版本应升到 26（v25 之后新增运维工作台资源表与会话引用列）")
 
         // 补列后读写正常（旧行 osName 为 NULL → 读出 nil）
         let store = SessionStore(database: db2)

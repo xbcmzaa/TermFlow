@@ -71,7 +71,7 @@ struct RealTerminalPane: View {
                     suggestionController: suggestion,
                     onViewFocusGained: onViewFocusGained
                 )
-                .padding(.horizontal, 14)
+                .padding(.horizontal, settings.terminalPadding)
                 .background(Color(nsColor: effectiveTheme.nsBackgroundColor))
                 stateOverlay
             }
@@ -107,7 +107,8 @@ struct RealTerminalPane: View {
             paneModeControls
         }
         .frame(minWidth: 240, minHeight: 120)
-        .background(TermFlowPalette.terminalBackground)
+        // 周边/内边距跟随终端主题，而不是固定的应用调色板（否则浅色主题仍露出深色底）。
+        .background(Color(nsColor: effectiveTheme.nsBackgroundColor))
         .onChange(of: editorVisible) { visible in
             if !visible { focusTerminalView() }
         }
@@ -141,6 +142,8 @@ struct RealTerminalPane: View {
                 Image(systemName: session.commandEditorEnabled ? "text.append" : "text.alignleft")
                     .font(.system(size: 9.5, weight: .medium))
                     .frame(width: 18, height: 18)
+                    .termFlowIconHover(isActive: session.commandEditorEnabled,
+                                       tint: TermFlowPalette.textTertiary, cornerRadius: 4)
             }
             .buttonStyle(.plain)
             .disabled(session.phase != .connected)

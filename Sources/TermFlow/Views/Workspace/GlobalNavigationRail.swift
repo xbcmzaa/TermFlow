@@ -29,7 +29,9 @@ struct GlobalNavigationRail: View {
     var onToggleAppearance: () -> Void = {}
     /// 广播文件向导入口
     var onOpenFileBroadcast: () -> Void = {}
-    private let primaryItems: [RailItem] = [.connections, .files]
+    // 一级导航必须与 RailItem.allCases 保持一致（此前硬编码仅 3 项，
+    // 导致监控 / 代理 / 端口转发 / 笔记在左栏不可见——v0.34.1 修复）
+    private let primaryItems: [RailItem] = RailItem.allCases
     @State private var showsFilesUnavailable = false
     @State private var showsFunctionMenu = false
 
@@ -96,9 +98,9 @@ struct GlobalNavigationRail: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
             }
-            .foregroundStyle(TermFlowPalette.textSecondary)
             .frame(maxWidth: .infinity)
             .frame(height: 44)
+            .termFlowIconHover(cornerRadius: 10)
             .contentShape(Rectangle())
             .overlay(alignment: .topTrailing) {
                 if activeTransferCount > 0 {
@@ -121,9 +123,9 @@ struct GlobalNavigationRail: View {
         Button { showsFunctionMenu.toggle() } label: {
             Image(systemName: "line.3.horizontal")
                 .font(.system(size: 16, weight: .regular))
-                .foregroundStyle(TermFlowPalette.textSecondary)
                 .frame(maxWidth: .infinity)
                 .frame(height: 40)
+                .termFlowIconHover(cornerRadius: 10)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain).clickableCursor()
@@ -198,9 +200,9 @@ struct GlobalNavigationRail: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
             }
-            .foregroundStyle(TermFlowPalette.textSecondary)
             .frame(maxWidth: .infinity)
             .frame(height: 44)
+            .termFlowIconHover(cornerRadius: 10)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain).clickableCursor()
@@ -236,21 +238,12 @@ struct GlobalNavigationRail: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
             }
-            .foregroundStyle(isActive ? TermFlowPalette.accent : TermFlowPalette.textSecondary)
             .frame(width: TermFlowPalette.railSelectionSize,
                    height: TermFlowPalette.railSelectionSize)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(isActive ? TermFlowPalette.accent.opacity(0.12) : Color.clear)
-            )
-            .overlay(alignment: .leading) {
-                // 激活指示条
-                RoundedRectangle(cornerRadius: 1)
-                    .fill(isActive ? TermFlowPalette.accent : Color.clear)
-                    .frame(width: 3)
-                    .frame(maxHeight: 24)
-                    .padding(.leading, 4)
-            }
+            .termFlowIconHover(isActive: isActive, cornerRadius: 10)
+            // 命中区域覆盖整行：图标四周留白同样可点，而不是只有字形像素可点
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain).clickableCursor()
         .help(needsHint ? "文件（仅 SSH 会话可用）" : item.label)

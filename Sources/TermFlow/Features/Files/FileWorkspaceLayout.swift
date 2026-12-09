@@ -115,6 +115,107 @@ enum PaneViewMode: String, CaseIterable, Codable, Hashable, Sendable {
     }
 }
 
+/// 单栏列表密度（TF-NETCATTY-01）：只影响呈现，不影响数据与排序。
+enum FileListDensity: String, CaseIterable, Codable, Hashable, Sendable {
+    case compact
+    case standard
+
+    var label: String {
+        switch self {
+        case .compact: return "紧凑"
+        case .standard: return "标准"
+        }
+    }
+
+    var opposite: FileListDensity {
+        self == .compact ? .standard : .compact
+    }
+
+    var toggleHelp: String {
+        "切换为\(opposite.label)列表"
+    }
+
+    var icon: String {
+        switch self {
+        case .compact: return "list.dash"
+        case .standard: return "list.bullet"
+        }
+    }
+
+    /// 行高（列表/详细模式共用）
+    var rowHeight: CGFloat {
+        switch self {
+        case .compact: return 20
+        case .standard: return 24
+        }
+    }
+
+    var nameFontSize: CGFloat {
+        switch self {
+        case .compact: return 10.5
+        case .standard: return 11
+        }
+    }
+
+    var metaFontSize: CGFloat {
+        switch self {
+        case .compact: return 8.5
+        case .standard: return 9
+        }
+    }
+
+    /// 列表行图标容器宽度
+    var iconWidth: CGFloat {
+        switch self {
+        case .compact: return 14
+        case .standard: return 16
+        }
+    }
+
+    var iconFontSize: CGFloat {
+        switch self {
+        case .compact: return 10
+        case .standard: return 11
+        }
+    }
+
+    /// 图标视图单元图标尺寸
+    var gridIconSize: CGFloat {
+        switch self {
+        case .compact: return 22
+        case .standard: return 26
+        }
+    }
+}
+
+/// 单栏列可见性：名称常驻，其余列可关闭（详细模式生效）。
+struct FilePaneColumns: Codable, Equatable, Sendable {
+    var showsSize = true
+    var showsModified = true
+    var showsPermissions = true
+
+    init(showsSize: Bool = true,
+         showsModified: Bool = true,
+         showsPermissions: Bool = true) {
+        self.showsSize = showsSize
+        self.showsModified = showsModified
+        self.showsPermissions = showsPermissions
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case showsSize
+        case showsModified
+        case showsPermissions
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        showsSize = try container.decodeIfPresent(Bool.self, forKey: .showsSize) ?? true
+        showsModified = try container.decodeIfPresent(Bool.self, forKey: .showsModified) ?? true
+        showsPermissions = try container.decodeIfPresent(Bool.self, forKey: .showsPermissions) ?? true
+    }
+}
+
 /// 单栏排序键
 enum FileSortKey: String, CaseIterable, Codable, Hashable, Sendable {
     case name
@@ -328,6 +429,26 @@ enum TimeGroupBucket: String, CaseIterable, Codable, Hashable, Sendable {
 struct FilePaneSettings: Codable, Equatable, Sendable {
     var query = FilePaneQuery()
     var viewMode: PaneViewMode = .list
+    var density: FileListDensity = .standard
+    var columns = FilePaneColumns()
+
+    init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case query
+        case viewMode
+        case density
+        case columns
+    }
+
+    /// 旧记录没有 density/columns 时必须保留 query，不能整体回退默认值。
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        query = try container.decodeIfPresent(FilePaneQuery.self, forKey: .query) ?? FilePaneQuery()
+        viewMode = try container.decodeIfPresent(PaneViewMode.self, forKey: .viewMode) ?? .list
+        density = try container.decodeIfPresent(FileListDensity.self, forKey: .density) ?? .standard
+        columns = try container.decodeIfPresent(FilePaneColumns.self, forKey: .columns) ?? FilePaneColumns()
+    }
 
     private static func storageKey(_ side: String) -> String { "tf.workspace.\(side).display" }
 
@@ -341,5 +462,48 @@ struct FilePaneSettings: Codable, Equatable, Sendable {
         if let data = try? JSONEncoder().encode(self) {
             defaults.set(data, forKey: FilePaneSettings.storageKey(side))
         }
+    }
+}
+
+// MARK: - 窄窗口工具栏收纳（TF-NETCATTY-01）
+//
+// 只决定「哪些动作留在行内、哪些进 ⋮」，不改变动作语义。
+// 阈值 420pt：双栏最小宽度 300/340，低于阈值时导航/搜索之外的动作容易截断。
+
+enum FileToolbarItem: String, CaseIterable, Sendable {
+    case source
+    case back
+    case forward
+    case up
+    case home
+    case refresh
+    case search
+    case sort
+    case display
+    case newFolder
+    case upload
+}
+
+struct FileToolbarLayout: Equatable, Sendable {
+    let inline: [FileToolbarItem]
+    let overflow: [FileToolbarItem]
+
+    static let compactThreshold: CGFloat = 420
+
+    static func isCompact(width: CGFloat) -> Bool {
+        width < compactThreshold
+    }
+
+    static func resolve(compact: Bool) -> FileToolbarLayout {
+        if compact {
+            return FileToolbarLayout(
+                inline: [.source, .back, .up, .search],
+                overflow: [.forward, .home, .refresh, .sort, .display, .newFolder, .upload]
+            )
+        }
+        return FileToolbarLayout(
+            inline: [.source, .back, .forward, .up, .home, .refresh, .search, .sort, .display],
+            overflow: [.newFolder, .upload]
+        )
     }
 }

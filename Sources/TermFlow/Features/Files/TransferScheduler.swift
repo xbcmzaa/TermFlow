@@ -65,6 +65,9 @@ actor TransferScheduler {
         maxConcurrent = max(1, min(value, 8))
     }
 
+    /// 当前并发上限（诊断/测试用）
+    func currentMaxConcurrent() -> Int { maxConcurrent }
+
     // MARK: - 放行判定
 
     private func canStart(_ waiter: Waiter) -> Bool {

@@ -117,44 +117,16 @@ struct QuickCommandsSettingsPane: View {
     // MARK: 来源筛选
 
     private var filterBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(CommandCenterSourceFilter.allCases) { filter in
-                    filterChip(filter)
-                }
-            }
-        }
-    }
-
-    private func filterChip(_ filter: CommandCenterSourceFilter) -> some View {
-        let selected = model.sourceFilter == filter
-        return Button {
-            model.sourceFilter = filter
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: filter.icon)
-                    .font(.system(size: 10, weight: .medium))
-                Text(filter.rawValue)
-                    .font(.system(size: 11, weight: selected ? .semibold : .regular))
-                Text("\(model.filterCount(for: filter))")
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(selected ? TermFlowPalette.accent : TermFlowPalette.textTertiary)
-            }
-            .foregroundStyle(selected ? TermFlowPalette.accent : TermFlowPalette.textSecondary)
-            .padding(.horizontal, 9)
-            .frame(height: 26)
-            .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(selected ? TermFlowPalette.accent.opacity(0.14) : TermFlowPalette.panelBackground)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(selected ? TermFlowPalette.accent.opacity(0.45) : TermFlowPalette.divider)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .clickableCursor()
+        TermFlowStandardSegmentedPicker(
+            segments: CommandCenterSourceFilter.allCases.map { filter in
+                TermFlowSegment(item: filter,
+                                title: filter.shortLabel,
+                                systemImage: filter.icon,
+                                badge: "\(model.filterCount(for: filter))",
+                                helpText: filter.rawValue)
+            },
+            selection: $model.sourceFilter
+        )
     }
 
     // MARK: 命令行

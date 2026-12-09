@@ -2,6 +2,7 @@ import Foundation
 import Citadel
 import NIO
 import NIOSSH
+import Darwin
 import os
 
 /// 本地端口转发会话（SSH -L）：本地 127.0.0.1:localPort → SSH 服务器 → remoteHost:remotePort
@@ -28,6 +29,8 @@ final class TunnelSession: ObservableObject, Identifiable {
         var message: String?
         /// 当前活跃的本地连接数
         var activeConnections: Int = 0
+        /// -R 时服务器实际绑定的端口（请求 0 时可能不同）
+        var boundPort: Int?
     }
 
     @Published private(set) var phase: Phase = .idle
@@ -39,6 +42,8 @@ final class TunnelSession: ObservableObject, Identifiable {
     nonisolated let hostKeyDecider: @Sendable (HostKeyChallenge) async -> Bool
     /// 跳板连接计划（v0.7.0；默认直连）
     nonisolated let jumpPlan: SSHJumpPlan
+    /// TF-OPS-01 Phase 3：目标会话的代理路由
+    nonisolated let proxyRoute: SSHProxyRoute
 
     nonisolated static let log = Logger(subsystem: "com.termflow.mac", category: "tunnel")
 
@@ -48,8 +53,20 @@ final class TunnelSession: ObservableObject, Identifiable {
     private nonisolated(unsafe) let clientBox = LockedBox<SSHClient?>(nil)
     /// 跳板链（关闭联动；空 = 直连）
     private nonisolated(unsafe) let bastionsBox = LockedBox<[SSHClient]>([])
+    /// 本地代理桥（关闭联动）
+    private let bridgesBox = LockedBox<[LocalProxyBridge]>([])
     /// forwardID → 本地监听 channel
     private nonisolated(unsafe) let listenersBox = LockedBox<[UUID: Channel]>([:])
+    /// -R：forwardID → 保持远程监听的任务（取消即撤销远程监听）
+    private let remoteTasksBox = LockedBox<[UUID: Task<Void, Never>]>([:])
+    /// 正在启动的规则：防止“编辑规则 + 点击启动”并发时为同一规则绑定两个监听。
+    private let startingRulesBox = LockedBox<Set<UUID>>([])
+    /// 规则与运行实例分离：规则来自仓储，本对象只承载运行状态
+    private let rulesBox: LockedBox<[OpsForwardRule]>
+    /// 用户显式启动过的规则
+    private var startRequested: Set<UUID> = []
+    /// 用户显式停止的规则（自动重启时不恢复）
+    private var userStoppedRules: Set<UUID> = []
     /// 生命周期完全由本类持有（stop 时 shutdownGracefully）；nonisolated(unsafe) 供 deinit/网络域访问
     private nonisolated(unsafe) let ioGroup = MultiThreadedEventLoopGroup(numberOfThreads: 1)
 
@@ -58,15 +75,35 @@ final class TunnelSession: ObservableObject, Identifiable {
 
     init(config: SessionConfig, credentials: TerminalSession.Credentials,
          hostKeyDecider: @Sendable @escaping (HostKeyChallenge) async -> Bool,
-         jumpPlan: SSHJumpPlan = .direct) {
+         jumpPlan: SSHJumpPlan = .direct,
+         proxyRoute: SSHProxyRoute = .direct,
+         rules: [OpsForwardRule]) {
         self.config = config
         self.credentials = credentials
         self.hostKeyDecider = hostKeyDecider
         self.jumpPlan = jumpPlan
-        // 初始状态：所有已配置规则标为未监听
-        for rule in config.forwards {
+        self.proxyRoute = proxyRoute
+        self.rulesBox = LockedBox(rules)
+        for rule in rules where rule.enabled {
             forwardStates[rule.id] = ForwardState()
         }
+    }
+
+    /// 兼容旧调用：把 SessionConfig.forwards 映射为运行规则并默认启动全部。
+    convenience init(config: SessionConfig, credentials: TerminalSession.Credentials,
+                     hostKeyDecider: @Sendable @escaping (HostKeyChallenge) async -> Bool,
+                     jumpPlan: SSHJumpPlan = .direct,
+                     proxyRoute: SSHProxyRoute = .direct) {
+        let rules = config.forwards.enumerated().map {
+            OpsForwardRule.legacy($1, sessionID: config.id, index: $0)
+        }
+        self.init(config: config, credentials: credentials, hostKeyDecider: hostKeyDecider,
+                  jumpPlan: jumpPlan, proxyRoute: proxyRoute, rules: rules)
+        startRequested = Set(rules.map(\.id))
+    }
+
+    var rules: [OpsForwardRule] {
+        rulesBox.withLockedValue { $0 }
     }
 
     var isEnded: Bool {
@@ -79,7 +116,13 @@ final class TunnelSession: ObservableObject, Identifiable {
     // MARK: - 生命周期
 
     func start() {
-        guard phase == .idle, runTask == nil else { return }
+        guard runTask == nil else { return }
+        switch phase {
+        case .failed, .closed: phase = .idle
+        default: break
+        }
+        guard phase == .idle else { return }
+        userStopped = false
         phase = .connecting
         runTask = Task { await runLoop() }
     }
@@ -88,76 +131,169 @@ final class TunnelSession: ObservableObject, Identifiable {
         userStopped = true
         runTask?.cancel()
         runTask = nil
+        cancelRemoteTasks()
         Task { await shutdownAll() }
         phase = .closed
     }
 
-    /// 添加转发并立即启动监听（会话 active 后有效；规则持久化由面板负责写回 SessionStore）
-    func addForward(_ rule: ForwardRule) {
-        guard forwardStates[rule.id] == nil else { return }
-        forwardStates[rule.id] = ForwardState()
-        guard phase == .active else {
-            forwardStates[rule.id]?.message = "隧道未连接，稍后自动启动"
+    /// 启动单条规则（必要时先建立 SSH 连接）
+    func startRule(_ ruleID: UUID) {
+        guard rules.contains(where: { $0.id == ruleID && $0.enabled }) else { return }
+        startRequested.insert(ruleID)
+        userStoppedRules.remove(ruleID)
+        switch phase {
+        case .active:
+            if let rule = rules.first(where: { $0.id == ruleID }),
+               forwardStates[ruleID]?.listening != true {
+                Task { await startListener(rule) }
+            }
+        case .connecting:
+            break
+        case .idle, .failed, .closed:
+            start()
+        }
+    }
+
+    /// 停止单条规则（保留 SSH 连接；用户显式停止的规则不会被自动恢复）
+    func stopRule(_ ruleID: UUID) {
+        startRequested.remove(ruleID)
+        userStoppedRules.insert(ruleID)
+        closeListener(ruleID)
+        cancelRemoteTask(ruleID)
+        updateForward(ruleID) { state in
+            state.listening = false
+            state.activeConnections = 0
+            state.message = "已停止"
+        }
+    }
+
+    /// 新增/更新规则（规则持久化由管理器负责）
+    func addForward(_ rule: OpsForwardRule) {
+        var current = rulesBox.withLockedValue { $0 }
+        if let index = current.firstIndex(where: { $0.id == rule.id }) {
+            current[index] = rule
+        } else {
+            current.append(rule)
+        }
+        rulesBox.withLockedValue { $0 = current }
+        if forwardStates[rule.id] == nil, rule.enabled {
+            forwardStates[rule.id] = ForwardState()
+        }
+        guard phase == .active else { return }
+        if !rule.enabled {
+            closeListener(rule.id)
+            cancelRemoteTask(rule.id)
+            updateForward(rule.id) { state in
+                state.listening = false
+                state.activeConnections = 0
+                state.message = "已禁用"
+            }
             return
         }
+        guard shouldStart(rule) else { return }
+        // 运行中编辑（端口/目标变化）：startListener 会先关闭旧监听再重新绑定。
         Task { await startListener(rule) }
     }
 
     /// 移除转发并停掉监听
     func removeForward(ruleID: UUID) {
+        rulesBox.withLockedValue { $0.removeAll { $0.id == ruleID } }
+        startRequested.remove(ruleID)
+        userStoppedRules.remove(ruleID)
+        closeListener(ruleID)
+        cancelRemoteTask(ruleID)
         forwardStates[ruleID] = nil
+    }
+
+    private func closeListener(_ ruleID: UUID) {
         let channel = listenersBox.withLockedValue { $0.removeValue(forKey: ruleID) }
         if let channel {
             Task { try? await channel.close() }
         }
     }
 
+    private func cancelRemoteTask(_ ruleID: UUID) {
+        let task = remoteTasksBox.withLockedValue { $0.removeValue(forKey: ruleID) }
+        task?.cancel()
+    }
+
+    private func cancelRemoteTasks() {
+        let tasks = remoteTasksBox.withLockedValue { tasks -> [Task<Void, Never>] in
+            let values = Array(tasks.values)
+            tasks.removeAll()
+            return values
+        }
+        for task in tasks { task.cancel() }
+    }
+
     // MARK: - 连接循环（nonisolated 网络域）
 
     private nonisolated func runLoop() async {
-        do {
-            await setPhase(.connecting)
-            Self.log.notice("隧道连接开始 → \(self.config.host, privacy: .public):\(self.config.port)")
+        var attempt = 0
+        while true {
+            do {
+                await setPhase(.connecting)
+                Self.log.notice("隧道连接开始 → \(self.config.host, privacy: .public):\(self.config.port)")
 
-            let targetHop = SSHHop(config: config, credentials: credentials, hostKeyDecider: hostKeyDecider)
-            let conn = try await SSHConnectionFactory.connect(target: targetHop, plan: jumpPlan)
-            let client = conn.client
-            clientBox.withLockedValue { $0 = client }
-            bastionsBox.withLockedValue { $0 = conn.bastions }
-            await setPhase(.active)
-            Self.log.notice("隧道 SSH 连接成功，启动 \(self.config.forwards.count, privacy: .public) 条监听")
+                let targetHop = SSHHop(config: config, credentials: credentials,
+                                       hostKeyDecider: hostKeyDecider, proxy: proxyRoute)
+                let conn = try await SSHConnectionFactory.connect(target: targetHop, plan: jumpPlan)
+                clientBox.withLockedValue { $0 = conn.client }
+                bastionsBox.withLockedValue { $0 = conn.bastions }
+                bridgesBox.withLockedValue { $0 = conn.bridges }
+                await setPhase(.active)
+                attempt = 0
 
-            // 依次启动全部已配置的监听
-            for rule in config.forwards {
-                await startListener(rule)
-            }
+                let snapshot = rulesBox.withLockedValue { $0 }
+                var launch: [OpsForwardRule] = []
+                for rule in snapshot {
+                    if await shouldStart(rule) { launch.append(rule) }
+                }
+                Self.log.notice("隧道 SSH 连接成功，启动 \(launch.count, privacy: .public) 条转发")
 
-            // 保持运行直至被取消（监听器复用这条 SSH 连接）
-            while true {
-                try await Task.sleep(for: .seconds(1))
-            }
-        } catch is CancellationError {
-            // 用户停止 → 走收尾
-        } catch {
-            if !(await isUserStopped()) {
+                // 依次启动需要的转发
+                for rule in launch {
+                    await startListener(rule)
+                }
+
+                // 保持运行直至被取消（监听器复用这条 SSH 连接）
+                while true {
+                    try await Task.sleep(for: .seconds(1))
+                }
+            } catch is CancellationError {
+                break
+            } catch {
+                if await isUserStopped() { break }
+                if await hasResumableRules() {
+                    attempt += 1
+                    let delay = min(30, 2 * (1 << min(attempt, 4)))
+                    await markResuming(delay: delay, attempt: attempt)
+                    try? await Task.sleep(for: .seconds(delay))
+                    let stoppedAfterDelay = await isUserStopped()
+                    if Task.isCancelled || stoppedAfterDelay { break }
+                    await shutdownConnection()
+                    continue
+                }
                 let message = error is HostKeyRejected
                     ? "主机密钥校验失败：连接被拒绝"
                     : error.localizedDescription
                 await setPhase(.failed(message))
                 Self.log.error("隧道连接失败: \(String(describing: error), privacy: .public)")
+                break
             }
         }
         await shutdownAll()
         if await isUserStopped() {
             await setPhase(.closed)
         }
+        await clearRunTask()
     }
 
     /// 启动一条转发的本地监听（结果写回 forwardStates）
-    private nonisolated func startListener(_ rule: ForwardRule) async {
-        guard (1...65535).contains(rule.localPort), (1...65535).contains(rule.remotePort),
-              !rule.remoteHost.isEmpty else {
-            await updateForward(rule.id) { $0.message = "参数非法（端口范围 1-65535，目标主机非空）" }
+    private nonisolated func startListener(_ rule: OpsForwardRule) async {
+        let issues = rule.validationIssues()
+        guard issues.isEmpty else {
+            await updateForward(rule.id) { $0.message = issues.joined(separator: "；") }
             return
         }
         guard let client = clientBox.withLockedValue({ $0 }) else {
@@ -165,44 +301,128 @@ final class TunnelSession: ObservableObject, Identifiable {
             return
         }
 
-        let group = ioGroup
         let ruleID = rule.id
+        // 同一规则同一时刻只允许一个 startListener 在途，避免并发绑定同一端口。
+        let claimed = startingRulesBox.withLockedValue { $0.insert(ruleID).inserted }
+        guard claimed else { return }
+        defer { startingRulesBox.withLockedValue { $0.remove(ruleID) } }
+
         let countCallbacks = makeConnectionCountCallbacks(ruleID: ruleID)
-        // SSHClient 非 Sendable，而 NIO childChannelInitializer 闭包要求 @Sendable：
-        // Citadel 的 SSHClient 内部全部状态经锁/eventLoop 串行化，建道调用线程安全（官方 jump/直连均跨线程使用），
-        // 此处显式标注跳过检查并把引用交给 handler 持有
+        // SSHClient 非 Sendable，而 NIO 闭包要求 @Sendable：Citadel 内部经锁/eventLoop 串行化，
+        // 跨线程建道安全（与 LocalRelayHandler 既有做法一致）。
         nonisolated(unsafe) let clientRef = client
-        let remoteHost = rule.remoteHost
-        let remotePort = rule.remotePort
-        let bootstrap = ServerBootstrap(group: group)
-            .serverChannelOption(ChannelOptions.socket(SocketOptionLevel(SOL_SOCKET), SO_REUSEADDR), value: 1)
-            .childChannelInitializer { channel in
-                channel.pipeline.addHandlers([
-                    LocalRelayHandler(
+
+        // 规则被编辑后重启：先撤销旧监听/旧远程任务，避免旧 socket 被覆盖后泄漏。
+        let supersededRemote = remoteTasksBox.withLockedValue { $0.removeValue(forKey: ruleID) }
+        supersededRemote?.cancel()
+        if let superseded = listenersBox.withLockedValue({ $0.removeValue(forKey: ruleID) }) {
+            try? await superseded.close()
+        }
+
+        switch rule.kind {
+        case .local, .dynamic:
+            let listenHost = rule.localHost.trimmingCharacters(in: .whitespacesAndNewlines)
+            let bindHost = listenHost.isEmpty ? "127.0.0.1" : listenHost
+            let bootstrap = ServerBootstrap(group: ioGroup)
+                .serverChannelOption(ChannelOptions.socket(SocketOptionLevel(SOL_SOCKET), SO_REUSEADDR), value: 1)
+                .childChannelInitializer { channel in
+                    if rule.kind == .local {
+                        return channel.pipeline.addHandler(LocalRelayHandler(
+                            client: clientRef,
+                            remoteHost: rule.remoteHost,
+                            remotePort: rule.remotePort,
+                            onOpen: countCallbacks.onOpen,
+                            onClose: countCallbacks.onClose
+                        ))
+                    }
+                    return channel.pipeline.addHandler(DynamicRelayHandler(
                         client: clientRef,
-                        remoteHost: remoteHost,
-                        remotePort: remotePort,
                         onOpen: countCallbacks.onOpen,
                         onClose: countCallbacks.onClose
-                    )
-                ])
+                    ))
+                }
+            do {
+                let server = try await bootstrap.bind(host: bindHost, port: rule.localPort).get()
+                listenersBox.withLockedValue { $0[ruleID] = server }
+                await updateForward(ruleID) { state in
+                    state.listening = true
+                    state.message = nil
+                }
+                Self.log.notice("转发监听 \(bindHost, privacy: .public):\(rule.localPort, privacy: .public) [\(rule.kind.rawValue, privacy: .public)]")
+            } catch {
+                await updateForward(ruleID) { state in
+                    state.listening = false
+                    state.message = "监听 \(bindHost):\(rule.localPort) 失败：\(error.localizedDescription)"
+                }
+                Self.log.error("监听 \(rule.localPort, privacy: .public) 失败：\(String(describing: error), privacy: .public)")
             }
 
-        do {
-            let server = try await bootstrap.bind(host: "127.0.0.1", port: rule.localPort).get()
-            listenersBox.withLockedValue { $0[ruleID] = server }
-            await updateForward(ruleID) { state in
-                state.listening = true
-                state.message = nil
+        case .remote:
+            let localHost = rule.localHost.trimmingCharacters(in: .whitespacesAndNewlines)
+            let targetHost = localHost.isEmpty ? "127.0.0.1" : localHost
+            let targetPort = rule.localPort
+            let remoteHost = rule.remoteHost
+            let remotePort = rule.remotePort
+            let task = Task<Void, Never> { [weak self] in
+                guard let self else { return }
+                do {
+                    try await clientRef.withRemotePortForward(
+                        host: remoteHost,
+                        port: remotePort,
+                        onOpen: { bound in
+                            await self.remoteForwardOpened(ruleID: ruleID, boundPort: bound.boundPort)
+                        },
+                        handleChannel: { channel, _ in
+                            Self.glueRemoteForward(channel: channel,
+                                                   targetHost: targetHost,
+                                                   targetPort: targetPort)
+                        }
+                    )
+                } catch is CancellationError {
+                    // 用户停止 → 无需报错
+                } catch {
+                    await self.remoteForwardFailed(ruleID: ruleID,
+                                                   message: error.localizedDescription)
+                }
             }
-            Self.log.notice("隧道监听 127.0.0.1:\(rule.localPort, privacy: .public) → \(rule.remoteHost, privacy: .public):\(rule.remotePort, privacy: .public)")
-        } catch {
-            await updateForward(ruleID) { state in
-                state.listening = false
-                state.message = "监听 127.0.0.1:\(rule.localPort) 失败：\(error.localizedDescription)"
-            }
-            Self.log.error("监听 \(rule.localPort, privacy: .public) 失败：\(String(describing: error), privacy: .public)")
+            remoteTasksBox.withLockedValue { $0[ruleID] = task }
         }
+    }
+
+    // MARK: - -R 回调
+
+    @MainActor
+    private func remoteForwardOpened(ruleID: UUID, boundPort: Int) {
+        updateForward(ruleID) { state in
+            state.listening = true
+            state.boundPort = boundPort
+            state.message = nil
+        }
+    }
+
+    @MainActor
+    private func remoteForwardFailed(ruleID: UUID, message: String) {
+        updateForward(ruleID) { state in
+            state.listening = false
+            state.message = "远程监听失败：\(message)"
+        }
+    }
+
+    /// -R：把服务器送来的 forwarded-tcpip 通道接到本地目标服务。
+    private nonisolated static func glueRemoteForward(channel: Channel,
+                                                      targetHost: String,
+                                                      targetPort: Int) -> EventLoopFuture<Void> {
+        ClientBootstrap(group: channel.eventLoop)
+            .connect(host: targetHost, port: targetPort)
+            .flatMap { local in
+                channel.pipeline.addHandler(SSHToLocalPump(target: local)).flatMap {
+                    local.pipeline.addHandler(LocalToSSHPump(target: channel))
+                }
+            }
+            .flatMapError { error in
+                channel.close(promise: nil)
+                return channel.eventLoop.makeSucceededVoidFuture()
+            }
     }
 
     /// 本地连接计数回调（NIO 线程 → MainActor 异步跳）
@@ -223,6 +443,34 @@ final class TunnelSession: ObservableObject, Identifiable {
 
     @MainActor private func setPhase(_ newPhase: Phase) { phase = newPhase }
     @MainActor private func isUserStopped() -> Bool { userStopped }
+    @MainActor private func clearRunTask() { runTask = nil }
+
+    /// 该规则是否应在连接建立后启动：启用、未被用户停止，且显式启动或 autoStart。
+    @MainActor private func shouldStart(_ rule: OpsForwardRule) -> Bool {
+        rule.enabled
+            && !userStoppedRules.contains(rule.id)
+            && (startRequested.contains(rule.id) || rule.autoStart)
+    }
+
+    /// 是否存在需要断线恢复的规则。
+    @MainActor private func hasResumableRules() -> Bool {
+        rules.contains { rule in
+            rule.enabled
+                && rule.autoResume
+                && !userStoppedRules.contains(rule.id)
+                && (startRequested.contains(rule.id) || rule.autoStart)
+        }
+    }
+
+    @MainActor private func markResuming(delay: Int, attempt: Int) {
+        phase = .connecting
+        for (ruleID, state) in forwardStates where state.listening {
+            forwardStates[ruleID]?.listening = false
+        }
+        for rule in rules where shouldStart(rule) {
+            forwardStates[rule.id]?.message = "连接中断，第 \(attempt) 次自动恢复将在 \(delay) 秒后重试"
+        }
+    }
 
     @MainActor private func updateForward(_ ruleID: UUID, _ mutate: (inout ForwardState) -> Void) {
         var state = forwardStates[ruleID] ?? ForwardState()
@@ -230,7 +478,8 @@ final class TunnelSession: ObservableObject, Identifiable {
         forwardStates[ruleID] = state
     }
 
-    private nonisolated func shutdownAll() async {
+    /// 仅关闭连接与监听（保留 ioGroup，供自动恢复复用）
+    private nonisolated func shutdownConnection() async {
         let listeners = listenersBox.withLockedValue { listeners -> [Channel] in
             let values = Array(listeners.values)
             listeners.removeAll()
@@ -239,6 +488,12 @@ final class TunnelSession: ObservableObject, Identifiable {
         for channel in listeners {
             try? await channel.close()
         }
+        let remoteTasks = remoteTasksBox.withLockedValue { tasks -> [Task<Void, Never>] in
+            let values = Array(tasks.values)
+            tasks.removeAll()
+            return values
+        }
+        for task in remoteTasks { task.cancel() }
         let client = clientBox.withLockedValue { client -> SSHClient? in
             let c = client
             client = nil
@@ -254,6 +509,20 @@ final class TunnelSession: ObservableObject, Identifiable {
         for bastion in chain.reversed() {
             try? await bastion.close()
         }
+        // 本地代理桥（关闭监听器；已连接的上游随 SSH 关闭）
+        let bridges = bridgesBox.withLockedValue { bridges -> [LocalProxyBridge] in
+            let values = bridges
+            bridges = []
+            return values
+        }
+        for bridge in bridges {
+            bridge.stop()
+        }
+    }
+
+    private nonisolated func shutdownAll() async {
+        await shutdownConnection()
+        try? await ioGroup.shutdownGracefully()
     }
 
     deinit {
@@ -261,6 +530,7 @@ final class TunnelSession: ObservableObject, Identifiable {
         nonisolated(unsafe) let listeners = listenersBox
         nonisolated(unsafe) let client = clientBox
         nonisolated(unsafe) let bastions = bastionsBox
+        let bridges = bridgesBox
         nonisolated(unsafe) let group = ioGroup
         Task<Void, Never> {
             let channels = listeners.withLockedValue { l -> [Channel] in
@@ -272,6 +542,8 @@ final class TunnelSession: ObservableObject, Identifiable {
             try? await client.withLockedValue { $0 }?.close()
             let chain = bastions.withLockedValue { $0 }
             for bastion in chain.reversed() { try? await bastion.close() }
+            let bridgeList = bridges.withLockedValue { $0 }
+            for bridge in bridgeList { bridge.stop() }
             try? await group.shutdownGracefully()
         }
     }
@@ -435,5 +707,301 @@ private final class SSHToTargetPump: ChannelInboundHandler, @unchecked Sendable 
 
     func errorCaught(context: ChannelHandlerContext, error: Error) {
         context.channel.close(promise: nil)
+    }
+}
+
+// MARK: - -D 动态转发（本地 SOCKS5）
+
+/// 本地 SOCKS5 服务器：握手完成后为每个 CONNECT 建立 SSH direct-tcpip 通道，
+/// 之后双向泵数据。只接受 127.0.0.1 上的无认证连接（动态转发默认仅本机使用）。
+private final class DynamicRelayHandler: ChannelInboundHandler, @unchecked Sendable {
+    typealias InboundIn = ByteBuffer
+
+    private enum State {
+        case greeting
+        case command
+        case connecting
+        case relaying
+    }
+
+    private struct Relay {
+        var sshChannel: Channel?
+        var pending: [ByteBuffer] = []
+    }
+
+    private let client: SSHClient
+    private let onOpen: @Sendable () -> Void
+    private let onClose: @Sendable () -> Void
+
+    private var state: State = .greeting
+    private var buffer = ByteBuffer()
+    private let relay = LockedBox(Relay())
+
+    init(client: SSHClient,
+         onOpen: @escaping @Sendable () -> Void,
+         onClose: @escaping @Sendable () -> Void) {
+        self.client = client
+        self.onOpen = onOpen
+        self.onClose = onClose
+    }
+
+    func channelActive(context: ChannelHandlerContext) {
+        onOpen()
+    }
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        var incoming = unwrapInboundIn(data)
+        if state == .relaying {
+            if let target = relay.withLockedValue({ $0.sshChannel }) {
+                target.writeAndFlush(incoming, promise: nil)
+            }
+            return
+        }
+        buffer.writeBuffer(&incoming)
+        process(context: context)
+    }
+
+    func channelInactive(context: ChannelHandlerContext) {
+        onClose()
+        relay.withLockedValue { value -> Channel? in
+            let channel = value.sshChannel
+            value.sshChannel = nil
+            return channel
+        }?.close(promise: nil)
+    }
+
+    func errorCaught(context: ChannelHandlerContext, error: Error) {
+        context.channel.close(promise: nil)
+    }
+
+    // MARK: 握手
+
+    private func process(context: ChannelHandlerContext) {
+        switch state {
+        case .greeting:
+            guard buffer.readableBytes >= 2,
+                  let version = buffer.getInteger(at: buffer.readerIndex, as: UInt8.self),
+                  let count = buffer.getInteger(at: buffer.readerIndex + 1, as: UInt8.self),
+                  buffer.readableBytes >= 2 + Int(count) else { return }
+            guard version == 5 else {
+                writeReply([0x05, 0xFF], context: context)
+                context.close(promise: nil)
+                return
+            }
+            var methods: [UInt8] = []
+            for offset in 0..<Int(count) {
+                if let method = buffer.getInteger(at: buffer.readerIndex + 2 + offset, as: UInt8.self) {
+                    methods.append(method)
+                }
+            }
+            buffer.moveReaderIndex(forwardBy: 2 + Int(count))
+            guard methods.contains(0x00) else {
+                writeReply([0x05, 0xFF], context: context)
+                context.close(promise: nil)
+                return
+            }
+            writeReply([0x05, 0x00], context: context)
+            state = .command
+            process(context: context)
+
+        case .command:
+            guard buffer.readableBytes >= 4,
+                  let version = buffer.getInteger(at: buffer.readerIndex, as: UInt8.self),
+                  let command = buffer.getInteger(at: buffer.readerIndex + 1, as: UInt8.self),
+                  let addressType = buffer.getInteger(at: buffer.readerIndex + 3, as: UInt8.self) else { return }
+            guard version == 5, command == 0x01 else {
+                writeReply(Self.failureReply(0x07), context: context)
+                context.close(promise: nil)
+                return
+            }
+            guard let destination = Self.parseDestination(buffer: buffer, addressType: addressType) else {
+                writeReply(Self.failureReply(0x08), context: context)
+                context.close(promise: nil)
+                return
+            }
+            buffer.moveReaderIndex(forwardBy: destination.consumed)
+            state = .connecting
+            if buffer.readableBytes > 0 {
+                var rest = buffer
+                buffer.moveReaderIndex(to: buffer.writerIndex)
+                relay.withLockedValue { $0.pending.append(rest) }
+            }
+            openSSHChannel(host: destination.host, port: destination.port, context: context)
+
+        case .connecting:
+            relay.withLockedValue { $0.pending.append(buffer) }
+            buffer.moveReaderIndex(to: buffer.writerIndex)
+
+        case .relaying:
+            if let target = relay.withLockedValue({ $0.sshChannel }) {
+                target.writeAndFlush(buffer, promise: nil)
+                buffer.moveReaderIndex(to: buffer.writerIndex)
+            }
+        }
+    }
+
+    private func openSSHChannel(host: String, port: Int, context: ChannelHandlerContext) {
+        let localChannel = context.channel
+        Task<Void, Never> { [weak self] in
+            guard let self else { return }
+            do {
+                let originator = try SocketAddress(ipAddress: "127.0.0.1", port: 0)
+                let sshChannel = try await client.createDirectTCPIPChannel(
+                    using: SSHChannelType.DirectTCPIP(
+                        targetHost: host,
+                        targetPort: port,
+                        originatorAddress: originator
+                    )
+                ) { channel in
+                    channel.pipeline.addHandler(SSHToTargetPump(target: localChannel))
+                }
+
+                guard localChannel.isActive else {
+                    sshChannel.close(promise: nil)
+                    return
+                }
+
+                let closed = LockedBox<Bool>(false)
+                sshChannel.closeFuture.whenComplete { _ in
+                    closed.withLockedValue { $0 = true }
+                }
+                let deadline = Date().addingTimeInterval(5)
+                while !sshChannel.isActive {
+                    if closed.withLockedValue({ $0 }) || Date() >= deadline {
+                        sshChannel.close(promise: nil)
+                        localChannel.close(promise: nil)
+                        return
+                    }
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+
+                let pending = relay.withLockedValue { value -> [ByteBuffer] in
+                    value.sshChannel = sshChannel
+                    let buffers = value.pending
+                    value.pending.removeAll()
+                    return buffers
+                }
+                localChannel.eventLoop.execute { [weak self] in
+                    guard let self else { return }
+                    localChannel.writeAndFlush(ByteBuffer(bytes: Self.successReply), promise: nil)
+                    for buffer in pending {
+                        sshChannel.writeAndFlush(buffer, promise: nil)
+                    }
+                    self.state = .relaying
+                    // 切换到 relaying 后可能还有握手期间累积的字节（在 buffer 中）
+                    if self.buffer.readableBytes > 0 {
+                        let leftover = self.buffer
+                        self.buffer.moveReaderIndex(to: self.buffer.writerIndex)
+                        sshChannel.writeAndFlush(leftover, promise: nil)
+                    }
+                }
+            } catch {
+                TunnelSession.log.error("动态转发建道失败: \(String(describing: error), privacy: .public)")
+                localChannel.writeAndFlush(ByteBuffer(bytes: Self.failureReply(0x05)), promise: nil)
+                localChannel.close(promise: nil)
+            }
+        }
+    }
+
+    private func writeReply(_ bytes: [UInt8], context: ChannelHandlerContext) {
+        context.writeAndFlush(NIOAny(ByteBuffer(bytes: bytes)), promise: nil)
+    }
+
+    // MARK: SOCKS5 解析
+
+    private struct Destination {
+        let host: String
+        let port: Int
+        let consumed: Int
+    }
+
+    private static let successReply: [UInt8] = [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
+
+    private static func failureReply(_ code: UInt8) -> [UInt8] {
+        [0x05, code, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
+    }
+
+    private static func parseDestination(buffer: ByteBuffer, addressType: UInt8) -> Destination? {
+        let base = buffer.readerIndex
+        let start = base + 4
+        switch addressType {
+        case 0x01:
+            guard let bytes = buffer.getBytes(at: start, length: 4) else { return nil }
+            let host = "\(bytes[0]).\(bytes[1]).\(bytes[2]).\(bytes[3])"
+            guard let port = readPort(buffer: buffer, at: start + 4) else { return nil }
+            return Destination(host: host, port: port, consumed: 4 + 4 + 2)
+        case 0x04:
+            guard let bytes = buffer.getBytes(at: start, length: 16) else { return nil }
+            var address = in6_addr()
+            withUnsafeMutableBytes(of: &address) { $0.copyBytes(from: bytes) }
+            var text = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            guard inet_ntop(AF_INET6, &address, &text, socklen_t(INET6_ADDRSTRLEN)) != nil else { return nil }
+            guard let port = readPort(buffer: buffer, at: start + 16) else { return nil }
+            return Destination(host: String(cString: text), port: port, consumed: 4 + 16 + 2)
+        case 0x03:
+            guard let length = buffer.getInteger(at: start, as: UInt8.self),
+                  let bytes = buffer.getBytes(at: start + 1, length: Int(length)) else { return nil }
+            guard let port = readPort(buffer: buffer, at: start + 1 + Int(length)) else { return nil }
+            return Destination(host: String(decoding: bytes, as: UTF8.self),
+                               port: port,
+                               consumed: 4 + 1 + Int(length) + 2)
+        default:
+            return nil
+        }
+    }
+
+    private static func readPort(buffer: ByteBuffer, at index: Int) -> Int? {
+        guard let high = buffer.getInteger(at: index, as: UInt8.self),
+              let low = buffer.getInteger(at: index + 1, as: UInt8.self) else { return nil }
+        return Int(high) << 8 | Int(low)
+    }
+}
+
+// MARK: - -R 的 SSHChannelData 双向泵（forwarded-tcpip 通道无 Citadel codec）
+
+private final class SSHToLocalPump: ChannelInboundHandler, @unchecked Sendable {
+    typealias InboundIn = SSHChannelData
+
+    private let target: Channel
+
+    init(target: Channel) {
+        self.target = target
+    }
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        let data = unwrapInboundIn(data)
+        guard case .byteBuffer(let bytes) = data.data else { return }
+        target.writeAndFlush(bytes, promise: nil)
+    }
+
+    func channelInactive(context: ChannelHandlerContext) {
+        target.close(promise: nil)
+    }
+
+    func errorCaught(context: ChannelHandlerContext, error: Error) {
+        context.close(promise: nil)
+    }
+}
+
+private final class LocalToSSHPump: ChannelInboundHandler, @unchecked Sendable {
+    typealias InboundIn = ByteBuffer
+
+    private let target: Channel
+
+    init(target: Channel) {
+        self.target = target
+    }
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        let bytes = unwrapInboundIn(data)
+        target.writeAndFlush(SSHChannelData(type: .channel, data: .byteBuffer(bytes)), promise: nil)
+    }
+
+    func channelInactive(context: ChannelHandlerContext) {
+        target.close(promise: nil)
+    }
+
+    func errorCaught(context: ChannelHandlerContext, error: Error) {
+        context.close(promise: nil)
     }
 }

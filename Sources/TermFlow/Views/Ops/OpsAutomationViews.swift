@@ -202,10 +202,13 @@ private struct OpsAutomationEditorSheet: View {
                         }
                     }
                     OpsFormRow("权限模式") {
-                        TermFlowSegmentedPicker(items: AIApprovalMode.allCases,
-                                                selection: $draft.mode,
-                                                title: { $0.label },
-                                                icon: { $0.systemImage })
+                        TermFlowStandardSegmentedPicker(
+                            segments: AIApprovalMode.allCases.map {
+                                TermFlowSegment(item: $0,
+                                                title: $0.label,
+                                                systemImage: $0.systemImage)
+                            },
+                            selection: $draft.mode)
                     }
                     OpsFormRow("允许变更") {
                         HStack(spacing: 6) {
@@ -225,7 +228,7 @@ private struct OpsAutomationEditorSheet: View {
                         HStack(spacing: 6) {
                             TermFlowMenuPicker(items: OpsScheduleKind.allCases,
                                                selection: $draft.scheduleKind,
-                                               title: { $0.label })
+                                                title: { $0.label })
                                 .frame(width: 120)
                             TermFlowTextField("分钟", text: $draft.intervalMinutes,
                                               width: 70, monospaced: true)

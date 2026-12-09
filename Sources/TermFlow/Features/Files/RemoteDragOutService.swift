@@ -106,7 +106,7 @@ final class RemoteDragOutService {
         }
         _ = first
 
-        let target = container.appendingPathComponent(entry.name)
+        let target = container.appendingPathComponent(TransferManager.safeLocalComponent(entry.name))
         guard fm.fileExists(atPath: target.path) else {
             try? fm.removeItem(at: container)
             throw DragOutError.missingOutput(entry.name)

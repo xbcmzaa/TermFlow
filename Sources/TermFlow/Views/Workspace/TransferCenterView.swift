@@ -176,11 +176,15 @@ struct TransferCenterView: View {
 
     private var filterBar: some View {
         HStack(spacing: 6) {
-            HStack(spacing: 4) {
-                ForEach(TransferFilter.visibleCases, id: \.self) { item in
-                    filterChip(item, count: allJobs.filter { item.matches($0) }.count)
-                }
-            }
+            TermFlowStandardSegmentedPicker(
+                segments: TransferFilter.visibleCases.map { item in
+                    TermFlowSegment(item: item,
+                                    title: item.rawValue,
+                                    badge: "\(allJobs.filter { item.matches($0) }.count)")
+                },
+                selection: $filter
+            )
+            .frame(maxWidth: 420, alignment: .leading)
             Spacer(minLength: 0)
             Button {
                 sortOrder = sortOrder == .newest ? .oldest : .newest
@@ -203,30 +207,6 @@ struct TransferCenterView: View {
         .padding(.horizontal, 14)
         .frame(height: 44)
         .overlay(alignment: .bottom) { Rectangle().fill(TermFlowPalette.divider).frame(height: 1) }
-    }
-
-    private func filterChip(_ item: TransferFilter, count: Int) -> some View {
-        let isActive = filter == item
-        return Button {
-            filter = item
-        } label: {
-            HStack(spacing: 5) {
-                Text(item.rawValue)
-                    .font(.system(size: 10, weight: isActive ? .medium : .regular))
-                Text("\(count)")
-                    .font(.system(size: 9, design: .monospaced))
-                    .foregroundStyle(isActive ? TermFlowPalette.accent.opacity(0.8)
-                                              : TermFlowPalette.textTertiary)
-            }
-            .foregroundStyle(isActive ? TermFlowPalette.accent : TermFlowPalette.textSecondary)
-            .padding(.horizontal, 10)
-            .frame(height: 26)
-            .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(isActive ? TermFlowPalette.accent.opacity(0.10) : Color.clear)
-            )
-        }
-        .buttonStyle(.plain).clickableCursor()
     }
 
     // MARK: 列表

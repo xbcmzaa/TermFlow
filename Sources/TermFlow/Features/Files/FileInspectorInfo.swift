@@ -33,7 +33,7 @@ struct FileInspectorInfo: Equatable, Sendable, Identifiable {
 
     var sizeLabel: String? {
         guard let size, !isDirectory else { return nil }
-        return ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)
+        return FileSizeFormatter.string(size)
     }
 
     /// 本地文件 → 属性（attributesOfItem；读不到的项如实置 nil）

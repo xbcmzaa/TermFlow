@@ -206,7 +206,7 @@ struct AIAssistantView: View {
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 8, weight: .medium))
-                    .foregroundStyle(TermFlowPalette.textTertiary)
+                    .termFlowIconHover(tint: TermFlowPalette.textTertiary, cornerRadius: 3)
             }
             .buttonStyle(.plain)
             .clickableCursor()
@@ -451,16 +451,33 @@ struct AIAssistantView: View {
         case .user:
             HStack {
                 Spacer(minLength: 24)
-                Text(message.content)
-                    .font(.system(size: 11))
-                    .foregroundStyle(TermFlowPalette.textPrimary)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 7)
-                    .background(
-                        RoundedRectangle(cornerRadius: 9)
-                            .fill(TermFlowPalette.accent.opacity(0.16))
-                    )
+                VStack(alignment: .trailing, spacing: 5) {
+                    if let imagePNG = message.imagePNG,
+                       let image = NSImage(data: imagePNG) {
+                        Image(nsImage: image)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: 240, maxHeight: 150)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .strokeBorder(TermFlowPalette.divider, lineWidth: 1)
+                            )
+                            .help("RDP 截图：仅本次会话内存保留，未写入历史")
+                    }
+                    if !message.content.isEmpty {
+                        Text(message.content)
+                            .font(.system(size: 11))
+                            .foregroundStyle(TermFlowPalette.textPrimary)
+                            .textSelection(.enabled)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 7)
+                            .background(
+                                RoundedRectangle(cornerRadius: 9)
+                                    .fill(TermFlowPalette.accent.opacity(0.16))
+                            )
+                    }
+                }
             }
         case .assistant:
             HStack(alignment: .top, spacing: 6) {
@@ -837,6 +854,12 @@ struct AIAssistantView: View {
 
             // 输入卡片
             VStack(spacing: 6) {
+                if visionContextActive, !selectedModelSupportsVision {
+                    visionCapabilityWarning
+                }
+                if let image = store.pendingVisionImage {
+                    pendingVisionChip(image)
+                }
                 ZStack(alignment: .topLeading) {
                     if store.draft.isEmpty {
                         Text("描述任务，变更前会请求你批准…")
@@ -857,6 +880,7 @@ struct AIAssistantView: View {
 
                 HStack(spacing: 6) {
                     attachMenuButton
+                    visionRecaptureMenu
                     modeButton
                     Spacer(minLength: 4)
                     contextUsagePill
@@ -878,6 +902,90 @@ struct AIAssistantView: View {
         }
         // v0.28.100：输入区不再铺灰底，与 AI 面板白色底连成一片
         .background(TermFlowPalette.panelBackground)
+    }
+
+    // MARK: RDP 读屏上下文
+
+    private var visionContextActive: Bool {
+        store.pendingVisionImage != nil || store.activeConversationHasVisionImage
+    }
+
+    private var selectedModelSupportsVision: Bool {
+        resolvedModelSelection?.model.capabilities.vision ?? true
+    }
+
+    private var visionCapabilityWarning: some View {
+        HStack(alignment: .top, spacing: 5) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 9))
+                .foregroundStyle(TermFlowPalette.statusWarn)
+                .padding(.top, 1)
+            Text("当前模型未标记「图片输入」，截图请求可能被拒绝。可在 AI 设置中启用该项，或换用视觉模型。")
+                .font(.system(size: 9))
+                .foregroundStyle(TermFlowPalette.statusWarn)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func pendingVisionChip(_ imagePNG: Data) -> some View {
+        HStack(spacing: 8) {
+            if let image = NSImage(data: imagePNG) {
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 56, height: 36)
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                    .overlay(RoundedRectangle(cornerRadius: 5)
+                        .strokeBorder(TermFlowPalette.divider, lineWidth: 1))
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(store.activeVisionSource?.title ?? "远程桌面截图")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(TermFlowPalette.textPrimary)
+                    .lineLimit(1)
+                Text("仅内存保留 · 点击发送后才外发")
+                    .font(.system(size: 9))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+            }
+            Spacer(minLength: 0)
+            Button {
+                store.clearPendingVision()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .semibold))
+                    .frame(width: 20, height: 20)
+                    .termFlowIconHover(cornerRadius: 4)
+            }
+            .buttonStyle(.plain)
+            .clickableCursor()
+            .help("移除本轮截图")
+        }
+        .padding(6)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(TermFlowPalette.segmentTrack)
+        )
+    }
+
+    @ViewBuilder
+    private var visionRecaptureMenu: some View {
+        if let source = store.activeVisionSource {
+            Menu {
+                Button("截取整屏") { store.requestVisionRecapture(region: false) }
+                Button("框选区域") { store.requestVisionRecapture(region: true) }
+            } label: {
+                Image(systemName: "viewfinder")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(TermFlowPalette.textSecondary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("重新截取「\(source.title)」的画面并加入当前对话")
+        }
     }
 
     private var attachMenuButton: some View {
@@ -1281,8 +1389,8 @@ struct AIAssistantView: View {
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(TermFlowPalette.textTertiary)
                         .frame(width: 20, height: 20)
+                        .termFlowIconHover(tint: TermFlowPalette.textTertiary, cornerRadius: 4)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -1786,11 +1894,23 @@ struct ContextUsageManagerPopover: View {
                         .font(.system(size: 9.5, weight: .medium))
                         .foregroundStyle(TermFlowPalette.textSecondary)
                 }
-                HStack(spacing: 6) {
-                    ForEach(steps.indices, id: \.self) { index in
-                        tierButton(index)
-                    }
-                }
+                TermFlowStandardSegmentedPicker(
+                    segments: steps.map {
+                        TermFlowSegment(
+                            item: $0,
+                            title: AIModelNaming.formatTokenCount($0),
+                            tint: usageTint
+                        )
+                    },
+                    selection: Binding(
+                        get: {
+                            steps.indices.contains(stepIndex) ? steps[stepIndex] : budgetTokens
+                        },
+                        set: { tokens in
+                            budgetTokens = tokens
+                            TerminalSettings.shared.aiContextWindowTokens = tokens
+                        }
+                    ))
             }
             Text(footerHint)
                 .font(.system(size: 9))
@@ -1825,33 +1945,6 @@ struct ContextUsageManagerPopover: View {
             return "当前 \(AIModelNaming.formatTokenCount(budgetTokens)) · 最大"
         }
         return "当前 \(AIModelNaming.formatTokenCount(budgetTokens))"
-    }
-
-    private func tierButton(_ index: Int) -> some View {
-        let selected = index == stepIndex
-        return Button {
-            let tokens = steps[index]
-            budgetTokens = tokens
-            TerminalSettings.shared.aiContextWindowTokens = tokens
-        } label: {
-            Text(AIModelNaming.formatTokenCount(steps[index]))
-                .font(.system(size: 10.5, weight: selected ? .semibold : .medium))
-                .monospacedDigit()
-                .foregroundStyle(selected ? usageTint : TermFlowPalette.textSecondary)
-                .frame(maxWidth: .infinity)
-                .frame(height: 26)
-                .background(
-                    RoundedRectangle(cornerRadius: 7)
-                        .fill(selected ? usageTint.opacity(0.12) : TermFlowPalette.segmentTrack)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7)
-                        .strokeBorder(selected ? usageTint.opacity(0.45) : .clear, lineWidth: 1)
-                )
-        }
-        .buttonStyle(.plain)
-        .clickableCursor()
-        .help("发送时保留 \(AIModelNaming.formatTokenCount(steps[index])) tokens 的历史窗口")
     }
 
     private var footerHint: String {

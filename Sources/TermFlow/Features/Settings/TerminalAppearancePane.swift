@@ -14,6 +14,12 @@ struct TerminalAppearancePane: View {
     @ObservedObject private var store = TerminalThemeStore.shared
     /// 「跟随 macOS 系统外观」时响应系统深浅色切换
     @Environment(\.colorScheme) private var colorScheme
+    /// 合并进「终端」分区时由外层统一提供预览，避免重复。
+    let showsPreview: Bool
+
+    init(showsPreview: Bool = true) {
+        self.showsPreview = showsPreview
+    }
 
     @State private var editingTheme: TerminalTheme?
     @State private var editingIsNew = false
@@ -27,7 +33,9 @@ struct TerminalAppearancePane: View {
         let _ = colorScheme
         VStack(alignment: .leading, spacing: 22) {
             modeSection
-            previewSection
+            if showsPreview {
+                previewSection
+            }
             themeLibrary
             shareSection
         }
@@ -667,8 +675,14 @@ enum ThemeReferenceRewriter {
 /// 只使用纯 SwiftUI 渲染，不连接服务器、不执行任何命令。
 struct TerminalThemePreview: View {
     let theme: TerminalTheme
+    @ObservedObject private var settings = TerminalSettings.shared
 
-    private var fontSize: CGFloat { 12 }
+    private var fontSize: CGFloat { settings.fontSize }
+    private var bodyFont: Font { Font(settings.font) }
+    /// SwiftUI lineSpacing 为额外行距（pt）
+    private var extraLineSpacing: CGFloat {
+        max(0, (max(0.9, min(1.8, settings.lineHeight)) - 1) * fontSize)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -707,12 +721,11 @@ struct TerminalThemePreview: View {
             HStack(spacing: 0) {
                 token("user@termflow", rule: nil, fallback: theme.ansi[2])
                 plain(":~$ ")
-                Rectangle()
-                    .fill(theme.cursor.color)
-                    .frame(width: 7, height: fontSize * 1.25)
+                cursorShape
             }
             .padding(.top, 2)
         }
+        .lineSpacing(extraLineSpacing)
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(theme.background.color)
@@ -723,13 +736,25 @@ struct TerminalThemePreview: View {
         )
     }
 
+    @ViewBuilder
+    private var cursorShape: some View {
+        switch settings.cursorStyle {
+        case "bar":
+            Rectangle().fill(theme.cursor.color).frame(width: 2, height: fontSize * 1.25)
+        case "underline":
+            Rectangle().fill(theme.cursor.color).frame(width: 7, height: 2)
+        default:
+            Rectangle().fill(theme.cursor.color).frame(width: 7, height: fontSize * 1.25)
+        }
+    }
+
     private func line<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
         HStack(spacing: 0) { content() }
     }
 
     private func plain(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: fontSize, design: .monospaced))
+            .font(bodyFont)
             .foregroundStyle(theme.foreground.color)
     }
 
@@ -746,7 +771,8 @@ struct TerminalThemePreview: View {
         let italic = style?.italic ?? false
         let underline = style?.underline ?? false
         return Text(text)
-            .font(.system(size: fontSize, weight: bold ? .bold : .regular, design: .monospaced))
+            .font(bold ? Font(NSFontManager.shared.convert(settings.font, toHaveTrait: .boldFontMask))
+                       : bodyFont)
             .italic(italic)
             .underline(underline)
             .foregroundStyle(fg.color)
@@ -758,7 +784,7 @@ struct TerminalThemePreview: View {
         HStack(spacing: 0) {
             plain("selected: ")
             Text("server-01.prod.internal")
-                .font(.system(size: fontSize, design: .monospaced))
+                .font(bodyFont)
                 .foregroundStyle(theme.resolvedSelectionForeground.color)
                 .padding(.horizontal, 3)
                 .background(theme.selection.color)

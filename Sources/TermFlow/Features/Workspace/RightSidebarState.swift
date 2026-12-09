@@ -10,6 +10,8 @@ import SwiftUI
 enum RightSidebarPage: String, CaseIterable, Identifiable {
     case monitor
     case assistant
+    /// 右侧终端：镜像当前 SSH 会话（复用既有 TerminalSession 内核），排在 AI 下方。
+    case terminal
     // TF-OPS-PARK：运维模块已从主产品撤下，代码与数据保留在 feature/ops-module-parked。
     // 旧的持久化值 "ops" 会因无法匹配而回落到默认页（见 loadPersisted）。
 
@@ -20,6 +22,7 @@ enum RightSidebarPage: String, CaseIterable, Identifiable {
         switch self {
         case .monitor: return "监控"
         case .assistant: return "AI"
+        case .terminal: return "终端"
         }
     }
 
@@ -27,6 +30,7 @@ enum RightSidebarPage: String, CaseIterable, Identifiable {
         switch self {
         case .monitor: return "waveform.path.ecg"
         case .assistant: return "sparkles"
+        case .terminal: return "terminal"
         }
     }
 
@@ -34,6 +38,7 @@ enum RightSidebarPage: String, CaseIterable, Identifiable {
         switch self {
         case .monitor: return "实时监控"
         case .assistant: return "AI 助手"
+        case .terminal: return "当前 SSH 会话终端镜像"
         }
     }
 

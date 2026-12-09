@@ -8,8 +8,8 @@ import Metal
 /// 合成内容（实验实测：截图 0 字节）——故 B/C/D 的真实截图必须在正式 app 进程跑：
 /// TERMFLOW_RDP_DIAG2=1 启动 TermFlow 后 1.5s 自动顺序弹出三个诊断窗口
 ///（B: AppKit NSImageView 显示 GDI PNG / C: 纯 Metal 固定测试图 / D: Metal 显示
-/// GDI PNG），各自动截图落盘后关闭。全部只读诊断——不碰 RDPMetalView/FreeRDP/
-/// GDI/纹理上传（实验 C/D 使用独立自建 Metal 管线）。
+/// GDI PNG），各自动截图落盘后关闭。全部只读诊断——不碰 RDPMetalView/GDI/
+/// 纹理上传（实验 C/D 使用独立自建 Metal 管线）。
 ///
 /// 输出：~/Desktop/termflow-rdp-dump/diag-round2/experiment-{b,c,d}-*.png
 @MainActor

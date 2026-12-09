@@ -3,9 +3,9 @@ import AppKit
 
 /// RDP 连接过程视图（v0.28.39）：工作区内联状态界面（非 sheet、非系统弹窗）。
 ///
-/// 数据源全部来自 `RDPNativeEngine.stage` / `connectLog`——阶段只由真实 FreeRDP
-/// 事件推进（CONNECTING / 首个通道连接 / PostConnect / 首帧），不做百分比伪造；
-/// 无法细分的子步骤（TLS/NLA）在阶段描述里如实标注「由 FreeRDP 统一完成」。
+/// 数据源全部来自 `RDPSessionTypes.stage` / `connectLog`——阶段只由真实协议事件
+/// 推进（安全协商 / 通道建立 / 桌面尺寸确定 / 首帧），不做百分比伪造；
+/// 无法细分的子步骤（TLS/NLA）在阶段描述里如实合并呈现。
 ///
 /// 同一视图承担：连接中（取消）、失败（原因 + 重试/关闭）。连接成功后由
 /// RDPWorkspaceView 切换为真实远程画面。
@@ -85,7 +85,7 @@ struct RDPConnectingView: View {
 
     private var steps: some View {
         VStack(alignment: .leading, spacing: 0) {
-            ForEach(RDPNativeEngine.Stage.allCases, id: \.rawValue) { stage in
+            ForEach(RDPSessionTypes.Stage.allCases, id: \.rawValue) { stage in
                 stepRow(stage)
             }
             Spacer(minLength: 4)
@@ -107,7 +107,7 @@ struct RDPConnectingView: View {
         return stage.detail
     }
 
-    private func stepRow(_ stage: RDPNativeEngine.Stage) -> some View {
+    private func stepRow(_ stage: RDPSessionTypes.Stage) -> some View {
         let current = session.engine.stage
         let failed = failureMessage != nil
         let done = current.rawValue > stage.rawValue
@@ -180,7 +180,7 @@ struct RDPConnectingView: View {
         }
     }
 
-    private static func logText(_ line: RDPNativeEngine.ConnectLogLine) -> String {
+    private static func logText(_ line: RDPSessionTypes.ConnectLogLine) -> String {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss.SSS"
         return "[\(formatter.string(from: line.date))] \(line.text)"
@@ -220,9 +220,9 @@ struct RDPConnectingView: View {
 // MARK: - 日志滚动区（自动滚底）
 
 private struct RDPConnectLogScroller: View {
-    let lines: [RDPNativeEngine.ConnectLogLine]
+    let lines: [RDPSessionTypes.ConnectLogLine]
 
-    private func color(for level: RDPNativeEngine.ConnectLogLine.Level) -> Color {
+    private func color(for level: RDPSessionTypes.ConnectLogLine.Level) -> Color {
         switch level {
         case .info: return TermFlowPalette.textSecondary
         case .success: return TermFlowPalette.statusOK
@@ -230,7 +230,7 @@ private struct RDPConnectLogScroller: View {
         }
     }
 
-    private func text(_ line: RDPNativeEngine.ConnectLogLine) -> String {
+    private func text(_ line: RDPSessionTypes.ConnectLogLine) -> String {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss.SSS"
         return "[\(formatter.string(from: line.date))] \(line.text)"
@@ -264,7 +264,7 @@ private struct RDPConnectLogScroller: View {
     }
 }
 
-// MARK: - 耗时（0.1s 粒度刷新）
+// MARK: - 耗时（秒级展示）
 
 private struct ElapsedTimer: View {
     let since: Date
@@ -273,13 +273,13 @@ private struct ElapsedTimer: View {
     var body: some View {
         Text(elapsedText)
             .monospacedDigit()
-            .onReceive(Timer.publish(every: 0.1, on: .main, in: .common).autoconnect()) { _ in
+            .onReceive(Timer.publish(every: 0.25, on: .main, in: .common).autoconnect()) { _ in
                 now = Date()
             }
     }
 
     private var elapsedText: String {
         let t = max(0, now.timeIntervalSince(since))
-        return String(format: "%.1fs", t)
+        return "\(Int(t))s"
     }
 }

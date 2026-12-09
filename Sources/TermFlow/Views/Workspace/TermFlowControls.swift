@@ -403,6 +403,49 @@ private struct LensRefraction: ViewModifier {
     }
 }
 
+/// 分段项的展示数据：保留旧调用点的数据描述，实际渲染统一走 TermFlowSegmentedPicker。
+struct TermFlowSegment<Item: Hashable> {
+    let item: Item
+    let title: String
+    var systemImage: String? = nil
+    var badge: String? = nil
+    var tint: Color? = nil
+    var isEnabled: Bool = true
+    /// 窄栏用短标题时，tooltip 仍展示完整名称
+    var helpText: String? = nil
+}
+
+/// 兼容层：v0.40.2 起全站分段选择统一为钥匙串页样式（TermFlowSegmentedPicker）。
+/// 这里只做数据到 items/closures 的映射，不再保留独立的玻璃胶囊实现。
+struct TermFlowStandardSegmentedPicker<Item: Hashable>: View {
+    let segments: [TermFlowSegment<Item>]
+    @Binding var selection: Item
+
+    init(segments: [TermFlowSegment<Item>], selection: Binding<Item>) {
+        self.segments = segments
+        self._selection = selection
+    }
+
+    var body: some View {
+        TermFlowSegmentedPicker(
+            items: segments.map(\.item),
+            selection: $selection,
+            title: { item in segment(item)?.title ?? "" },
+            icon: { item in segment(item)?.systemImage ?? "" },
+            selectedTint: { item in segment(item)?.tint },
+            compact: false,
+            glass: true,
+            badge: { item in segment(item)?.badge },
+            disabled: { item in !(segment(item)?.isEnabled ?? true) },
+            help: { item in segment(item)?.helpText }
+        )
+    }
+
+    private func segment(_ item: Item) -> TermFlowSegment<Item>? {
+        segments.first { $0.item == item }
+    }
+}
+
 /// 分段选择器（v0.28.62）：图标 + 文字的 macOS 27 风格分段控件。
 /// 系统 Picker(.segmented) 不显示图标，故自绘；轨道/滑块/选中态统一走 palette token。
 struct TermFlowSegmentedPicker<Item: Hashable>: View {
@@ -414,8 +457,14 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
     let selectedTint: (Item) -> Color?
     /// v0.28.95：紧凑模式（窄面板）——只显示图标，文字进 tooltip，避免页签撑满面板
     let compact: Bool
-    /// v0.28.136：Liquid Glass 外观（白底栏 + 可拖动的玻璃透镜），仅运维页签使用
+    /// v0.28.136：Liquid Glass 外观（白底栏 + 可拖动的玻璃透镜），全站分段选择的标准样式
     let glass: Bool
+    /// 可选计数徽标（日志/传输筛选等）
+    let badge: (Item) -> String?
+    /// 单项禁用（如多显示器选项在屏幕数量不足时）
+    let disabled: (Item) -> Bool
+    /// 可选的悬停提示（窄栏显示短标题时保留完整名称）
+    let help: (Item) -> String?
 
     /// v0.28.142：实测每个页签的真实 frame（不假设等宽）；窗口缩放后自动重算
     @State private var tabFrames: [Int: CGRect] = [:]
@@ -439,13 +488,17 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isEnabled) private var isEnabled
 
     init(items: [Item], selection: Binding<Item>,
          title: @escaping (Item) -> String,
          icon: @escaping (Item) -> String,
          selectedTint: @escaping (Item) -> Color? = { _ in nil },
          compact: Bool = false,
-         glass: Bool = true) {
+         glass: Bool = true,
+         badge: @escaping (Item) -> String? = { _ in nil },
+         disabled: @escaping (Item) -> Bool = { _ in false },
+         help: @escaping (Item) -> String? = { _ in nil }) {
         self.items = items
         self._selection = selection
         self.title = title
@@ -453,6 +506,9 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
         self.selectedTint = selectedTint
         self.compact = compact
         self.glass = glass
+        self.badge = badge
+        self.disabled = disabled
+        self.help = help
     }
 
     var body: some View {
@@ -478,7 +534,10 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
                 SegmentButton(
                     title: title(item),
                     icon: icon(item),
+                    badge: badge(item),
+                    helpText: help(item),
                     isSelected: item == selection,
+                    isEnabled: !disabled(item),
                     tint: selectedTint(item),
                     compact: compact,
                     glass: glass,
@@ -558,6 +617,7 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
                 )
         }
         .frame(height: barHeight)
+        .opacity(isEnabled ? 1 : 0.45)
     }
 
     /// 整条页签栏都在时间线里：折射着色器必须每帧拿到透镜位置，
@@ -849,7 +909,7 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
                          max(trackRight - half, half))
 
         if let index = hitIndex(at: center), items.indices.contains(index),
-           items[index] != selection {
+           items[index] != selection, !disabled(items[index]) {
             selection = items[index]
         }
 
@@ -894,7 +954,10 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
     private struct SegmentButton: View {
         let title: String
         let icon: String
+        let badge: String?
+        let helpText: String?
         let isSelected: Bool
+        let isEnabled: Bool
         let tint: Color?
         let compact: Bool
         let glass: Bool
@@ -917,11 +980,22 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
                                 .minimumScaleFactor(0.85)
                         }
                     } else {
-                        HStack(spacing: 6) {
+                        HStack(spacing: 5) {
                             Image(systemName: icon)
                                 .font(.system(size: 12, weight: .medium))
                             Text(title)
                                 .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                                .layoutPriority(1)
+                            if let badge {
+                                Text(badge)
+                                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                                    .lineLimit(1)
+                                    .foregroundStyle(isSelected
+                                                     ? TermFlowPalette.textPrimary.opacity(0.65)
+                                                     : TermFlowPalette.textTertiary)
+                            }
                         }
                     }
                 }
@@ -929,6 +1003,7 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
                 // 只有破坏性分段（如批量删除）才显式传红
                 .foregroundStyle(isSelected ? (tint ?? TermFlowPalette.textPrimary)
                                             : TermFlowPalette.textSecondary)
+                .opacity(isEnabled ? 1 : 0.4)
                 .frame(maxWidth: .infinity)
                 .frame(height: compact ? 34 : 30)
                 .background {
@@ -940,14 +1015,16 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .disabled(!isEnabled)
             .accessibilityLabel(title)
             .accessibilityAddTraits(isSelected ? .isSelected : [])
             .clickableCursor()
-            .help(title)
+            .help(helpText ?? title)
             .onHover { hovering = $0 }
         }
 
         private var background: Color {
+            guard isEnabled else { return .clear }
             if isSelected {
                 // 玻璃模式由独立选中玻璃承载选中态，按钮自身不再铺底色
                 return glass ? .clear : TermFlowPalette.segmentSelected
@@ -1176,6 +1253,44 @@ struct TermFlowSecondaryButton: View {
         }
         .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
         .clickableCursor()
+    }
+}
+
+/// 紧凑纯图标按钮的统一悬停/选中反馈（不改变按钮尺寸）。
+///
+/// 视觉规则与 `TermFlowIconButton` 保持一致：
+/// - 悬停：中性浅底 + 前景提亮（与选中态明显区分）；
+/// - 选中：强调色浅底 + 强调色前景；
+/// - 提示：调用方仍需 `.help(...)`，由系统在悬停停留后按原生延迟显示。
+struct TermFlowIconHoverModifier: ViewModifier {
+    var isActive: Bool = false
+    var tint: Color = TermFlowPalette.textSecondary
+    var activeTint: Color = TermFlowPalette.accent
+    var cornerRadius: CGFloat = 5
+
+    @State private var hovering = false
+
+    func body(content: Content) -> some View {
+        content
+            .foregroundStyle(isActive ? activeTint : (hovering ? TermFlowPalette.textPrimary : tint))
+            .background(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(isActive ? activeTint.opacity(0.14)
+                          : (hovering ? TermFlowPalette.textPrimary.opacity(0.06) : Color.clear))
+            )
+            .onHover { hovering = $0 }
+            .animation(.easeOut(duration: 0.1), value: hovering)
+    }
+}
+
+extension View {
+    /// 见 `TermFlowIconHoverModifier`：纯图标按钮的悬停/选中态。
+    func termFlowIconHover(isActive: Bool = false,
+                           tint: Color = TermFlowPalette.textSecondary,
+                           activeTint: Color = TermFlowPalette.accent,
+                           cornerRadius: CGFloat = 5) -> some View {
+        modifier(TermFlowIconHoverModifier(isActive: isActive, tint: tint,
+                                           activeTint: activeTint, cornerRadius: cornerRadius))
     }
 }
 

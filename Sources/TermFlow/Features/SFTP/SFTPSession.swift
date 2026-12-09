@@ -16,10 +16,9 @@ struct RemoteEntry: Identifiable, Hashable, Sendable {
 
     var id: String { absolutePath }
 
-    /// 人类可读大小
+    /// 人类可读大小（统一格式化；目录无大小语义）
     var sizeLabel: String {
-        guard let size, !isDirectory else { return "—" }
-        return ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)
+        FileSizeFormatter.string(size, isDirectory: isDirectory)
     }
 
     /// rwxr-xr-x 形式
@@ -287,6 +286,8 @@ final class SFTPSession: ObservableObject, Identifiable {
     nonisolated let credentials: TerminalSession.Credentials
     /// 跳板连接计划（v0.7.0；默认直连）
     nonisolated let jumpPlan: SSHJumpPlan
+    /// TF-OPS-01 Phase 3：目标会话的代理路由
+    nonisolated let proxyRoute: SSHProxyRoute
 
     /// SSHClient / SFTPClient 底层为 NIO channel + eventLoop promise map，
     /// 线程安全；Swift 6 无 Sendable 标注，用 nonisolated(unsafe) 存储避免检查误报
@@ -294,6 +295,8 @@ final class SFTPSession: ObservableObject, Identifiable {
     nonisolated(unsafe) private var sftpClient: SFTPClient?
     /// 跳板链（关闭联动；空 = 直连）
     nonisolated(unsafe) private var bastions: [SSHClient] = []
+    /// 本地代理桥（关闭联动）
+    nonisolated(unsafe) private var proxyBridges: [LocalProxyBridge] = []
 
     @Published private(set) var phase: Phase = .idle
     /// 相位变化向 AppState 的转发桥（由 AppState 装配；会话释放自动取消）。
@@ -348,11 +351,13 @@ final class SFTPSession: ObservableObject, Identifiable {
 
     init(config: SessionConfig, credentials: TerminalSession.Credentials,
          hostKeyDecider: @Sendable @escaping (HostKeyChallenge) async -> Bool,
-         jumpPlan: SSHJumpPlan = .direct) {
+         jumpPlan: SSHJumpPlan = .direct,
+         proxyRoute: SSHProxyRoute = .direct) {
         self.config = config
         self.credentials = credentials
         self.hostKeyDecider = hostKeyDecider
         self.jumpPlan = jumpPlan
+        self.proxyRoute = proxyRoute
     }
 
     /// 主机密钥决策（TOFU）：必传
@@ -427,6 +432,10 @@ final class SFTPSession: ObservableObject, Identifiable {
             try? await bastion.close()
         }
         bastions = []
+        for bridge in proxyBridges {
+            bridge.stop()
+        }
+        proxyBridges = []
     }
 
     // MARK: - 交互确认入口（UI 右键菜单调用）
@@ -993,12 +1002,14 @@ final class SFTPSession: ObservableObject, Identifiable {
     // MARK: - nonisolated 执行域（全部 SSH/SFTP 网络操作）
 
     nonisolated private func performConnect() async throws -> String {
-        let targetHop = SSHHop(config: config, credentials: credentials, hostKeyDecider: hostKeyDecider)
+        let targetHop = SSHHop(config: config, credentials: credentials,
+                               hostKeyDecider: hostKeyDecider, proxy: proxyRoute)
         let conn = try await SSHConnectionFactory.connect(target: targetHop, plan: jumpPlan)
         let client = conn.client
         let sftp = try await client.openSFTP()
         sshClient = client
         bastions = conn.bastions
+        proxyBridges = conn.bridges
         sftpClient = sftp
         // realpath "." = 用户 home
         return try await sftp.getRealPath(atPath: ".")

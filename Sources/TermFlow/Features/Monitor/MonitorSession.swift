@@ -172,6 +172,8 @@ final class MonitorSession: ObservableObject, Identifiable {
         var topByMem: [ProcessSample] = []
         /// 全量进程列表（按 CPU 降序，上限 50；v0.28.1）
         var processes: [ProcessSample] = []
+        /// 探测命令的往返耗时（毫秒，TF-OPS-01 Phase 5：SSH 命令 RTT，不是 ICMP）
+        var commandRTTMilliseconds: Double?
         /// 运行中进程总数（v0.28.1）
         var processCount: Int?
 
@@ -186,6 +188,7 @@ final class MonitorSession: ObservableObject, Identifiable {
                 && lhs.interfaces == rhs.interfaces
                 && lhs.host == rhs.host
                 && lhs.processCount == rhs.processCount
+                && lhs.commandRTTMilliseconds == rhs.commandRTTMilliseconds
         }
     }
 
@@ -200,6 +203,8 @@ final class MonitorSession: ObservableObject, Identifiable {
     @Published private(set) var netHistory: [(rx: Double, tx: Double)] = []
     /// 磁盘 I-O 速率历史（(read, write) 字节/秒，最近 60 点；v0.28.1）
     @Published private(set) var diskIOHistory: [(read: Double, write: Double)] = []
+    /// SSH 命令 RTT 历史（毫秒，最近 60 点；TF-OPS-01 Phase 5）
+    @Published private(set) var rttHistory: [Double] = []
 
     nonisolated let id = UUID()
     nonisolated let config: SessionConfig
@@ -207,6 +212,8 @@ final class MonitorSession: ObservableObject, Identifiable {
     nonisolated let hostKeyDecider: @Sendable (HostKeyChallenge) async -> Bool
     /// 跳板连接计划（v0.7.0；默认直连）
     nonisolated let jumpPlan: SSHJumpPlan
+    /// TF-OPS-01 Phase 3：目标会话的代理路由
+    nonisolated let proxyRoute: SSHProxyRoute
 
     /// 主机规格捕获回调（v0.28.2：cpuCount/memTotal 齐备且变化时触发一次，
     /// UI 层回写会话库——中央服务器表格未连接时展示缓存规格的数据源；
@@ -234,6 +241,8 @@ final class MonitorSession: ObservableObject, Identifiable {
     nonisolated(unsafe) private var sshClient: SSHClient?
     /// 跳板链（关闭联动；空 = 直连）
     nonisolated(unsafe) private var bastions: [SSHClient] = []
+    /// 本地代理桥（关闭联动）
+    nonisolated(unsafe) private var proxyBridges: [LocalProxyBridge] = []
     private var userStopped = false
 
     /// 差分基线（采集任务串行访问；网络域 nonisolated(unsafe)，与 sshClient 同模式）
@@ -271,15 +280,18 @@ final class MonitorSession: ObservableObject, Identifiable {
     private var cpuHistoryStamps: [Date] = []
     private var netHistoryStamps: [Date] = []
     private var diskIOHistoryStamps: [Date] = []
+    private var rttHistoryStamps: [Date] = []
 
     init(config: SessionConfig, credentials: TerminalSession.Credentials,
          hostKeyDecider: @Sendable @escaping (HostKeyChallenge) async -> Bool,
          jumpPlan: SSHJumpPlan = .direct,
+         proxyRoute: SSHProxyRoute = .direct,
          connectTimeout: TimeInterval = 12) {
         self.config = config
         self.credentials = credentials
         self.hostKeyDecider = hostKeyDecider
         self.jumpPlan = jumpPlan
+        self.proxyRoute = proxyRoute
         self.connectTimeout = connectTimeout
     }
 
@@ -449,6 +461,11 @@ final class MonitorSession: ObservableObject, Identifiable {
         for bastion in chain.reversed() {
             try? await bastion.close()
         }
+        let bridges = proxyBridges
+        proxyBridges = []
+        for bridge in bridges {
+            bridge.stop()
+        }
     }
 
     @MainActor private func setPhase(_ newPhase: Phase) {
@@ -505,6 +522,10 @@ final class MonitorSession: ObservableObject, Identifiable {
             Self.appendWindowed((rx: rx, tx: tx), values: &netHistory,
                                 stamps: &netHistoryStamps, now: now, window: window)
         }
+        if let rtt = sample.commandRTTMilliseconds {
+            Self.appendWindowed(rtt, values: &rttHistory, stamps: &rttHistoryStamps,
+                                now: now, window: window)
+        }
         // v0.28.2：规格首次齐全（或变化）时上报——CPU 核数 + 内存总量；
         // v0.28.5：osName 同批上报（PRETTY_NAME 常见迟于首轮，到达即补报）；
         // v0.31.1：init 系统与登录 Shell 实测值同批上报（命令中心识别来源）
@@ -554,10 +575,12 @@ final class MonitorSession: ObservableObject, Identifiable {
     /// 连接并保存到 nonisolated(unsafe) 属性（不跨隔离域返回 SSHClient）
     /// 同时清空差分基线与失败计数：断开期间上次的计数无意义，避免重启后速率虚高
     private nonisolated func performConnect() async throws {
-        let targetHop = SSHHop(config: config, credentials: credentials, hostKeyDecider: hostKeyDecider)
+        let targetHop = SSHHop(config: config, credentials: credentials,
+                               hostKeyDecider: hostKeyDecider, proxy: proxyRoute)
         let conn = try await SSHConnectionFactory.connect(target: targetHop, plan: jumpPlan)
         sshClient = conn.client
         bastions = conn.bastions
+        proxyBridges = conn.bridges
         lastCpu = nil
         lastCpuTimes = nil
         lastCoreTimes = []
@@ -596,6 +619,7 @@ final class MonitorSession: ObservableObject, Identifiable {
         } ?? true
         let script = Self.makeProbeScript(includeSlow: slowDue, includeCapacity: capacityDue)
         let output: ByteBuffer
+        let probeStartedAt = Date()
         do {
             // SSHClient 非 Sendable：与本文件 sshClient 属性同模式（nonisolated(unsafe) 传递）
             nonisolated(unsafe) let captured = client
@@ -615,6 +639,8 @@ final class MonitorSession: ObservableObject, Identifiable {
         if capacityDue { lastCapacitySample = tierNow }
         // 从上一轮结果起步：本轮跳过的慢档/容量档字段自然保留旧值
         var m = cachedMetrics
+        // TF-OPS-01 Phase 5：一次完整探测命令的往返耗时（含服务端执行开销）
+        m.commandRTTMilliseconds = Date().timeIntervalSince(probeStartedAt) * 1000
 
         // 0：快档 /proc/stat 全字段 → CPU 差分占用率 + 分段
         if let text = sections[0], let times = Self.parseCpuStat(text) {

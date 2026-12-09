@@ -427,9 +427,10 @@ struct QuickCommandPanel: View {
             } label: {
                 Image(systemName: stateStore.isFavorite(item.id) ? "star.fill" : "star")
                     .font(.system(size: 11))
-                    .foregroundStyle(stateStore.isFavorite(item.id)
-                                     ? TermFlowPalette.statusWarn
-                                     : TermFlowPalette.textTertiary)
+                    .termFlowIconHover(isActive: stateStore.isFavorite(item.id),
+                                       tint: TermFlowPalette.textTertiary,
+                                       activeTint: TermFlowPalette.statusWarn,
+                                       cornerRadius: 4)
             }
             .buttonStyle(.plain)
             .help(stateStore.isFavorite(item.id) ? "取消收藏" : "收藏")

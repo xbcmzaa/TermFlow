@@ -4,7 +4,7 @@ import Carbon
 
 /// macOS virtual keycode → RDP 扫描码映射（Phase 2 原生 RDP）
 ///
-/// 数据源：FreeRDP 3.33.0 `scancode.h` 的 182 项表（每项注释即 Windows VK 名，
+/// 数据源：RDP 扫描码表 182 项（每项注释即 Windows VK 名，
 /// 扫描码为 QWERTY **物理键位**）→ 系统化对照 macOS Carbon `kVK_*` 转写。
 /// 覆盖 Phase 2 验收面：字母/数字/标点/回车/退格/Tab/Esc/Delete/Home/End/
 /// PgUp/PgDn/方向/功能键 F1–F12/左右修饰键/小键盘主键。

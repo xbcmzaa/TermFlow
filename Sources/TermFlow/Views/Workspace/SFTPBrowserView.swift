@@ -175,8 +175,8 @@ struct SFTPBrowserView: View {
                 } label: {
                     Image(systemName: "doc.on.doc")
                         .font(.system(size: 11))
-                        .foregroundStyle(TermFlowPalette.textSecondary)
                         .frame(width: 18, height: 18)
+                        .termFlowIconHover(cornerRadius: 4)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -321,6 +321,9 @@ struct SFTPBrowserView: View {
 
     private func entryRow(_ entry: RemoteEntry) -> some View {
         let isSelected = selection.contains(entry.id)
+        let icon = FileIconResolver.resolve(name: entry.name,
+                                           isDirectory: entry.isDirectory,
+                                           isSymlink: entry.isSymlink)
         return HStack(spacing: 6) {
             if isMultiSelect {
                 Image(systemName: isSelected ? "checkmark.square.fill" : "square")
@@ -344,9 +347,9 @@ struct SFTPBrowserView: View {
             .clickableCursor()
             .opacity(entry.isDirectory ? 1 : 0)
             .disabled(!entry.isDirectory)
-            Image(systemName: entryIcon(entry))
+            Image(systemName: icon.symbol)
                 .font(.system(size: 11))
-                .foregroundStyle(entry.isDirectory ? TermFlowPalette.accent : TermFlowPalette.textSecondary)
+                .foregroundStyle(icon.tint.color)
                 .frame(width: 16)
             Text(entry.name)
                 .font(.system(size: 11))
@@ -722,12 +725,6 @@ struct SFTPBrowserView: View {
         pendingUploads = []
         pendingDownloads = nil
         overwriteConflicts = []
-    }
-
-    private func entryIcon(_ entry: RemoteEntry) -> String {
-        if entry.isDirectory { return "folder.fill" }
-        if entry.isSymlink { return "arrow.turn.up.right" }
-        return "doc"
     }
 
     private func mtimeText(_ entry: RemoteEntry) -> String {

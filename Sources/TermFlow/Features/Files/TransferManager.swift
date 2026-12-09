@@ -48,6 +48,9 @@ final class TransferManager: ObservableObject {
     private var targetSessions: [UUID: SFTPSession] = [:]
     private var lastPublish = Date.distantPast
     private var lastPersist: [UUID: Date] = [:]
+    /// 外部协议任务（RDP 剪贴板等）的取消回调：由协议引擎注册，
+    /// 取消时必须由引擎真正停止传输并发出终态，不能只改 UI 状态。
+    private var externalCancelHandlers: [UUID: () -> Void] = [:]
 
     private let scheduler: TransferScheduler
     private var repository: TransferRepository?
@@ -130,6 +133,20 @@ final class TransferManager: ObservableObject {
 
     /// 退出后是否还能接收新任务（供 UI/测试断言）
     var acceptsNewJobs: Bool { !isShuttingDown }
+
+    /// 应用「最大并发上传数」设置（1…8）。
+    /// 修复：此前 `TransferScheduler.setMaxConcurrent` 没有任何调用点，设置页的
+    /// `sftpMaxConcurrentUploads` 完全不生效，调度器恒为 3。
+    @discardableResult
+    func applyMaxConcurrentUploads(_ value: Int) -> Task<Void, Never> {
+        let clamped = max(1, min(value, 8))
+        return Task { await scheduler.setMaxConcurrent(clamped) }
+    }
+
+    /// 当前生效的并发上限（诊断/测试用）
+    func currentMaxConcurrentUploads() async -> Int {
+        await scheduler.currentMaxConcurrent()
+    }
 
     // MARK: - 入队
 
@@ -273,13 +290,29 @@ final class TransferManager: ObservableObject {
                                     session: session, origin: origin)
     }
 
+    /// 服务端可控的条目名 → 单一安全文件组件。
+    ///
+    /// SFTP 服务端（低信任方）可以返回 `../../Library/LaunchAgents/x.plist`
+    /// 这类名字；若直接 `appendingPathComponent` 会写到下载目录之外。这里只取
+    /// 最后一段并拒绝 `.` / `..`，保证永远落在用户选择的目录内。
+    nonisolated static func safeLocalComponent(_ raw: String, fallback: String = "download") -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let last = (trimmed as NSString).lastPathComponent
+        let cleaned = last.replacingOccurrences(of: "\u{0}", with: "")
+        if cleaned.isEmpty || cleaned == "." || cleaned == ".." {
+            return fallback
+        }
+        return cleaned
+    }
+
     private func expandDownload(_ entry: RemoteEntry,
                                 into localDir: URL,
                                 localName: String? = nil,
                                 session: SFTPSession,
                                 origin: TransferOrigin) async -> [UUID] {
         if entry.isDirectory {
-            let dirURL = localDir.appendingPathComponent(entry.name, isDirectory: true)
+            let dirName = Self.safeLocalComponent(entry.name, fallback: "untitled-folder")
+            let dirURL = localDir.appendingPathComponent(dirName, isDirectory: true)
             try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
             var ids: [UUID] = []
             if !Task.isCancelled,
@@ -292,7 +325,7 @@ final class TransferManager: ObservableObject {
             }
             return ids
         }
-        let finalName = localName ?? entry.name
+        let finalName = Self.safeLocalComponent(localName ?? entry.name)
         let target = localDir.appendingPathComponent(finalName)
         let job = makeJob(kind: .download,
                           sourceName: finalName,
@@ -320,7 +353,7 @@ final class TransferManager: ObservableObject {
                            message: "Remote-to-remote enqueue requested",
                            correlation: source.id,
                            fields: [.publicValue("kind", "remote_to_remote")])
-        let finalName = targetName ?? entry.name
+        let finalName = targetName ?? Self.safeLocalComponent(entry.name)
         let targetPath = join(targetDir, finalName)
         var job = makeJob(kind: .remoteToRemote,
                           sourceName: finalName,
@@ -368,7 +401,9 @@ final class TransferManager: ObservableObject {
                 created.append(contentsOf: await expandRelay(entry,
                                                              source: source,
                                                              target: target,
-                                                             targetDir: join(targetDir, entry.name),
+                                                             targetDir: join(targetDir,
+                                                                             Self.safeLocalComponent(entry.name,
+                                                                                                     fallback: "untitled-folder")),
                                                              origin: origin))
             }
         }
@@ -585,10 +620,24 @@ final class TransferManager: ObservableObject {
         case .queued, .paused, .interrupted:
             allJobs[index].state = .cancelled
             allJobs[index].finishedAt = Date()
+            externalCancelHandlers.removeValue(forKey: id)
             persist(allJobs[index])
             publish(force: true)
             refreshHistory()
         case .running, .pausing:
+            // 外部协议任务：先让引擎真正停传，再收尾；否则进度会停在取消那一刻。
+            if let handler = externalCancelHandlers.removeValue(forKey: id) {
+                handler()
+                if !allJobs[index].isTerminal {
+                    allJobs[index].state = .cancelled
+                    allJobs[index].bytesPerSecond = 0
+                    allJobs[index].finishedAt = Date()
+                    persist(allJobs[index])
+                    publish(force: true)
+                    refreshHistory()
+                }
+                return
+            }
             allJobs[index].state = .cancelling
             pauseRequests.insert(id)
             workers[id]?.cancel()
@@ -707,7 +756,7 @@ final class TransferManager: ObservableObject {
 
     // MARK: - 外部协议任务（P8-G）
     //
-    // RDP 的文件剪贴板由 FreeRDP 自己搬字节（不经 SFTP 调度器），但它必须出现在
+    // RDP 的文件剪贴板由协议层的文件通道自己搬字节（不经 SFTP 调度器），但它必须出现在
     // **同一个**传输中心里。这里只开「登记 / 更新进度 / 收尾」三个入口：
     // 不新建队列、不接管它的传输节奏，状态与进度全部由协议引擎的真实回调驱动。
     // 未实现的协议能力（例如远程→本机粘贴时没有进度回调）不会伪造任务。
@@ -743,10 +792,20 @@ final class TransferManager: ObservableObject {
         publish(force: true)
     }
 
+    /// 登记外部协议任务的取消回调（RDP 剪贴板等）。
+    func setExternalCancelHandler(for id: UUID, _ handler: @escaping () -> Void) {
+        externalCancelHandlers[id] = handler
+    }
+
+    func clearExternalCancelHandler(for id: UUID) {
+        externalCancelHandlers.removeValue(forKey: id)
+    }
+
     /// 收尾（完成 / 失败 / 中断）。失败原因放在 `state` 里，不额外加字段。
     func finishExternalJob(id: UUID, state: TransferJob.State) {
         guard let index = index(of: id) else { return }
         guard !allJobs[index].isTerminal else { return }
+        externalCancelHandlers.removeValue(forKey: id)
         allJobs[index].state = state
         allJobs[index].bytesPerSecond = 0
         allJobs[index].finishedAt = Date()

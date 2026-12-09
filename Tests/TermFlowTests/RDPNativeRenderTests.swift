@@ -3,7 +3,6 @@ import AppKit
 import SwiftUI
 import Metal
 @testable import TermFlow
-import TermFlowFreeRDP
 
 /// Phase 2：RDP 原生渲染管线离屏验证（无需服务器/凭据）
 /// Metal 管线编译 → 合成帧纹理 → blit → drawable 内容校验 → 截图存档
@@ -24,9 +23,10 @@ final class RDPNativeRenderTests {
         config.host = "127.0.0.1"
         config.port = 1
         config.proto = .rdp
-        let engine = RDPNativeEngine(config: config, username: "u", domain: nil,
-                                     password: "p", fingerprint: nil,
-                                     initialSize: CGSize(width: 640, height: 480))
+        let engine = RDPEngine(engine: RDPIronSessionEngine(
+            config: config, username: "u", domain: nil,
+            password: "p", fingerprint: nil,
+            initialSize: CGSize(width: 640, height: 480)))
         let view = RDPMetalView(engine: engine)
 
         // 离屏窗口直接承载 RDPMetalView（绕过 RDPWorkspaceView 的 phase 分支——
@@ -78,9 +78,10 @@ final class RDPNativeRenderTests {
         config.host = "127.0.0.1"
         config.port = 1
         config.proto = .rdp
-        let engine = RDPNativeEngine(config: config, username: "u", domain: nil,
-                                     password: "p", fingerprint: nil,
-                                     initialSize: CGSize(width: 640, height: 480))
+        let engine = RDPEngine(engine: RDPIronSessionEngine(
+            config: config, username: "u", domain: nil,
+            password: "p", fingerprint: nil,
+            initialSize: CGSize(width: 640, height: 480)))
         let view = RDPMetalView(engine: engine)
         _ = NSApplication.shared
         let window = NSWindow(
@@ -134,9 +135,10 @@ final class RDPNativeRenderTests {
         config.host = "127.0.0.1"
         config.port = 1
         config.proto = .rdp
-        let engine = RDPNativeEngine(config: config, username: "u", domain: nil,
-                                     password: "p", fingerprint: nil,
-                                     initialSize: CGSize(width: 640, height: 480))
+        let engine = RDPEngine(engine: RDPIronSessionEngine(
+            config: config, username: "u", domain: nil,
+            password: "p", fingerprint: nil,
+            initialSize: CGSize(width: 640, height: 480)))
         let view = RDPMetalView(engine: engine)
         _ = NSApplication.shared
         let window = NSWindow(
@@ -182,9 +184,10 @@ final class RDPNativeRenderTests {
         config.host = "127.0.0.1"
         config.port = 1
         config.proto = .rdp
-        let engine = RDPNativeEngine(config: config, username: "u", domain: nil,
-                                     password: "p", fingerprint: nil,
-                                     initialSize: CGSize(width: 640, height: 480))
+        let engine = RDPEngine(engine: RDPIronSessionEngine(
+            config: config, username: "u", domain: nil,
+            password: "p", fingerprint: nil,
+            initialSize: CGSize(width: 640, height: 480)))
         let view = RDPMetalView(engine: engine)
         _ = NSApplication.shared
         let window = NSWindow(
@@ -215,12 +218,25 @@ final class RDPNativeRenderTests {
         // 等待导致启动器/监控超时用例失败），故切 50ms 并让出执行权
         func pollReadback(afterSeq: Int, timeout: TimeInterval) -> RDPMetalView.DrawableReadbackResult? {
             let deadline = Date().addingTimeInterval(timeout)
+            var latest: RDPMetalView.DrawableReadbackResult?
+            var latestDate = Date()
             while Date() < deadline {
-                if let r = view.lastDrawableReadback, r.seq > afterSeq { return r }
+                if let r = view.lastDrawableReadback, r.seq > afterSeq, r.seq != latest?.seq {
+                    // 模式切换与合成帧 Timer 可能同时产出读回：等序列安静下来再取，
+                    // 避免把切换前的上一模式帧误判为当前模式（v0.28.38 实测竞态）。
+                    latest = r
+                    latestDate = Date()
+                } else if latest != nil,
+                          Date().timeIntervalSince(latestDate) >= 0.25 {
+                    return latest
+                }
                 RunLoop.main.run(until: Date().addingTimeInterval(0.05))
             }
-            if let r = view.lastDrawableReadback, r.seq > afterSeq { return r }
-            return nil
+            if let r = view.lastDrawableReadback, r.seq > afterSeq,
+               r.seq >= (latest?.seq ?? r.seq) {
+                return r
+            }
+            return latest
         }
 
         // ① 默认 Fit
@@ -251,7 +267,7 @@ final class RDPNativeRenderTests {
         for (name, mode, result) in cases {
             let expected = expectedCoverage(mode: mode, w: result.width, h: result.height)
             #expect(abs(result.nonBlackRatio - expected) < 0.08,
-                    "\(name) 实测覆盖率 \(String(format: "%.1f%%", result.nonBlackRatio * 100)) 应与几何期望 \(String(format: "%.1f%%", expected * 100)) 一致（±8%）")
+                    "\(name) seq=\(result.seq) drawable=\(result.width)x\(result.height) 实测覆盖率 \(String(format: "%.1f%%", result.nonBlackRatio * 100)) 应与几何期望 \(String(format: "%.1f%%", expected * 100)) 一致（±8%）")
         }
         // 结构性判别（与覆盖率断言互补）：Fit 须有黑边（<100%）、Fill 须满铺（≈100%）
         #expect(fit.nonBlackRatio < 0.999, "Fit 保持比例必有 letterbox 黑边")

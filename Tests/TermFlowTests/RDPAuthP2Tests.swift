@@ -5,18 +5,13 @@ import CryptoKit
 import SwiftUI
 @testable import TermFlow
 
-// MARK: - RDP 认证改造 P2：探针 / 证书信任库 / askpass 通道 / 指纹钉死
+// MARK: - RDP 证书信任库 / 证书解析 / 证书卡与重认证卡
 //
-// 覆盖（对应需求 §3.5 证书确认、§7.3 多认证请求、验收表「成功判定事件化」「无明文密码」
-// 「原 SDL 方案回退」）：
+// 覆盖（对应需求 §3.5 证书确认、§7.3 多认证请求）：
 // 1) RDPCertificateTrustStore：host:port → SHA256 指纹（增/查/删/覆盖/小写归一）
-// 2) probe 参数：+auth-only /from-stdin:force /cert:tofu 无头三件套（密码不进 argv）
-// 3) session 参数证书三态：钉指纹穿透 deny / 干净 deny / legacy 回退 tofu
-// 4) askpass 行协议 + UDS 服务器端到端（首答预置密码、二次经 MainActor 决策、停止后拒绝）
-// 5) RDPServerCertificate：PEM 解析（openssl 生成的自签名夹具，指纹与 openssl 实算一致）
-// 6) ASN.1 有效期解析（UTCTime 2 位年 / GeneralizedTime 4 位年 / 非法输入）
-// 7) 启动器接线：session 模式挂 FREERDP_ASKPASS、probe 模式无头（/bin/cat 替身端到端）
-// 8) 重认证卡变体（隐藏记住凭据、目标标注）
+// 2) RDPServerCertificate：PEM 解析（openssl 生成的自签名夹具，指纹与 openssl 实算一致）
+// 3) ASN.1 有效期解析（UTCTime 2 位年 / GeneralizedTime 4 位年 / 非法输入）
+// 4) 证书卡首连/变更文案与重认证卡变体
 
 // 测试夹具：openssl req -x509 自签名（CN=p2-test-cert/O=TermFlow Test，2026-11-09 起十年有效）
 // 指纹与 openssl x509 -outform DER | dgst 实算一致（见各断言期望值）
@@ -106,7 +101,7 @@ struct RDPAuthP2Tests {
         let path = NSTemporaryDirectory() + "tfrdp-p2-trust-\(UUID().uuidString).sqlite"
         defer { removeSQLiteFixture(at: path) }
         let db = try AppDatabase.openDatabase(at: path)
-        #expect(try db.scalarInt("PRAGMA user_version") == 25, "schema 应升到当前版本 v25")
+        #expect(try db.scalarInt("PRAGMA user_version") == 26, "schema 应升到当前版本 v26")
 
         let store = RDPCertificateTrustStore(database: db)
         store.trust(host: "192.0.2.10", port: 3389,
@@ -120,133 +115,7 @@ struct RDPAuthP2Tests {
         #expect(record.subjectSummary == "CN=p2-test-cert")
     }
 
-    // MARK: 2) probe 参数
-
-    @Test("探针参数：+auth-only / from-stdin:force / tofu 三件套，无头无窗口参数")
-    func probeArgumentsAreForceAndHeadless() {
-        let args = RDPLauncher.probeArguments(for: makeConfig())
-        #expect(args.contains("+auth-only"), "auth-only：认证即退出（探测凭据真伪）")
-        #expect(args.contains("/from-stdin:force"), ":force 解析期写 settings 密码（pre_connect 检查必需）")
-        #expect(args.contains("/cert:tofu"), "tofu + 全新临时 XDG：首用必写 PEM（收割点）")
-        #expect(args.contains("/v:192.0.2.10"))
-        #expect(args.contains("/u:Administrator"))
-        #expect(args.contains("/d:WORKGROUP"))
-        #expect(!args.contains { $0.hasPrefix("/p:") }, "密码绝不进 argv")
-        #expect(!args.contains { $0.hasPrefix("/w:") || $0.hasPrefix("/h:") || $0.hasPrefix("/bpp:") },
-                "探针不拼桌面参数（auth-only 不创建窗口）")
-        #expect(!args.contains("/clipboard") && !args.contains("+auto-reconnect"),
-                "探针不带会话增强参数")
-    }
-
-    // MARK: 3) session 证书三态
-
-    @Test("会话证书三态：钉指纹穿透 deny / 干净 deny / legacy 回退 tofu")
-    func sessionCertPolicyThreeStates() {
-        // 无钉指纹（探针判定系统信任证书）→ /cert:deny：未信任证书干净拒绝
-        let denyArgs = RDPLauncher.sessionArguments(for: makeConfig(),
-                                                    pinnedFingerprintSHA256: nil, legacy: false)
-        #expect(denyArgs.contains("/cert:deny"))
-        #expect(!denyArgs.contains("/cert:tofu"), "常规会话不再用 tofu（TermFlow 侧显式信任决策）")
-
-        // 已信任指纹 → 钉死（tls.c:1812 is_accepted_fingerprint 在 deny 之前，命中穿透）
-        let pinnedArgs = RDPLauncher.sessionArguments(
-            for: makeConfig(),
-            pinnedFingerprintSHA256: "ABCDEF0123456789", legacy: false)
-        #expect(pinnedArgs.contains("/cert:fingerprint:sha256:abcdef0123456789,deny"),
-                "指纹参数小写规范形 + deny 兜底（未命中即拒）")
-
-        // 回退开关（验收表「原 SDL 方案回退」）→ 恢复 P0 行为
-        let legacyArgs = RDPLauncher.sessionArguments(for: makeConfig(),
-                                                       pinnedFingerprintSHA256: nil, legacy: true)
-        #expect(legacyArgs.contains("/cert:tofu"))
-        #expect(!legacyArgs.contains("/cert:deny"))
-
-        // 任何路径不得无条件信任
-        for args in [denyArgs, pinnedArgs, legacyArgs, RDPLauncher.probeArguments(for: makeConfig())] {
-            #expect(!args.contains { $0.contains("cert:ignore") })
-        }
-    }
-
-    // MARK: 4) askpass 行协议
-
-    @Test("askpass 协议：base64 往返（prompt 内嵌真实换行）+ 目标提取")
-    func askpassProtocolRoundtrip() {
-        // FreeRDP popen 契约：prompt 含真实换行（单引号内多行参数）
-        let prompt = "FreeRDP authentication\nCredentials required for gw.example.com"
-        let line = RDPAskpassProtocol.requestLine(prompt: prompt)
-        #expect(line.hasSuffix("\n"))
-        #expect(!line.contains("\nCredentials"), "内嵌换行必须经 base64 转义（单行协议）")
-        #expect(RDPAskpassProtocol.parseRequest(line) == prompt, "请求往返无损")
-
-        let response = RDPAskpassProtocol.responseLine(password: "P2-pass-密码\n尾")
-        #expect(RDPAskpassProtocol.parseResponse(response) == .password("P2-pass-密码\n尾"),
-                "应答往返无损（密码可含换行/中文）")
-        #expect(RDPAskpassProtocol.parseResponse(RDPAskpassProtocol.denyLine) == .deny)
-        #expect(RDPAskpassProtocol.parseResponse("GARBAGE") == .deny, "格式不符按拒绝处理")
-
-        // 目标提取（§7.3 区分网关/主机）
-        #expect(RDPAskpassProtocol.target(from: prompt) == "gw.example.com")
-        #expect(RDPAskpassProtocol.target(from: "裸提示") == "裸提示", "无标记时回退原文本")
-    }
-
-    @Test("askpass helper 参数解析：popen 形态识别 / 非 helper 形态放行")
-    func askpassHelperSpecParsing() {
-        let argv = ["/Applications/TermFlow.app/Contents/MacOS/TermFlow",
-                    "--askpass", "--socket", "/var/folders/tfrdp-ask-Ab12Cd/s",
-                    "FreeRDP authentication\nCredentials required for 192.0.2.10"]
-        let spec = RDPAskpassHelper.parseSpec(from: argv)
-        #expect(spec?.socketPath == "/var/folders/tfrdp-ask-Ab12Cd/s")
-        #expect(spec?.prompt.contains("Credentials required for 192.0.2.10") == true)
-
-        // 正常启动（无 --askpass）→ 必须放行（nil）
-        #expect(RDPAskpassHelper.parseSpec(from: ["/Applications/TermFlow.app/Contents/MacOS/TermFlow"]) == nil)
-        #expect(RDPAskpassHelper.parseSpec(from: ["--askpass"]) == nil, "缺 --socket 不视为 helper")
-        #expect(RDPAskpassHelper.parseSpec(from: ["TermFlow", "--socket", "/x/y"]) == nil,
-                "缺 --askpass 不视为 helper")
-    }
-
-    // MARK: 5) askpass UDS 服务器端到端（真实套接字 + helper 线上行为）
-
-    @Test("askpass 服务器端到端：首答预置密码 → 二次 MainActor 决策 → 停止后拒绝")
-    func askpassServerEndToEnd() async throws {
-        let firstPassword = "P2-first-secret"
-        let server = try RDPAskpassServer(firstPassword: firstPassword)
-        let socketPath = server.socketPath
-        server.onReauthRequest = { prompt in
-            // 第 2+ 次请求：标注来源决策（生产路径走原生重认证卡）
-            #expect(prompt.contains("192.0.2.10"))
-            return .password("P2-reauth-secret")
-        }
-        server.start()
-
-        // 模拟 FreeRDP popen 出的 helper（exchange 与真实 helper 进程同一线上行为）。
-        // 必须在后台线程执行——服务器二次请求要跳 MainActor，主线程须保持可调度
-        func helperExchange(prompt: String) async -> RDPAskpassDecision {
-            await withCheckedContinuation { (cont: CheckedContinuation<RDPAskpassDecision, Never>) in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    cont.resume(returning: RDPAskpassHelper.exchange(
-                        socketPath: socketPath, prompt: prompt))
-                }
-            }
-        }
-
-        let prompt = "FreeRDP authentication\nCredentials required for 192.0.2.10"
-        // 第 1 次：预置密码（启动时已知——探针/认证卡提交来源，无 UI 交互）
-        let first = await helperExchange(prompt: prompt)
-        #expect(first == .password(firstPassword))
-
-        // 第 2 次：经 onReauthRequest MainActor 决策（重认证语义）
-        let second = await helperExchange(prompt: prompt)
-        #expect(second == .password("P2-reauth-secret"))
-
-        // 停止（launcher 终止/退出）：连接拒绝 → helper DENY → freerdp 回落 stdin 兜底
-        server.stop()
-        let third = await helperExchange(prompt: prompt)
-        #expect(third == .deny)
-        #expect(!FileManager.default.fileExists(atPath: socketPath), "停止后套接字清理")
-    }
-
-    // MARK: 6) 证书解析（openssl 夹具）
+    // MARK: 2) 证书解析（openssl 夹具）
 
     @Test("证书解析：PEM → 主体/指纹与 openssl 实算一致、有效期状态正确")
     func serverCertificateParseFixture() throws {
@@ -273,7 +142,7 @@ struct RDPAuthP2Tests {
 
     @Test("ASN.1 有效期解析：UTCTime 2 位年 / GeneralizedTime 4 位年 / 非法输入")
     func asn1DateParsing() throws {
-        // GeneralizedTime（YYYYMMDDHHMMSSZ——FreeRDP PEM 写盘格式）
+        // GeneralizedTime（YYYYMMDDHHMMSSZ——证书 PEM 写盘常见格式）
         let generalized = try #require(RDPServerCertificate.asn1Date("20261109130655Z"))
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = TimeZone(identifier: "UTC")!
@@ -296,141 +165,7 @@ struct RDPAuthP2Tests {
         #expect(RDPServerCertificate.asn1Date(nil) == nil)
     }
 
-    // MARK: 7) 启动器接线（/bin/cat 替身）
-
-    @Test("启动器接线：session 模式挂 FREERDP_ASKPASS + XDG 钉死；probe 模式无头临时 XDG")
-    func launcherWiresAskpassAndProbeEnvironments() async throws {
-        let cat = URL(fileURLWithPath: "/bin/cat")
-
-        // session 模式：askpass 通道 + stdin 兜底
-        let sessionLauncher = RDPLauncher(config: makeConfig(), executableURL: cat)
-        #expect(sessionLauncher.launch(password: "P2-stdin-7f3a", mode: .session(pinnedFingerprintSHA256: nil)) == nil)
-        let socketPath = try #require(sessionLauncher.askpassServer).socketPath
-        #expect(sessionLauncher.lastLaunchEnvironment["FREERDP_ASKPASS"]?.contains("--askpass") == true)
-        #expect(sessionLauncher.lastLaunchEnvironment["FREERDP_ASKPASS"]?.contains(socketPath) == true,
-                "env 指向本进程套接字")
-        #expect(sessionLauncher.lastLaunchEnvironment["XDG_CONFIG_HOME"]
-                == RDPLauncher.rdpConfigHome.path, "证书存储钉死 App Support/TermFlow/rdp")
-        #expect(sessionLauncher.lastLaunchEnvironment["SDL_VIDEODRIVER"] == "",
-                "真实会话不设无头驱动（要 SDL 桌面窗）")
-        // argv 无密码（askpass/env/stdin 三通道都不进 argv）
-        #expect(!sessionLauncher.lastLaunchArguments.contains { $0.contains("P2-stdin-7f3a") })
-        // 终止 → askpass 服务器随之停止、套接字清理
-        sessionLauncher.terminate()
-        #expect(sessionLauncher.askpassServer == nil)
-        #expect(!FileManager.default.fileExists(atPath: socketPath), "terminate 后套接字清理")
-
-        // probe 模式：无头 + 临时 XDG + 不挂 askpass
-        let probeLauncher = RDPLauncher(config: makeConfig(), executableURL: cat)
-        let result = await probeLauncher.runProbe(password: "P2-probe-9d2e")
-        #expect(probeLauncher.lastLaunchEnvironment["SDL_VIDEODRIVER"] == "dummy")
-        #expect(probeLauncher.lastLaunchEnvironment["FREERDP_ASKPASS"] == "",
-                "探针不挂 askpass（密码经 :force 解析期读入 settings）")
-        #expect(probeLauncher.lastLaunchEnvironment["XDG_CONFIG_HOME"] != RDPLauncher.rdpConfigHome.path,
-                "探针用全新临时 XDG（保证 TOFU 首用必写 PEM）")
-        // cat 退出码 1（参数被当文件名）→ v0.28.16 白名单 DISCONNECT=1 属良性结束；
-        // 无 PEM 收割（替身引擎不产生证书）
-        #expect(result.outcome == .exitedCleanly)
-        #expect(result.harvestedPEM == nil, "替身引擎不产生证书")
-    }
-
-    @Test("探针 XDG 目录树：freerdp/server 预建 0700（真机实证 tofu 缺树即 TLS abort）")
-    func probeXDGPrecreatesStoreTree() throws {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("tfrdp-probe-tree-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-
-        RDPLauncher.ensureCertificateStoreTree(at: root)
-
-        let store = root.appendingPathComponent("freerdp/server", isDirectory: true)
-        var isDir: ObjCBool = false
-        #expect(FileManager.default.fileExists(atPath: store.path, isDirectory: &isDir) && isDir.boolValue,
-                "freerdp/server 子树必须预建（FreeRDP 3.33.0 /cert:tofu 首用要求；缺树时 PEM 写不进、TLS 即 abort——192.0.2.10 真机整合验证实证）")
-        let storePerms = try FileManager.default.attributesOfItem(atPath: store.path)[.posixPermissions] as? Int
-        #expect(storePerms == 0o700, "证书材料目录须 0700")
-        let rootPerms = try FileManager.default.attributesOfItem(atPath: root.path)[.posixPermissions] as? Int
-        #expect(rootPerms == 0o700, "探针 XDG 根须 0700")
-
-        // 幂等：重复应用不报错、不改权限、不破坏结构
-        RDPLauncher.ensureCertificateStoreTree(at: root)
-        #expect(FileManager.default.fileExists(atPath: store.path, isDirectory: &isDir) && isDir.boolValue)
-        let storePerms2 = try FileManager.default.attributesOfItem(atPath: store.path)[.posixPermissions] as? Int
-        #expect(storePerms2 == 0o700)
-    }
-
-    @Test("探针退出分类：auth-only 标记行归入既有凭据/失败分类")
-    func probeOutcomeClassification() {
-        // 错误密码（真实服务器实证的 auth-only stderr 形态：sdl_context.cpp:714）
-        let rejected = [
-            "[ERROR][com.freerdp.client.SDL] - Authentication only, ERRCONNECT_LOGON_FAILURE [0x00020014] Logon failed.",
-        ]
-        #expect(RDPLauncher.classify(terminationReason: .uncaughtSignal, exitStatus: 134,
-                                     stderrLines: rejected, isProbe: true) == .credentialsRejected)
-        #expect(RDPLauncher.classify(terminationReason: .exit, exitStatus: 134,
-                                     stderrLines: rejected, isProbe: true) == .credentialsRejected)
-        // 成功（v0.28.16 修正为源码实证的真实形态）：auth-only 成功时
-        // exitCode()=SUCCESS(0) 不覆盖 main 的 sdl_run rc——进程以 **1** 退出（不能只认
-        // exit==0）；判据改用 thread_connect 的 WLOG_ERROR 定论行（cleanup 的 INFO 行
-        // 在 Homebrew 构建中实证被过滤，不可依赖；"exit status 0" 核心行成败均出现，
-        // 不可作判据）
-        let succeeded = [
-            "[ERROR][com.freerdp.core] - [freerdp_connect_begin]: Authentication only, exit status 0",
-            "[ERROR][com.freerdp.client.SDL] - [sdl_client_thread_connect]: Authentication only, ERRCONNECT_SUCCESS [0x00000000] Success",
-        ]
-        #expect(RDPLauncher.classify(terminationReason: .exit, exitStatus: 1,
-                                     stderrLines: succeeded, isProbe: true) == .exitedCleanly)
-        // 成功定论行优先于残留凭据标记（成功为最终状态定论）
-        #expect(RDPLauncher.classify(
-            terminationReason: .exit, exitStatus: 1,
-            stderrLines: succeeded + ["[ERROR] ... ERRCONNECT_LOGON_FAILURE [0x00020014]"],
-            isProbe: true
-        ) == .exitedCleanly)
-        // 证书被拒（错误指纹 + deny 的 TLS 阶段失败形态）
-        let denied = ["[ERROR] ... ERRCONNECT_SECURITY_NEGO_CONNECT_FAILED [0x0000000C]"]
-        #expect(RDPLauncher.classify(terminationReason: .uncaughtSignal, exitStatus: 134,
-                                     stderrLines: denied, isProbe: true) == .securityNegotiationFailed)
-    }
-
-    @Test("会话良性结束白名单：正常断开不弹失败卡（v0.28.16/17，sdl::error 枚举实证）")
-    func classifySessionBenignEnds() {
-        // 本地关窗/干净结束：error_info==0 → exitCode()=0 → main 返回 sdl_run rc=1
-        #expect(RDPLauncher.classify(terminationReason: .exit, exitStatus: 1,
-                                     stderrLines: [], isProbe: false) == .exitedCleanly)
-        // 用户注销：ERRINFO_LOGOFF_BY_USER → DISCONNECT_BY_USER(11)
-        #expect(RDPLauncher.classify(terminationReason: .exit, exitStatus: 11,
-                                     stderrLines: [], isProbe: false) == .exitedCleanly)
-        // LOGOFF 特例（上游 XP 断言修正路径）→ 2
-        #expect(RDPLauncher.classify(terminationReason: .exit, exitStatus: 2,
-                                     stderrLines: [], isProbe: false) == .exitedCleanly)
-        // v0.28.17：关窗中止 CONNECT_CANCELLED=145（client.c "Connection aborted by
-        // user" 真机实证关窗路径）——**同码异义**按 isProbe 区分：
-        #expect(RDPLauncher.classify(terminationReason: .exit, exitStatus: 145,
-                                     stderrLines: [], isProbe: false) == .exitedCleanly)
-        #expect(RDPLauncher.classify(terminationReason: .exit, exitStatus: 145,
-                                     stderrLines: [], isProbe: true) == .connectFailed,
-                "探针语义下 145=中止未验证，必须失败（凭据未验证不得当成功）")
-        // 探针成功标记优先于 145 时序竞态（abort 唤醒等待 → 145 退出但定论行已在）
-        #expect(RDPLauncher.classify(
-            terminationReason: .exit, exitStatus: 145,
-            stderrLines: ["[ERROR] ... Authentication only, ERRCONNECT_SUCCESS [0x00000000] Success"],
-            isProbe: true
-        ) == .exitedCleanly)
-        // 失败码不得进白名单：CONN_FAILED=131（未映射错误缺省）、
-        // CONNECT_TRANSPORT_FAILED=147、LOGON_FAILURE=134（探针实证）
-        #expect(RDPLauncher.classify(terminationReason: .exit, exitStatus: 131,
-                                     stderrLines: [], isProbe: false) == .connectFailed)
-        #expect(RDPLauncher.classify(terminationReason: .exit, exitStatus: 147,
-                                     stderrLines: [], isProbe: false) == .connectFailed)
-        #expect(RDPLauncher.classify(terminationReason: .exit, exitStatus: 134,
-                                     stderrLines: ["ERRCONNECT_LOGON_FAILURE [0x00020014]"],
-                                     isProbe: false) == .credentialsRejected)
-        // 白名单不吞信号崩溃（.uncaughtSignal 仍按标记归因）
-        #expect(RDPLauncher.classify(terminationReason: .uncaughtSignal, exitStatus: 11,
-                                     stderrLines: [], isProbe: false) == .connectFailed)
-    }
-
-    // MARK: 8) 证书卡模型 + 重认证卡变体
+    // MARK: 3) 证书卡模型 + 重认证卡变体
 
     @Test("证书卡模型：首连/变更两态文案（§3.5 第六字段不虚构）")
     func certCardModelReasons() throws {

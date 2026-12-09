@@ -1,7 +1,6 @@
 import Testing
 import AppKit
 import Carbon
-import TermFlowFreeRDP
 @testable import TermFlow
 
 /// Phase 3：剪贴板（cliprdr UTF-8 文本双向）+ Unicode 键盘（IME/未映射键）。
@@ -13,21 +12,22 @@ import TermFlowFreeRDP
 ///   测试中 pendingEvent 经 keyDown 设置后手动调 insertText——路由逻辑
 ///   与 IME 环境解耦；
 /// - NSPasteboard 真实写入不测（避免污染用户系统剪贴板）——远程→Mac 同步
-///   由真机验收覆盖；C 层 API 的空指针安全（引擎未连接/已销毁）在此验证。
+///   由真机验收覆盖。
 @MainActor
-@Suite(.serialized)  // 引擎线程与 freerdp 全局初始化：并发起多引擎会竞态
+@Suite(.serialized)
 final class RDPNativePhase3Tests {
 
     // MARK: - 工具
 
-    private func makeEngine() -> RDPNativeEngine {
+    private func makeEngine() -> RDPEngine {
         var config = SessionConfig()
         config.host = "127.0.0.1"
-        config.port = 1  // 不可达：引擎走 connecting → failed，不影响路由测试
+        config.port = 1  // 不可达：仅验证输入路由，不发起真实连接
         config.proto = .rdp
-        return RDPNativeEngine(config: config, username: "u", domain: nil,
-                               password: "p", fingerprint: nil,
-                               initialSize: CGSize(width: 640, height: 480))
+        return RDPEngine(engine: RDPIronSessionEngine(
+            config: config, username: "u", domain: nil,
+            password: "p", fingerprint: nil,
+            initialSize: CGSize(width: 640, height: 480)))
     }
 
     private func makeKeyEvent(_ keyCode: UInt16, chars: String,
@@ -37,19 +37,6 @@ final class RDPNativePhase3Tests {
                          timestamp: 0, windowNumber: 0, context: nil,
                          characters: chars, charactersIgnoringModifiers: chars,
                          isARepeat: false, keyCode: keyCode)!
-    }
-
-    // MARK: - C 层剪贴板 API：空引擎安全（引擎销毁/未连接的调用路径不崩）
-
-    @Test("剪贴板 C API：空引擎调用安全（nil engine no-op）")
-    func clipboardCApiNilSafety() {
-        // 通道未连接（cliprdr 未协商）时这些路径返回 no-op——引擎指针为空同样安全
-        tfrdp_engine_notify_clipboard_changed(nil, true)
-        tfrdp_engine_notify_clipboard_changed(nil, false)
-        tfrdp_engine_send_clipboard_response(nil, "text")
-        tfrdp_engine_send_clipboard_response(nil, nil)
-        tfrdp_engine_send_unicode_key(nil, true, 0x4E2D)
-        #expect(Bool(true), "空引擎调用不触发崩溃")
     }
 
     // MARK: - 键盘路由：修饰组合直通（⌘=Win/Ctrl/⌥ 不进 IME）
@@ -227,19 +214,6 @@ final class RDPNativePhase3Tests {
         view.doCommand(by: #selector(NSResponder.deleteBackward(_:)))
         #expect(engine.debugScancodeKeyEvents == before,
                 "组合期 Backspace 必须由输入法消费，不得发往远端")
-        engine.close()
-    }
-
-    // MARK: - 剪贴板轮询边界（不污染系统剪贴板）
-
-    @Test("剪贴板轮询：引擎未连接时通告 API 安全（cliprdr 未协商 → no-op）")
-    func clipboardNotifyBeforeChannelReady() {
-        let engine = makeEngine()
-        // 引擎处于 connecting/failed（127.0.0.1:1 不可达）——cliprdr 通道必未协商，
-        // C 层 clip==NULL → 通知安全 no-op（不发网络包、不崩）
-        engine.debugNotifyClipboardChanged(hasText: true)
-        engine.debugNotifyClipboardChanged(hasText: false)
-        #expect(Bool(true), "未连接引擎上通告/清空通告均安全")
         engine.close()
     }
 

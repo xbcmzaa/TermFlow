@@ -62,6 +62,22 @@ struct RDPServerCertificate {
             .chunked(into: 2).joined(separator: ":")
     }
 
+    /// 轻量 TLS 探针路径：只拿到服务器叶子证书 SHA-256 指纹，
+    /// 不提供 PEM / 主体 / 有效期（不展示未读到的字段）。
+    init(fingerprintSHA256: String, subjectSummary: String) {
+        let normalized = fingerprintSHA256.lowercased()
+        self.pem = Data()
+        self.subjectSummary = subjectSummary
+        self.issuerSummary = "未读取（仅校验指纹）"
+        self.notBefore = nil
+        self.notAfter = nil
+        self.fingerprintSHA256 = normalized
+        self.fingerprintSHA256Display = normalized.uppercased()
+            .chunked(into: 2).joined(separator: ":")
+        self.fingerprintSHA1Display = ""
+        self.validityState = .unknown
+    }
+
     // MARK: PEM → DER
 
     private static func derFromPEM(_ pem: Data) -> Data? {
@@ -328,11 +344,13 @@ struct RDPCertificateView: View {
                     .foregroundStyle(TermFlowPalette.textPrimary)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
-                Text("SHA-1: \(model.cert.fingerprintSHA1Display)")
-                    .font(.system(size: 9, design: .monospaced))
-                    .foregroundStyle(TermFlowPalette.textTertiary)
-                    .textSelection(.enabled)
-                    .lineLimit(2)
+                if !model.cert.fingerprintSHA1Display.isEmpty {
+                    Text("SHA-1: \(model.cert.fingerprintSHA1Display)")
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                        .textSelection(.enabled)
+                        .lineLimit(2)
+                }
             }
             if case .changed(let oldFingerprint) = model.mode {
                 VStack(alignment: .leading, spacing: 4) {

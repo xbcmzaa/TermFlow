@@ -26,7 +26,6 @@ TermFlow（以下简称“本项目”）在开发与分发过程中使用了下
 | Swift Crypto | 3.15.1 | Apache-2.0 | 跨平台加密算法实现 | https://github.com/apple/swift-crypto |
 | bcrypt_pbkdf / bcrypt / Blowfish（vendored） | OpenBSD 版本 | ISC（`blf.c` 为 BSD 4 条款） | OpenSSH 加密私钥的密钥派生与口令校验 | https://github.com/openbsd/src |
 | RoyalVNCKit | main 分支（无 tag） | MIT | VNC/RFB 协议、认证与 macOS 帧缓冲渲染 | https://github.com/royalapplications/royalvnc |
-| FreeRDP | 3.33.0（Homebrew bottle 精简运行时） | Apache-2.0 | RDP 协议客户端（内置 `sdl-freerdp`） | https://github.com/FreeRDP/FreeRDP |
 
 ### 2. 传递依赖（由上述依赖引入）
 
@@ -38,11 +37,7 @@ TermFlow（以下简称“本项目”）在开发与分发过程中使用了下
 | swift-collections | 1.7.5 | Apache-2.0 | 常用数据结构 | https://github.com/apple/swift-collections |
 | swift-log | 1.16.2 | Apache-2.0 | 日志 API | https://github.com/apple/swift-log |
 | swift-system | 1.8.1 | Apache-2.0 | 系统调用封装 | https://github.com/apple/swift-system |
-| FFmpeg（libavcodec/avformat/avfilter/avutil/swscale/swresample/avdevice） | 9.0.2 | **GPL-3.0-or-later（PENDING VERIFICATION）** | H.264 等视频解码（FreeRDP 运行时依赖；实际为 GPL 构建，详见第八节） | https://ffmpeg.org |
-| x264 | r3222 | GPL-2.0 | H.264 编解码（FFmpeg 链接组件） | https://www.videolan.org/developers/x264.html |
-| x265 | 4.3 | GPL-2.0 | HEVC 编解码（FFmpeg 链接组件） | https://www.videolan.org/developers/x265.html |
-| SDL3 / SDL3_ttf | 3.4.20 / 3.2.2 | Zlib | 内置 FreeRDP 客户端的窗口、输入与文字渲染 | https://github.com/libsdl-org/SDL |
-| OpenSSL | 4.1.0 | Apache-2.0 | TLS/加密原语（FreeRDP、FFmpeg 运行时依赖） | https://www.openssl.org |
+| OpenSSL（IronRDP 核心，vendored 静态链接） | 3.6.3 | Apache-2.0 | RDP TLS 握手（优先 AEAD、兼容 TLS 1.2 CBC；证书 SHA-256 指纹钉死） | https://www.openssl.org |
 
 > 本清单与 `Package.swift`、`Package.resolved` 及 `Vendor/` 目录保持一致；增删依赖时须同步更新本文件与
 > 应用内「设置 › 关于 › 开源软件与致谢」。
@@ -383,22 +378,10 @@ Swift Crypto 的 NOTICE 文件注明其包含 Google wycheproof 测试向量（A
 
 ---
 
-## 六、内置运行时说明（FreeRDP）
+## 六、已移除的第三方组件
 
-TermFlow 的 RDP 会话由内置的 `sdl-freerdp`（`Contents/Resources/freerdp/`）提供，其组成如下：
-
-- **FreeRDP 3.33.0**：Apache-2.0。二进制取自 Homebrew bottle，未修改源代码，
-  仅用 `install_name_tool` 将动态库依赖重写为 `@loader_path` 以实现应用内自包含。
-- **FFmpeg 9.0.2**：**GPL-3.0-or-later（PENDING VERIFICATION）**。以动态库形式随包分发，未修改源码；
-  经链接关系核实为 GPL 构建（`libavcodec` 依赖 x264/x265）。用户可用兼容版本替换
-  `Contents/Resources/freerdp/lib/` 下的同名动态库。
-- **x264 / x265**：GPL-2.0。作为 FFmpeg 的链接组件随包分发。
-- 其余依赖（SDL3、OpenSSL、FreeType、HarfBuzz、libpng、jansson、libusb、libfido2 等）
-  均为各自原许可证，同样未修改源码。
-
-> 合规提示：内置运行时包含 **GPL-2.0** 组件（x264、x265）。若对外分发本项目，需同时满足
-> GPL-2.0 的源码提供义务；仅内部使用时不受此约束。如需完全规避 GPL，可改为不内置
-> 或改用自行编译的 `-DWITH_FFMPEG=OFF` 版本。
+RDP 会话现由 Rust/ IronRDP 协议核心与 Swift 原生渲染提供，不再内置任何外部 RDP
+客户端运行时；此前随包分发的外部客户端与相关解码组件已全部移除。
 
 ---
 
@@ -425,7 +408,7 @@ TermFlow 的 RDP 会话由内置的 `sdl-freerdp`（`Contents/Resources/freerdp/
 
 > 本节为 2026-11-27 复核结果，用于**公开源码**阶段的完整性补充。标注 `PENDING VERIFICATION`
 > 的条目表示尚未取得对应版本的许可证全文或最终法律结论，**不得视为已合规**。
-> 本节仅用于源码仓库声明；随 DMG 分发二进制时的义务（尤其 GPL 源码提供）见文末说明。
+> 本节仅用于源码仓库声明；随 DMG 分发二进制时的第三方声明义务见文末说明。
 
 ### 8.1 第三方代码的许可证边界
 
@@ -456,44 +439,7 @@ TermFlow 的 RDP 会话由内置的 `sdl-freerdp`（`Contents/Resources/freerdp/
 | bcrypt_pbkdf / bcrypt | `Sources/TermFlowCBcrypt/bcrypt.c` | ISC | 保留版权与许可声明 |
 | Blowfish | `Sources/TermFlowCBcrypt/blf.c`、`include/blf.h` | **BSD-4-Clause** | **须保留广告条款署名**：`This product includes software developed by Niels Provos.` |
 
-### 8.4 FreeRDP：头文件 vs 运行时（两种分发方式）
-
-| 形式 | 位置 | 许可证 | 随源码 | 随 DMG |
-|---|---|---|---|---|
-| FreeRDP 头文件 | `Sources/TermFlowFreeRDP/vendor/**` | Apache-2.0 | 是 | 编译期 |
-| FreeRDP 运行时 | `Vendor/FreeRDP/`（`.gitignore` 未入库） | Apache-2.0 | **否** | 是（`sdl-freerdp` + dylib） |
-
-### 8.5 随 DMG 的运行时二进制（未入库，需在分发时履行）
-
-以下组件**不在源码仓库中**（`Vendor/FreeRDP/` 被忽略），仅在发布 DMG 时随包：
-
-| 组件 | 许可证 | 义务 | 状态 |
-|---|---|---|---|
-| FreeRDP 3.33.0 | Apache-2.0 | 保留声明 | 已附 LICENSE |
-| **FFmpeg 9.0.2** | **GPL-3.0-or-later** | **附 GPL-3.0 全文 + 源码要约** | **PENDING VERIFICATION** |
-| **x264 r3222** | GPL-2.0-or-later | **附 GPL-2.0 全文 + 源码要约** | **PENDING VERIFICATION** |
-| **x265 4.3** | GPL-2.0-or-later | **附 GPL-2.0 全文 + 源码要约** | **PENDING VERIFICATION** |
-| **gettext / libintl 1.0** | GPL-3.0+ AND LGPL-2.1+ | GPL 部分源码要约 | **PENDING VERIFICATION** |
-| glib 2.90.2 | LGPL-2.1+ | LGPL 全文 + 可替换声明 | **PENDING VERIFICATION** |
-| lame 4.0 | LGPL-2.0+ | 同上 | **PENDING VERIFICATION** |
-| mpg123 1.33.7 | LGPL-2.1-only | 同上 | **PENDING VERIFICATION** |
-| libusb 1.0.30 | LGPL-2.1+ | 同上 | **PENDING VERIFICATION** |
-| SDL3 / SDL3_ttf | Zlib | 声明 | 待补全文 |
-| OpenSSL 4.1.0 | Apache-2.0 | 声明 | 待补全文 |
-| libvmaf / SVT-AV1 / dav1d / libvpx / opus / pcre2 / libfido2 / uriparser | BSD | 声明 | 待补全文 |
-| jansson / harfbuzz / libcbor / brotli / graphite2 / libX11 等 | MIT | 声明 | 待补全文 |
-| libpng | libpng-2.0 | 声明 | 待补全文 |
-| FreeType | FTL（或 GPL-2.0+，按 FTL） | FTL 声明 | 待确认分支 |
-| liblzma | 0BSD | 建议致谢 | — |
-
-> **LGPL 说明**：上述 LGPL 组件以独立动态库形式随包，用户可替换 `Contents/Resources/freerdp/lib/`
-> 下的同名库；分发时仍须附 LGPL 全文、版权声明与源码获取方式。动态链接本身不自动免除声明义务。
-
-> **GPL 说明**：FFmpeg 因链接 x264/x265 而构成 GPL 构建。若对外分发包含这些组件的二进制，
-> 须提供对应源码或有效书面要约，并附 GPL 全文。**源码仓库本身不包含这些二进制**，
-> 因此公开源码不因该条受阻；但不解决该问题即不得公开分发 DMG。
-
-### 8.6 资源与知识库
+### 8.4 资源与知识库
 
 | 资源 | 性质 | 状态 |
 |---|---|---|
@@ -513,7 +459,32 @@ TermFlow 的 RDP 会话由内置的 `sdl-freerdp`（`Contents/Resources/freerdp/
 > 上述 JSON 均为项目原创整理的事实性命令参考，`verified` 保持 `false`（未实机核实）。
 > 若后续发现某条内容复制自第三方文档且无法确认再分发权，应将该条隔离到非公开目录并记录，而非补造来源。
 
-### 8.7 TSAL 与第三方许可证不混用
+### 8.5 IronRDP（Rust 协议核心）
+
+自 TF-RDP-IRONRDP-MIGRATION-01 Phase 1 起，`Rust/termflow-rdp/` 引入 IronRDP 作为 RDP 协议核心
+（连接、NLA/CredSSP 认证、图形解码），是 TermFlow 唯一的 RDP 协议引擎。
+
+| 组件 | 版本 | 许可证 | 用途 | 项目主页 |
+|---|---|---|---|---|
+| ironrdp | 0.17.0 | MIT OR Apache-2.0 | 元 crate（connector/session/graphics/pdu 重导出） | https://github.com/Devolutions/IronRDP |
+| ironrdp-blocking | 0.10.0 | MIT OR Apache-2.0 | 同步连接流程（Framed / connect_begin / connect_finalize） | 同上 |
+| ironrdp-connector | 0.10.0 | MIT OR Apache-2.0 | 连接序列、CredSSP/NLA | 同上 |
+| ironrdp-session | 0.11.0 | MIT OR Apache-2.0 | 活跃阶段、FastPath 图形更新 | 同上 |
+| ironrdp-pdu | 0.9.0 | MIT OR Apache-2.0 | RDP PDU 编解码 | 同上 |
+| ironrdp-graphics | 0.9.0 | MIT OR Apache-2.0 | Bitmap/RFX/NSCodec 与像素格式 | 同上 |
+| sspi | 0.21.3 | MIT OR Apache-2.0 | NTLM/CredSSP 安全提供程序 | https://github.com/Devolutions/sspi-rs |
+| rustls | 0.23.46 | Apache-2.0 OR ISC OR MIT | TLS 传输 | https://github.com/rustls/rustls |
+| x509-cert | 0.2.x | Apache-2.0 OR MIT | 解析服务器证书取 CredSSP 公钥 | https://github.com/RustCrypto/formats |
+| sha2 | 0.10.x | MIT OR Apache-2.0 | 证书 SHA-256 指纹校验 | https://github.com/RustCrypto/hashes |
+
+说明：
+
+- 依赖版本以 `Rust/termflow-rdp/Cargo.lock` 为准；本项目未修改 IronRDP 源码。
+- 完整传递依赖（含 aws-lc-sys / picky / bytes 等）的许可证复核与全文归档见
+  `docs/audit/TF-RDP-IRONRDP-LICENSE-AUDIT.md`，分发前需在 `THIRD_PARTY_LICENSES/` 补齐全文。
+- Netcatty（GPL-3.0）仅作行为参考，**没有任何代码进入本仓库**。
+
+### 8.6 TSAL 与第三方许可证不混用
 
 - `LICENSE`（TSAL）仅覆盖 TermFlow 自有代码。
 - 本文件所列第三方组件不适用 TSAL；任何将第三方代码标注为“TermFlow 自有/TSAL 授权”的做法均属错误。

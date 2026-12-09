@@ -1,0 +1,54 @@
+[package]
+name = "termflow-rdp"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.94"
+license = "MIT OR Apache-2.0"
+description = "TermFlow IronRDP protocol core: connection, NLA authentication, graphics decoding, and a stable C ABI for the macOS client."
+publish = false
+
+[lib]
+name = "termflow_rdp"
+crate-type = ["staticlib", "rlib", "cdylib"]
+
+[dependencies]
+# IronRDP: pinned to the same upstream revision as Netcatty (MIT OR Apache-2.0).
+# All IronRDP crates must come from this revision; mixing crates.io 0.17.0
+# (pdu 0.9 / dvc 0.8) with ironrdp-egfx (pdu 0.11 / dvc 0.10) is not type-compatible.
+ironrdp = { git = "https://github.com/Devolutions/IronRDP", rev = "293cb4bee90baddfd7b8ea08d2f46e31947a3888", default-features = false, features = [
+    "core",
+    "pdu",
+    "connector",
+    "session",
+    "graphics",
+    # 动态分辨率：DisplayControl 是动态虚拟通道（DRDYNVC）的一类实现。
+    "dvc",
+    "displaycontrol",
+    # RDPSND 音频输出、CLIPRDR 剪贴板、RDPDR 设备重定向（映射盘）。
+    "rdpsnd",
+    "cliprdr",
+    "rdpdr",
+    # RDPDRBackend 的返回类型 SvcMessage 来自 ironrdp-svc 重导出。
+    "svc",
+] }
+ironrdp-blocking = { git = "https://github.com/Devolutions/IronRDP", rev = "293cb4bee90baddfd7b8ea08d2f46e31947a3888" }
+# EGFX: Graphics Pipeline（DVC），必须与上面的 pdu/dvc 同源。
+ironrdp-egfx = { git = "https://github.com/Devolutions/IronRDP", rev = "293cb4bee90baddfd7b8ea08d2f46e31947a3888" }
+# RDPDR nix 后端（macOS/Linux）：映射盘的文件系统实现，与上面同源。
+ironrdp-rdpdr-native = { git = "https://github.com/Devolutions/IronRDP", rev = "293cb4bee90baddfd7b8ea08d2f46e31947a3888" }
+# macOS TCP_CONNECTION_INFO：内核平滑 RTT（tcpi_srtt），用于工具栏真实时延读数。
+libc = "0.2"
+# CredSSP / NTLM for NLA. Must match ironrdp-connector 0.12's sspi 0.23.
+sspi = "0.23.1"
+# TLS：OpenSSL 同时支持 AEAD（GCM/CHACHA20）与 TLS 1.2 CBC 套件，
+# 以兼容只提供 CBC 的旧式 Windows RDP 端点（rustls 不支持 CBC）。
+# vendored 静态链接，避免新增运行时 dylib 依赖。
+openssl = { version = "0.10", features = ["vendored"] }
+x509-cert = { version = "0.2", default-features = false, features = ["std"] }
+# No tokio/async runtime: the session runs on a dedicated blocking thread.
+tracing = "0.1"
+# 把 IronRDP 内部 tracing 的 WARN/ERROR 转写进会话日志（EGFX 解码失败等只有这条路可见）。
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+
+[dev-dependencies]
+tracing-subscriber = "0.3"

@@ -912,6 +912,9 @@ private struct LocalPane: View {
     @State private var history = FileNavigationHistory()
     @State private var pathEditing = false
     @FocusState private var listFocused: Bool
+    /// 窄窗口工具栏收纳（TF-NETCATTY-01）
+    @State private var paneWidth: CGFloat = 600
+    @State private var searchFocusRequest = 0
 
     private var query: FilePaneQuery { display.query }
 
@@ -954,9 +957,16 @@ private struct LocalPane: View {
             }
             if selection.count > 1 { batchBar }
             Divider().overlay(TermFlowPalette.divider)
+            if display.viewMode == .detail {
+                FileColumnHeader(query: $display.query,
+                                 columns: display.columns,
+                                 density: display.density,
+                                 showsPermissions: false)
+            }
             entriesList
         }
         .background(TermFlowPalette.panelBackground)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { paneWidth = $0 }
         .onAppear {
             display = FilePaneSettings.load(side: sideKey)
             // 初始路径入历史（back 从这里开始）
@@ -1021,7 +1031,8 @@ private struct LocalPane: View {
     }
 
     private var pathBar: some View {
-        HStack(spacing: 6) {
+        let compact = FileToolbarLayout.isCompact(width: paneWidth)
+        return HStack(spacing: 6) {
             PaneSourceMenu(source: source, candidates: candidates, onPick: onPickSource)
             // 导航历史（P8-C1）：后退 / 前进，仅在有可达历史时可用
             TermFlowIconButton(systemImage: "chevron.left", size: .compact, help: "后退") {
@@ -1030,33 +1041,37 @@ private struct LocalPane: View {
                 }
             }
             .disabled(!history.canGoBack)
-            TermFlowIconButton(systemImage: "chevron.right", size: .compact, help: "前进") {
-                if let target = history.forwardTarget() {
-                    browser.list(URL(fileURLWithPath: target))
+            if !compact {
+                TermFlowIconButton(systemImage: "chevron.right", size: .compact, help: "前进") {
+                    if let target = history.forwardTarget() {
+                        browser.list(URL(fileURLWithPath: target))
+                    }
                 }
+                .disabled(!history.canGoForward)
             }
-            .disabled(!history.canGoForward)
             TermFlowIconButton(systemImage: "chevron.up", size: .compact, help: "上一级") {
                 browser.goUp()
             }
-            TermFlowIconButton(systemImage: "arrow.clockwise", size: .compact, help: "刷新") {
-                browser.refresh()
-            }
-
-            Menu {
-                ForEach(LocalBrowser.quickLocations, id: \.0) { pair in
-                    Button(pair.0) { browser.list(pair.1) }
+            if !compact {
+                TermFlowIconButton(systemImage: "arrow.clockwise", size: .compact, help: "刷新") {
+                    browser.refresh()
                 }
-            } label: {
-                Image(systemName: "house")
-                    .font(.system(size: TermFlowControlTokens.iconInline))
-                    .frame(width: TermFlowControlTokens.hitCompact, height: TermFlowControlTokens.hitCompact)
-                    .contentShape(Rectangle())
+
+                Menu {
+                    ForEach(LocalBrowser.quickLocations, id: \.0) { pair in
+                        Button(pair.0) { browser.list(pair.1) }
+                    }
+                } label: {
+                    Image(systemName: "house")
+                        .font(.system(size: TermFlowControlTokens.iconInline))
+                        .frame(width: TermFlowControlTokens.hitCompact, height: TermFlowControlTokens.hitCompact)
+                        .contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .menuIndicator(.hidden).clickableCursor()
+                .help("快捷位置")
             }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .menuIndicator(.hidden).clickableCursor()
-            .help("快捷位置")
 
             // 路径区：面包屑 ⇄ 手动输入（P8-C1）
             if pathEditing {
@@ -1089,7 +1104,14 @@ private struct LocalPane: View {
                 ProgressView().controlSize(.small)
             }
 
-            FilePaneQueryControls(query: $display.query, viewMode: $display.viewMode)
+            FilePaneQueryControls(query: $display.query,
+                                  viewMode: $display.viewMode,
+                                  columns: $display.columns,
+                                  density: $display.density,
+                                  matchCount: displayedEntries.count,
+                                  totalCount: browser.entries.count,
+                                  compact: compact,
+                                  focusRequest: searchFocusRequest)
 
             Menu {
                 if let onPickUpload {
@@ -1097,6 +1119,69 @@ private struct LocalPane: View {
                 }
                 Button("在 Finder 中打开") {
                     NSWorkspace.shared.activateFileViewerSelecting([browser.currentURL])
+                }
+                if compact {
+                    Divider()
+                    Menu("排序") {
+                        ForEach(FileSortKey.allCases, id: \.self) { key in
+                            Button {
+                                if display.query.sortKey == key {
+                                    display.query.ascending.toggle()
+                                } else {
+                                    display.query.sortKey = key
+                                    display.query.ascending = true
+                                }
+                            } label: {
+                                if display.query.sortKey == key {
+                                    Label("\(key.label)（\(display.query.ascending ? "升序" : "降序")）",
+                                          systemImage: display.query.ascending ? "chevron.up" : "chevron.down")
+                                } else {
+                                    Label(key.label, systemImage: key.icon)
+                                }
+                            }
+                        }
+                    }
+                    Menu("显示") {
+                        Section("视图") {
+                            ForEach(PaneViewMode.allCases, id: \.self) { mode in
+                                Button(mode.label) { display.viewMode = mode }
+                            }
+                        }
+                        Section {
+                            Button(display.query.showsHidden ? "✓ 显示隐藏文件" : "显示隐藏文件") {
+                                display.query.showsHidden.toggle()
+                            }
+                            Button(display.query.groupByTime ? "✓ 按修改时间分组" : "按修改时间分组") {
+                                display.query.groupByTime.toggle()
+                            }
+                        }
+                        Section("列（详细模式）") {
+                            Button(display.columns.showsSize ? "✓ 大小" : "大小") {
+                                display.columns.showsSize.toggle()
+                            }
+                            Button(display.columns.showsModified ? "✓ 修改时间" : "修改时间") {
+                                display.columns.showsModified.toggle()
+                            }
+                            Button(display.columns.showsPermissions ? "✓ 权限" : "权限") {
+                                display.columns.showsPermissions.toggle()
+                            }
+                        }
+                    }
+                    Button("切换为\(display.density.opposite.label)列表") {
+                        display.density = display.density.opposite
+                    }
+                    Divider()
+                    Menu("快捷位置") {
+                        ForEach(LocalBrowser.quickLocations, id: \.0) { pair in
+                            Button(pair.0) { browser.list(pair.1) }
+                        }
+                    }
+                    Button("前进") {
+                        if let target = history.forwardTarget() {
+                            browser.list(URL(fileURLWithPath: target))
+                        }
+                    }
+                    .disabled(!history.canGoForward)
                 }
                 Button("刷新") { browser.refresh() }
             } label: {
@@ -1151,6 +1236,10 @@ private struct LocalPane: View {
         .focusable()
         .focused($listFocused)
         .onKeyPress { press in
+            if press.modifiers.contains(.command), press.key == KeyEquivalent("f") {
+                searchFocusRequest += 1
+                return .handled
+            }
             if press.modifiers.contains(.command), press.key == KeyEquivalent("a") {
                 selection.selectAll(orderedIDs)
                 return .handled
@@ -1260,32 +1349,33 @@ private struct LocalPane: View {
     /// 列表 / 详细信息行（detail 模式追加修改时间列）
     private func row(_ entry: LocalEntry, detail: Bool) -> some View {
         let isSelected = selection.contains(entry.id)
+        let icon = FileIconResolver.resolve(name: entry.name, isDirectory: entry.isDirectory)
         return interactions(
             HStack(spacing: 6) {
-                Image(systemName: entry.isDirectory ? "folder.fill" : "doc")
-                    .font(.system(size: 11))
-                    .foregroundStyle(entry.isDirectory ? TermFlowPalette.chartBlue : TermFlowPalette.textSecondary)
-                    .frame(width: 16)
+                Image(systemName: icon.symbol)
+                    .font(.system(size: display.density.iconFontSize))
+                    .foregroundStyle(icon.tint.color)
+                    .frame(width: display.density.iconWidth)
                 Text(entry.name)
-                    .font(.system(size: 11))
+                    .font(.system(size: display.density.nameFontSize))
                     .foregroundStyle(TermFlowPalette.textPrimary)
                     .lineLimit(1)
                 Spacer(minLength: 0)
-                if detail {
+                if detail, display.columns.showsModified {
                     Text(FilePaneFormatting.modifiedLabel(entry.modificationDate))
-                        .font(.system(size: 9, design: .monospaced))
+                        .font(.system(size: display.density.metaFontSize, design: .monospaced))
                         .foregroundStyle(TermFlowPalette.textTertiary)
                         .frame(width: 108, alignment: .trailing)
                 }
-                if !entry.isDirectory {
+                if display.columns.showsSize {
                     Text(entry.sizeLabel)
-                        .font(.system(size: 9, design: .monospaced))
+                        .font(.system(size: display.density.metaFontSize, design: .monospaced))
                         .foregroundStyle(TermFlowPalette.textTertiary)
                         .frame(width: detail ? 62 : nil, alignment: .trailing)
                 }
             }
             .padding(.horizontal, 10)
-            .frame(height: 24)
+            .frame(height: display.density.rowHeight)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(isSelected ? TermFlowPalette.accent.opacity(0.16) : Color.clear)
             .contentShape(Rectangle())
@@ -1298,11 +1388,12 @@ private struct LocalPane: View {
     /// 图标视图单元（P8-B）
     private func iconCell(_ entry: LocalEntry) -> some View {
         let isSelected = selection.contains(entry.id)
+        let icon = FileIconResolver.resolve(name: entry.name, isDirectory: entry.isDirectory)
         return interactions(
             VStack(spacing: 3) {
-                Image(systemName: entry.isDirectory ? "folder.fill" : "doc")
-                    .font(.system(size: 26, weight: .light))
-                    .foregroundStyle(entry.isDirectory ? TermFlowPalette.chartBlue : TermFlowPalette.textSecondary)
+                Image(systemName: icon.symbol)
+                    .font(.system(size: display.density.gridIconSize, weight: .light))
+                    .foregroundStyle(icon.tint.color)
                     .frame(height: 32)
                 Text(entry.name)
                     .font(.system(size: 10))
@@ -1550,6 +1641,9 @@ private struct RemotePane: View {
     @State private var history = FileNavigationHistory()
     @State private var pathEditing = false
     @FocusState private var listFocused: Bool
+    /// 窄窗口工具栏收纳（TF-NETCATTY-01）
+    @State private var paneWidth: CGFloat = 600
+    @State private var searchFocusRequest = 0
 
     private var query: FilePaneQuery { display.query }
 
@@ -1584,9 +1678,16 @@ private struct RemotePane: View {
             pathBar
             if selection.count > 1 { batchBar }
             Divider().overlay(TermFlowPalette.divider)
+            if display.viewMode == .detail {
+                FileColumnHeader(query: $display.query,
+                                 columns: display.columns,
+                                 density: display.density,
+                                 showsPermissions: true)
+            }
             entriesList
         }
         .background(TermFlowPalette.panelBackground)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { paneWidth = $0 }
         .onAppear {
             display = FilePaneSettings.load(side: sideKey)
             history.visit(session.currentPath)
@@ -1661,7 +1762,8 @@ private struct RemotePane: View {
     }
 
     private var pathBar: some View {
-        HStack(spacing: 6) {
+        let compact = FileToolbarLayout.isCompact(width: paneWidth)
+        return HStack(spacing: 6) {
             PaneSourceMenu(source: source, candidates: candidates, onPick: onPickSource)
             // 导航历史（P8-C1）
             TermFlowIconButton(systemImage: "chevron.left", size: .compact, help: "后退") {
@@ -1670,20 +1772,24 @@ private struct RemotePane: View {
                 }
             }
             .disabled(!history.canGoBack)
-            TermFlowIconButton(systemImage: "chevron.right", size: .compact, help: "前进") {
-                if let target = history.forwardTarget() {
-                    session.list(target)
+            if !compact {
+                TermFlowIconButton(systemImage: "chevron.right", size: .compact, help: "前进") {
+                    if let target = history.forwardTarget() {
+                        session.list(target)
+                    }
                 }
+                .disabled(!history.canGoForward)
             }
-            .disabled(!history.canGoForward)
             TermFlowIconButton(systemImage: "chevron.up", size: .compact, help: "上一级") {
                 session.goUp()
             }
-            TermFlowIconButton(systemImage: "house", size: .compact, help: "主目录") {
-                session.list(".")
-            }
-            TermFlowIconButton(systemImage: "arrow.clockwise", size: .compact, help: "刷新") {
-                session.refresh()
+            if !compact {
+                TermFlowIconButton(systemImage: "house", size: .compact, help: "主目录") {
+                    session.list(".")
+                }
+                TermFlowIconButton(systemImage: "arrow.clockwise", size: .compact, help: "刷新") {
+                    session.refresh()
+                }
             }
 
             // 路径区：面包屑 ⇄ 手动输入（P8-C1）；远程失败由会话报错且不污染历史
@@ -1717,13 +1823,79 @@ private struct RemotePane: View {
                     .help("当前先显示缓存内容，正在后台刷新远端目录")
             }
 
-            FilePaneQueryControls(query: $display.query, viewMode: $display.viewMode)
+            FilePaneQueryControls(query: $display.query,
+                                  viewMode: $display.viewMode,
+                                  columns: $display.columns,
+                                  density: $display.density,
+                                  matchCount: displayedEntries.count,
+                                  totalCount: session.entries.count,
+                                  compact: compact,
+                                  focusRequest: searchFocusRequest)
 
             Menu {
                 Button("上传文件/目录…") { onUploadPanel() }
                 Button("新建文件夹…") { onNewFolder() }
-                Divider()
-                Button("刷新") { session.refresh() }
+                if compact {
+                    Divider()
+                    Menu("排序") {
+                        ForEach(FileSortKey.allCases, id: \.self) { key in
+                            Button {
+                                if display.query.sortKey == key {
+                                    display.query.ascending.toggle()
+                                } else {
+                                    display.query.sortKey = key
+                                    display.query.ascending = true
+                                }
+                            } label: {
+                                if display.query.sortKey == key {
+                                    Label("\(key.label)（\(display.query.ascending ? "升序" : "降序")）",
+                                          systemImage: display.query.ascending ? "chevron.up" : "chevron.down")
+                                } else {
+                                    Label(key.label, systemImage: key.icon)
+                                }
+                            }
+                        }
+                    }
+                    Menu("显示") {
+                        Section("视图") {
+                            ForEach(PaneViewMode.allCases, id: \.self) { mode in
+                                Button(mode.label) { display.viewMode = mode }
+                            }
+                        }
+                        Section {
+                            Button(display.query.showsHidden ? "✓ 显示隐藏文件" : "显示隐藏文件") {
+                                display.query.showsHidden.toggle()
+                            }
+                            Button(display.query.groupByTime ? "✓ 按修改时间分组" : "按修改时间分组") {
+                                display.query.groupByTime.toggle()
+                            }
+                        }
+                        Section("列（详细模式）") {
+                            Button(display.columns.showsSize ? "✓ 大小" : "大小") {
+                                display.columns.showsSize.toggle()
+                            }
+                            Button(display.columns.showsModified ? "✓ 修改时间" : "修改时间") {
+                                display.columns.showsModified.toggle()
+                            }
+                            Button(display.columns.showsPermissions ? "✓ 权限" : "权限") {
+                                display.columns.showsPermissions.toggle()
+                            }
+                        }
+                    }
+                    Button("切换为\(display.density.opposite.label)列表") {
+                        display.density = display.density.opposite
+                    }
+                    Divider()
+                    Button("前进") {
+                        if let target = history.forwardTarget() { session.list(target) }
+                    }
+                    .disabled(!history.canGoForward)
+                    Button("主目录") { session.list(".") }
+                    Button("刷新") { session.refresh() }
+                } else {
+                    Divider()
+                    Button("刷新") { session.refresh() }
+                }
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.system(size: TermFlowControlTokens.iconInline))
@@ -1781,6 +1953,10 @@ private struct RemotePane: View {
         .focusable()
         .focused($listFocused)
         .onKeyPress { press in
+            if press.modifiers.contains(.command), press.key == KeyEquivalent("f") {
+                searchFocusRequest += 1
+                return .handled
+            }
             if press.modifiers.contains(.command), press.key == KeyEquivalent("a") {
                 selection.selectAll(orderedIDs)
                 return .handled
@@ -1907,35 +2083,41 @@ private struct RemotePane: View {
     /// 列表 / 详细信息行（detail 模式追加修改时间列）
     private func row(_ entry: RemoteEntry, detail: Bool) -> some View {
         let isSelected = selection.contains(entry.id)
+        let icon = FileIconResolver.resolve(name: entry.name,
+                                           isDirectory: entry.isDirectory,
+                                           isSymlink: entry.isSymlink)
         return interactions(
             HStack(spacing: 6) {
-                Image(systemName: entry.isDirectory ? "folder.fill" : (entry.isSymlink ? "arrow.turn.up.right" : "doc"))
-                    .font(.system(size: 11))
-                    .foregroundStyle(entry.isDirectory ? TermFlowPalette.accent : TermFlowPalette.textSecondary)
-                    .frame(width: 16)
+                Image(systemName: icon.symbol)
+                    .font(.system(size: display.density.iconFontSize))
+                    .foregroundStyle(icon.tint.color)
+                    .frame(width: display.density.iconWidth)
                 Text(entry.name)
-                    .font(.system(size: 11))
+                    .font(.system(size: display.density.nameFontSize))
                     .foregroundStyle(TermFlowPalette.textPrimary)
                     .lineLimit(1)
                 Spacer(minLength: 0)
-                Text(entry.permissionLabel)
-                    .font(.system(size: 9, design: .monospaced))
-                    .foregroundStyle(TermFlowPalette.textTertiary)
-                if detail {
+                if display.columns.showsPermissions {
+                    Text(entry.permissionLabel)
+                        .font(.system(size: display.density.metaFontSize, design: .monospaced))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                        .frame(width: 64, alignment: .trailing)
+                }
+                if detail, display.columns.showsModified {
                     Text(FilePaneFormatting.modifiedLabel(entry.modificationDate))
-                        .font(.system(size: 9, design: .monospaced))
+                        .font(.system(size: display.density.metaFontSize, design: .monospaced))
                         .foregroundStyle(TermFlowPalette.textTertiary)
                         .frame(width: 108, alignment: .trailing)
                 }
-                if !entry.isDirectory {
+                if display.columns.showsSize {
                     Text(entry.sizeLabel)
-                        .font(.system(size: 9, design: .monospaced))
+                        .font(.system(size: display.density.metaFontSize, design: .monospaced))
                         .foregroundStyle(TermFlowPalette.textTertiary)
                         .frame(width: 62, alignment: .trailing)
                 }
             }
             .padding(.horizontal, 10)
-            .frame(height: 24)
+            .frame(height: display.density.rowHeight)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(isSelected ? TermFlowPalette.accent.opacity(0.16) : Color.clear)
             .contentShape(Rectangle())
@@ -1948,11 +2130,14 @@ private struct RemotePane: View {
     /// 图标视图单元（P8-B）
     private func iconCell(_ entry: RemoteEntry) -> some View {
         let isSelected = selection.contains(entry.id)
+        let icon = FileIconResolver.resolve(name: entry.name,
+                                           isDirectory: entry.isDirectory,
+                                           isSymlink: entry.isSymlink)
         return interactions(
             VStack(spacing: 3) {
-                Image(systemName: entry.isDirectory ? "folder.fill" : (entry.isSymlink ? "arrow.turn.up.right" : "doc"))
-                    .font(.system(size: 26, weight: .light))
-                    .foregroundStyle(entry.isDirectory ? TermFlowPalette.accent : TermFlowPalette.textSecondary)
+                Image(systemName: icon.symbol)
+                    .font(.system(size: display.density.gridIconSize, weight: .light))
+                    .foregroundStyle(icon.tint.color)
                     .frame(height: 32)
                 Text(entry.name)
                     .font(.system(size: 10))

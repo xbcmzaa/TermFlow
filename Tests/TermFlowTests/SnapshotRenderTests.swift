@@ -960,13 +960,91 @@ struct SnapshotRenderTests {
                 TransferCenterView(appState: appState, onClose: {})
                     .background(TermFlowPalette.windowBackground)
                     .padding(20),
-                size: CGSize(width: 460, height: 360)
+                size: CGSize(width: 760, height: 616)
             ),
             "传输中心空态渲染失败"
         )
         #expect(png.count > 15_000, "传输中心渲染应有实际内容（当前 \(png.count)）")
         if let dir = Self.archiveDir() {
             try? png.write(to: dir.appendingPathComponent("transfer-center-empty.png"))
+        }
+    }
+
+    // MARK: - 标准分段控件
+
+    @Test("标准分段控件离屏渲染（选中/未选/单项禁用/整体禁用 + 深浅色）")
+    func renderStandardSegmentedControl() throws {
+        struct Harness: View {
+            var body: some View {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("常规")
+                        .font(.system(size: 11))
+                        .foregroundStyle(TermFlowPalette.textSecondary)
+                    TermFlowStandardSegmentedPicker(
+                        segments: [
+                            TermFlowSegment(item: "enc", title: "加密", systemImage: "lock.fill"),
+                            TermFlowSegment(item: "raw", title: "原始", systemImage: "doc"),
+                            TermFlowSegment(item: "off", title: "关闭", systemImage: "xmark.circle")
+                        ],
+                        selection: .constant("enc")
+                    )
+                    Text("单项禁用")
+                        .font(.system(size: 11))
+                        .foregroundStyle(TermFlowPalette.textSecondary)
+                    TermFlowStandardSegmentedPicker(
+                        segments: [
+                            TermFlowSegment(item: "single", title: "单屏", systemImage: "display"),
+                            TermFlowSegment(item: "dual", title: "双屏", systemImage: "display.2"),
+                            TermFlowSegment(item: "all", title: "全部", systemImage: "display.2",
+                                            isEnabled: false)
+                        ],
+                        selection: .constant("single")
+                    )
+                    Text("整体禁用")
+                        .font(.system(size: 11))
+                        .foregroundStyle(TermFlowPalette.textSecondary)
+                    TermFlowStandardSegmentedPicker(
+                        segments: [
+                            TermFlowSegment(item: "enc", title: "加密", systemImage: "lock.fill"),
+                            TermFlowSegment(item: "raw", title: "原始", systemImage: "doc"),
+                            TermFlowSegment(item: "off", title: "关闭", systemImage: "xmark.circle")
+                        ],
+                        selection: .constant("enc")
+                    )
+                    .disabled(true)
+                    Text("窄栏（4 项 + 计数）")
+                        .font(.system(size: 11))
+                        .foregroundStyle(TermFlowPalette.textSecondary)
+                    TermFlowStandardSegmentedPicker(
+                        segments: [
+                            TermFlowSegment(item: "all", title: "全部", badge: "12"),
+                            TermFlowSegment(item: "term", title: "终端", badge: "3"),
+                            TermFlowSegment(item: "rdp", title: "远程桌面", badge: "2"),
+                            TermFlowSegment(item: "fav", title: "已收藏", badge: "0")
+                        ],
+                        selection: .constant("all")
+                    )
+                    .frame(width: 280)
+                    Spacer(minLength: 0)
+                }
+                .padding(20)
+                .frame(width: 380, height: 380)
+                .background(TermFlowPalette.windowBackground)
+            }
+        }
+
+        let light = try #require(renderViewPNG(Harness(),
+                                              size: CGSize(width: 380, height: 380)),
+                                 "标准分段浅色渲染失败")
+        let dark = try #require(renderViewPNG(Harness(),
+                                             size: CGSize(width: 380, height: 380),
+                                             scheme: .dark),
+                                "标准分段深色渲染失败")
+        #expect(light.count > 8_000)
+        #expect(dark.count > 8_000)
+        if let dir = Self.archiveDir() {
+            try? light.write(to: dir.appendingPathComponent("segmented-standard-light.png"))
+            try? dark.write(to: dir.appendingPathComponent("segmented-standard-dark.png"))
         }
     }
 
@@ -1083,7 +1161,9 @@ struct SnapshotRenderTests {
     @Test("设置页七分类离屏渲染（内容互异 + 深浅色差异）")
     func renderSettingsWindowNative() throws {
         var seen: [Data] = []
-        for section in SettingsView.SettingsSection.allCases {
+        // v0.40.x：设置页合并为 7 个一级分区；二级分区只保留导航兼容，不再逐页截图。
+        let sections = SettingsView.SettingsSection.navGroups.flatMap(\.items)
+        for section in sections {
             SettingsView.pendingSection = section
             let png = try #require(
                 renderViewPNG(

@@ -123,9 +123,14 @@ struct WorkspaceTransferPanel: View {
             Spacer(minLength: 6)
 
             if !layout.collapsed {
-                ForEach(TransferFilter.allCases, id: \.self) { item in
-                    filterChip(item)
-                }
+                TermFlowStandardSegmentedPicker(
+                    segments: TransferFilter.allCases.map { item in
+                        let count = allJobs.filter { item.matches($0) }.count
+                        return TermFlowSegment(item: item,
+                                                    title: item.rawValue,
+                                                    badge: count > 0 ? "\(count)" : nil)
+                    },
+                    selection: $filter)
             }
 
             TermFlowIconButton(
@@ -149,30 +154,6 @@ struct WorkspaceTransferPanel: View {
         if queued > 0 { parts.append("\(queued) 排队") }
         if failed > 0 { parts.append("\(failed) 失败") }
         return parts.joined(separator: " · ")
-    }
-
-    private func filterChip(_ item: TransferFilter) -> some View {
-        let isActive = filter == item
-        let count = allJobs.filter { item.matches($0) }.count
-        return Button {
-            filter = item
-        } label: {
-            Text("\(item.rawValue)\(count > 0 ? " \(count)" : "")")
-                .font(.system(size: 9.5))
-                .foregroundStyle(isActive ? TermFlowPalette.accent : TermFlowPalette.textSecondary)
-                .padding(.horizontal, 7)
-                .frame(height: 20)
-                .background(
-                    Capsule().fill(isActive ? TermFlowPalette.accent.opacity(TermFlowControlTokens.fillAlpha)
-                                            : TermFlowPalette.panelSubBackground)
-                )
-                .overlay(
-                    Capsule().strokeBorder(isActive ? TermFlowPalette.accent.opacity(0.4)
-                                                    : TermFlowPalette.divider, lineWidth: 0.5)
-                )
-        }
-        .buttonStyle(.plain)
-        .clickableCursor()
     }
 
     // MARK: 列表
@@ -375,8 +356,8 @@ struct WorkspaceTransferPanel: View {
         Button(action: action) {
             Image(systemName: systemName)
                 .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(TermFlowPalette.textSecondary)
                 .frame(width: 20, height: 20)
+                .termFlowIconHover(cornerRadius: 4)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

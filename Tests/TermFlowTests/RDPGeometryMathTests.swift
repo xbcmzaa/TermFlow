@@ -60,6 +60,27 @@ final class RDPGeometryMathTests {
         #expect(target.deviceScaleFactor == 100)
     }
 
+    @Test("清晰度上限：maxDimension 按长边等比收敛，保持宽高比")
+    func dynamicQualityCapKeepsAspect() {
+        let capped = RDPGeometryMath.remoteTarget(logical: CGSize(width: 1280, height: 800),
+                                                  backingScale: 2,
+                                                  option: .auto,
+                                                  maxDimension: 1920)
+        #expect(capped.size == CGSize(width: 1920, height: 1200))
+        // 竖屏：长边为高，同样收敛到上限
+        let portrait = RDPGeometryMath.remoteTarget(logical: CGSize(width: 600, height: 1000),
+                                                     backingScale: 2,
+                                                     option: .auto,
+                                                     maxDimension: 1280)
+        #expect(portrait.size == CGSize(width: 768, height: 1280))
+        // 0 = 原生清晰，不缩放
+        let native = RDPGeometryMath.remoteTarget(logical: CGSize(width: 1280, height: 800),
+                                                   backingScale: 2,
+                                                   option: .auto,
+                                                   maxDimension: 0)
+        #expect(native.size == CGSize(width: 2560, height: 1600))
+    }
+
     // MARK: 初始连接估算（历史 3072×1857 精确复现）
 
     @Test("初始估算：visibleFrame 2560×1327 × 2x → 3072×1857（与 11/11 实测初始桌面一致）")

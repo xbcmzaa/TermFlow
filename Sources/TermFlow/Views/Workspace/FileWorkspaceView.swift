@@ -348,8 +348,8 @@ private struct FileSessionContent: View {
                     } label: {
                         Image(systemName: "doc.on.doc")
                             .font(.system(size: 10))
-                            .foregroundStyle(TermFlowPalette.textSecondary)
                             .frame(width: 16, height: 16)
+                            .termFlowIconHover(cornerRadius: 3)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)

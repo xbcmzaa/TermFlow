@@ -112,36 +112,11 @@ struct AISkillsSettingsPane: View {
     }
 
     private var skillTabs: some View {
-        HStack(spacing: 0) {
-            ForEach(AISkillFilterTab.allCases) { item in
-                Button {
-                    tab = item
-                } label: {
-                    Text(item.rawValue)
-                        .font(.system(size: 11, weight: tab == item ? .semibold : .regular))
-                        .foregroundStyle(tab == item
-                                         ? TermFlowPalette.textPrimary
-                                         : TermFlowPalette.textSecondary)
-                        .padding(.horizontal, 14)
-                        .frame(height: 28)
-                        .background(
-                            RoundedRectangle(cornerRadius: 7)
-                                .fill(tab == item
-                                      ? TermFlowPalette.segmentSelected
-                                      : Color.clear)
-                        )
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .clickableCursor()
-            }
-        }
-        .padding(3)
-        .background(
-            RoundedRectangle(cornerRadius: 9)
-                .fill(TermFlowPalette.segmentTrack)
-        )
-        .fixedSize()
+        TermFlowStandardSegmentedPicker(
+            segments: AISkillFilterTab.allCases.map {
+                TermFlowSegment(item: $0, title: $0.rawValue)
+            },
+            selection: $tab)
     }
 
     private func skillRow(_ skill: AISkill) -> some View {

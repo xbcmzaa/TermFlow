@@ -180,7 +180,7 @@ struct ConnectionsPane: View {
         )) {
             Button("删除", role: .destructive) {
                 if let config = pendingDelete {
-                    sessionStore.delete(id: config.id)
+                    appState.deleteSession(config.id)
                     if expandedConfigID == config.id { expandedConfigID = nil }
                 }
                 pendingDelete = nil

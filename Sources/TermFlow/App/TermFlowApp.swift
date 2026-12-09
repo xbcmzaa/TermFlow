@@ -252,6 +252,8 @@ final class TermFlowAppDelegate: NSObject, NSApplicationDelegate {
         installTitleBarDoubleClickZoom()
         // 可录制快捷键：本地监听先于菜单分发执行（录制中的事件由设置页自行捕获）
         ShortcutStore.shared.installEventMonitor()
+        // 连接日志：启动时按保留天数/容量上限清理一次（不删除仍在写入的文件）
+        ConnectionLogStore.shared.pruneInBackground()
         // SwiftUI Settings 场景会额外注入一个英文「Settings…」菜单项，
         // 与 .commands 中替换的中文「设置…」重复；启动后移除英文残留项
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
@@ -635,11 +637,6 @@ struct TermFlowApp: App {
         // v0.31.0 命令中心：把主工作区的命令库实例注入 AppState，
         // Telnet/串口独立窗口快捷栏与主工作区实时联动（增删改互相同步）
         appState.snippetStore = snippetStore
-        // P2（RDP 认证改造）：askpass helper 模式拦截——本进程被 FreeRDP popen 拉起
-        //（FREERDP_ASKPASS 契约，argv 含 --askpass）时，完成 UDS 问答后直接退出，
-        // 绝不进入 AppKit/SwiftUI 启动路径。必须在任何应用状态构造前执行；
-        // 非 helper 形态安静返回，正常启动不受影响。
-        RDPAskpassHelper.interceptIfRequested()
         // 图层冲突专项第二轮：TERMFLOW_RDP_DIAG2=1 时 App 内弹 B/C/D 诊断窗口
         // 自动截图落盘（测试进程窗口不被 window server 合成，截图必须在正式 app 跑）
         RDPDiagRound2Runner.scheduleIfNeeded()

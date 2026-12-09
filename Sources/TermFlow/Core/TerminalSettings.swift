@@ -19,6 +19,8 @@ final class TerminalSettings: ObservableObject {
     /// 系统外观观察 token（跟随系统模式下刷新 systemColorScheme）。
     /// nonisolated(unsafe)：仅在初始化/deinit 中读写，deinit 需要跨隔离清理。
     nonisolated(unsafe) private var appearanceObservers: [NSObjectProtocol] = []
+    /// NSApp.effectiveAppearance 的 KVO 兜底（通知偶发缺失时仍能刷新系统深浅）。
+    nonisolated(unsafe) private var effectiveAppearanceObservation: NSKeyValueObservation?
 
     @Published var fontName: String {
         didSet { defaults.set(fontName, forKey: "terminal.fontName") }
@@ -32,6 +34,7 @@ final class TerminalSettings: ObservableObject {
     }
 
     deinit {
+        effectiveAppearanceObservation?.invalidate()
         for token in appearanceObservers {
             DistributedNotificationCenter.default().removeObserver(token)
             NotificationCenter.default.removeObserver(token)
@@ -45,7 +48,11 @@ final class TerminalSettings: ObservableObject {
 
     /// TerminalThemeMode.rawValue（"followApp" / "followSystem" / "alwaysDark" / "alwaysLight" / "custom"）
     @Published var themeModeRaw: String {
-        didSet { defaults.set(themeModeRaw, forKey: "terminal.theme.mode.v1") }
+        didSet {
+            defaults.set(themeModeRaw, forKey: "terminal.theme.mode.v1")
+            // 用户显式切换过模式后，不再被「默认跟随外观」的一次性迁移改写。
+            defaults.set(true, forKey: "terminal.theme.mode.explicit.v1")
+        }
     }
     /// 「始终深色 / 跟随外观的深色」使用的主题
     @Published var darkThemeID: String {
@@ -171,6 +178,19 @@ final class TerminalSettings: ObservableObject {
     @Published var rdpFileClipboardEnabled: Bool {
         didSet { defaults.set(rdpFileClipboardEnabled, forKey: "app.connections.rdpFileClipboard") }
     }
+    /// RDP 音频输出（TF-NETCATTY-01）：远程声音播放到 Mac 扬声器，默认开启。
+    /// 使用原生 macOS 音频后端（AVAudioEngine）；下次连接生效。
+    @Published var rdpAudioOutputEnabled: Bool {
+        didSet { defaults.set(rdpAudioOutputEnabled, forKey: "app.connections.rdpAudioOutput") }
+    }
+    /// RDP 本地播放音量（0...1，默认 1）：只影响本机播放，不改变远端音量。
+    @Published var rdpAudioVolume: Double {
+        didSet { defaults.set(rdpAudioVolume, forKey: "app.connections.rdpAudioVolume") }
+    }
+    /// RDP 本地静音（默认 false）：只影响本机播放。
+    @Published var rdpAudioMuted: Bool {
+        didSet { defaults.set(rdpAudioMuted, forKey: "app.connections.rdpAudioMuted") }
+    }
     /// 新建 VNC 会话默认画质（值域同 ProtocolSettings.quality）
     @Published var vncDefaultQuality: String {
         didSet { defaults.set(vncDefaultQuality, forKey: "app.connections.vncQuality") }
@@ -181,15 +201,115 @@ final class TerminalSettings: ObservableObject {
     @Published var rdpUIScalePercent: Int {
         didSet { defaults.set(rdpUIScalePercent, forKey: "app.rdp.uiScale") }
     }
-    /// RDP 画面缩放模式（fit=等比完整 / fill=填满裁切 / original=100% 原始像素）
-    /// ——纯本地呈现，不触碰远程分辨率
+    /// RDP 本地画面模式（fit=适应窗口 / fill=拉伸填充 / original=1:1 原始尺寸）
+    /// ——纯本地呈现，不触碰远程分辨率（是否跟随窗口由 rdpAutoResolution 决定）
     @Published var rdpZoomMode: String {
         didSet { defaults.set(rdpZoomMode, forKey: "app.rdp.zoom") }
     }
+    /// 远端分辨率是否随窗口/显示器动态自适应（TF-RDP-DISPLAY-03）。
+    /// false = 固定分辨率（预设/自定义），窗口变化只影响本地呈现。
+    @Published var rdpAutoResolution: Bool {
+        didSet { defaults.set(rdpAutoResolution, forKey: "app.rdp.autoResolution") }
+    }
+    /// 动态自适应的清晰度上限（0 = 原生，不限制长边；1920/1280 = 平衡/流畅）。
+    /// 仅限制远端分辨率，不改变本地缩放模式；用于带宽/GPU 与清晰度的取舍。
+    @Published var rdpDynamicMaxDimension: Int {
+        didSet { defaults.set(rdpDynamicMaxDimension, forKey: "app.rdp.dynamicMaxDimension") }
+    }
+    /// 固定分辨率（0 = 未设置）；仅 rdpAutoResolution=false 时生效。
+    @Published var rdpFixedWidth: Int {
+        didSet { defaults.set(rdpFixedWidth, forKey: "app.rdp.fixedWidth") }
+    }
+    @Published var rdpFixedHeight: Int {
+        didSet { defaults.set(rdpFixedHeight, forKey: "app.rdp.fixedHeight") }
+    }
     /// RDP 键位映射模式（mac=Mac 习惯：⌘→Ctrl、⌥→Alt、⌃→Ctrl；
-    /// windows=Windows 物理位：⌃→Ctrl、⌥→Alt、⌘→Win）。默认 mac。
+    /// windows=Windows 物理位：⌃→Ctrl、⌥→Alt、⌘→Win）。默认 windows。
     @Published var rdpKeyboardMode: String {
         didSet { defaults.set(rdpKeyboardMode, forKey: "app.rdp.keyboardMode") }
+    }
+    /// 只读模式：本机键鼠/滚轮输入不下发远端（工具栏真实拦截，不隐藏画面）。
+    @Published var rdpReadOnly: Bool {
+        didSet { defaults.set(rdpReadOnly, forKey: "app.rdp.readOnly") }
+    }
+    /// 剪贴板同步开关：关闭后不再把本机剪贴板变化推送远端，也不接收远端文本。
+    @Published var rdpClipboardSync: Bool {
+        didSet { defaults.set(rdpClipboardSync, forKey: "app.rdp.clipboardSync") }
+    }
+
+    // MARK: - 连接日志 / 会话录制（TF-SESSION-LOGS）
+
+    /// SSH 会话自动记录输出日志（默认开启；会话内不再提供开关）。
+    /// 旧键 `logs.session.enabled` 显式关闭的用户继续尊重其选择。
+    @Published var sessionLogsEnabled: Bool {
+        didSet { defaults.set(sessionLogsEnabled, forKey: "logs.session.enabled") }
+    }
+    /// 连接日志根目录；空 = `~/Library/Application Support/TermFlow/ConnectionLogs`。
+    @Published var connectionLogsDirectory: String {
+        didSet { defaults.set(connectionLogsDirectory, forKey: "logs.directory") }
+    }
+    /// 日志保留天数（0 = 永久保留）。
+    @Published var connectionLogsRetentionDays: Int {
+        didSet { defaults.set(connectionLogsRetentionDays, forKey: "logs.retentionDays") }
+    }
+    /// 日志总容量上限（MB，0 = 不限制）。
+    @Published var connectionLogsMaxMB: Int {
+        didSet { defaults.set(connectionLogsMaxMB, forKey: "logs.maxMB") }
+    }
+    /// RDP 连接后自动开始录制（每个会话仍可在工具栏单独启停）。
+    @Published var rdpAutoRecord: Bool {
+        didSet { defaults.set(rdpAutoRecord, forKey: "app.rdp.autoRecord") }
+    }
+    /// 录像画质："high" / "balanced" / "small"——只影响 H.264 目标码率，不改帧率/分辨率。
+    @Published var rdpRecordingQuality: String {
+        didSet { defaults.set(rdpRecordingQuality, forKey: "app.rdp.recordingQuality") }
+    }
+
+    // MARK: - 截图（TF-SESSION-LOGS 同族）
+
+    /// 截图默认保存目录；空 = `~/Pictures/TermFlow Screenshots`。
+    @Published var screenshotDirectory: String {
+        didSet { defaults.set(screenshotDirectory, forKey: "screenshots.directory") }
+    }
+    /// 截图格式："png" / "jpeg"。
+    @Published var screenshotFormat: String {
+        didSet { defaults.set(screenshotFormat, forKey: "screenshots.format") }
+    }
+    /// JPEG 压缩质量（0.5...1.0）；PNG 忽略该值。
+    @Published var screenshotQuality: Double {
+        didSet { defaults.set(screenshotQuality, forKey: "screenshots.quality") }
+    }
+
+    // MARK: - 右侧本机终端
+
+    /// 默认 shell 绝对路径；空 = 跟随 `$SHELL`（/etc/shells 兜底）。
+    @Published var localTerminalShellPath: String {
+        didSet { defaults.set(localTerminalShellPath, forKey: "localTerminal.shellPath") }
+    }
+    /// 新建本机终端的起始目录；空 = 用户主目录。
+    @Published var localTerminalStartDirectory: String {
+        didSet { defaults.set(localTerminalStartDirectory, forKey: "localTerminal.startDirectory") }
+    }
+    /// 本机终端自动记录输出日志（默认开启；独立于 SSH 开关）。
+    /// 旧键 `localTerminal.logging` 显式关闭的用户继续尊重其选择。
+    @Published var localTerminalLoggingEnabled: Bool {
+        didSet { defaults.set(localTerminalLoggingEnabled, forKey: "localTerminal.logging") }
+    }
+
+    // MARK: - RDP 打开方式与共享目录
+
+    /// 双击 RDP 会话的默认打开方式："builtin" 内置远程桌面 / "windowsApp" 交给 Windows App。
+    @Published var rdpOpenMode: String {
+        didSet { defaults.set(rdpOpenMode, forKey: "app.rdp.openMode") }
+    }
+    /// 新增共享目录时默认勾选只读（已有共享保持各自配置）。
+    @Published var rdpSharesReadOnlyByDefault: Bool {
+        didSet { defaults.set(rdpSharesReadOnlyByDefault, forKey: "app.rdp.sharesReadOnlyByDefault") }
+    }
+
+    /// 终端内容区域左右内边距（pt）。
+    @Published var terminalPadding: CGFloat {
+        didSet { defaults.set(Double(terminalPadding), forKey: "terminal.padding") }
     }
 
     // MARK: 智能命令补全（v0.27 任务书 §8.4）
@@ -337,26 +457,23 @@ final class TerminalSettings: ObservableObject {
         set { themeModeRaw = newValue.rawValue }
     }
 
-    /// macOS 系统外观（跟随系统模式使用，与应用外观设置无关）
-    static var systemAppearance: TerminalTheme.Appearance {
-        let match = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
-        return match == .aqua ? .light : .dark
-    }
-
-    /// 应用外观设置对应的深浅（系统模式时回落到 macOS 实际外观）
-    var appResolvedAppearance: TerminalTheme.Appearance {
-        switch appearance {
+    /// 把应用外观设置解析为终端的深浅（系统模式回落到给定系统值，纯函数便于测试）
+    nonisolated static func themeAppearance(appAppearance raw: String,
+                                            system: TerminalTheme.Appearance) -> TerminalTheme.Appearance {
+        switch raw {
         case "dark": return .dark
         case "light": return .light
-        default: return Self.systemAppearance
+        default: return system
         }
     }
 
     /// 当前终端内容区域应使用的深浅外观
     var resolvedTerminalAppearance: TerminalTheme.Appearance {
         switch themeMode {
-        case .followApp: return appResolvedAppearance
-        case .followSystem: return Self.systemAppearance
+        case .followApp:
+            return Self.themeAppearance(appAppearance: appearance,
+                                        system: systemColorScheme.terminalThemeAppearance)
+        case .followSystem: return systemColorScheme.terminalThemeAppearance
         case .alwaysDark: return .dark
         case .alwaysLight: return .light
         case .custom: return resolvedTheme(id: customThemeID).appearance
@@ -430,24 +547,47 @@ final class TerminalSettings: ObservableObject {
         fontName = defaults.string(forKey: "terminal.fontName") ?? "SF Mono"
         let size = defaults.double(forKey: "terminal.fontSize")
         fontSize = size > 0 ? size : 13
-        // Phase 13 迁移：旧用户保持原有暗色终端（alwaysDark + 原 themeID），
-        // 绝不因为升级把暗色终端变成浅色；旧键 terminal.themeID 保留不删除。
-        let legacyThemeID = defaults.string(forKey: "terminal.themeID") ?? TerminalTheme.termFlowDark.id
-        let initialMode = defaults.string(forKey: "terminal.theme.mode.v1")
-            ?? TerminalThemeMode.alwaysDark.rawValue
-        let initialDark = defaults.string(forKey: "terminal.theme.darkID") ?? legacyThemeID
+        // Phase 13 迁移（v0.40.2 修正）：
+        // - 旧用户显式选过主题（旧 themeID 不是内置默认深色）→ 保持 alwaysDark；
+        // - 从未选择过主题 / 新安装 → 默认 followApp，避免浅色应用里终端仍是深色。
+        let storedLegacyThemeID = defaults.string(forKey: "terminal.themeID")
+        let legacyThemeID = storedLegacyThemeID ?? TerminalTheme.termFlowDark.id
+        let storedMode = defaults.string(forKey: "terminal.theme.mode.v1")
+            .flatMap(TerminalThemeMode.init(rawValue:))
+        let modeWasExplicit = defaults.bool(forKey: "terminal.theme.mode.explicit.v1")
+        let storedDark = defaults.string(forKey: "terminal.theme.darkID")
+        let initialMode: TerminalThemeMode
+        if let storedMode {
+            // 旧版迁移把所有人都写成 alwaysDark；若从未显式改过且仍在使用默认深色，
+            // 视为「未选择」→ 跟随外观（用户改回「始终深色」后会写入 explicit 标记）。
+            let usesDefaultDark = (storedDark ?? legacyThemeID) == TerminalTheme.termFlowDark.id
+                && legacyThemeID == TerminalTheme.termFlowDark.id
+            initialMode = (storedMode == .alwaysDark && !modeWasExplicit && usesDefaultDark)
+                ? .followApp : storedMode
+        } else {
+            initialMode = storedLegacyThemeID == nil
+                || storedLegacyThemeID == TerminalTheme.termFlowDark.id
+                ? .followApp : .alwaysDark
+        }
+        let initialDark = storedDark ?? legacyThemeID
         let initialLight = defaults.string(forKey: "terminal.theme.lightID") ?? TerminalTheme.termFlowLight.id
         let initialCustom = defaults.string(forKey: "terminal.theme.customID") ?? legacyThemeID
         themeID = legacyThemeID
-        themeModeRaw = initialMode
+        themeModeRaw = initialMode.rawValue
         darkThemeID = initialDark
         lightThemeID = initialLight
         customThemeID = initialCustom
-        // 首次迁移时写回新键（旧键 terminal.themeID 保持不变）
-        if defaults.string(forKey: "terminal.theme.mode.v1") == nil {
-            defaults.set(initialMode, forKey: "terminal.theme.mode.v1")
+        // 写回新键（旧键 terminal.themeID 保持不变）
+        if defaults.string(forKey: "terminal.theme.mode.v1") != initialMode.rawValue {
+            defaults.set(initialMode.rawValue, forKey: "terminal.theme.mode.v1")
+        }
+        if storedDark == nil {
             defaults.set(initialDark, forKey: "terminal.theme.darkID")
+        }
+        if defaults.string(forKey: "terminal.theme.lightID") == nil {
             defaults.set(initialLight, forKey: "terminal.theme.lightID")
+        }
+        if defaults.string(forKey: "terminal.theme.customID") == nil {
             defaults.set(initialCustom, forKey: "terminal.theme.customID")
         }
         cursorStyle = defaults.string(forKey: "terminal.cursorStyle") ?? "block"
@@ -487,11 +627,55 @@ final class TerminalSettings: ObservableObject {
         // 文件剪贴板默认开启（object(forKey:) 区分「未设置」与「显式关闭」）
         rdpFileClipboardEnabled =
             defaults.object(forKey: "app.connections.rdpFileClipboard") as? Bool ?? true
+        // TF-NETCATTY-01：音频输出默认开启（显式关闭才不请求 rdpsnd）
+        rdpAudioOutputEnabled =
+            defaults.object(forKey: "app.connections.rdpAudioOutput") as? Bool ?? true
+        rdpAudioVolume = defaults.object(forKey: "app.connections.rdpAudioVolume") as? Double ?? 1
+        rdpAudioMuted = defaults.object(forKey: "app.connections.rdpAudioMuted") as? Bool ?? false
         // RDP 显示（v0.28.38）
         rdpUIScalePercent = defaults.object(forKey: "app.rdp.uiScale") as? Int ?? 0
         rdpZoomMode = defaults.string(forKey: "app.rdp.zoom") ?? "fit"
+        rdpAutoResolution =
+            defaults.object(forKey: "app.rdp.autoResolution") as? Bool ?? true
+        rdpDynamicMaxDimension =
+            defaults.object(forKey: "app.rdp.dynamicMaxDimension") as? Int ?? 0
+        rdpFixedWidth = defaults.object(forKey: "app.rdp.fixedWidth") as? Int ?? 0
+        rdpFixedHeight = defaults.object(forKey: "app.rdp.fixedHeight") as? Int ?? 0
         // 默认物理键位：Command→Win、Control→Control，避免把 macOS Command 直接当远端 Control
         rdpKeyboardMode = defaults.string(forKey: "app.rdp.keyboardMode") ?? "windows"
+        rdpReadOnly = defaults.object(forKey: "app.rdp.readOnly") as? Bool ?? false
+        rdpClipboardSync = defaults.object(forKey: "app.rdp.clipboardSync") as? Bool ?? true
+        // TF-SESSION-LOGS：SSH / 本机终端默认记录；旧键已显式关闭的值继续生效。
+        let legacySessionLogsEnabled = defaults.object(forKey: "logs.session.enabled") as? Bool
+        sessionLogsEnabled = legacySessionLogsEnabled ?? true
+        connectionLogsDirectory = defaults.string(forKey: "logs.directory") ?? ""
+        let logRetention = defaults.object(forKey: "logs.retentionDays") as? Int ?? 30
+        connectionLogsRetentionDays = logRetention >= 0 ? logRetention : 30
+        let logMaxMB = defaults.object(forKey: "logs.maxMB") as? Int ?? 2048
+        connectionLogsMaxMB = logMaxMB >= 0 ? logMaxMB : 2048
+        // TF-SESSION-LOGS：RDP 录屏保持默认关闭；用户可在设置中开启，或在会话内临时开启
+        rdpAutoRecord = defaults.object(forKey: "app.rdp.autoRecord") as? Bool ?? false
+        rdpRecordingQuality = defaults.string(forKey: "app.rdp.recordingQuality") ?? "balanced"
+        screenshotDirectory = defaults.string(forKey: "screenshots.directory") ?? ""
+        screenshotFormat = defaults.string(forKey: "screenshots.format") ?? "png"
+        let shotQuality = defaults.object(forKey: "screenshots.quality") as? Double ?? 0.9
+        screenshotQuality = min(max(shotQuality, 0.5), 1.0)
+        // 本机终端：新键优先；旧键 termflow.localTerminal.shell 只做一次性迁移读取。
+        let legacyLocalShell = defaults.string(forKey: "termflow.localTerminal.shell") ?? ""
+        let localShell = defaults.string(forKey: "localTerminal.shellPath") ?? legacyLocalShell
+        localTerminalShellPath = localShell
+        if defaults.string(forKey: "localTerminal.shellPath") == nil, !legacyLocalShell.isEmpty {
+            defaults.set(legacyLocalShell, forKey: "localTerminal.shellPath")
+        }
+        localTerminalStartDirectory = defaults.string(forKey: "localTerminal.startDirectory") ?? ""
+        // 本机终端：新键优先；旧版只有全局开关显式关闭时，同步为本机默认关闭。
+        localTerminalLoggingEnabled =
+            defaults.object(forKey: "localTerminal.logging") as? Bool ?? (legacySessionLogsEnabled ?? true)
+        rdpOpenMode = defaults.string(forKey: "app.rdp.openMode") ?? "builtin"
+        rdpSharesReadOnlyByDefault =
+            defaults.object(forKey: "app.rdp.sharesReadOnlyByDefault") as? Bool ?? false
+        let padding = defaults.object(forKey: "terminal.padding") as? Double ?? 14
+        terminalPadding = CGFloat(min(max(padding, 0), 40))
 
         // 智能命令补全（任务书 §8.4；设置页 UI 在 P6）
         suggestionEnabled = defaults.object(forKey: "terminal.suggest.enabled") as? Bool ?? true
@@ -553,6 +737,10 @@ final class TerminalSettings: ObservableObject {
             Task { @MainActor [weak self] in self?.refreshSystemColorScheme() }
         }
         appearanceObservers = [themeChange, becameActive]
+        // 分布通知偶发延迟/缺失时，用 KVO 兜底；effectiveAppearance 变化即刷新。
+        effectiveAppearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in self?.refreshSystemColorScheme() }
+        }
     }
 
     private func refreshSystemColorScheme() {
@@ -591,5 +779,12 @@ final class TerminalSettings: ObservableObject {
             }
         }
         return result.sorted { $0.localizedCompare($1) == .orderedAscending }
+    }
+}
+
+private extension ColorScheme {
+    /// SwiftUI 深浅 → 终端主题外观（终端主题只用 light/dark 两档）
+    var terminalThemeAppearance: TerminalTheme.Appearance {
+        self == .dark ? .dark : .light
     }
 }

@@ -4,21 +4,11 @@ import SwiftUI
 
 /// Phase 2：RDP 原生 Tab 集成桥。
 ///
-/// - 开关：TERMFLOW_RDP_NATIVE=0 显式回退旧 sdl-freerdp 子进程路径（默认原生）；
-/// - openNativeTab：探针/证书验证通过后由 rdpLaunchRealSession 调用——
+/// - openNativeTab：证书验证通过后由 rdpLaunchRealSession 调用——
 ///   凭据/指纹/初始尺寸拼装 → RDPNativeSession 插入 openTabs；
 /// - 快照：RDP Tab 不持久化（远程会话不自动重连，与工作区恢复语义一致）。
 @MainActor
 enum RDPNativeBridge {
-    /// 原生渲染总开关（默认开；TERMFLOW_RDP_NATIVE=0 回退子进程路径）
-    static var isNativeEnabled: Bool {
-        if let raw = ProcessInfo.processInfo.environment["TERMFLOW_RDP_NATIVE"],
-           raw == "0" || raw.caseInsensitiveCompare("false") == .orderedSame {
-            return false
-        }
-        return true
-    }
-
     /// 主工作区可用尺寸（中央区占比估计）——v0.28.39 起仅作**兜底**：
     /// 正常路径由 RDP 宿主视图首次有效布局后上报实际尺寸再连接；该估算值只在
     /// 视图迟迟不可见（窗口最小化/无窗口）1.5s 后用于启动，避免连接悬空。
@@ -47,16 +37,6 @@ enum RDPNativeBridge {
                               fingerprint: String?,
                               holdStart: Bool = false,
                               onSession: ((RDPNativeSession) -> Void)? = nil) -> String? {
-        // 同配置的独立窗口会话：未结束 → 归还工作区并聚焦（同一会话，不重连）；
-        // 已结束 → 清理登记（避免遗留孤儿连接）
-        if let detached = appState.rdpDetachedSessions.values.first(where: { $0.config.id == config.id }) {
-            if !detached.isTerminalState {
-                appState.attachRDPSessionToWorkspace(detached)
-                return nil
-            }
-            appState.closeDetachedRDPSession(detached)
-        }
-
         // 已有同配置 Tab：
         // · 连接中/已连接 → 聚焦即可；
         // · 失败/已断开 → 原位替换为重新编排的新会话（v0.28.39：修复"失败后重试无反应"）
@@ -73,14 +53,27 @@ enum RDPNativeBridge {
             }
         }
 
+        // TF-RDP-RDPDR-02：会话级多共享目录。共享名在此按大小写不敏感去重，
+        // 旧单目录字段仅在多目录为空时迁移；空路径丢弃，非法路径保留给引擎如实报 FAILED。
+        let driveShares = RDPDriveMapping.resolveShares(
+            config.protoSettings.rdpDriveShares ?? [],
+            legacyPath: config.protoSettings.rdpDrivePath,
+            legacyReadOnly: config.protoSettings.rdpDriveReadOnly ?? false)
         let session = RDPNativeSession(config: config, username: username, domain: domain,
                                        password: password, fingerprint: fingerprint,
                                        initialSize: estimatedInitialSize,
                                        deferredStart: true,
                                        holdStart: holdStart,
-                                       fileClipboardEnabled: TerminalSettings.shared.rdpFileClipboardEnabled)
+                                       fileClipboardEnabled: TerminalSettings.shared.rdpFileClipboardEnabled,
+                                       audioEnabled: TerminalSettings.shared.rdpAudioOutputEnabled,
+                                       driveShares: driveShares,
+                                       driveReadOnly: config.protoSettings.rdpDriveReadOnly ?? false)
         session.onReconnect = { [weak appState] in
-            appState?.connect(config)
+            // 重连读取会话库中的最新配置（例如会话内新增的共享文件夹），
+            // 而不是打开标签时的旧值。
+            guard let appState else { return }
+            let latest = appState.store.sessions.first(where: { $0.id == config.id }) ?? config
+            appState.connect(latest)
         }
         appState.forwardRDPPhaseChanges(of: session)
         if let replacementIndex {

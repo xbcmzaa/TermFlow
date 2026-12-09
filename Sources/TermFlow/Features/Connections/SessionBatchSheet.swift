@@ -72,10 +72,15 @@ struct SessionBatchSheet: View {
             Rectangle().fill(TermFlowPalette.divider).frame(height: 1)
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    TermFlowSegmentedPicker(items: Mode.allCases, selection: $mode,
-                                            title: { $0.label }, icon: { $0.icon }) { item in
-                        item == .delete ? TermFlowPalette.statusError : nil
-                    }
+                    TermFlowStandardSegmentedPicker(
+                        segments: Mode.allCases.map {
+                            TermFlowSegment(item: $0,
+                                            title: $0.label,
+                                            systemImage: $0.icon,
+                                            tint: $0 == .delete
+                                                     ? TermFlowPalette.statusError : nil)
+                        },
+                        selection: $mode)
                     if mode == .credentials { credentialBar }
                     serverCard
                     if mode == .connect {
@@ -126,9 +131,14 @@ struct SessionBatchSheet: View {
 
     private var credentialBar: some View {
         HStack(spacing: 10) {
-            TermFlowSegmentedPicker(items: CredentialKind.allCases, selection: $credentialKind,
-                                    title: { $0.rawValue }, icon: { $0.icon })
-                .frame(width: 250)
+            TermFlowStandardSegmentedPicker(
+                segments: CredentialKind.allCases.map {
+                    TermFlowSegment(item: $0,
+                                    title: $0.rawValue,
+                                    systemImage: $0.icon)
+                },
+                selection: $credentialKind)
+            .frame(width: 250, alignment: .leading)
             Spacer()
             if ineligibleCount > 0 {
                 Text("\(ineligibleCount) 项认证方式不适用")
@@ -285,8 +295,8 @@ struct SessionBatchSheet: View {
                 } label: {
                     Image(systemName: revealPassword ? "eye.slash" : "eye")
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(TermFlowPalette.textSecondary)
                         .frame(width: 30, height: 30)
+                        .termFlowIconHover(cornerRadius: 5)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)

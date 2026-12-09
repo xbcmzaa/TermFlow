@@ -71,6 +71,7 @@ struct SessionEditorView: View {
         .onChange(of: model.config.host) { _, _ in testResult = nil }
         .onChange(of: model.portText) { _, _ in testResult = nil }
         .onChange(of: model.config.protoSettings.serialPath) { _, _ in testResult = nil }
+        .onAppear { migrateLegacyRDPDrivePathIfNeeded() }
     }
 
     // MARK: - 头部
@@ -124,12 +125,12 @@ struct SessionEditorView: View {
     // MARK: - 协议标签
 
     private var protocolTabs: some View {
-        TermFlowSegmentedPicker(
-            items: SessionProtocol.allCases,
-            selection: $selectedProtocol,
-            title: { $0.label },
-            icon: { protocolSymbol($0) }
-        )
+        TermFlowStandardSegmentedPicker(
+            segments: SessionProtocol.allCases.map {
+                TermFlowSegment(item: $0, title: $0.label,
+                                systemImage: protocolSymbol($0))
+            },
+            selection: $selectedProtocol)
         .help(selectedProtocol.label)
         .padding(.horizontal, 20)
         .padding(.bottom, 14)
@@ -170,10 +171,7 @@ struct SessionEditorView: View {
         card {
             cardHeader("连接信息", icon: "list.bullet.rectangle")
 
-            VStack(alignment: .leading, spacing: 5) {
-                fieldLabel("名称")
-                textInput("留空自动生成", text: $model.config.name, field: .name)
-            }
+            nameGroupRow()
 
             hostPortRow(hostPlaceholder: "10.0.1.21 或 example.com",
                         portPlaceholder: "22（默认）")
@@ -184,23 +182,38 @@ struct SessionEditorView: View {
             }
 
             VStack(alignment: .leading, spacing: 7) {
-                fieldLabel("认证方式")
-                LazyVGrid(columns: [
-                    GridItem(.flexible(), spacing: 10),
-                    GridItem(.flexible(), spacing: 10),
-                ], spacing: 10) {
-                    authOption(.password, icon: "lock.fill")
-                    authOption(.key, icon: "key.fill")
+                fieldLabel("身份")
+                sshIdentityPicker
+                if let identity = selectedIdentity {
+                    identitySummary(identity)
+                } else {
+                    hintText("不使用身份时，认证信息保存在本会话；推荐在「钥匙串」中创建可复用身份。")
                 }
             }
 
-            if model.config.auth == .password {
-                VStack(alignment: .leading, spacing: 5) {
-                    fieldLabel("登录密码")
-                    passwordInput(placeholder: model.isNew ? "留空则连接时输入，不保存" : "留空保持原密码")
+            if model.config.identityID == nil {
+                VStack(alignment: .leading, spacing: 7) {
+                    fieldLabel("认证方式")
+                    TermFlowStandardSegmentedPicker(
+                        segments: [
+                            TermFlowSegment(item: AuthMethod.password,
+                                            title: AuthMethod.password.label,
+                                            systemImage: "lock.fill"),
+                            TermFlowSegment(item: AuthMethod.key,
+                                            title: AuthMethod.key.label,
+                                            systemImage: "key.fill")
+                        ],
+                        selection: $model.config.auth)
                 }
-            } else {
-                sshKeySection
+
+                if model.config.auth == .password {
+                    VStack(alignment: .leading, spacing: 5) {
+                        fieldLabel("登录密码")
+                        passwordInput(placeholder: model.isNew ? "留空则连接时输入，不保存" : "留空保持原密码")
+                    }
+                } else {
+                    sshKeySection
+                }
             }
         }
     }
@@ -380,10 +393,7 @@ struct SessionEditorView: View {
         card {
             cardHeader("连接信息", icon: "network")
 
-            VStack(alignment: .leading, spacing: 5) {
-                fieldLabel("名称")
-                textInput("留空自动生成", text: $model.config.name, field: .name)
-            }
+            nameGroupRow()
 
             hostPortRow(hostPlaceholder: "192.168.1.1",
                         portPlaceholder: "23（默认）")
@@ -423,17 +433,7 @@ struct SessionEditorView: View {
         card {
             cardHeader("串口连接", icon: "cable.connector")
 
-            HStack(alignment: .top, spacing: 12) {
-                VStack(alignment: .leading, spacing: 5) {
-                    fieldLabel("名称")
-                    textInput("留空自动生成", text: $model.config.name, field: .name)
-                }
-                VStack(alignment: .leading, spacing: 5) {
-                    fieldLabel("分组")
-                    textInput("如：生产环境", text: $model.config.group, field: .group)
-                }
-                .frame(width: 170)
-            }
+            nameGroupRow()
 
             VStack(alignment: .leading, spacing: 5) {
                 fieldLabel("串口路径", required: true)
@@ -493,28 +493,10 @@ struct SessionEditorView: View {
         card {
             cardHeader("远程桌面连接", icon: "display")
 
-            VStack(alignment: .leading, spacing: 5) {
-                fieldLabel("名称")
-                textInput("留空自动生成", text: $model.config.name, field: .name)
-            }
+            nameGroupRow()
 
             hostPortRow(hostPlaceholder: "192.168.1.100",
                         portPlaceholder: "3389（默认）")
-
-            VStack(alignment: .leading, spacing: 5) {
-                fieldLabel("RDP 引擎")
-                HStack(spacing: 6) {
-                    Text("FreeRDP")
-                        .font(.system(size: 12))
-                        .foregroundStyle(TermFlowPalette.textPrimary)
-                    Text(RDPLauncher.isEngineAvailable ? "内置可用" : "未随包提供")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(RDPLauncher.isEngineAvailable ? TermFlowPalette.statusOK : TermFlowPalette.statusWarn)
-                }
-                .help(RDPLauncher.isEngineAvailable
-                      ? "使用随包内置的 FreeRDP 运行时，无需额外安装"
-                      : "未找到内置运行时；可执行 brew install freerdp 后使用系统安装版本")
-            }
 
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 5) {
@@ -530,39 +512,129 @@ struct SessionEditorView: View {
 
             VStack(alignment: .leading, spacing: 5) {
                 fieldLabel("登录密码")
-                passwordInput(placeholder: model.isNew ? "留空则连接时输入" : "留空保持原密码")
+                passwordInput(placeholder: rdpCredential == nil
+                              ? (model.isNew ? "留空则连接时输入" : "留空保持原密码")
+                              : "留空保持共享凭据密码")
             }
 
-            HStack(alignment: .top, spacing: 12) {
-                VStack(alignment: .leading, spacing: 5) {
-                    fieldLabel("分辨率")
-                    Menu {
-                        ForEach(Self.resolutions, id: \.value) { item in
-                            Button(item.label) { model.config.protoSettings.resolution = item.value }
-                        }
-                    } label: {
-                        TermFlowMenuLabel(title: Self.resolutionLabel(model.config.protoSettings.resolution))
-                    }
-                    .menuStyle(.button).buttonStyle(.plain)
-                    .menuIndicator(.hidden).clickableCursor()
+            VStack(alignment: .leading, spacing: 5) {
+                fieldLabel("凭据引用（可选）")
+                rdpCredentialPicker
+                if let credential = rdpCredential {
+                    hintText("密码将保存到凭据「\(credential.name)」，多个 RDP 会话可复用。")
                 }
-                VStack(alignment: .leading, spacing: 5) {
-                    fieldLabel("色彩深度")
-                    Menu {
-                        ForEach([16, 24, 32], id: \.self) { depth in
-                            Button("\(depth) 位") { model.config.protoSettings.colorDepth = depth }
-                        }
-                    } label: {
-                        TermFlowMenuLabel(title: "\(model.config.protoSettings.colorDepth) 位")
-                    }
-                    .menuStyle(.button).buttonStyle(.plain)
-                    .menuIndicator(.hidden).clickableCursor()
-                }
-                .frame(width: 150)
             }
 
-            hintText("使用内置 FreeRDP 引擎连接远程桌面；分辨率选择「连接时自适应」会跟随窗口大小。")
+            rdpDriveSharesSection
+
+            hintText("连接远程桌面；分辨率、缩放与多显示器等显示选项在连接后的工具栏「显示」面板中调整，"
+                     + "这里只保存连接参数。")
         }
+    }
+
+    // MARK: RDP 本地共享目录（TF-RDP-RDPDR-02）
+
+    private var rdpShares: [RDPDriveShare] {
+        model.config.protoSettings.rdpDriveShares ?? []
+    }
+
+    /// 编辑绑定（模型字段为 Optional 以兼容旧 JSON；空数组归一化为 nil）。
+    private var rdpSharesBinding: Binding<[RDPDriveShare]> {
+        Binding(
+            get: { model.config.protoSettings.rdpDriveShares ?? [] },
+            set: { model.config.protoSettings.rdpDriveShares = $0.isEmpty ? nil : $0 }
+        )
+    }
+
+    private var hasUnavailableRDPShare: Bool {
+        rdpShares.contains {
+            RDPDriveMapping.availability(forPath: $0.path) != .available
+        }
+    }
+
+    private var rdpDriveSharesSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                fieldLabel("本地共享目录")
+                Spacer(minLength: 8)
+                Text("\(rdpShares.count)/\(RDPDriveMapping.maxShares)")
+                    .font(.system(size: 10))
+                    .foregroundStyle(TermFlowPalette.textSecondary)
+                Button("添加目录…") { addRDPDriveShares() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(rdpShares.count >= RDPDriveMapping.maxShares)
+            }
+
+            if rdpShares.isEmpty {
+                Text("未共享。仅共享你显式添加的目录，不默认共享主目录或整盘。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(TermFlowPalette.textSecondary)
+                    .padding(.vertical, 2)
+            } else {
+                VStack(spacing: 6) {
+                    ForEach(rdpSharesBinding) { $share in
+                        rdpDriveShareRow($share)
+                    }
+                }
+            }
+
+            if hasUnavailableRDPShare {
+                Button("移除路径不可用的共享") { removeUnavailableRDPShares() }
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+            }
+
+            hintText("共享名会显示在 Windows 资源管理器中（大小写不敏感重名自动加 -2）。"
+                     + "连接后由 rdpdr 按添加顺序分配 deviceID（0 起），运行时映射状态见会话状态条。"
+                     + "每个目录可单独勾选只读；只读在 Rust 文件操作层强制拦截写/删/改/锁，不是 UI 假开关。"
+                     + "断开连接即卸载。")
+        }
+    }
+
+    private func rdpDriveShareRow(_ share: Binding<RDPDriveShare>) -> some View {
+        let availability = RDPDriveMapping.availability(forPath: share.wrappedValue.path)
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                TextField("共享名", text: share.shareName)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11))
+                    .frame(width: 168)
+                    .help("Windows 中可见的共享名；留空则按目录名自动生成")
+                Text(availability.title)
+                    .font(.system(size: 10))
+                    .foregroundStyle(availability == .available
+                                     ? TermFlowPalette.statusOK : TermFlowPalette.statusWarn)
+                Toggle("只读", isOn: share.readOnly)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 11))
+                    .help("只读映射：远端拒绝写入/删除/改名/锁")
+                Spacer(minLength: 6)
+                Button("更换…") {
+                    chooseRDPDriveDirectory(for: share.wrappedValue.id)
+                }
+                .controlSize(.small)
+                Button("移除") {
+                    removeRDPDriveShare(id: share.wrappedValue.id)
+                }
+                .controlSize(.small)
+            }
+            Text(share.wrappedValue.path)
+                .font(.system(size: 10))
+                .foregroundStyle(TermFlowPalette.textSecondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 7)
+                .fill(TermFlowPalette.controlBackground.opacity(0.55))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7)
+                .strokeBorder(TermFlowPalette.divider)
+        )
     }
 
     // MARK: VNC
@@ -570,6 +642,8 @@ struct SessionEditorView: View {
     private var vncConnectionCard: some View {
         card {
             cardHeader("VNC 远程桌面", icon: "display")
+
+            nameGroupRow()
 
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 5) {
@@ -599,11 +673,6 @@ struct SessionEditorView: View {
                 .frame(width: 150)
             }
 
-            VStack(alignment: .leading, spacing: 5) {
-                fieldLabel("名称")
-                textInput("留空自动生成", text: $model.config.name, field: .name)
-            }
-
             hostPortRow(hostPlaceholder: "192.168.1.100",
                         portPlaceholder: "5900（默认）")
 
@@ -615,12 +684,12 @@ struct SessionEditorView: View {
 
             VStack(alignment: .leading, spacing: 5) {
                 fieldLabel("连接模式")
-                TermFlowSegmentedPicker(
-                    items: [false, true],
-                    selection: $model.config.protoSettings.viewOnly,
-                    title: { $0 ? "只读观看" : "可交互" },
-                    icon: { $0 ? "eye" : "cursorarrow" }
-                )
+                Toggle(isOn: $model.config.protoSettings.viewOnly) {
+                    Text("只读观看（关闭为可交互）")
+                        .font(.system(size: 12))
+                }
+                .toggleStyle(.switch)
+                .controlSize(.small)
             }
 
             hintText("目标机需运行 VNC 服务端（如 TigerVNC / TightVNC，默认端口 5900）。")
@@ -684,11 +753,11 @@ struct SessionEditorView: View {
 
     private var optionalSummary: String {
         switch selectedProtocol {
-        case .ssh: return "分组 · 跳板机 · 登录命令 · 超时 · 备注"
-        case .telnet: return "终端行为与连接参数"
+        case .ssh: return "跳板机 · 代理 · 登录命令 · 超时 · 备注"
+        case .telnet: return "终端类型 · 超时 · 收藏"
         case .serial: return "数据位 / 停止位 / 校验位 / 流控"
-        case .rdp: return "分组 · 超时 · 网关 · 备注"
-        case .vnc: return "分组 · 超时 · 备注"
+        case .rdp: return "超时 · 网关 · 备注 · 收藏"
+        case .vnc: return "超时 · 备注 · 文件备用连接"
         }
     }
 
@@ -841,11 +910,6 @@ struct SessionEditorView: View {
     @ViewBuilder
     private var sshOptionalContent: some View {
         VStack(alignment: .leading, spacing: 6) {
-            fieldTitle("分组", icon: "folder")
-            textInput("如：生产环境（留空 = 未分组）", text: $model.config.group, field: .group)
-        }
-
-        VStack(alignment: .leading, spacing: 6) {
             fieldTitle("跳板机", icon: "arrow.triangle.branch")
             TermFlowMenuPicker(
                 items: [UUID?.none] + availableJumpHosts.map { Optional($0.id) },
@@ -857,6 +921,44 @@ struct SessionEditorView: View {
                 }
             )
             hintText("按顺序经过跳板机连接目标服务器；跳板机自身可再设跳板，形成多级跳板链。")
+        }
+
+        VStack(alignment: .leading, spacing: 6) {
+            fieldTitle("代理", icon: "network.badge.shield.half.filled")
+            Menu {
+                Button("直连（不使用代理）") {
+                    model.config.proxyMode = .direct
+                    model.config.proxyProfileID = nil
+                }
+                let profiles = appState.keychain.proxyProfiles.filter { $0.enabled }
+                if !profiles.isEmpty { Divider() }
+                ForEach(profiles) { profile in
+                    Button {
+                        model.config.proxyMode = .profile
+                        model.config.proxyProfileID = profile.id
+                    } label: {
+                        Text("\(profile.name) · \(profile.kind.label)")
+                    }
+                }
+            } label: {
+                TermFlowMenuLabel(title: proxySelectionTitle)
+            }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .clickableCursor()
+
+            hintText("代理只改变 SSH 的 TCP 到达路径；主机密钥仍按目标主机校验。存在跳板链时只有最外层跳板使用代理。")
+
+            if let profile = selectedProxyProfile {
+                if !profile.enabled {
+                    warningText("该代理配置已禁用，连接会明确报错（不会静默直连）。")
+                } else if !profile.validationIssues().isEmpty {
+                    warningText("代理配置不完整：\(profile.validationIssues().joined(separator: "；"))")
+                }
+            } else if model.config.proxyMode == .profile {
+                warningText("引用的代理配置已不存在，连接会明确报错。")
+            }
         }
 
         VStack(alignment: .leading, spacing: 6) {
@@ -927,11 +1029,6 @@ struct SessionEditorView: View {
 
     @ViewBuilder
     private var telnetOptionalContent: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            fieldTitle("分组", icon: "folder")
-            textInput("如：生产环境（留空 = 未分组）", text: $model.config.group, field: .group)
-        }
-
         HStack(alignment: .top, spacing: 12) {
             VStack(alignment: .leading, spacing: 6) {
                 fieldTitle("终端类型", icon: "terminal")
@@ -1040,11 +1137,6 @@ struct SessionEditorView: View {
 
     @ViewBuilder
     private var rdpOptionalContent: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            fieldTitle("分组", icon: "folder")
-            textInput("如：生产环境（留空 = 未分组）", text: $model.config.group, field: .group)
-        }
-
         HStack(alignment: .top, spacing: 12) {
             VStack(alignment: .leading, spacing: 6) {
                 fieldTitle("连接超时（ms）", icon: "clock")
@@ -1055,6 +1147,8 @@ struct SessionEditorView: View {
                 textInput("rdp-gateway.example.com", text: $model.config.protoSettings.gateway, field: .domain)
             }
         }
+
+        warningText("RDP 代理（HTTP / SOCKS5 / ProxyCommand）当前不可用：原生 RDP 引擎直连 TCP，没有代理通道。需要经代理访问时请改用 SSH 隧道或跳板机。")
 
         VStack(alignment: .leading, spacing: 6) {
             fieldTitle("备注", icon: "note.text")
@@ -1068,11 +1162,6 @@ struct SessionEditorView: View {
 
     @ViewBuilder
     private var vncOptionalContent: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            fieldTitle("分组", icon: "folder")
-            textInput("如：生产环境（留空 = 未分组）", text: $model.config.group, field: .group)
-        }
-
         VStack(alignment: .leading, spacing: 6) {
             fieldTitle("连接超时（ms）", icon: "clock")
             timeoutField
@@ -1267,6 +1356,22 @@ struct SessionEditorView: View {
         }
     }
 
+    /// 名称 + 分组：与 Netcatty 的「通用」信息同层，建会话时就能归组，
+    /// 不再埋在「高级选项」里；分组仍可在会话列表拖拽调整。
+    private func nameGroupRow() -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 5) {
+                fieldLabel("名称")
+                textInput("留空自动生成", text: $model.config.name, field: .name)
+            }
+            VStack(alignment: .leading, spacing: 5) {
+                fieldLabel("分组")
+                textInput("如：生产环境", text: $model.config.group, field: .group)
+            }
+            .frame(width: 170)
+        }
+    }
+
     private func hostPortRow(hostPlaceholder: String, portPlaceholder: String) -> some View {
         HStack(alignment: .top, spacing: 12) {
             VStack(alignment: .leading, spacing: 5) {
@@ -1367,33 +1472,117 @@ struct SessionEditorView: View {
         }
     }
 
-    private func authOption(_ method: AuthMethod, icon: String) -> some View {
-        let selected = model.config.auth == method
-        return Button {
-            model.config.auth = method
-        } label: {
-            HStack(spacing: 7) {
-                Image(systemName: icon)
-                    .font(.system(size: 11))
-                Text(method.label)
-                    .font(.system(size: 12))
-                Spacer(minLength: 0)
+    // MARK: - 钥匙串引用（TF-OPS-01 Phase 2）
+
+    private var selectedProxyProfile: OpsProxyProfile? {
+        guard model.config.proxyMode == .profile,
+              let id = model.config.proxyProfileID else { return nil }
+        return appState.keychain.proxyProfiles.first { $0.id == id }
+    }
+
+    private var proxySelectionTitle: String {
+        guard model.config.proxyMode == .profile else { return "直连" }
+        guard let profile = selectedProxyProfile else { return "代理（引用已失效）" }
+        return "\(profile.name) · \(profile.kind.label)"
+    }
+
+    private var selectedIdentity: OpsIdentity? {
+        guard let id = model.config.identityID else { return nil }
+        return appState.keychain.identities.first { $0.id == id }
+    }
+
+    private var sshIdentityPicker: some View {
+        Menu {
+            Button("不使用身份（本会话直接配置）") {
+                model.config.identityID = nil
             }
-            .foregroundStyle(selected ? TermFlowPalette.accent : TermFlowPalette.textSecondary)
-            .padding(.horizontal, 10)
-            .frame(height: 34)
-            .background(
-                RoundedRectangle(cornerRadius: 7)
-                    .fill(selected ? TermFlowPalette.accent.opacity(0.14) : TermFlowPalette.panelSubBackground)
+            if !appState.keychain.identities.isEmpty {
+                Divider()
+            }
+            ForEach(appState.keychain.identities) { identity in
+                Button {
+                    applyIdentity(identity)
+                } label: {
+                    Text("\(identity.name) · \(identity.username)")
+                }
+            }
+        } label: {
+            TermFlowMenuLabel(
+                title: selectedIdentity.map { "\($0.name) · \($0.username)" } ?? "不使用身份"
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: 7)
-                    .strokeBorder(selected ? TermFlowPalette.accent : TermFlowPalette.divider,
-                                  lineWidth: selected ? 1.2 : 1)
-            )
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain).clickableCursor()
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .clickableCursor()
+    }
+
+    private func applyIdentity(_ identity: OpsIdentity) {
+        model.config.identityID = identity.id
+        if model.config.username.trimmingCharacters(in: .whitespaces).isEmpty {
+            model.config.username = identity.username
+        }
+        switch identity.authType {
+        case .password:
+            model.config.auth = .password
+        case .key, .certificate, .agent:
+            model.config.auth = .key
+        }
+        // 身份接管凭据：清掉本会话的密钥/口令输入，避免复制
+        model.config.keyPath = ""
+        model.privateKeyText = ""
+        model.passwordInput = ""
+        model.keyPassphraseInput = ""
+    }
+
+    private func identitySummary(_ identity: OpsIdentity) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: identity.authType == .password ? "lock.fill" : "key.fill")
+                .font(.system(size: 10))
+                .foregroundStyle(TermFlowPalette.accent)
+            Text(identity.authLabel)
+                .font(.system(size: 11))
+                .foregroundStyle(TermFlowPalette.textSecondary)
+            Spacer(minLength: 0)
+            if identity.authType == .agent {
+                Text("当前 SSH 引擎不支持 Agent 签名")
+                    .font(.system(size: 10))
+                    .foregroundStyle(TermFlowPalette.statusWarn)
+            }
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 30)
+        .background(RoundedRectangle(cornerRadius: 7).fill(TermFlowPalette.panelSubBackground))
+    }
+
+    private var rdpCredential: OpsCredential? {
+        guard let id = model.config.rdpCredentialID else { return nil }
+        return appState.keychain.credentials.first { $0.id == id }
+    }
+
+    private var rdpCredentialPicker: some View {
+        Menu {
+            Button("不使用共享凭据（本会话保存）") {
+                model.config.rdpCredentialID = nil
+            }
+            let candidates = appState.keychain.credentials.filter { $0.kind == .rdpPassword }
+            if !candidates.isEmpty {
+                Divider()
+            }
+            ForEach(candidates) { credential in
+                Button {
+                    model.config.rdpCredentialID = credential.id
+                } label: {
+                    Text(credential.name)
+                }
+            }
+        } label: {
+            TermFlowMenuLabel(title: rdpCredential?.name ?? "本会话保存")
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .clickableCursor()
     }
 
     // MARK: - 协议切换与默认值
@@ -1499,6 +1688,72 @@ struct SessionEditorView: View {
         appState.store.sessions.filter { appState.canJump(via: $0, to: model.config) }
     }
 
+    /// 旧单目录配置在编辑器中显示为一行多共享目录（保存时清除旧字段）。
+    private func migrateLegacyRDPDrivePathIfNeeded() {
+        guard model.config.proto == .rdp else { return }
+        guard (model.config.protoSettings.rdpDriveShares ?? []).isEmpty,
+              let legacy = model.config.protoSettings.rdpDrivePath?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+              !legacy.isEmpty else { return }
+        let path = RDPDriveMapping.normalizedDirectoryPath(legacy) ?? legacy
+        model.config.protoSettings.rdpDriveShares = [
+            RDPDriveShare(shareName: RDPDriveMapping.shareName(forPath: path), path: path,
+                          readOnly: model.config.protoSettings.rdpDriveReadOnly ?? false)
+        ]
+        model.config.protoSettings.rdpDrivePath = nil
+        model.config.protoSettings.rdpDriveReadOnly = nil
+    }
+
+    private func addRDPDriveShares() {
+        let panel = NSOpenPanel()
+        panel.title = "选择要共享到 Windows 的目录"
+        panel.prompt = "共享此目录"
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = false
+        guard panel.runModal() == .OK else { return }
+
+        var shares = model.config.protoSettings.rdpDriveShares ?? []
+        var used = Set(shares.map { $0.shareName.lowercased() })
+        let readOnly = TerminalSettings.shared.rdpSharesReadOnlyByDefault
+        for url in panel.urls {
+            guard shares.count < RDPDriveMapping.maxShares else { break }
+            let path = RDPDriveMapping.normalizedDirectoryPath(url.path) ?? url.path
+            let base = RDPDriveMapping.shareName(forPath: path)
+            let name = RDPDriveMapping.uniqueShareName(base, used: &used)
+            shares.append(RDPDriveShare(shareName: name, path: path, readOnly: readOnly))
+        }
+        model.config.protoSettings.rdpDriveShares = shares.isEmpty ? nil : shares
+    }
+
+    private func chooseRDPDriveDirectory(for shareID: UUID) {
+        let panel = NSOpenPanel()
+        panel.title = "更换共享目录"
+        panel.prompt = "使用此目录"
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        var shares = model.config.protoSettings.rdpDriveShares ?? []
+        guard let index = shares.firstIndex(where: { $0.id == shareID }) else { return }
+        shares[index].path = RDPDriveMapping.normalizedDirectoryPath(url.path) ?? url.path
+        model.config.protoSettings.rdpDriveShares = shares
+    }
+
+    private func removeRDPDriveShare(id: UUID) {
+        let shares = (model.config.protoSettings.rdpDriveShares ?? []).filter { $0.id != id }
+        model.config.protoSettings.rdpDriveShares = shares.isEmpty ? nil : shares
+    }
+
+    private func removeUnavailableRDPShares() {
+        let shares = (model.config.protoSettings.rdpDriveShares ?? []).filter {
+            RDPDriveMapping.availability(forPath: $0.path) == .available
+        }
+        model.config.protoSettings.rdpDriveShares = shares.isEmpty ? nil : shares
+    }
+
     private func chooseKeyFile() {
         let panel = NSOpenPanel()
         panel.title = "选择私钥文件"
@@ -1521,22 +1776,12 @@ struct SessionEditorView: View {
     private static let flowOptions: [(value: String, label: String)] = [
         ("none", "无"), ("software", "软件（XON/XOFF）"), ("hardware", "硬件（RTS/CTS）"),
     ]
-    private static let resolutions: [(value: String, label: String)] = [
-        ("auto", "连接时自适应"), ("1280x720", "1280 × 720"),
-        ("1920x1080", "1920 × 1080"), ("2560x1440", "2560 × 1440"),
-        ("3840x2160", "3840 × 2160（4K）"),
-    ]
-
     private static func parityLabel(_ value: String) -> String {
         parityOptions.first(where: { $0.value == value })?.label ?? "无校验"
     }
 
     private static func flowLabel(_ value: String) -> String {
         flowOptions.first(where: { $0.value == value })?.label ?? "无"
-    }
-
-    private static func resolutionLabel(_ value: String) -> String {
-        resolutions.first(where: { $0.value == value })?.label ?? "连接时自适应"
     }
 
     private static func qualityLabel(_ value: String) -> String {

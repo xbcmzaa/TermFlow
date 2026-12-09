@@ -80,6 +80,8 @@ final class TerminalSession: ObservableObject, Identifiable {
     nonisolated let hostKeyDecider: @Sendable (HostKeyChallenge) async -> Bool
     /// 跳板连接计划（v0.7.0；默认直连，兼容既有调用方与测试）
     nonisolated let jumpPlan: SSHJumpPlan
+    /// TF-OPS-01 Phase 3：目标会话的代理路由（跳板链存在时仅最外层跳板使用代理）
+    nonisolated let proxyRoute: SSHProxyRoute
     nonisolated private let pump = PumpState()
 
     /// 工作区恢复的会话：不自动连接，等待用户点击连接
@@ -127,6 +129,8 @@ final class TerminalSession: ObservableObject, Identifiable {
     private struct OutputSubscription {
         let token: UUID
         var sink: (ArraySlice<UInt8>) -> Void
+        /// 每个 Surface 独立维护行首状态：多窗口订阅同一会话时互不影响
+        let timestamps = LineTimestampDecorator()
     }
     private var outputSinks: [OutputSubscription] = []
     /// 无任何订阅者时的 head 输出缓存（避免连接先于视图挂载导致黑屏）
@@ -151,8 +155,27 @@ final class TerminalSession: ObservableObject, Identifiable {
     var onEnded: ((TerminalSession) -> Void)?
     /// 多行本地命令编辑（按会话开关，默认关闭；开启时输入先进入本地编辑器）
     @Published var commandEditorEnabled = false
+    /// 终端输出每行时间戳（本地渲染，不写入远端；按会话配置 ID 记忆）
+    @Published var showLineTimestamps: Bool {
+        didSet {
+            UserDefaults.standard.set(showLineTimestamps,
+                                      forKey: Self.lineTimestampDefaultsKey(config.id))
+        }
+    }
+    private static func lineTimestampDefaultsKey(_ id: UUID) -> String {
+        "termflow.terminal.lineTimestamps.\(id.uuidString)"
+    }
     /// 命令编辑器可见时由视图注册：快捷命令等入口应先插入编辑器，而不是直写远端
     var commandEditorInsertHandler: ((String) -> Bool)?
+
+    // MARK: - 会话文本日志（TF-SESSION-LOGS）
+
+    /// 本次（或最近一次）日志文件；停止记录后仍保留，供访达定位。
+    @Published private(set) var sessionLogURL: URL?
+    @Published private(set) var sessionLogError: String?
+    private var sessionLogger: SessionTextLogger?
+    /// 本次连接是否已尝试过自动记录（避免重连时重复启动）。
+    private var sessionLogAutoStarted = false
 
     /// SSHClient 的生命周期完全由 run() 循环管理（局部变量，所有退出路径统一 close），
     /// 避免 non-Sendable 类型跨隔离域传递
@@ -178,12 +201,16 @@ final class TerminalSession: ObservableObject, Identifiable {
 
     init(config: SessionConfig, credentials: Credentials,
          hostKeyDecider: @Sendable @escaping (HostKeyChallenge) async -> Bool,
-         jumpPlan: SSHJumpPlan = .direct) {
+         jumpPlan: SSHJumpPlan = .direct,
+         proxyRoute: SSHProxyRoute = .direct) {
         self.config = config
         self.credentials = credentials
         self.hostKeyDecider = hostKeyDecider
         self.jumpPlan = jumpPlan
+        self.proxyRoute = proxyRoute
         self.title = config.displayName
+        self.showLineTimestamps = UserDefaults.standard.object(
+            forKey: Self.lineTimestampDefaultsKey(config.id)) as? Bool ?? false
         // P5：远程补全 exec 代理（常量：运行时经句柄动态判连接，无连接立即返回 nil）
         let handle = execHandle
         self.remoteExecProxy = { command in
@@ -221,8 +248,16 @@ final class TerminalSession: ObservableObject, Identifiable {
         outputBacklogBytes = 0
         guard !pending.isEmpty else { return }
         Self.log.notice("flush \(pending.count, privacy: .public) 段缓存输出到 token=\(token.uuidString, privacy: .public)")
+        let decorate = showLineTimestamps && !isAlternateScreen
+        let decorator = outputSinks.first(where: { $0.token == token })?.timestamps
         for chunk in pending {
-            sink(chunk[...])
+            let payload: [UInt8]
+            if decorate, let decorator {
+                payload = decorator.decorate(chunk)
+            } else {
+                payload = chunk
+            }
+            sink(payload[...])
         }
     }
 
@@ -303,6 +338,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         idleMonitorTask = nil
         idleWarningMessage = nil
         phase = .closed
+        stopSessionLogging()
         DiagnosticLog.notice(.ssh, event: "ssh_disconnected_by_user",
                              message: "SSH session closed by user",
                              correlation: config.id)
@@ -415,7 +451,8 @@ final class TerminalSession: ObservableObject, Identifiable {
                                    correlation: self.config.id,
                                    fields: [.count("attempt", attempt)])
 
-                let targetHop = SSHHop(config: config, credentials: credentials, hostKeyDecider: hostKeyDecider)
+                let targetHop = SSHHop(config: config, credentials: credentials,
+                                       hostKeyDecider: hostKeyDecider, proxy: proxyRoute)
                 await recordStep(.connecting)
                 await recordConnectLog("TCP 连接与 SSH 协议协商中…（首次可能需确认主机密钥）")
                 let conn = try await SSHConnectionFactory.connect(target: targetHop, plan: jumpPlan)
@@ -597,6 +634,14 @@ final class TerminalSession: ObservableObject, Identifiable {
         if error is CancellationError { return false }
         if error is HostKeyRejected { return false }
         if let jumpVerdict = shouldRetryJumpError(error) { return jumpVerdict }
+        if let proxyError = error as? SSHProxyError {
+            switch proxyError {
+            case .invalidRoute, .httpRejected, .socksRejected, .authenticationRequired, .commandFailed:
+                return false
+            case .connectFailed, .timedOut:
+                return true
+            }
+        }
         if let sshError = error as? SSHClientError {
             switch sshError {
             case .allAuthenticationOptionsFailed,
@@ -672,7 +717,14 @@ final class TerminalSession: ObservableObject, Identifiable {
         return "connection_error"
     }
 
-    private func setPhase(_ newPhase: Phase) { phase = newPhase }
+    private func setPhase(_ newPhase: Phase) {
+        phase = newPhase
+        if newPhase == .connected {
+            startSessionLoggingIfNeeded()
+        } else if newPhase == .closed {
+            stopSessionLogging()
+        }
+    }
     private func setFailureNeedsCredentials(_ value: Bool) { failureNeedsCredentials = value }
     private func shouldContinue() -> Bool { !userClosed }
     private func isUserClosed() -> Bool { userClosed }
@@ -755,6 +807,8 @@ final class TerminalSession: ObservableObject, Identifiable {
         }
     }
     private func emit(_ bytes: [UInt8]) {
+        // 会话日志记录服务器原始输出（含 ANSI），与终端展示同一份字节流。
+        sessionLogger?.append(bytes)
         guard !outputSinks.isEmpty else {
             // 无订阅者（Surface 尚未挂载/全部释放）：缓存 head 输出
             //（片段数 + 字节数双重上限，防高频 cat 大文件等场景内存失控）
@@ -764,8 +818,16 @@ final class TerminalSession: ObservableObject, Identifiable {
             return
         }
         // 快照遍历：分发期间即使有订阅增删也不会漏发/重发本段
-        for subscription in outputSinks {
-            subscription.sink(bytes[...])
+        let decorate = showLineTimestamps && !isAlternateScreen
+        for index in outputSinks.indices {
+            let payload: [UInt8]
+            if decorate {
+                payload = outputSinks[index].timestamps.decorate(bytes)
+            } else {
+                outputSinks[index].timestamps.reset()
+                payload = bytes
+            }
+            outputSinks[index].sink(payload[...])
         }
     }
 
@@ -791,8 +853,68 @@ final class TerminalSession: ObservableObject, Identifiable {
         outputBacklogBytes -= droppedBytes
         outputBacklog.removeFirst(dropCount)
     }
+
+    // MARK: - 会话文本日志
+
+    /// 自动记录：仅在设置中开启 SSH 会话日志时尝试一次。
+    private func startSessionLoggingIfNeeded() {
+        guard !sessionLogAutoStarted,
+              TerminalSettings.shared.sessionLogsEnabled,
+              sessionLogger == nil else { return }
+        sessionLogAutoStarted = true
+        startSessionLogging()
+    }
+
+    func startSessionLogging() {
+        guard sessionLogger == nil, !isEnded else { return }
+        let store = ConnectionLogStore.shared
+        let url = store.newLogURL(kind: .ssh, config: config, ext: "log")
+        do {
+            try store.ensureDirectory(url.deletingLastPathComponent())
+            let logger = try SessionTextLogger(url: url)
+            logger.onError = { [weak self] error in
+                self?.sessionLogError = "会话日志写入失败：\(error.localizedDescription)"
+            }
+            sessionLogger = logger
+            sessionLogURL = url
+            sessionLogError = nil
+            let startedAt = Date()
+            ConnectionLogArchive.writeSessionMetadata(for: url, config: config, startedAt: startedAt)
+            store.registerActive(url)
+            DiagnosticLog.notice(.ssh, event: "session_log_started",
+                                 message: url.path, correlation: config.id)
+        } catch {
+            sessionLogError = "无法开始会话日志：\(error.localizedDescription)"
+        }
+    }
+
+    func stopSessionLogging() {
+        guard let logger = sessionLogger else { return }
+        sessionLogger = nil
+        let url = logger.url
+        let endedAt = Date()
+        ConnectionLogStore.shared.unregisterActive(url)
+        logger.finish { [weak self] in
+            ConnectionLogArchive.finalizeSessionMetadata(for: url, endedAt: endedAt)
+            guard let self else { return }
+            DiagnosticLog.notice(.ssh, event: "session_log_finished",
+                                 message: url.path, correlation: self.config.id)
+            ConnectionLogStore.shared.pruneInBackground()
+        }
+    }
+
+    /// 在访达中定位日志；尚未生成时打开该会话的日志目录。
+    func revealSessionLog() {
+        if let sessionLogURL {
+            ConnectionLogStore.shared.reveal(sessionLogURL)
+        } else {
+            ConnectionLogStore.shared.openSessionDirectory(kind: .ssh, config: config)
+        }
+    }
+
     private func fireEnded() {
         runTask = nil
+        stopSessionLogging()
         onEnded?(self)
     }
 }
@@ -858,4 +980,103 @@ private final class PumpState: @unchecked Sendable {
 /// 引用置空由 TerminalSession 退出路径统一执行（clearWriter 旁），与 remoteExecProxy 同步。
 final class RemoteExecHandle: @unchecked Sendable {
     nonisolated(unsafe) var client: SSHClient?
+}
+
+// MARK: - 终端输出行时间戳（本地渲染）
+
+/// 在每个输出行首插入暗色 `[HH:mm:ss]`。
+/// - 只改本地显示字节流，不写入远端、不进入会话日志；
+/// - 独立于每个 Surface，多个窗口订阅同一会话互不影响；
+/// - 跳过 ANSI 序列内部，避免把时间戳插进 CSI/OSC 控制串；
+/// - 备用屏（vim/top 等）由 TerminalSession 直接旁路，防止破坏全屏程序。
+final class LineTimestampDecorator {
+    private enum AnsiState { case normal, escape, csi, osc, oscEscape }
+
+    private var atLineStart = true
+    private var ansiState: AnsiState = .normal
+    private var cachedSecond = -1
+    private var cachedPrefix: [UInt8] = []
+
+    private let formatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
+
+    /// 关闭时间戳后等待下一次换行，避免在行中间突然插入标记
+    func reset() {
+        atLineStart = false
+        ansiState = .normal
+    }
+
+    func decorate(_ bytes: [UInt8]) -> [UInt8] {
+        guard !bytes.isEmpty else { return bytes }
+        var output: [UInt8] = []
+        output.reserveCapacity(bytes.count + 24)
+
+        for byte in bytes {
+            switch ansiState {
+            case .normal:
+                // 换行 / 回车无论当前是否在行首都要更新状态
+                if byte == 0x0A {
+                    output.append(byte)
+                    atLineStart = true
+                    continue
+                }
+                if byte == 0x0D {
+                    // 回车重绘（进度条等）不重复打时间戳
+                    output.append(byte)
+                    atLineStart = false
+                    continue
+                }
+                if byte == 0x1B {
+                    if atLineStart {
+                        output.append(contentsOf: timestampPrefix())
+                        atLineStart = false
+                    }
+                    output.append(byte)
+                    ansiState = .escape
+                    continue
+                }
+                if atLineStart, byte >= 0x20, byte != 0x7F {
+                    output.append(contentsOf: timestampPrefix())
+                    atLineStart = false
+                }
+                output.append(byte)
+
+            case .escape:
+                output.append(byte)
+                if byte == 0x5B { ansiState = .csi }
+                else if byte == 0x5D { ansiState = .osc }
+                else { ansiState = .normal }
+
+            case .csi:
+                output.append(byte)
+                // CSI 终止字节：0x40...0x7E
+                if byte >= 0x40, byte <= 0x7E { ansiState = .normal }
+
+            case .osc:
+                output.append(byte)
+                if byte == 0x07 { ansiState = .normal }
+                else if byte == 0x1B { ansiState = .oscEscape }
+
+            case .oscEscape:
+                output.append(byte)
+                ansiState = (byte == 0x5C) ? .normal : .osc
+            }
+        }
+        return output
+    }
+
+    private func timestampPrefix() -> [UInt8] {
+        let now = Date()
+        let second = Int(now.timeIntervalSince1970)
+        if second != cachedSecond {
+            cachedSecond = second
+            let stamp = "\u{1B}[2m[\(formatter.string(from: now))]\u{1B}[0m "
+            cachedPrefix = Array(stamp.utf8)
+        }
+        return cachedPrefix
+    }
 }

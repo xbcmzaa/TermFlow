@@ -5,128 +5,6 @@ import AppKit
 import SwiftUI
 @testable import TermFlow
 
-// MARK: - RDP 认证改造 P0：安全整改证据测试
-//
-// 覆盖用户确认的三条红线：
-// 1) 命令行参数不得含明文密码（/from-stdin 替代 /p:）
-// 2) 不得无条件信任证书（/cert:tofu 替代 /cert:ignore）
-// 3) SecretStore 加密语义（AES-GCM 标签校验/nonce 唯一/密钥隔离/文件权限）
-//
-// 真实服务器端到端证据（stdin 凭据送达 → NLA 拒绝分类；TOFU 首存/再匹配；
-// argv 无密码的 ps 实证）见 docs/RDP_AUTH_P0_REPORT.md 附录。
-
-@MainActor
-struct RDPAuthP0Tests {
-
-    private func makeConfig() -> SessionConfig {
-        var config = SessionConfig()
-        config.name = "P0 测试机"
-        config.host = "192.0.2.10"
-        config.port = 3389
-        config.username = "administrator"
-        config.proto = .rdp
-        config.protoSettings.domain = "WORKGROUP"
-        return config
-    }
-
-    // MARK: 红线 1：命令行无明文密码
-
-    @Test("RDP 参数：密码绝不进 argv（/from-stdin 替代 /p:）")
-    func argumentsNeverContainPassword() {
-        let config = makeConfig()
-        let args = RDPLauncher.arguments(for: config)
-        // 结构断言：走 stdin 通道
-        #expect(args.contains("/from-stdin"))
-        #expect(!args.contains { $0.hasPrefix("/p:") })
-        // 纵深断言：即便未来有人加回密码参数，模板密码也不应出现在任何参数里
-        let secretMarker = "P0-Secret-密码-9b7c"
-        #expect(!args.contains { $0.contains(secretMarker) })
-        // 用户名/域（非机密，配置可见信息）仍正常传递
-        #expect(args.contains("/u:administrator"))
-        #expect(args.contains("/d:WORKGROUP"))
-    }
-
-    @Test("RDP 启动接线：stdin 管道承载密码（替身引擎端到端）")
-    func launchWritesPasswordToStdinOnly() async throws {
-        let config = makeConfig()
-        // /bin/cat 替身：真实 Process 接线全流程（stdin 管道写入、stderr 管道捕获、
-        // terminationHandler 分类）而不触发网络连接；cat 回显 stdin→stdout(null)、
-        // 对 RDP 参数报 "No such file"→stderr→退出码 1（macOS 自带 /bin/cat）
-        let cat = URL(fileURLWithPath: "/bin/cat")
-        let launcher = RDPLauncher(config: config, executableURL: cat)
-        let secret = "P0-stdin-only-7f3a"
-        let error = launcher.launch(password: secret)
-        #expect(error == nil, "替身引擎应能启动：\(error ?? "")")
-
-        // 密码只经 stdin 管道（cat 之外无通道携带它）——argv 证据
-        let args = launcher.lastLaunchArguments
-        #expect(args.contains("/from-stdin"))
-        #expect(!args.contains { $0.contains(secret) })
-
-        // 等替身进程退出（避免悬挂进程泄漏到后续测试）
-        let deadline = Date().addingTimeInterval(5)
-        while launcher.isRunning && Date() < deadline {
-            try? await Task.sleep(for: .milliseconds(20))
-        }
-        #expect(!launcher.isRunning, "替身进程应在超时前退出")
-    }
-
-    // MARK: 红线 2：证书策略
-
-    @Test("RDP 证书：P2 起显式信任决策（deny 兜底 + 无条件信任/常规 tofu 均移除）")
-    func certificatePolicyIsPinnedOrDenyNotIgnore() {
-        // v0.28.13 P2：常规会话无钉指纹 → /cert:deny（系统信任证书静默通过、
-        // 未信任证书干净拒绝——首次信任经 TermFlow 证书卡决策后改指纹钉死）。
-        // （P0 过渡期曾用 /cert:tofu；P2 起 tofu 仅存在于探针（收割）与 legacy 回退）
-        let args = RDPLauncher.arguments(for: makeConfig())
-        #expect(args.contains("/cert:deny"), "未信任证书应被干净拒绝（默认不信任）")
-        #expect(!args.contains("/cert:tofu"), "常规会话不再自动信任（TOFU 已由原生证书卡接管）")
-        #expect(!args.contains("/cert:ignore"), "不得无条件信任任意证书")
-        #expect(!args.contains { $0.contains("cert:ignore") })
-    }
-
-    // MARK: 退出分类（错误归因纪律）
-
-    @Test("RDP 退出分类：凭据被拒按实证标记识别")
-    func classifyCredentialsRejected() {
-        // 实测 192.0.2.10 错误密码的 stderr（2026-11-09，见 P0 报告附录）
-        let stderr = [
-            "[ERROR][com.freerdp.core] - [nla_recv_pdu]: ERRCONNECT_LOGON_FAILURE [0x00020014]",
-            "[ERROR][com.freerdp.client.SDL] - [handleShow]: ERRCONNECT_LOGON_FAILURE [0x00020014]",
-            "Logon failed.",
-        ]
-        #expect(RDPLauncher.classify(terminationReason: .uncaughtSignal, exitStatus: 134,
-                                     stderrLines: stderr) == .credentialsRejected)
-    }
-
-    @Test("RDP 退出分类：TOFU 首连模板告警不误判为失败")
-    func classifyTofuBoilerplateIsNotFailure() {
-        // 首连 TOFU 自动接受时 stderr 的吓人模板（实证输出）——不该改变分类依据，
-        // 但无 ERRCONNECT 凭据/安全码 + 非零退出 → connectFailed（如实不归因密码）
-        let boilerplate = [
-            "[ERROR][com.freerdp.crypto] - [tls_print_new_certificate_warn]: The host key for 192.0.2.10:3389 has changed",
-            "[ERROR][com.freerdp.crypto] - [tls_print_new_certificate_warn]: IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!",
-            "[ERROR][com.freerdp.crypto] - [tls_print_new_certificate_warn]: Host key verification failed.",
-        ]
-        #expect(RDPLauncher.classify(terminationReason: .exit, exitStatus: 0,
-                                     stderrLines: boilerplate) == .exitedCleanly)
-    }
-
-    @Test("RDP 退出分类：取消/正常/未分类失败")
-    func classifyExitStates() {
-        #expect(RDPLauncher.classify(terminationReason: .uncaughtSignal, exitStatus: SIGTERM,
-                                     stderrLines: []) == .cancelled)
-        #expect(RDPLauncher.classify(terminationReason: .exit, exitStatus: 0,
-                                     stderrLines: []) == .exitedCleanly)
-        // 未分类失败（网络断开等）→ connectFailed，不冒充凭据错误（红线 5）
-        #expect(RDPLauncher.classify(terminationReason: .uncaughtSignal, exitStatus: 134,
-                                     stderrLines: ["some transport error"]) == .connectFailed)
-        // TLS/安全协商失败单独归类（证书问题主要落点）
-        #expect(RDPLauncher.classify(terminationReason: .uncaughtSignal, exitStatus: 134,
-                                     stderrLines: ["ERRCONNECT_SECURITY_NEGO_CONNECT_FAILED [0x0000000C]"]) == .securityNegotiationFailed)
-    }
-}
-
 // MARK: - v0.28.14 设置窗口 macOS 27 系统设置形态（真实 AppDelegate 链路）
 
 @MainActor
@@ -334,6 +212,92 @@ struct GeneralSettingsBehaviorTests {
         #expect(shared.accentTintColor != nil, "预设强调色应产生场景 tint")
         shared.accent = "system"
         #expect(shared.accentTintColor == nil, "跟随系统时不应覆盖系统强调色")
+    }
+
+    /// RDP 设置合并（原「RDP」「RDP 显示」两组 → 一组）后，全部键位读取/写回保持不变。
+    @Test("RDP 合并后全部设置键保持读写（旧配置不失效）")
+    func mergedRDPSettingsKeepAllKeys() throws {
+        let suiteName = "termflow-rdp-settings-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // 旧版本已写入的键值（合并前后键名不变）
+        defaults.set("1920x1080", forKey: "app.connections.rdpResolution")
+        defaults.set(false, forKey: "app.connections.rdpFileClipboard")
+        defaults.set(false, forKey: "app.connections.rdpAudioOutput")
+        defaults.set(true, forKey: "app.rdp.readOnly")
+        defaults.set(false, forKey: "app.rdp.clipboardSync")
+        defaults.set("mac", forKey: "app.rdp.keyboardMode")
+        defaults.set("windowsApp", forKey: "app.rdp.openMode")
+        defaults.set(true, forKey: "app.rdp.sharesReadOnlyByDefault")
+        defaults.set(false, forKey: "app.rdp.autoResolution")
+        defaults.set(1280, forKey: "app.rdp.dynamicMaxDimension")
+        defaults.set(175, forKey: "app.rdp.uiScale")
+        defaults.set("original", forKey: "app.rdp.zoom")
+
+        let settings = TerminalSettings(defaults: defaults)
+        #expect(settings.rdpDefaultResolution == "1920x1080")
+        #expect(settings.rdpFileClipboardEnabled == false)
+        #expect(settings.rdpAudioOutputEnabled == false)
+        #expect(settings.rdpReadOnly)
+        #expect(settings.rdpClipboardSync == false)
+        #expect(settings.rdpKeyboardMode == "mac")
+        #expect(settings.rdpOpenMode == "windowsApp")
+        #expect(settings.rdpSharesReadOnlyByDefault)
+        #expect(settings.rdpAutoResolution == false)
+        #expect(settings.rdpDynamicMaxDimension == 1280)
+        #expect(settings.rdpUIScalePercent == 175)
+        #expect(settings.rdpZoomMode == "original")
+
+        // didSet 仍写回原键
+        settings.rdpZoomMode = "fill"
+        settings.rdpUIScalePercent = 150
+        #expect(defaults.string(forKey: "app.rdp.zoom") == "fill")
+        #expect(defaults.integer(forKey: "app.rdp.uiScale") == 150)
+    }
+
+    /// 日志默认值：SSH / 本机终端默认记录且会话内无开关；RDP 录屏默认不开启。
+    /// 旧用户显式关闭过的键值继续生效（不强行改回开启），两个终端开关相互独立。
+    @Test("日志默认行为与旧配置迁移：SSH/本机默认记录，RDP 录屏默认关闭")
+    func loggingDefaultsRespectLegacyOptOut() throws {
+        let suiteName = "termflow-logging-defaults-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // 新安装 / 未设置过：SSH 与本地终端默认记录，RDP 录屏默认关闭
+        let defaultSettings = TerminalSettings(defaults: defaults)
+        #expect(defaultSettings.sessionLogsEnabled)
+        #expect(defaultSettings.localTerminalLoggingEnabled)
+        #expect(defaultSettings.rdpAutoRecord == false)
+
+        // 旧版只有全局开关且显式关闭：迁移为本机终端也关闭，避免升级后擅自记录
+        defaults.set(false, forKey: "logs.session.enabled")
+        let legacyOptOut = TerminalSettings(defaults: defaults)
+        #expect(legacyOptOut.sessionLogsEnabled == false)
+        #expect(legacyOptOut.localTerminalLoggingEnabled == false)
+
+        // 两个开关相互独立：只重新开启本机终端时，SSH 仍保持用户的关闭选择
+        legacyOptOut.localTerminalLoggingEnabled = true
+        #expect(defaults.bool(forKey: "localTerminal.logging"))
+        let localOnly = TerminalSettings(defaults: defaults)
+        #expect(localOnly.sessionLogsEnabled == false)
+        #expect(localOnly.localTerminalLoggingEnabled)
+
+        // 设置页重新开启 SSH 后写回旧键，下次启动继续生效
+        localOnly.sessionLogsEnabled = true
+        #expect(defaults.bool(forKey: "logs.session.enabled"))
+        #expect(TerminalSettings(defaults: defaults).sessionLogsEnabled)
+
+        // 旧版本只关闭本机终端时，SSH 默认值不受影响
+        defaults.removeObject(forKey: "logs.session.enabled")
+        defaults.set(false, forKey: "localTerminal.logging")
+        let localOptOut = TerminalSettings(defaults: defaults)
+        #expect(localOptOut.sessionLogsEnabled)
+        #expect(localOptOut.localTerminalLoggingEnabled == false)
+
+        // RDP 录屏旧键开启时仍尊重用户选择
+        defaults.set(true, forKey: "app.rdp.autoRecord")
+        #expect(TerminalSettings(defaults: defaults).rdpAutoRecord)
     }
 }
 

@@ -32,11 +32,9 @@ struct BroadcastTargetButton: View {
                         .font(.system(size: 10, weight: .semibold).monospacedDigit())
                 }
             }
-            .foregroundStyle(isOn ? TermFlowPalette.accent : TermFlowPalette.textSecondary)
             .padding(.horizontal, isOn ? 5 : 0)
             .frame(minWidth: 22, minHeight: 22)
-            .background(isOn ? TermFlowPalette.accent.opacity(0.14) : Color.clear)
-            .clipShape(RoundedRectangle(cornerRadius: 4))
+            .termFlowIconHover(isActive: isOn, cornerRadius: 4)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

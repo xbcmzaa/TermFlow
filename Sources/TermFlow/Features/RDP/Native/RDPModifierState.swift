@@ -33,6 +33,12 @@ struct RDPModifierState {
         return events
     }
 
+    /// 重新按下当前仍处于按下状态的修饰键（组合键发送后恢复物理状态）。
+    /// 不改变内部集合：这些键本来就记录为已按下。
+    func reassert() -> [Event] {
+        sentScancodes.map { Event(down: true, scancode: $0) }
+    }
+
     /// 释放全部已发送的修饰键（失焦/断开）
     mutating func releaseAll() -> [Event] {
         let events = sentScancodes.map { Event(down: false, scancode: $0) }

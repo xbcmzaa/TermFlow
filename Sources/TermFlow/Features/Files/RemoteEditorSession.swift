@@ -330,7 +330,8 @@ final class RemoteEditorSession: ObservableObject {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
             let stamp = ISO8601DateFormatter().string(from: Date())
                 .replacingOccurrences(of: ":", with: "-")
-            let url = dir.appendingPathComponent("\(fileName).\(stamp).rec")
+            let safeName = TransferManager.safeLocalComponent(fileName, fallback: "untitled")
+            let url = dir.appendingPathComponent("\(safeName).\(stamp).rec")
             try content.write(to: url, atomically: true, encoding: .utf8)
             return url
         } catch {

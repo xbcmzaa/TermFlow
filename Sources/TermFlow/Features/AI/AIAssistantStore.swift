@@ -19,6 +19,27 @@ final class AIAssistantStore: ObservableObject {
     @Published private(set) var conversations: [Conversation]
     @Published private(set) var activeConversationID: UUID
     @Published var draft: String = ""
+    /// RDP 截图待发送上下文：仅在内存中，发送时随本轮消息一起交给模型。
+    @Published private(set) var pendingVisionImage: Data?
+    /// 截图来源（按对话记忆）：用于右侧面板的「重新截屏」入口。
+    @Published private(set) var visionSources: [UUID: VisionCaptureSource] = [:]
+
+    struct VisionCaptureSource: Equatable, Sendable {
+        let sessionID: UUID
+        let title: String
+    }
+
+    var activeVisionSource: VisionCaptureSource? {
+        visionSources[activeConversationID]
+    }
+
+    /// 当前对话是否已经带过读屏截图（用于继续追问时保留视觉上下文）。
+    var activeConversationHasVisionImage: Bool {
+        guard let conversation = conversations.first(where: { $0.id == activeConversationID }) else {
+            return false
+        }
+        return conversation.messages.contains { $0.imagePNG != nil }
+    }
     /// 数据库读写失败提示（不静默丢失）；不包含聊天内容
     @Published private(set) var persistenceFailureMessage: String?
     /// 仅用于驱动 UI 重绘；具体生成上下文按 conversationID 隔离
@@ -273,7 +294,42 @@ final class AIAssistantStore: ObservableObject {
     }
 
     var canSend: Bool {
-        !isGenerating && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !isGenerating
+            && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || pendingVisionImage != nil)
+    }
+
+    // MARK: 右侧 AI 面板接入 RDP 读屏
+
+    /// 把截图挂到当前对话的下一轮输入。截图只驻留内存，不会写库。
+    /// - Returns: 当前正在生成时返回 false，由调用方向用户提示。
+    @discardableResult
+    func attachVision(imagePNG: Data,
+                      prompt: String,
+                      sessionID: UUID,
+                      sessionTitle: String) -> Bool {
+        guard !isGenerating else { return false }
+        pendingVisionImage = imagePNG
+        visionSources[activeConversationID] = VisionCaptureSource(
+            sessionID: sessionID,
+            title: sessionTitle
+        )
+        draft = prompt
+        return true
+    }
+
+    func clearPendingVision() {
+        pendingVisionImage = nil
+    }
+
+    /// 由右侧面板发起重新截屏；真正的截图动作由对应 RDP 会话响应通知完成。
+    func requestVisionRecapture(region: Bool) {
+        guard let source = activeVisionSource else { return }
+        NotificationCenter.default.post(
+            name: .termFlowRDPVisionCaptureRequested,
+            object: nil,
+            userInfo: ["sessionID": source.sessionID, "region": region]
+        )
     }
 
     // MARK: 对话管理
@@ -312,6 +368,7 @@ final class AIAssistantStore: ObservableObject {
         cancelGeneration(in: id, markCancelled: false)
         onConversationDeleted?(id)
         pruneServerConversationMap(for: id)
+        visionSources.removeValue(forKey: id)
         conversations.removeAll { $0.id == id }
         if activeConversationID == id, let first = conversations.first {
             setActiveConversation(first.id)
@@ -337,6 +394,8 @@ final class AIAssistantStore: ObservableObject {
         }
         serverConversationMap.removeAll()
         persistedConversationIDs.removeAll()
+        visionSources.removeAll()
+        pendingVisionImage = nil
         conversations = [Conversation()]
         setActiveConversation(conversations[0].id)
         draft = ""
@@ -381,6 +440,8 @@ final class AIAssistantStore: ObservableObject {
     private func setActiveConversation(_ id: UUID) {
         activeConversationID = id
         defaults.set(id.uuidString, forKey: Self.activeConversationKey)
+        // 截图上下文不跨对话携带，避免把上一台的画面误发到新对话
+        pendingVisionImage = nil
     }
 
     /// 从后台任务入口切回指定对话（只切换激活对话，不取消任何运行中的任务）
@@ -443,6 +504,26 @@ final class AIAssistantStore: ObservableObject {
 
     func contextUsage(for conversationID: UUID) -> AIContextUsage? {
         contextUsages[conversationID]
+    }
+
+    /// 把统一对话历史转换为视觉请求轮次。
+    /// 只有本轮用户消息携带截图；历史文本保留，避免每轮重复上传旧图。
+    private func makeVisionHistory(history: [AIChatMessage],
+                                   userText: String,
+                                   image: Data) -> [AIVisionTurn] {
+        var turns: [AIVisionTurn] = history.compactMap { message in
+            switch message.role {
+            case .system:
+                return nil
+            case .user:
+                return AIVisionTurn(role: .user, text: message.content, imagePNG: nil)
+            case .assistant:
+                guard !message.content.isEmpty else { return nil }
+                return AIVisionTurn(role: .assistant, text: message.content, imagePNG: nil)
+            }
+        }
+        turns.append(AIVisionTurn(role: .user, text: userText, imagePNG: image))
+        return turns
     }
 
     /// Phase 12-C：按「最近完整消息 + 较早消息摘要 + 任务摘要」组织模型输入。
@@ -525,101 +606,118 @@ final class AIAssistantStore: ObservableObject {
 
     /// 未配置服务提供方/模型时只做本地记录，并明确提示，不伪造模型输出。
     func send(provider: AIProviderConfig?, model: AIModelConfig?) {
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !isGenerating else { return }
+        var text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (!text.isEmpty || pendingVisionImage != nil), !isGenerating else { return }
+        if text.isEmpty, pendingVisionImage != nil {
+            text = "请分析这张远程桌面截图，指出当前界面或报错的问题，并给出下一步操作建议。"
+        }
         let conversationID = activeConversationID
         guard let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
 
         guard let provider, let model else {
-            let user = Message(role: .user, content: text)
+            let user = Message(role: .user, content: text, imagePNG: pendingVisionImage)
             let notice = Message(
                 role: .system,
                 content: "尚未配置 AI 模型。请在「设置 › AI 服务」中添加服务提供方与模型后重试。"
             )
             conversations[index].messages.append(contentsOf: [user, notice])
             if conversations[index].title == "新对话" {
-                conversations[index].title = String(text.prefix(18))
+                let titleSource = text.isEmpty ? "RDP 截图" : text
+                conversations[index].title = String(titleSource.prefix(18))
             }
             conversations[index].updatedAt = Date()
             draft = ""
+            pendingVisionImage = nil
             persistNewMessages([user, notice], conversationID: conversationID)
             return
         }
 
+        // RDP 读屏：本轮或本对话已有截图时走视觉请求，跳过服务器目标/工具链路。
+        let pendingImage = pendingVisionImage
+        let latestImage = pendingImage
+            ?? conversations[index].messages.last(where: { $0.role == .user && $0.imagePNG != nil })?.imagePNG
+        let usesVision = latestImage != nil
+
         // Phase 11：发送前自动识别目标服务器。
         // 多候选且用户未明确时只询问，不自行选择；无服务器时保持普通聊天。
-        if conversations[index].targetConfigIDs.isEmpty, let resolveTarget {
-            switch resolveTarget(conversationID) {
-            case .resolved(let target):
-                setTargetServer(target.configID)
-            case .needsChoice(let candidates):
-                let names = candidates.prefix(3).map(\.displayName).joined(separator: "、")
-                appendSystemMessage(
-                    "检测到 \(candidates.count) 台已连接的服务器（\(names)），请先明确要操作哪一台后再发送。",
-                    to: conversationID
-                )
-                targetSelectionPrompt = conversationID
-                return
-            case .conversationTargetUnavailable(let reason):
-                appendSystemMessage("无法执行服务器操作：\(reason)", to: conversationID)
-                return
-            case .none:
-                break
-            }
-        }
-
-        // 服务器上下文：只有已确认且仍有效的授权才注入；否则按普通对话发送
+        // 视觉轮次不解析目标：截图分析不需要远端上下文，也避免被迫先选服务器。
         var injected: AIContextPayload?
         var contextNotice: String?
-        if let payload = contextProvider?.contextPayload(conversationID: conversationID) {
-            if payload.configID == conversations[index].targetConfigID,
-               contextProvider?.isContextPayloadValid(payload) == true {
-                injected = payload
-            } else {
-                contextNotice = "服务器上下文在发送前已失效，本次请求未附带服务器数据。"
-            }
-        }
-
-        // 工具执行：能自动解析目标 + Provider/模型支持工具调用
-        let mode = conversations[index].approvalMode
-        let runner = taskRunner
         var usesTools = false
-        var hardBlockedReason: String?
-        if let runner,
-           runner.canHandleTools(conversationID: conversationID,
-                                 provider: provider,
-                                 model: model,
-                                 mode: mode) {
-            usesTools = true
-        } else if let runner, !conversations[index].targetConfigIDs.isEmpty {
-            // 已明确目标服务器但无法执行：不把问题交给模型自由发挥，
-            // 直接说明失败原因并保留草稿（避免无服务器数据时产生臆测）。
-            if !provider.kind.supportsToolCalling {
-                hardBlockedReason = "当前 AI 服务未实现工具调用"
-            } else if !model.capabilities.toolCalls {
-                hardBlockedReason = "当前模型未启用工具调用能力"
-            } else if let detail = runner.lastToolBlockedReason {
-                hardBlockedReason = detail
-            } else if let detail = toolBlockingReason?(conversationID) {
-                hardBlockedReason = detail
-            } else {
-                hardBlockedReason = "工具执行当前不可用"
+        let mode = conversations[index].approvalMode
+
+        if !usesVision {
+            if conversations[index].targetConfigIDs.isEmpty, let resolveTarget {
+                switch resolveTarget(conversationID) {
+                case .resolved(let target):
+                    setTargetServer(target.configID)
+                case .needsChoice(let candidates):
+                    let names = candidates.prefix(3).map(\.displayName).joined(separator: "、")
+                    appendSystemMessage(
+                        "检测到 \(candidates.count) 台已连接的服务器（\(names)），请先明确要操作哪一台后再发送。",
+                        to: conversationID
+                    )
+                    targetSelectionPrompt = conversationID
+                    return
+                case .conversationTargetUnavailable(let reason):
+                    appendSystemMessage("无法执行服务器操作：\(reason)", to: conversationID)
+                    return
+                case .none:
+                    break
+                }
             }
-        }
-        if let hardBlockedReason {
-            appendSystemMessage("未执行服务器操作：\(hardBlockedReason)。请修正后重试。",
-                                to: conversationID)
-            return
+
+            // 服务器上下文：只有已确认且仍有效的授权才注入；否则按普通对话发送
+            if let payload = contextProvider?.contextPayload(conversationID: conversationID) {
+                if payload.configID == conversations[index].targetConfigID,
+                   contextProvider?.isContextPayloadValid(payload) == true {
+                    injected = payload
+                } else {
+                    contextNotice = "服务器上下文在发送前已失效，本次请求未附带服务器数据。"
+                }
+            }
+
+            // 工具执行：能自动解析目标 + Provider/模型支持工具调用
+            let runner = taskRunner
+            var hardBlockedReason: String?
+            if let runner,
+               runner.canHandleTools(conversationID: conversationID,
+                                     provider: provider,
+                                     model: model,
+                                     mode: mode) {
+                usesTools = true
+            } else if let runner, !conversations[index].targetConfigIDs.isEmpty {
+                // 已明确目标服务器但无法执行：不把问题交给模型自由发挥，
+                // 直接说明失败原因并保留草稿（避免无服务器数据时产生臆测）。
+                if !provider.kind.supportsToolCalling {
+                    hardBlockedReason = "当前 AI 服务未实现工具调用"
+                } else if !model.capabilities.toolCalls {
+                    hardBlockedReason = "当前模型未启用工具调用能力"
+                } else if let detail = runner.lastToolBlockedReason {
+                    hardBlockedReason = detail
+                } else if let detail = toolBlockingReason?(conversationID) {
+                    hardBlockedReason = detail
+                } else {
+                    hardBlockedReason = "工具执行当前不可用"
+                }
+            }
+            if let hardBlockedReason {
+                appendSystemMessage("未执行服务器操作：\(hardBlockedReason)。请修正后重试。",
+                                    to: conversationID)
+                return
+            }
         }
 
         // 上下文：最近消息完整保留，较早消息进入本地摘要；任务摘要单独注入（不参与压缩）
         let history = makeContext(conversationID: conversationID, index: index)
 
-        let user = Message(role: .user, content: text)
+        let user = Message(role: .user, content: text, imagePNG: pendingImage)
         conversations[index].messages.append(user)
         if conversations[index].title == "新对话" {
-            conversations[index].title = String(text.prefix(18))
+            let titleSource = text.isEmpty ? "RDP 截图" : text
+            conversations[index].title = String(titleSource.prefix(18))
         }
+        pendingVisionImage = nil
         var toPersist: [Message] = [user]
         if let contextNotice {
             let notice = Message(role: .system, content: contextNotice)
@@ -650,7 +748,39 @@ final class AIAssistantStore: ObservableObject {
         generatingConversationIDs.insert(conversationID)
 
         let stream: AsyncThrowingStream<AIStreamEvent, Error>
-        if usesTools, let runner {
+        if usesVision, let latestImage {
+            // 视觉轮次：复用统一视觉请求（非流式），结果一次性写回右侧 AI 对话。
+            // 截图只在本轮请求中携带，不进入持久化消息内容。
+            injectedPayloads[conversationID] = nil
+            let visionHistory = makeVisionHistory(history: history,
+                                                  userText: text,
+                                                  image: latestImage)
+            stream = AsyncThrowingStream<AIStreamEvent, Error> { continuation in
+                let visionTask = Task {
+                    do {
+                        let answer = try await AIVisionService().ask(
+                            provider: provider,
+                            model: model,
+                            history: visionHistory
+                        )
+                        continuation.yield(.delta(answer))
+                        continuation.yield(.completed(
+                            AIChatResponse(text: answer,
+                                           modelID: model.modelID,
+                                           usage: nil,
+                                           requestID: nil),
+                            endReason: .normalEOF
+                        ))
+                        continuation.finish()
+                    } catch {
+                        continuation.finish(throwing: error)
+                    }
+                }
+                continuation.onTermination = { @Sendable _ in
+                    visionTask.cancel()
+                }
+            }
+        } else if usesTools, let runner = taskRunner {
             // 工具执行路径：消息、上下文与工具循环由协调器负责；
             // 最终文本仍写回当前对话的占位消息。
             injectedPayloads[conversationID] = nil
@@ -1067,4 +1197,9 @@ final class AIAssistantStore: ObservableObject {
         draft = "先给出只读分析，不要执行命令"
     }
 #endif
+}
+
+extension Notification.Name {
+    /// 右侧 AI 面板请求对应 RDP 会话重新截屏（userInfo: sessionID / region）
+    static let termFlowRDPVisionCaptureRequested = Notification.Name("termflow.rdpVisionCaptureRequested")
 }

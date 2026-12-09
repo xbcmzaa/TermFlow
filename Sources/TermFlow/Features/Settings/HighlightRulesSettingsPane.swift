@@ -50,46 +50,22 @@ struct HighlightRulesSettingsPane: View {
                     .foregroundStyle(TermFlowPalette.textSecondary)
             }
             SettingsRow("分类", showsDivider: false) {
-                VStack(alignment: .trailing, spacing: 6) {
-                    HStack(spacing: 6) {
-                        categoryChip(nil, title: "全部")
-                        categoryChip(.basic, title: HighlightRuleCategory.basic.title)
-                        categoryChip(.operations, title: HighlightRuleCategory.operations.title)
-                    }
-                    HStack(spacing: 6) {
-                        categoryChip(.diagnostics, title: HighlightRuleCategory.diagnostics.title)
-                        categoryChip(.minimal, title: HighlightRuleCategory.minimal.title)
-                        categoryChip(.custom, title: HighlightRuleCategory.custom.title)
-                    }
-                }
+                TermFlowStandardSegmentedPicker(
+                    segments: categorySegments,
+                    selection: $selectedCategory
+                )
+                .frame(maxWidth: 480, alignment: .trailing)
             }
         }
     }
 
-    private func categoryChip(_ category: HighlightRuleCategory?, title: String) -> some View {
-        let selected = selectedCategory == category
-        let count = category.map { cat in store.rules.filter { $0.category == cat }.count }
-            ?? store.rules.count
-        return Button {
-            selectedCategory = category
-        } label: {
-            Text("\(title) \(count)")
-                .font(.system(size: 11, weight: selected ? .semibold : .regular))
-                .foregroundStyle(selected ? TermFlowPalette.textPrimary : TermFlowPalette.textSecondary)
-                .padding(.horizontal, 9)
-                .frame(height: 26)
-                .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(selected ? TermFlowPalette.segmentTrack : Color.clear)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(TermFlowPalette.divider)
-                )
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .clickableCursor()
+    private var categorySegments: [TermFlowSegment<HighlightRuleCategory?>] {
+        [TermFlowSegment(item: nil, title: "全部", badge: "\(store.rules.count)")]
+            + HighlightRuleCategory.allCases.map { category in
+                TermFlowSegment(item: category,
+                                title: category.title,
+                                badge: "\(store.rules.filter { $0.category == category }.count)")
+            }
     }
 
     // MARK: 工具条
@@ -461,14 +437,12 @@ private struct HighlightRuleEditor: View {
     private var matching: some View {
         SettingsGroup("匹配方式") {
             SettingsRow("匹配类型") {
-                Picker("", selection: $draft.matchType) {
-                    ForEach(HighlightMatchType.allCases, id: \.self) { type in
-                        Text(type.title).tag(type)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 220)
+                TermFlowStandardSegmentedPicker(
+                    segments: HighlightMatchType.allCases.map {
+                        TermFlowSegment(item: $0, title: $0.title)
+                    },
+                    selection: $draft.matchType)
+                .frame(width: 220, alignment: .leading)
             }
             SettingsRow("匹配内容", subtitle: draft.matchType == .text ? "按普通文本精确匹配" : "ICU 正则表达式") {
                 TextField(draft.matchType == .text ? "例如：ERROR" : "例如：\\bERROR\\b",
@@ -478,14 +452,12 @@ private struct HighlightRuleEditor: View {
                     .frame(width: 420)
             }
             SettingsRow("匹配范围") {
-                Picker("", selection: $draft.targetScope) {
-                    ForEach(HighlightTargetScope.allCases, id: \.self) { scope in
-                        Text(scope.title).tag(scope)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 220)
+                TermFlowStandardSegmentedPicker(
+                    segments: HighlightTargetScope.allCases.map {
+                        TermFlowSegment(item: $0, title: $0.title)
+                    },
+                    selection: $draft.targetScope)
+                .frame(width: 220, alignment: .leading)
             }
             SettingsRow("选项") {
                 HStack(spacing: 18) {

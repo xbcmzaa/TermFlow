@@ -24,7 +24,16 @@ struct MainWorkspaceView: View {
     /// 由工作台持有（而非面板内部），面板反复打开 / 关闭时不重建索引。
     @StateObject private var quickCommandModel = QuickCommandPanelModel()
     // v0.28.0：概览已移除；会话成为主入口（左栏分组树 + 中央服务器列表）
-    @State private var railSelection: RailItem = .connections
+    @State private var railSelection: RailItem = {
+#if DEBUG
+        // 调试：TERMFLOW_RAIL_SELECTION=logs|notes… 指定初始工作台（截图/崩溃复现用）
+        if let raw = ProcessInfo.processInfo.environment["TERMFLOW_RAIL_SELECTION"],
+           let item = RailItem(rawValue: raw) {
+            return item
+        }
+#endif
+        return .connections
+    }()
     /// 完整命令面板（⌘⇧P）
     @State private var showCommandPalette = false
     /// ⌘K 全局快捷命令面板：所有工作区共用同一状态与语义
@@ -40,6 +49,11 @@ struct MainWorkspaceView: View {
     /// 右侧面板因窗口过窄无法展开时的浮层提示
     @State private var sidebarBlockedHint: String?
     @State private var sidebarHintDismissTask: Task<Void, Never>?
+    /// RDP 沉浸全屏：隐藏左右导航栏、左右侧栏与会话标签行，只留远端画面；退出后恢复。
+    /// 只影响本次全屏，不改变用户持久化的面板可见性。
+    @State private var rdpFullscreenActive = false
+    @State private var rdpFullscreenRestore: (left: Bool, right: Bool,
+                                              page: RightSidebarPage)?
     /// 本窗口的 Workspace 身份（TF-WORKSPACE-MULTISESSION Phase 1；窗口生命周期内稳定）
     @State private var workspaceID = UUID()
     /// 本窗口的广播状态机（TF-CODE-QUALITY Phase 1：广播按 Workspace 隔离——
@@ -51,7 +65,8 @@ struct MainWorkspaceView: View {
         // v0.28.93：撤掉顶部浮层工具条（面板折叠按钮 + 搜索按钮），面板直接顶到窗口上沿，
         // 不再让出 34pt 空白带——折叠改由导航栏点击切换，搜索移到右栏导航栏「监控」上方。
         HStack(spacing: 0) {
-            GlobalNavigationRail(selection: $railSelection, context: context,
+            if !rdpFullscreenActive {
+                GlobalNavigationRail(selection: $railSelection, context: context,
                                  leftPanelVisible: context.layout.leftPanelVisible,
                                  onToggleLeftPanel: { context.toggleLeftPanel() },
                                  showsTransfers: $showTransferCenter,
@@ -70,6 +85,7 @@ struct MainWorkspaceView: View {
                                          showFileBroadcast = true
                                      }
                                  })
+            }
 
             panesRow
         }
@@ -266,7 +282,9 @@ struct MainWorkspaceView: View {
     /// 默认完全透明，悬停时才浮出强调色细线提示"这里可调整"。
     private var panesRow: some View {
         HStack(spacing: 0) {
-            if context.layout.leftPanelVisible {
+            // 监控 / 钥匙串 / 代理 / 端口转发 / 笔记：整页在中央区以双栏版式呈现，
+            // 因此不再占用左面板（否则会挤成「窄栏里塞列表 + 详情」的单栏布局）。
+            if context.layout.leftPanelVisible && workbenchPage == nil {
                 leftColumn
                 TermFlowResizeDivider { delta in
                     context.setLeftPanelWidth(context.layout.leftPanelWidth + Double(delta))
@@ -274,30 +292,54 @@ struct MainWorkspaceView: View {
             }
 
             // 中央终端工作区：窗口宽度不足时优先保证此区域（V2.0 §2.2）
-            TerminalWorkspaceView(context: context, sessionStore: sessionStore,
-                                  snippetStore: snippetStore,
-                                  appState: appState,
-                                  broadcast: broadcast,
-                                  onEditSession: onEditSession,
-                                  onConnect: { config in appState.connect(config) },
-                                  fillActiveTerminal: fillActiveTerminal,
-                                  workspaceID: workspaceID)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                // v0.39.1：中央面板底色与其他面板统一为纯白；终端区由 RealTerminalHostView 自绘
-                .background(TermFlowPalette.panelBackground)
-                .termFlowPanelCard()
+            ZStack {
+                TerminalWorkspaceView(context: context, sessionStore: sessionStore,
+                                      snippetStore: snippetStore,
+                                      appState: appState,
+                                      broadcast: broadcast,
+                                      onEditSession: onEditSession,
+                                      onConnect: { config in appState.connect(config) },
+                                      fillActiveTerminal: fillActiveTerminal,
+                                      workspaceID: workspaceID)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    // v0.39.1：中央面板底色与其他面板统一为纯白；终端区由 RealTerminalHostView 自绘
+                    .background(TermFlowPalette.panelBackground)
+                    // 沉浸全屏：去掉圆角裁切，画面铺满窗口
+                    .termFlowPanelCard(radius: rdpFullscreenActive ? 0 : 14)
+                    // 工作台页激活时保留终端视图实例（避免销毁分屏 / 终端状态），仅隐藏
+                    .opacity(workbenchPage == nil ? 1 : 0)
+                    .allowsHitTesting(workbenchPage == nil)
+                    .accessibilityHidden(workbenchPage != nil)
 
-            if appState.rightSidebar.contentVisible {
-                TermFlowResizeDivider { delta in
-                    context.setRightPanelWidth(context.layout.rightPanelWidth - Double(delta))
+                if let page = workbenchPage {
+                    // 工作台自身提供「左列表卡片 + 右主工作区卡片」两块独立面板，
+                    // 这里不再套一层整页卡片，避免区域边界被合并成一块背景。
+                    workbenchPageView(page)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        // 工作台页的左列表跟随宿主左栏可见性，导航栏/菜单的收起展开同一状态
+                        .environment(\.workbenchSidebarVisible, context.layout.leftPanelVisible)
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            rightSidebarColumn
+            if !rdpFullscreenActive {
+                if appState.rightSidebar.contentVisible {
+                    TermFlowResizeDivider { delta in
+                        context.setRightPanelWidth(context.layout.rightPanelWidth - Double(delta))
+                    }
+                }
+
+                // 沉浸全屏：右侧监控/AI 导航与内容整体隐藏
+                rightSidebarColumn
+            }
         }
-        // 上/下与窗口边缘同距（10pt），左右同理
-        .padding(.vertical, 10)
-        .padding(.horizontal, 10)
+        // 上/下与窗口边缘同距（10pt），左右同理；RDP 全屏时去掉留白让画面铺满
+        .padding(.vertical, rdpFullscreenActive ? 0 : 10)
+        .padding(.horizontal, rdpFullscreenActive ? 0 : 10)
+        .background(RDPFullscreenObserver(
+            onEnter: { handleRDPFullscreenEntered() },
+            onExit: { restoreRDPFullscreenSidebars() }
+        ))
     }
 
     // MARK: 左栏（导航项决定内容：会话分组 / 文件 / 片段；v0.28.0 概览已移除）
@@ -332,11 +374,37 @@ struct MainWorkspaceView: View {
                                       remoteBroadcastSource = RemoteBroadcastSource(session: session,
                                                                                     entry: entry)
                                   })
+            case .keychain, .proxy, .forward, .logs, .notes:
+                // 这些工作台统一在中央区以「左列表 + 右多视图工作区」呈现（见 workbenchPageView），
+                // 左栏不再承载整页，避免窄面板里把「列表 + 详情」挤成单栏卡片堆叠。
+                EmptyView()
             }
         }
         .frame(width: CGFloat(context.layout.leftPanelWidth))
         .background(TermFlowPalette.panelBackground)
         .termFlowPanelCard()
+    }
+
+    /// 当前选中的运维工作台页：统一双栏版式，在中央区展示（左栏不再承载整页）。
+    private var workbenchPage: RailItem? {
+        switch railSelection {
+        case .keychain, .proxy, .forward, .logs, .notes:
+            return railSelection
+        case .connections, .files:
+            return nil
+        }
+    }
+
+    @ViewBuilder
+    private func workbenchPageView(_ page: RailItem) -> some View {
+        switch page {
+        case .keychain: KeychainWorkspaceView(store: appState.keychain)
+        case .proxy: ProxyWorkspaceView(store: appState.keychain)
+        case .forward: ForwardWorkspaceView(manager: appState.tunnels, store: appState.store)
+        case .logs: LogsWorkspaceView()
+        case .notes: NotesWorkspaceView(store: appState.notes, sessions: appState.store)
+        case .connections, .files: EmptyView()
+        }
     }
 
     /// 打开设置并定位到「终端与命令 → 快捷命令」——命令管理入口收敛到设置。
@@ -376,6 +444,30 @@ struct MainWorkspaceView: View {
             - 6
             - CGFloat(context.layout.rightPanelWidth)
         appState.rightSidebar.updateAvailableCenter(available, maximum: maximum)
+    }
+
+    /// RDP 全屏进入：记录当前可见性后收起导航栏与左右侧栏。
+    private func handleRDPFullscreenEntered() {
+        guard !rdpFullscreenActive else { return }
+        rdpFullscreenActive = true
+        rdpFullscreenRestore = (left: context.layout.leftPanelVisible,
+                                right: appState.rightSidebar.contentVisible,
+                                page: appState.rightSidebar.activePage)
+        if context.layout.leftPanelVisible { context.toggleLeftPanel() }
+        if appState.rightSidebar.contentVisible { appState.rightSidebar.userCollapse() }
+    }
+
+    /// RDP 全屏退出：按进入前的快照恢复导航栏/左右侧栏（用户期间未手动改过，
+    /// 全屏中这些入口不可见，因此恢复不会覆盖用户操作）。
+    private func restoreRDPFullscreenSidebars() {
+        guard rdpFullscreenActive else { return }
+        rdpFullscreenActive = false
+        guard let restore = rdpFullscreenRestore else { return }
+        rdpFullscreenRestore = nil
+        if restore.left, !context.layout.leftPanelVisible { context.toggleLeftPanel() }
+        if restore.right, !appState.rightSidebar.contentVisible {
+            appState.rightSidebar.userShow(restore.page)
+        }
     }
 
     /// 右侧面板被空间保护拦下时的短暂提示（2.6s 后自动消失，重复点击会重置计时）
@@ -786,6 +878,13 @@ struct MainWorkspaceView: View {
 enum RailItem: String, CaseIterable, Identifiable {
     case connections
     case files
+    // TF-OPS-01 Phase 7：固定顺序 会话 → 文件 → 钥匙串 → 代理 → 端口转发 → 笔记
+    // 监控已回归右侧边栏（Rail 不再保留独立监控入口）
+    case keychain
+    case proxy
+    case forward
+    case notes
+    case logs
     // v0.28.0：overview 移除（会话成为主入口：左栏分组树 + 中央服务器列表）；
     // v0.11.2：settings 不再是导航项（改独立设置窗口）
     // B4：snippets 移除 —— 命令相关内容统一到「命令中心」窗口（Rail 里的「命令」按钮）
@@ -795,14 +894,24 @@ enum RailItem: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .connections: return "network"
-         case .files: return "folder"
-          }
+        case .files: return "folder"
+        case .keychain: return "key.fill"
+        case .proxy: return "network.badge.shield.half.filled"
+        case .forward: return "arrow.left.and.right.circle"
+        case .logs: return "doc.text.magnifyingglass"
+        case .notes: return "note.text"
+        }
     }
 
     var label: String {
         switch self {
         case .connections: return "会话"
         case .files: return "文件"
+        case .keychain: return "钥匙串"
+        case .proxy: return "代理"
+        case .forward: return "端口转发"
+        case .logs: return "日志"
+        case .notes: return "笔记"
         }
     }
 }
@@ -863,5 +972,20 @@ struct TermFlowResizeDivider: View {
                 }
             }
             .animation(.easeOut(duration: 0.12), value: showsIndicator)
+    }
+}
+
+/// 订阅 RDP 全屏进出通知的零尺寸视图（挂在主工作台背景上）。
+private struct RDPFullscreenObserver: View {
+    let onEnter: () -> Void
+    let onExit: () -> Void
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onReceive(NotificationCenter.default.publisher(
+                for: .termFlowRDPFullscreenEntered)) { _ in onEnter() }
+            .onReceive(NotificationCenter.default.publisher(
+                for: .termFlowRDPFullscreenExited)) { _ in onExit() }
     }
 }

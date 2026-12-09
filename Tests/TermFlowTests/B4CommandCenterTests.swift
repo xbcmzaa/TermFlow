@@ -511,7 +511,8 @@ struct B4LegacyCleanupTests {
         let settings = try B4SourceScan.strippedSource("Sources/TermFlow/Features/Settings/SettingsView.swift")
         #expect(settings.contains("case quickCommands = \"快捷命令\""))
         #expect(settings.contains("case commandCompletion = \"命令补全\""))
-        #expect(settings.contains("终端与命令"), "应有「终端与命令」分类")
+        #expect(settings.contains("命令与效率"), "应有「命令与效率」一级分区")
+        #expect(settings.contains("EfficiencyHubTab"), "快捷命令与命令补全应作为页内分段保留")
 
         // 命令补全行为配置项原样保留（在独立 pane 内，一项不增不减）
         let completion = try B4SourceScan.strippedSource("Sources/TermFlow/Features/Settings/CommandCompletionSettingsPane.swift")

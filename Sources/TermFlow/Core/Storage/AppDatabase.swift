@@ -8,7 +8,7 @@ import Foundation
 /// - 测试路径 `openDatabase(at:legacyJSONDir:)` 显式注入，绝不触碰真实用户数据
 enum AppDatabase {
 
-    private static let schemaVersion: Int64 = 25
+    private static let schemaVersion: Int64 = 26
 
     /// 惰性单例（生产路径）
     nonisolated(unsafe) private static var cached: SQLiteDatabase?
@@ -882,6 +882,138 @@ enum AppDatabase {
                 SET ownerConfigID = targetConfigID
                 WHERE (ownerConfigID IS NULL OR ownerConfigID = '')
                   AND targetConfigID IS NOT NULL AND targetConfigID <> ''
+                """)
+                try db.exec("COMMIT")
+            } catch {
+                try? db.exec("ROLLBACK")
+                throw error
+            }
+        }
+
+        // v26：TF-OPS-01 统一资源模型（identity / ssh key / credential / proxy / forward / monitor panel / note）
+        //
+        // 只做 additive：新增表 + session 可空列；不迁移、不改写任何既有凭据或会话数据。
+        // 资源之间的引用由应用层维护（引用计数/删除保护），不建级联外键，避免删除主机时误删笔记/凭据。
+        if current < 26 {
+            try db.exec("BEGIN IMMEDIATE")
+            do {
+                try addColumnIfMissing(db, table: "session",
+                                       column: "identityID", definition: "TEXT")
+                try addColumnIfMissing(db, table: "session",
+                                       column: "proxyMode",
+                                       definition: "TEXT NOT NULL DEFAULT 'direct'")
+                try addColumnIfMissing(db, table: "session",
+                                       column: "proxyProfileID", definition: "TEXT")
+                try addColumnIfMissing(db, table: "session",
+                                       column: "rdpCredentialID", definition: "TEXT")
+                try db.exec("""
+                CREATE TABLE IF NOT EXISTS ops_identity (
+                    id              TEXT PRIMARY KEY,
+                    name            TEXT NOT NULL DEFAULT '',
+                    username        TEXT NOT NULL DEFAULT '',
+                    authType        TEXT NOT NULL DEFAULT 'password',
+                    keyID           TEXT,
+                    credentialID    TEXT,
+                    certificateID   TEXT,
+                    agentMode       TEXT NOT NULL DEFAULT 'none',
+                    createdAt       REAL NOT NULL,
+                    updatedAt       REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS ops_ssh_key (
+                    id                  TEXT PRIMARY KEY,
+                    name                TEXT NOT NULL DEFAULT '',
+                    algorithm           TEXT NOT NULL DEFAULT 'ed25519',
+                    publicKey           TEXT NOT NULL DEFAULT '',
+                    fingerprintSHA256   TEXT NOT NULL DEFAULT '',
+                    comment             TEXT NOT NULL DEFAULT '',
+                    secretAccount       TEXT NOT NULL,
+                    hasPassphrase       INTEGER NOT NULL DEFAULT 0,
+                    managedFilePath     TEXT,
+                    source              TEXT NOT NULL DEFAULT 'generated',
+                    createdAt           REAL NOT NULL,
+                    updatedAt           REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS ops_credential (
+                    id              TEXT PRIMARY KEY,
+                    name            TEXT NOT NULL DEFAULT '',
+                    kind            TEXT NOT NULL DEFAULT 'sshPassword',
+                    username        TEXT,
+                    secretAccount   TEXT NOT NULL,
+                    createdAt       REAL NOT NULL,
+                    updatedAt       REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS ops_ssh_certificate (
+                    id              TEXT PRIMARY KEY,
+                    name            TEXT NOT NULL DEFAULT '',
+                    publicCertPath  TEXT NOT NULL DEFAULT '',
+                    createdAt       REAL NOT NULL,
+                    updatedAt       REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS ops_proxy_profile (
+                    id              TEXT PRIMARY KEY,
+                    name            TEXT NOT NULL DEFAULT '',
+                    kind            TEXT NOT NULL DEFAULT 'socks5',
+                    host            TEXT NOT NULL DEFAULT '',
+                    port            INTEGER NOT NULL DEFAULT 1080,
+                    username        TEXT NOT NULL DEFAULT '',
+                    credentialID    TEXT,
+                    command         TEXT NOT NULL DEFAULT '',
+                    enabled         INTEGER NOT NULL DEFAULT 1,
+                    createdAt       REAL NOT NULL,
+                    updatedAt       REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS ops_forward_rule (
+                    id              TEXT PRIMARY KEY,
+                    name            TEXT NOT NULL DEFAULT '',
+                    kind            TEXT NOT NULL DEFAULT 'local',
+                    sessionID       TEXT NOT NULL,
+                    localHost       TEXT NOT NULL DEFAULT '127.0.0.1',
+                    localPort       INTEGER NOT NULL DEFAULT 0,
+                    remoteHost      TEXT NOT NULL DEFAULT '',
+                    remotePort      INTEGER NOT NULL DEFAULT 0,
+                    autoStart       INTEGER NOT NULL DEFAULT 0,
+                    autoResume      INTEGER NOT NULL DEFAULT 0,
+                    enabled         INTEGER NOT NULL DEFAULT 1,
+                    createdAt       REAL NOT NULL,
+                    updatedAt       REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS ops_monitor_panel (
+                    id              TEXT PRIMARY KEY,
+                    name            TEXT NOT NULL DEFAULT '',
+                    refreshInterval REAL NOT NULL DEFAULT 5,
+                    layout          TEXT NOT NULL DEFAULT 'list',
+                    metricsJSON     TEXT NOT NULL DEFAULT '[]',
+                    createdAt       REAL NOT NULL,
+                    updatedAt       REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS ops_monitor_panel_host (
+                    panelID         TEXT NOT NULL,
+                    sessionID       TEXT NOT NULL,
+                    sortOrder       INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (panelID, sessionID)
+                );
+                CREATE TABLE IF NOT EXISTS ops_note (
+                    id              TEXT PRIMARY KEY,
+                    title           TEXT NOT NULL DEFAULT '',
+                    bodyMarkdown    TEXT NOT NULL DEFAULT '',
+                    groupName       TEXT NOT NULL DEFAULT '',
+                    createdAt       REAL NOT NULL,
+                    updatedAt       REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS ops_note_host (
+                    noteID          TEXT NOT NULL,
+                    sessionID       TEXT NOT NULL,
+                    PRIMARY KEY (noteID, sessionID)
+                );
+                CREATE TABLE IF NOT EXISTS ops_note_tag (
+                    noteID          TEXT NOT NULL,
+                    tag             TEXT NOT NULL,
+                    PRIMARY KEY (noteID, tag)
+                );
+                CREATE INDEX IF NOT EXISTS idx_ops_forward_rule_session ON ops_forward_rule(sessionID);
+                CREATE INDEX IF NOT EXISTS idx_ops_monitor_panel_host_session ON ops_monitor_panel_host(sessionID);
+                CREATE INDEX IF NOT EXISTS idx_ops_note_host_session ON ops_note_host(sessionID);
+                CREATE INDEX IF NOT EXISTS idx_ops_note_tag_tag ON ops_note_tag(tag);
                 """)
                 try db.exec("COMMIT")
             } catch {

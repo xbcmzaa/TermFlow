@@ -8,6 +8,15 @@ cd "$ROOT"
 CONFIG="${1:-release}"
 BUILD_DIR="$ROOT/build"
 mkdir -p "$BUILD_DIR"
+
+# 构建号：每次出包自增（写 build/.build-number，不入库），避免新旧包无法区分。
+# 版本号（CFBundleShortVersionString）保持不变，只递增 CFBundleVersion。
+BUILD_NUMBER_FILE="$BUILD_DIR/.build-number"
+PREV_BUILD="$(cat "$BUILD_NUMBER_FILE" 2>/dev/null || true)"
+case "$PREV_BUILD" in ''|*[!0-9]*) PREV_BUILD=232 ;; esac
+BUILD_NUMBER=$((PREV_BUILD + 1))
+printf '%s\n' "$BUILD_NUMBER" > "$BUILD_NUMBER_FILE"
+echo "构建号：${BUILD_NUMBER}（上一包：${PREV_BUILD}）"
 # 旧版独立 .app 不再交付；清理历史产物，避免被误当作安装包分发
 rm -rf "$BUILD_DIR/TermFlow.app"
 
@@ -42,7 +51,15 @@ done
 
 # v0.26.0：RoyalVNCKit 以动态库形式提供（SPM .dynamic product），须随包分发并补 rpath
 mkdir -p "$APP/Contents/Frameworks"
-for dylib in "$LIBDIR"/libRoyalVNCKit.dylib; do
+# TF-RDP-IRONRDP-INTEGRATION-03：IronRDP 协议核心为独立 dylib，
+# 缺失即打包失败，禁止产出“没有 IronRDP 却仍可启动”的包。
+IRON_RDP_LIB="$ROOT/Rust/termflow-rdp/build/libtermflow_rdp.dylib"
+if [ ! -f "$IRON_RDP_LIB" ]; then
+    echo "错误：缺少 IronRDP 动态库 $IRON_RDP_LIB" >&2
+    echo "修复方法：先执行 Scripts/build-ironrdp.sh release" >&2
+    exit 1
+fi
+for dylib in "$LIBDIR"/libRoyalVNCKit.dylib "$IRON_RDP_LIB"; do
     [ -f "$dylib" ] || continue
     cp "$dylib" "$APP/Contents/Frameworks/"
     install_name_tool -id "@rpath/$(basename "$dylib")" "$APP/Contents/Frameworks/$(basename "$dylib")"
@@ -50,6 +67,15 @@ done
 if ! otool -l "$APP/Contents/MacOS/TermFlow" | grep -q "@executable_path/../Frameworks"; then
     install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP/Contents/MacOS/TermFlow"
 fi
+
+# 分发体积：release 产物默认保留完整的本地符号表（TermFlow 的 __LINKEDIT 约 40MB），
+# 这些符号仅用于源码级调试，对运行与崩溃符号化（dSYM 另行保存）无影响。
+# 统一剥离本地符号（strip -x 保留外部/动态符号），显著缩小安装包。
+strip -x "$APP/Contents/MacOS/TermFlow"
+for dylib in "$APP/Contents/Frameworks/"*.dylib; do
+    [ -f "$dylib" ] || continue
+    strip -x "$dylib"
+done
 
 cat > "$APP/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -126,6 +152,7 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 </dict>
 </plist>
 EOF
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$APP/Contents/Info.plist" >/dev/null
 
 # v0.28.6：应用图标（Scripts/AppIcon.png = 1024 透明角源图；用系统自带
 # sips+iconutil 生成 icns，无额外依赖）。品牌：深炭底 + ">_" 提示符 + TermFlow 字标
@@ -174,40 +201,7 @@ for pin in data.get("pins", []):
     print(f"{pin.get('identity')} {version} {state.get('revision', '')}")
 PY
     fi
-    echo
-    echo "## Bundled FreeRDP runtime dylibs"
-    if [ -d "$APP/Contents/Resources/freerdp/lib" ]; then
-        find "$APP/Contents/Resources/freerdp/lib" -name '*.dylib' -exec basename {} \; | sort
-    fi
 } > "$DEPS_MANIFEST"
-
-# v0.26.0：内置 FreeRDP 运行时（sdl-freerdp + 精简 dylib 闭包，Apache-2.0）
-# 由 Scripts/prepare-freerdp.py 生成，路径已重写为 @loader_path
-if [ -x "$ROOT/Vendor/FreeRDP/sdl-freerdp" ]; then
-    mkdir -p "$APP/Contents/Resources/freerdp"
-    cp -R "$ROOT/Vendor/FreeRDP/." "$APP/Contents/Resources/freerdp/"
-    chmod +x "$APP/Contents/Resources/freerdp/sdl-freerdp"
-    # v0.28.18（Phase 2 原生 RDP）：主二进制链接了 freerdp3/libfreerdp-client3/libwinpr3
-    #（进程内原生引擎）——dylib 安装名为 @loader_path 形态（相对加载者目录），
-    # 主二进制在 Contents/MacOS/ 会找错位置；重写为 @executable_path/../Resources/freerdp/lib/…
-    # （sdl-freerdp 探针路径不受影响——其自身引用 @loader_path/lib 正确）
-    MAIN_BIN="$APP/Contents/MacOS/TermFlow"
-    FREERDP_LIB="@executable_path/../Resources/freerdp/lib"
-    for name in libfreerdp3.3 libfreerdp-client3.3 libwinpr3.3; do
-        install_name_tool -change "@loader_path/${name}.dylib" \
-            "${FREERDP_LIB}/${name}.dylib" "$MAIN_BIN" 2>/dev/null || true
-    done
-    for lib in "$APP/Contents/Resources/freerdp/lib/"*.dylib; do
-        codesign --force -s - "$lib" >/dev/null 2>&1 || true
-    done
-    codesign --force -s - "$APP/Contents/Resources/freerdp/sdl-freerdp" >/dev/null 2>&1 || true
-    cp "$ROOT/Vendor/FreeRDP/LICENSE" "$APP/Contents/Resources/freerdp/LICENSE" 2>/dev/null || true
-else
-    echo "错误：未找到 Vendor/FreeRDP，无法打包含 RDP 支持的应用。" >&2
-    echo "修复方法：执行 Scripts/bootstrap-deps.sh（会自动准备 FreeRDP），" >&2
-    echo "        或手动执行 python3 Scripts/prepare-freerdp.py（需要 Homebrew）。" >&2
-    exit 1
-fi
 
 codesign --force --deep -s - "$APP" >/dev/null 2>&1
 

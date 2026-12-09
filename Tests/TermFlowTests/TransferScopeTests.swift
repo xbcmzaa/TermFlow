@@ -441,7 +441,7 @@ struct TransferAttributionMigrationTests {
         defer { try? FileManager.default.removeItem(atPath: path) }
         let db = try AppDatabase.openDatabase(at: path)
 
-        #expect(try db.scalarInt("PRAGMA user_version") == 25)
+        #expect(try db.scalarInt("PRAGMA user_version") == 26)
         let columns = try db.query("SELECT name FROM pragma_table_info('transfer_job')", map: { $0.text(0) })
         for expected in ["protocol", "workspace_id", "origin_pane", "workspace_label"] {
             #expect(columns.contains(expected), "缺少列 \(expected)")
@@ -476,7 +476,7 @@ struct TransferAttributionMigrationTests {
 
         // 2) 重新打开：补齐列，旧记录 protocol 走 DEFAULT 'sftp'、workspace 为空
         let db = try AppDatabase.openDatabase(at: path)
-        #expect(try db.scalarInt("PRAGMA user_version") == 25)
+        #expect(try db.scalarInt("PRAGMA user_version") == 26)
 
         let repo = TransferRepository(db: db)
         let history = repo.history()
@@ -491,7 +491,7 @@ struct TransferAttributionMigrationTests {
 
         // 3) 幂等：再打开一次不报错、版本不变、旧记录不丢
         let again = try AppDatabase.openDatabase(at: path)
-        #expect(try again.scalarInt("PRAGMA user_version") == 25)
+        #expect(try again.scalarInt("PRAGMA user_version") == 26)
         #expect(TransferRepository(db: again).countAll() == 1)
     }
 

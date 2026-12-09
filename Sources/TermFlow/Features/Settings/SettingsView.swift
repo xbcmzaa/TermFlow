@@ -10,14 +10,88 @@ import AppKit
 //  - 全部文字说明压缩为行内副标题，不再使用 Form 的 Section footer 长段落；
 //  - 设置项与 UserDefaults 键完全保持不变，仅重排视觉层。
 
+// MARK: - 更新检查展示状态
+
+private enum UpdateCheckState: Equatable {
+    case idle
+    case checking
+    case upToDate(String)
+    case updateAvailable(String, URL?)
+    case unavailable(String)
+}
+
+// MARK: - 设置窗口位置固定
+//
+// 原生做法：为设置窗口设置 frame autosave name。
+//  - 首次打开（无已保存 frame）居中到主屏；
+//  - 之后由 AppKit 自动恢复上次位置/尺寸；
+//  - 关闭时显式保存一次，保证关闭再打开不跳位；
+//  - 仅处理窗口 frame，不参与内容布局，切换分区不会触发任何移动。
+
+private enum SettingsWindowFrame {
+    static let autosaveName = "TermFlowSettingsWindow"
+
+    private static var defaultsKey: String {
+        "NSWindow Frame \(autosaveName)"
+    }
+
+    static func apply(to window: NSWindow) {
+        let hasSavedFrame = UserDefaults.standard.string(forKey: defaultsKey) != nil
+        if window.frameAutosaveName == autosaveName {
+            // 同一个 NSWindow 再次上屏（关闭后再打开）时主动恢复一次，
+            // 防止 SwiftUI 场景刷新把窗口放回随机位置。
+            if hasSavedFrame {
+                _ = window.setFrameUsingName(autosaveName)
+            } else {
+                centerOnMainScreen(window)
+            }
+            return
+        }
+        let registered = window.setFrameAutosaveName(autosaveName)
+        if !hasSavedFrame || !registered {
+            centerOnMainScreen(window)
+        }
+    }
+
+    /// 首次打开时 SwiftUI 可能在视图挂接后再次设置 frame；
+    /// 仅在仍无保存记录时补一次居中，已有记录则绝不移动。
+    static func reinforceInitialCenter(for window: NSWindow) {
+        guard window.frameAutosaveName == autosaveName else { return }
+        guard UserDefaults.standard.string(forKey: defaultsKey) == nil else { return }
+        centerOnMainScreen(window)
+    }
+
+    static func save(_ window: NSWindow) {
+        guard window.frameAutosaveName == autosaveName else { return }
+        window.saveFrame(usingName: autosaveName)
+    }
+
+    private static func centerOnMainScreen(_ window: NSWindow) {
+        guard let visible = (NSScreen.main ?? window.screen)?.visibleFrame else { return }
+        let size = window.frame.size
+        window.setFrameOrigin(NSPoint(x: visible.midX - size.width / 2,
+                                      y: visible.midY - size.height / 2))
+    }
+}
+
 struct SettingsView: View {
     @ObservedObject private var settings = TerminalSettings.shared
     @State private var monoFamilies: [String] = []
+    /// 本机可用 shell（设置 → 终端 → 本地终端）
+    @State private var localShells: [LocalShell] = []
     @State private var section: SettingsSection = .general
-    /// 侧栏「AI 助手」分组展开状态（v0.28.98：默认收起，点击标题展开）
-    @State private var aiGroupExpanded = false
+    /// 一级分区内的分段页（合并后不再用侧栏二级项）
+    @State private var terminalTab: TerminalHubTab = .appearance
+    @State private var connectionsTab: ConnectionsHubTab = .remote
+    @State private var efficiencyTab: EfficiencyHubTab = .quickCommands
+    @State private var aiTab: AIHubTab = .service
+    /// 设置项搜索：只过滤一级分区（含关键词），结果仍落在同一个页面
+    @State private var settingsQuery = ""
     /// 关于页「查看开源许可」弹窗
     @State private var showLicenses = false
+    @State private var logCleanupNotice: String?
+    /// 关于页 GitHub Releases 更新检查状态
+    @State private var updateCheckState: UpdateCheckState = .idle
 
     /// App 菜单「关于 TermFlow」打开设置窗口时的目标分类（窗口尚未创建时先记录）
     static var pendingSection: SettingsSection?
@@ -48,10 +122,8 @@ struct SettingsView: View {
         case general = "通用"
         /// 应用外观（仅 TermFlow 窗口/侧栏/设置页/工具栏/弹窗）
         case appearance = "外观"
-        /// 终端行为（字体、光标、输入、滚动）
-        case terminal = "终端行为"
-        /// 终端内容区域外观（主题、ANSI、光标、选区）
-        case appearanceTheme = "外观与主题"
+        /// 终端：外观（字体/光标/主题/滚动/内边距）+ 本地终端 + 行为
+        case terminal = "终端"
         case enhancements = "终端增强"
         /// 快捷命令管理（查看/搜索/增删改/分类/参数/描述/收藏）—— 从命令中心迁回设置
         case quickCommands = "快捷命令"
@@ -62,6 +134,8 @@ struct SettingsView: View {
         case connections = "连接"
         case shortcuts = "快捷键"
         case sftp = "SFTP"
+        /// 会话日志、截图/录屏、诊断日志
+        case logs = "日志与录屏"
         case aiService = "AI 服务"
         case aiSkills = "技能管理"
         case aiPolicy = "安全策略"
@@ -72,15 +146,68 @@ struct SettingsView: View {
         var id: String { rawValue }
 
         /// 侧栏分组（顺序即展示顺序）
+        /// 简化原则：一级只保留 7 个「目的地」，同类项合并进页内分段页。
         static let navGroups: [(title: String, items: [SettingsSection])] = [
-            ("通用", [.general, .appearance]),
-            ("终端", [.terminal, .appearanceTheme, .highlight, .enhancements]),
-            // 设置负责「管理」：快捷命令内容 + 命令补全行为（终端只负责「使用」）
-            ("终端与命令", [.quickCommands, .commandCompletion]),
-            ("连接", [.connections, .sftp, .monitor]),
-            ("效率", [.shortcuts]),
+            ("应用", [.general]),
+            ("终端", [.terminal]),
+            ("连接与远程", [.connections]),
+            ("日志与录屏", [.logs]),
+            ("命令与效率", [.quickCommands]),
+            ("AI 助手", [.aiService]),
             ("其他", [.about]),
         ]
+
+        /// 侧栏与页标题（一级分区使用合并后的名字；二级枚举仍保留用于导航兼容）
+        var navTitle: String {
+            switch self {
+            case .general: return "应用"
+            case .terminal: return "终端"
+            case .connections: return "连接与远程"
+            case .quickCommands: return "命令与效率"
+            case .aiService: return "AI 助手"
+            default: return rawValue
+            }
+        }
+
+        /// 搜索关键词：让「字体 / 配色 / 代理 / 审计」等词能直接落到对应一级分区
+        var searchKeywords: String {
+            switch self {
+            case .general:
+                return "应用 通用 外观 窗口 语言 强调色 深浅色 退出"
+            case .terminal:
+                return "终端 字体 字号 行距 光标 滚动 回滚 内边距 主题 配色 ANSI 前景 背景 选区 本地 Shell 高亮 语义"
+            case .connections:
+                return "连接 SSH RDP 远程桌面 VNC SFTP 监控 代理 超时 分辨率 音频 剪贴板 只读 证书"
+            case .logs:
+                return "日志 录屏 截图 诊断 保留 容量 清理 会话记录"
+            case .quickCommands:
+                return "命令 快捷命令 补全 快捷键 录制 参数 收藏 分类"
+            case .aiService:
+                return "AI 服务 模型 技能 安全策略 审计 工具调用 权限"
+            case .about:
+                return "关于 版本 更新 许可 开源 版权"
+            default:
+                return rawValue
+            }
+        }
+
+        /// 二级分区 → 一级目的地的归一化（外部通知/调试入口仍可能带旧 key）
+        var canonical: SettingsSection {
+            switch self {
+            case .appearance: return .general
+            case .enhancements, .highlight: return .terminal
+            case .sftp, .monitor: return .connections
+            case .commandCompletion, .shortcuts: return .quickCommands
+            case .aiSkills, .aiPolicy, .aiAudit: return .aiService
+            default: return self
+            }
+        }
+
+        func matches(_ query: String) -> Bool {
+            let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !q.isEmpty else { return true }
+            return navTitle.lowercased().contains(q) || searchKeywords.lowercased().contains(q)
+        }
 
         /// 侧栏图标（SF Symbols）
         var icon: String {
@@ -88,7 +215,6 @@ struct SettingsView: View {
             case .general: return "gearshape"
             case .appearance: return "macwindow"
             case .terminal: return "terminal"
-            case .appearanceTheme: return "paintpalette"
             case .enhancements: return "wand.and.stars"
             case .quickCommands: return "bolt"
             case .commandCompletion: return "chevron.left.forwardslash.chevron.right"
@@ -96,6 +222,7 @@ struct SettingsView: View {
             case .connections: return "server.rack"
             case .shortcuts: return "command"
             case .sftp: return "folder.badge.gearshape"
+            case .logs: return "record.circle"
             case .aiService: return "sparkles"
             case .aiSkills: return "square.stack.3d.up"
             case .aiPolicy: return "shield.lefthalf.filled"
@@ -111,7 +238,6 @@ struct SettingsView: View {
             case .general: return "general"
             case .appearance: return "appearance"
             case .terminal: return "terminal"
-            case .appearanceTheme: return "appearance-theme"
             case .enhancements: return "enhancements"
             case .quickCommands: return "quick-commands"
             case .commandCompletion: return "command-completion"
@@ -119,12 +245,77 @@ struct SettingsView: View {
             case .connections: return "connections"
             case .shortcuts: return "shortcuts"
             case .sftp: return "sftp"
+            case .logs: return "logs"
             case .aiService: return "ai"
             case .aiSkills: return "ai-skills"
             case .aiPolicy: return "ai-policy"
             case .aiAudit: return "ai-audit"
             case .monitor: return "monitor"
             case .about: return "about"
+            }
+        }
+    }
+
+    // MARK: - 一级分区内的分段页
+
+    enum TerminalHubTab: String, CaseIterable {
+        case appearance = "外观与配色"
+        case typography = "排版与光标"
+        case local = "本地终端"
+        case highlight = "高亮"
+
+        var icon: String {
+            switch self {
+            case .appearance: return "paintpalette"
+            // textformat 在中文环境会解析成本地化字形「格式」，看起来像残留文字；
+            // 改用不随语言变化的对齐图标，保持与其他页签一致的图标形态。
+            case .typography: return "text.alignleft"
+            case .local: return "terminal"
+            case .highlight: return "highlighter"
+            }
+        }
+    }
+
+    enum ConnectionsHubTab: String, CaseIterable {
+        case remote = "远程连接"
+        case sftp = "SFTP"
+        case monitor = "监控"
+
+        var icon: String {
+            switch self {
+            case .remote: return "server.rack"
+            case .sftp: return "folder.badge.gearshape"
+            case .monitor: return "waveform.path.ecg"
+            }
+        }
+    }
+
+    enum EfficiencyHubTab: String, CaseIterable {
+        case quickCommands = "快捷命令"
+        case completion = "命令补全"
+        case shortcuts = "快捷键"
+
+        var icon: String {
+            switch self {
+            case .quickCommands: return "bolt"
+            case .completion: return "chevron.left.forwardslash.chevron.right"
+            case .shortcuts: return "command"
+            }
+        }
+    }
+
+    enum AIHubTab: String, CaseIterable {
+        case service = "服务"
+        case skills = "技能"
+        case policy = "安全策略"
+        case audit = "安全审计"
+
+        var icon: String {
+            switch self {
+            case .service: return "sparkles"
+            case .skills: return "square.stack.3d.up"
+            case .policy: return "shield.lefthalf.filled"
+            case .audit: return "list.bullet.rectangle.portrait"
             }
         }
     }
@@ -146,16 +337,17 @@ struct SettingsView: View {
         .preferredColorScheme(settings.colorScheme)
         .onAppear {
             loadFonts()
+            loadLocalShells()
 #if DEBUG
             // 截图核对：直接定位到指定分区（B4：命令补全设置迁移后的核对用）
             // 放在 AI 分区之前 —— 两者都可能给出，分区定位优先
             if let raw = ProcessInfo.processInfo.environment["TERMFLOW_SETTINGS_SECTION"],
                let target = SettingsSection(rawValue: raw) {
-                section = target
+                applyNavigation(to: target)
                 return
             }
             if ProcessInfo.processInfo.environment["TERMFLOW_SETTINGS_AI"] == "1" {
-                section = .aiService
+                applyNavigation(to: .aiService)
                 return
             }
             // 截图核对：直接打开「开源许可」弹窗
@@ -165,18 +357,17 @@ struct SettingsView: View {
             }
 #endif
             if let pending = Self.pendingSection {
+                // 离屏截图 / 调试通道直接指定二级分区时保持原样，便于逐页回归；
+                // 用户侧导航统一走 applyNavigation 合并到一级页面。
                 section = pending
                 Self.pendingSection = nil
-            }
-            if Self.isAISection(section) {
-                aiGroupExpanded = true
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .termFlowNavigateSettings)) { note in
             // 已打开的设置窗直接切到目标分区（命令管理 / 配置入口从工作区跳转过来）
             guard let key = note.object as? String,
                   let target = SettingsSection.allCases.first(where: { $0.key == key }) else { return }
-            section = target
+            applyNavigation(to: target)
         }
         .onReceive(NotificationCenter.default.publisher(for: .termFlowShowAbout)) { _ in
             section = .about
@@ -184,8 +375,7 @@ struct SettingsView: View {
         // AI 面板的配置入口：设置窗口已开时直接切页；
         // 未开时 pendingSection 会在 SettingsView 创建时生效。
         .onReceive(NotificationCenter.default.publisher(for: .termFlowShowAIService)) { _ in
-            aiGroupExpanded = true
-            section = .aiService
+            applyNavigation(to: .aiService)
         }
         .background(SettingsWindowTreatment())
     }
@@ -209,18 +399,21 @@ struct SettingsView: View {
         final class TreatmentView: NSView {
             nonisolated(unsafe) private var keeper: NSObjectProtocol?
             nonisolated(unsafe) private var keyObserver: NSObjectProtocol?
+            nonisolated(unsafe) private var closeObserver: NSObjectProtocol?
 
             override func viewDidMoveToWindow() {
                 super.viewDidMoveToWindow()
                 installKeeper()
                 guard let window else { return }
                 TermFlowAppDelegate.applySettingsWindowForm(window)
+                SettingsWindowFrame.apply(to: window)
                 // SwiftUI 在场景再次上屏后会重设窗口形态（标题栏/安全区），
                 // 一次应用只在首开有效；这里按窗口生命周期补两次幂等重设。
                 for delay in [0.05, 0.35, 0.9] {
                     DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak window] in
                         guard let window else { return }
                         TermFlowAppDelegate.applySettingsWindowForm(window)
+                        SettingsWindowFrame.reinforceInitialCenter(for: window)
                     }
                 }
             }
@@ -235,6 +428,10 @@ struct SettingsView: View {
                 if let keyObserver {
                     NotificationCenter.default.removeObserver(keyObserver)
                     self.keyObserver = nil
+                }
+                if let closeObserver {
+                    NotificationCenter.default.removeObserver(closeObserver)
+                    self.closeObserver = nil
                 }
                 guard let window else { return }
                 keeper = NotificationCenter.default.addObserver(
@@ -263,6 +460,15 @@ struct SettingsView: View {
                         }
                     }
                 }
+                // 关闭时显式保存 frame：关闭再打开保持同一位置
+                closeObserver = NotificationCenter.default.addObserver(
+                    forName: NSWindow.willCloseNotification,
+                    object: window,
+                    queue: .main
+                ) { [weak window] _ in
+                    guard let window else { return }
+                    SettingsWindowFrame.save(window)
+                }
             }
 
             deinit {
@@ -271,6 +477,9 @@ struct SettingsView: View {
                 }
                 if let keyObserver {
                     NotificationCenter.default.removeObserver(keyObserver)
+                }
+                if let closeObserver {
+                    NotificationCenter.default.removeObserver(closeObserver)
                 }
             }
         }
@@ -291,24 +500,26 @@ struct SettingsView: View {
             }
             .padding(.leading, 20)
             .padding(.top, 38)
-            .padding(.bottom, 14)
+            .padding(.bottom, 10)
+
+            TermFlowSearchField("搜索设置项…", text: $settingsQuery, height: 28)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 8)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
-                    ForEach(Array(SettingsSection.navGroups.enumerated()), id: \.offset) { _, group in
+                    ForEach(Array(filteredNavGroups.enumerated()), id: \.offset) { _, group in
                         sidebarGroupHeader(group.title)
                         ForEach(group.items) { item in
                             sidebarItem(item)
                         }
-                        // AI 助手分组插在「效率」之后
-                        if group.title == "效率" {
-                            aiGroupHeader
-                            if aiGroupExpanded {
-                                ForEach(SettingsSection.allCases.filter { Self.isAISection($0) }) { item in
-                                    sidebarItem(item, indented: true)
-                                }
-                            }
-                        }
+                    }
+                    if filteredNavGroups.isEmpty {
+                        Text("没有匹配的设置项")
+                            .font(.system(size: 11))
+                            .foregroundStyle(TermFlowPalette.textTertiary)
+                            .padding(.horizontal, 10)
+                            .padding(.top, 12)
                     }
                 }
             }
@@ -328,7 +539,63 @@ struct SettingsView: View {
         .background(TermFlowPalette.windowBackground)
     }
 
-    /// 一级分组标题（通用 / 终端 / 连接 / 效率 / 其他）
+    /// 搜索只过滤一级目的地；关键词覆盖页内主要设置项（如「字体」→ 终端）
+    private var filteredNavGroups: [(title: String, items: [SettingsSection])] {
+        guard !settingsQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return SettingsSection.navGroups
+        }
+        return SettingsSection.navGroups.compactMap { group in
+            let items = group.items.filter { $0.matches(settingsQuery) }
+            return items.isEmpty ? nil : (group.title, items)
+        }
+    }
+
+    /// 二级分区 / 旧入口统一落到合并后的一级页面，并选中对应分段页
+    private func applyNavigation(to target: SettingsSection) {
+        switch target {
+        case .general, .appearance:
+            section = .general
+        case .terminal:
+            section = .terminal
+        case .enhancements, .highlight:
+            section = .terminal
+            terminalTab = .highlight
+        case .connections:
+            section = .connections
+            connectionsTab = .remote
+        case .sftp:
+            section = .connections
+            connectionsTab = .sftp
+        case .monitor:
+            section = .connections
+            connectionsTab = .monitor
+        case .quickCommands:
+            section = .quickCommands
+            efficiencyTab = .quickCommands
+        case .commandCompletion:
+            section = .quickCommands
+            efficiencyTab = .completion
+        case .shortcuts:
+            section = .quickCommands
+            efficiencyTab = .shortcuts
+        case .aiService:
+            section = .aiService
+            aiTab = .service
+        case .aiSkills:
+            section = .aiService
+            aiTab = .skills
+        case .aiPolicy:
+            section = .aiService
+            aiTab = .policy
+        case .aiAudit:
+            section = .aiService
+            aiTab = .audit
+        default:
+            section = target
+        }
+    }
+
+    /// 一级分组标题
     private func sidebarGroupHeader(_ title: String) -> some View {
         Text(title)
             .font(.system(size: 10, weight: .semibold))
@@ -339,53 +606,22 @@ struct SettingsView: View {
             .padding(.bottom, 2)
     }
 
-    /// AI 助手分组标题：点击折叠/展开两个子项（v0.28.80：此前只能展开、无法收起）
-    private var aiGroupHeader: some View {
-        Button {
-            withAnimation(.easeInOut(duration: 0.16)) {
-                aiGroupExpanded.toggle()
-            }
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: "sparkles")
-                    .font(.system(size: 15, weight: .medium))
-                    .frame(width: 20)
-                Text("AI 助手")
-                    .font(.system(size: 13, weight: .semibold))
-                Spacer(minLength: 0)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .semibold))
-                    .rotationEffect(.degrees(aiGroupExpanded ? 90 : 0))
-            }
-            .foregroundStyle(TermFlowPalette.textSecondary)
-            .padding(.horizontal, 10)
-            .frame(height: 30)
-            .padding(.top, 2)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .clickableCursor()
-        .accessibilityLabel(aiGroupExpanded ? "收起 AI 助手设置" : "展开 AI 助手设置")
-        .help(aiGroupExpanded ? "收起 AI 助手设置" : "展开 AI 助手设置")
-    }
-
-    private func sidebarItem(_ item: SettingsSection, indented: Bool = false) -> some View {
+    private func sidebarItem(_ item: SettingsSection) -> some View {
         let selected = section == item
         return Button {
-            section = item
+            applyNavigation(to: item)
         } label: {
             HStack(spacing: 10) {
                 Image(systemName: item.icon)
-                    .font(.system(size: indented ? 13 : 15, weight: .medium))
+                    .font(.system(size: 15, weight: .medium))
                     .frame(width: 20)
                     .foregroundStyle(selected ? TermFlowPalette.textPrimary : TermFlowPalette.textSecondary)
-                Text(item.rawValue)
+                Text(item.navTitle)
                     .font(.system(size: 13, weight: selected ? .semibold : .regular))
                     .foregroundStyle(selected ? TermFlowPalette.textPrimary : TermFlowPalette.textSecondary)
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 10)
-            .padding(.leading, indented ? 18 : 0)
             .frame(height: 30)
             .background(
                 RoundedRectangle(cornerRadius: 8)
@@ -404,7 +640,7 @@ struct SettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 if section != .about {
-                    Text(section.rawValue)
+                    Text(section.navTitle)
                         .font(.system(size: 28, weight: .bold))
                         .foregroundStyle(TermFlowPalette.textPrimary)
                         .padding(.top, 42)
@@ -427,18 +663,18 @@ struct SettingsView: View {
     @ViewBuilder
     private var pane: some View {
         switch section {
-        case .general: generalPane
+        case .general: applicationHubPane
         case .appearance: applicationAppearancePane
-        case .terminal: terminalPane
-        case .appearanceTheme: TerminalAppearancePane()
+        case .terminal: terminalHubPane
         case .enhancements: enhancementsPane
-        case .quickCommands: QuickCommandsSettingsPane()
+        case .quickCommands: efficiencyHubPane
         case .commandCompletion: CommandCompletionSettingsPane()
         case .highlight: HighlightRulesSettingsPane()
-        case .connections: connectionsPane
+        case .connections: connectionsHubPane
         case .shortcuts: shortcutsPane
         case .sftp: sftpPane
-        case .aiService: AIServiceSettingsPane(store: AIProviderStore.shared)
+        case .logs: logsPane
+        case .aiService: aiHubPane
         case .aiSkills: AISkillsSettingsPane()
         case .aiPolicy: AISecurityPolicySettingsPane()
         case .aiAudit: AISecurityAuditSettingsPane()
@@ -447,9 +683,99 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: 通用
+    // MARK: - 合并后的一级页面
 
-    private var generalPane: some View {
+    /// 应用：窗口 + 外观 + 语言（原来「通用」与「外观」两页合并）
+    private var applicationHubPane: some View {
+        applicationAppearancePane
+    }
+
+    /// 终端：外观与配色 / 排版与光标 / 本地终端 / 高亮（原来 3 个侧栏分区合并）
+    private var terminalHubPane: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            hubSegmentedPicker(items: TerminalHubTab.allCases,
+                               selection: $terminalTab,
+                               title: { $0.rawValue },
+                               icon: { $0.icon })
+            Group {
+                switch terminalTab {
+                case .appearance:
+                    TerminalAppearancePane()
+                case .typography:
+                    terminalTypographyPane
+                case .local:
+                    terminalLocalPane
+                case .highlight:
+                    VStack(alignment: .leading, spacing: 22) {
+                        enhancementsPane
+                        HighlightRulesSettingsPane()
+                    }
+                }
+            }
+        }
+    }
+
+    /// 连接与远程：远程连接（SSH/RDP/VNC）/ SFTP / 监控
+    private var connectionsHubPane: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            hubSegmentedPicker(items: ConnectionsHubTab.allCases,
+                               selection: $connectionsTab,
+                               title: { $0.rawValue },
+                               icon: { $0.icon })
+            switch connectionsTab {
+            case .remote: connectionsPane
+            case .sftp: sftpPane
+            case .monitor: monitorPane
+            }
+        }
+    }
+
+    /// 命令与效率：快捷命令 / 命令补全 / 快捷键
+    private var efficiencyHubPane: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            hubSegmentedPicker(items: EfficiencyHubTab.allCases,
+                               selection: $efficiencyTab,
+                               title: { $0.rawValue },
+                               icon: { $0.icon })
+            switch efficiencyTab {
+            case .quickCommands: QuickCommandsSettingsPane()
+            case .completion: CommandCompletionSettingsPane()
+            case .shortcuts: shortcutsPane
+            }
+        }
+    }
+
+    /// AI 助手：服务 / 技能 / 安全策略 / 审计（原来 4 个侧栏二级项合并）
+    private var aiHubPane: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            hubSegmentedPicker(items: AIHubTab.allCases,
+                               selection: $aiTab,
+                               title: { $0.rawValue },
+                               icon: { $0.icon })
+            switch aiTab {
+            case .service: AIServiceSettingsPane(store: AIProviderStore.shared)
+            case .skills: AISkillsSettingsPane()
+            case .policy: AISecurityPolicySettingsPane()
+            case .audit: AISecurityAuditSettingsPane()
+            }
+        }
+    }
+
+    private func hubSegmentedPicker<Item: Hashable>(items: [Item],
+                                                    selection: Binding<Item>,
+                                                    title: @escaping (Item) -> String,
+                                                    icon: @escaping (Item) -> String) -> some View {
+        TermFlowSegmentedPicker(items: items,
+                                selection: selection,
+                                title: title,
+                                icon: icon)
+    }
+
+    // MARK: 应用（窗口 / 外观 / 语言）
+    //
+    // 只控制 TermFlow 应用本身；终端内容区域的外观在「终端 → 外观与配色」。
+
+    private var applicationAppearancePane: some View {
         VStack(alignment: .leading, spacing: 22) {
             SettingsGroup("窗口") {
                 SettingsRow("关闭最后一个窗口时退出",
@@ -458,15 +784,7 @@ struct SettingsView: View {
                     toggle($settings.quitOnLastWindowClosed)
                 }
             }
-        }
-    }
 
-    // MARK: 应用外观（通用 → 外观）
-    //
-    // 只控制 TermFlow 应用本身；终端内容区域的外观在「终端 → 外观与主题」。
-
-    private var applicationAppearancePane: some View {
-        VStack(alignment: .leading, spacing: 22) {
             SettingsGroup("应用外观") {
                 SettingsRow("外观模式", subtitle: "控制主窗口、侧栏、设置页与弹窗") {
                     SettingsPopup(items: ["system", "light", "dark"],
@@ -499,16 +817,17 @@ struct SettingsView: View {
                 }
             }
 
-            Text("终端内容区域的背景、文字与 ANSI 调色板属于「终端 → 外观与主题」，与应用外观相互独立。")
+            Text("终端内容区域的背景、文字与 ANSI 调色板属于「终端 → 外观与配色」，与应用外观相互独立。")
                 .font(.system(size: 11))
                 .foregroundStyle(TermFlowPalette.textTertiary)
                 .padding(.horizontal, 4)
         }
     }
 
-    // MARK: 终端
+    // MARK: 终端（排版 / 光标 / 滚动 / 本地终端）
 
-    private var terminalPane: some View {
+    /// 排版与光标：原来「终端」页里的字体、光标、滚动同屏展示
+    private var terminalTypographyPane: some View {
         VStack(alignment: .leading, spacing: 22) {
             SettingsGroup("排版") {
                 SettingsRow("字体") {
@@ -518,11 +837,23 @@ struct SettingsView: View {
                     SettingsPopup(items: [10.0, 11, 12, 13, 14, 15, 16, 18, 20, 24],
                                   selection: $settings.fontSize) { "\(Int($0)) pt" }
                 }
-                SettingsRow("行距", showsDivider: false) {
+                SettingsRow("行距") {
                     HStack(spacing: 10) {
                         Slider(value: $settings.lineHeight, in: 0.9...1.8, step: 0.05)
                             .frame(width: 150)
                         Text(String(format: "%.2f×", settings.lineHeight))
+                            .font(.system(size: 12, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(TermFlowPalette.textSecondary)
+                            .frame(width: 44, alignment: .leading)
+                    }
+                }
+                SettingsRow("内边距", subtitle: "终端内容左右留白，立即作用于所有终端",
+                            showsDivider: false) {
+                    HStack(spacing: 10) {
+                        Slider(value: $settings.terminalPadding, in: 0...40, step: 1)
+                            .frame(width: 150)
+                        Text("\(Int(settings.terminalPadding)) pt")
                             .font(.system(size: 12, design: .monospaced))
                             .monospacedDigit()
                             .foregroundStyle(TermFlowPalette.textSecondary)
@@ -546,12 +877,26 @@ struct SettingsView: View {
                 }
             }
 
-            SettingsGroup("输入") {
+            SettingsGroup("滚动") {
+                SettingsRow("回滚行数", subtitle: "对新打开的终端生效，已有终端保持原值",
+                            showsDivider: false) {
+                    HStack(spacing: 10) {
+                        Text("\(settings.scrollbackLines) 行")
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(TermFlowPalette.textSecondary)
+                        Stepper("", value: $settings.scrollbackLines, in: 100...10000, step: 100)
+                            .labelsHidden()
+                    }
+                }
+            }
+
+            SettingsGroup("行为") {
                 SettingsRow("方向键浏览历史、远程路径补全",
-                            subtitle: "这两项已统一到「终端增强 → 命令补全」，此处不再重复提供开关",
+                            subtitle: "统一在「命令与效率 → 命令补全」中设置",
                             showsDivider: false) {
                     Button {
-                        section = .enhancements
+                        efficiencyTab = .completion
+                        section = .quickCommands
                     } label: {
                         HStack(spacing: 4) {
                             Text("前往设置")
@@ -562,19 +907,36 @@ struct SettingsView: View {
                     .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
                     .controlSize(.small)
                     .clickableCursor()
-                    .help("跳转到「终端增强 → 命令补全」")
+                    .help("跳转到「命令与效率 → 命令补全」")
                 }
             }
+        }
+    }
 
-            SettingsGroup("滚动") {
-                SettingsRow("回滚行数", subtitle: "对新打开的终端生效，已有终端保持原值",
+    private var terminalLocalPane: some View {
+        VStack(alignment: .leading, spacing: 22) {
+            SettingsGroup("本地终端") {
+                SettingsRow("默认 Shell", subtitle: "右侧本机终端新建标签时使用") {
+                    SettingsPopup(items: localShellOptions,
+                                  selection: $settings.localTerminalShellPath,
+                                  width: 220) { path in
+                        localShellTitle(path)
+                    }
+                }
+                SettingsRow("起始目录", subtitle: settings.localTerminalStartDirectory.isEmpty
+                                ? "默认：用户主目录" : shortPath(settings.localTerminalStartDirectory),
                             showsDivider: false) {
-                    HStack(spacing: 10) {
-                        Text("\(settings.scrollbackLines) 行")
-                            .font(.system(size: 12, design: .monospaced))
-                            .foregroundStyle(TermFlowPalette.textSecondary)
-                        Stepper("", value: $settings.scrollbackLines, in: 100...10000, step: 100)
-                            .labelsHidden()
+                    HStack(spacing: 8) {
+                        Button("选择…") { chooseLocalTerminalDirectory() }
+                            .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
+                            .controlSize(.small)
+                            .clickableCursor()
+                        if !settings.localTerminalStartDirectory.isEmpty {
+                            Button("恢复默认") { settings.localTerminalStartDirectory = "" }
+                                .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
+                                .controlSize(.small)
+                                .clickableCursor()
+                        }
                     }
                 }
             }
@@ -661,10 +1023,59 @@ struct SettingsView: View {
                 SettingsRow("文件剪贴板", subtitle: "允许 Mac 与 Windows 之间复制文件") {
                     toggle($settings.rdpFileClipboardEnabled)
                 }
-                SettingsRow("键盘映射", subtitle: "默认 ⌘→Win、⌃→Ctrl；Mac 习惯为可选兼容模式",
-                            showsDivider: false) {
+                SettingsRow("音频输出", subtitle: "远程声音播放到 Mac 扬声器；下次连接生效") {
+                    toggle($settings.rdpAudioOutputEnabled)
+                }
+                SettingsRow("只读模式", subtitle: "本机键鼠、滚轮与输入法不再发往远端；画面与接收不受影响") {
+                    toggle($settings.rdpReadOnly)
+                }
+                SettingsRow("剪贴板同步", subtitle: "关闭后不再推送本机文本到远端，也不接收远端文本") {
+                    toggle($settings.rdpClipboardSync)
+                }
+                SettingsRow("键盘映射", subtitle: "默认 ⌘→Win、⌃→Ctrl；Mac 习惯为可选兼容模式") {
                     SettingsPopup(items: ["windows", "mac"], selection: $settings.rdpKeyboardMode) { value in
                         value == "windows" ? "Windows 物理键位（⌘→Win）" : "Mac 习惯（⌘→Ctrl）"
+                    }
+                }
+                SettingsRow("打开方式", subtitle: "双击 RDP 会话时使用；Windows App 未安装会自动回落到内置远程桌面") {
+                    SettingsPopup(items: ["builtin", "windowsApp"], selection: $settings.rdpOpenMode) { value in
+                        value == "windowsApp" ? "Windows App" : "内置远程桌面"
+                    }
+                }
+                SettingsRow("共享目录默认只读",
+                            subtitle: "新增共享文件夹时默认勾选只读；已有目录保持各自配置") {
+                    toggle($settings.rdpSharesReadOnlyByDefault)
+                }
+                SettingsRow("远端分辨率随窗口自适应",
+                            subtitle: "窗口/显示器变化时请求远端匹配分辨率；关闭后固定为会话配置") {
+                    toggle($settings.rdpAutoResolution)
+                }
+                SettingsRow("清晰度上限",
+                            subtitle: "仅在自适应时限制远端长边；越低越省带宽，原生不限制") {
+                    SettingsPopup(items: [0, 1920, 1280],
+                                  selection: $settings.rdpDynamicMaxDimension) { value in
+                        switch value {
+                        case 1920: return "1920（平衡）"
+                        case 1280: return "1280（流畅）"
+                        default: return "原生"
+                        }
+                    }
+                    .disabled(!settings.rdpAutoResolution)
+                }
+                SettingsRow("Windows UI 缩放", subtitle: "经 Display Control 通知远端桌面缩放比例") {
+                    SettingsPopup(items: [0, 125, 150, 175, 200],
+                                  selection: $settings.rdpUIScalePercent) { value in
+                        value == 0 ? "自动" : "\(value)%"
+                    }
+                }
+                SettingsRow("画面模式", subtitle: "仅影响本地呈现，不改变远端分辨率", showsDivider: false) {
+                    SettingsPopup(items: ["fit", "fill", "original"],
+                                  selection: $settings.rdpZoomMode) { value in
+                        switch value {
+                        case "fill": return "拉伸填充"
+                        case "original": return "1:1 原始尺寸"
+                        default: return "适应窗口"
+                        }
                     }
                 }
             }
@@ -682,6 +1093,123 @@ struct SettingsView: View {
                     }
                 }
             }
+        }
+    }
+
+    // MARK: 日志与录屏
+
+    private var logsPane: some View {
+        VStack(alignment: .leading, spacing: 22) {
+            SettingsGroup("会话日志") {
+                SettingsRow("默认记录 SSH 会话日志",
+                            subtitle: "SSH 会话自动记录输出，会话内无需手动开启；关闭后新会话不再自动记录") {
+                    toggle($settings.sessionLogsEnabled)
+                }
+                SettingsRow("默认记录本机终端日志",
+                            subtitle: "本机终端自动记录输出；与上方 SSH 开关相互独立") {
+                    toggle($settings.localTerminalLoggingEnabled)
+                }
+                SettingsRow("存储位置",
+                            subtitle: settings.connectionLogsDirectory.isEmpty
+                                ? "默认：~/Library/Application Support/TermFlow/ConnectionLogs"
+                                : (settings.connectionLogsDirectory as NSString).abbreviatingWithTildeInPath) {
+                    HStack(spacing: 8) {
+                        Button("选择…") { chooseConnectionLogsDirectory() }
+                            .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
+                            .controlSize(.small)
+                            .clickableCursor()
+                        Button("打开") { ConnectionLogStore.shared.openBaseDirectory() }
+                            .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
+                            .controlSize(.small)
+                            .clickableCursor()
+                    }
+                }
+                SettingsRow("保留天数", subtitle: "超期文件在写入结束或应用启动时清理；0 = 永久保留") {
+                    SettingsPopup(items: [0, 7, 30, 90, 180],
+                                  selection: $settings.connectionLogsRetentionDays) {
+                        $0 == 0 ? "永久" : "\($0) 天"
+                    }
+                }
+                SettingsRow("容量上限", subtitle: "超出后按修改时间删除最旧文件；不删除正在写入的日志/录像") {
+                    SettingsPopup(items: [0, 512, 1024, 2048, 5120],
+                                  selection: $settings.connectionLogsMaxMB) {
+                        $0 == 0 ? "不限制" : "\($0) MB"
+                    }
+                }
+                SettingsRow("清理", subtitle: logCleanupNotice ?? "立即按保留天数与容量上限清理历史文件",
+                            subtitleColor: logCleanupNotice == nil
+                                ? TermFlowPalette.textSecondary
+                                : TermFlowPalette.statusOK,
+                            showsDivider: false) {
+                    Button("立即清理") {
+                        let deleted = ConnectionLogStore.shared.pruneNow()
+                        logCleanupNotice = deleted > 0 ? "已删除 \(deleted) 个文件" : "没有需要清理的文件"
+                    }
+                    .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
+                    .controlSize(.small)
+                    .clickableCursor()
+                }
+            }
+
+            SettingsGroup("截图") {
+                SettingsRow("保存位置",
+                            subtitle: settings.screenshotDirectory.isEmpty
+                                ? "默认：~/Pictures/TermFlow Screenshots"
+                                : (settings.screenshotDirectory as NSString).abbreviatingWithTildeInPath) {
+                    HStack(spacing: 8) {
+                        Button("选择…") { chooseScreenshotDirectory() }
+                            .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
+                            .controlSize(.small)
+                            .clickableCursor()
+                        Button("打开") { openScreenshotDirectory() }
+                            .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
+                            .controlSize(.small)
+                            .clickableCursor()
+                    }
+                }
+                SettingsRow("格式", showsDivider: settings.screenshotFormat == "jpeg") {
+                    SettingsPopup(items: ["png", "jpeg"], selection: $settings.screenshotFormat) { value in
+                        value == "jpeg" ? "JPEG" : "PNG（无损）"
+                    }
+                }
+                if settings.screenshotFormat == "jpeg" {
+                    SettingsRow("画质", subtitle: "仅 JPEG 生效；越高越清晰、文件越大", showsDivider: false) {
+                        HStack(spacing: 10) {
+                            Slider(value: $settings.screenshotQuality, in: 0.5...1.0, step: 0.05)
+                                .frame(width: 150)
+                            Text("\(Int(settings.screenshotQuality * 100))%")
+                                .font(.system(size: 12, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(TermFlowPalette.textSecondary)
+                                .frame(width: 44, alignment: .leading)
+                        }
+                    }
+                }
+            }
+
+            SettingsGroup("录屏") {
+                SettingsRow("RDP 连接后自动录制",
+                            subtitle: "默认关闭；每个 RDP 会话仍可在工具栏临时开启或停止") {
+                    toggle($settings.rdpAutoRecord)
+                }
+                SettingsRow("画质", subtitle: "只调整 H.264 目标码率，不降帧、不改分辨率") {
+                    SettingsPopup(items: ["high", "balanced", "small"],
+                                  selection: $settings.rdpRecordingQuality) { value in
+                        switch value {
+                        case "high": return "高（更清晰）"
+                        case "small": return "小（更省空间）"
+                        default: return "均衡"
+                        }
+                    }
+                }
+                SettingsRow("文件与编码",
+                            subtitle: "H.264（不含音频），保存在上面的会话日志目录；保留天数与容量上限同样生效",
+                            showsDivider: false) {
+                    EmptyView()
+                }
+            }
+
+            DiagnosticLogPane()
         }
     }
 
@@ -772,7 +1300,13 @@ struct SettingsView: View {
                 SettingsRow("最大并发上传数", subtitle: "批量上传文件夹时的并行路数",
                             showsDivider: false) {
                     SettingsPopup(items: [1, 2, 4, 6, 8],
-                                  selection: $settings.sftpMaxConcurrentUploads) { "\($0) 路" }
+                                  selection: Binding(
+                                    get: { settings.sftpMaxConcurrentUploads },
+                                    set: {
+                                        settings.sftpMaxConcurrentUploads = $0
+                                        TransferManager.shared.applyMaxConcurrentUploads($0)
+                                    }
+                                  )) { "\($0) 路" }
                 }
             }
 
@@ -809,6 +1343,19 @@ struct SettingsView: View {
         panel.prompt = "选择"
         if panel.runModal() == .OK, let url = panel.url {
             settings.sftpDownloadDirectory = url.path
+        }
+    }
+
+    private func chooseConnectionLogsDirectory() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        panel.directoryURL = ConnectionLogStore.shared.baseDirectory()
+        panel.prompt = "选择"
+        if panel.runModal() == .OK, let url = panel.url {
+            settings.connectionLogsDirectory = url.path
         }
     }
 
@@ -862,6 +1409,49 @@ struct SettingsView: View {
                     .controlSize(.regular)
                     .clickableCursor()
                 }
+                SettingsRow("更新与支持",
+                            subtitle: updateStatusText,
+                            subtitleColor: updateStatusColor) {
+                    HStack(spacing: 8) {
+                        Button {
+                            Task { await checkForUpdates() }
+                        } label: {
+                            if isCheckingUpdate {
+                                HStack(spacing: 6) {
+                                    ProgressView().controlSize(.small)
+                                    Text("检查更新")
+                                }
+                            } else {
+                                Label("检查更新", systemImage: "arrow.triangle.2.circlepath")
+                            }
+                        }
+                        .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
+                        .controlSize(.regular)
+                        .clickableCursor()
+                        .disabled(isCheckingUpdate)
+
+                        Button {
+                            NSWorkspace.shared.open(UpdateChecker.repositoryURL)
+                        } label: {
+                            Label("项目仓库", systemImage: "link")
+                        }
+                        .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
+                        .controlSize(.regular)
+                        .clickableCursor()
+
+                        if case let .updateAvailable(_, releaseURL) = updateCheckState,
+                           let releaseURL {
+                            Button {
+                                NSWorkspace.shared.open(releaseURL)
+                            } label: {
+                                Label("下载新版本", systemImage: "arrow.down.circle")
+                            }
+                            .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
+                            .controlSize(.regular)
+                            .clickableCursor()
+                        }
+                    }
+                }
                 SettingsRow("版权", showsDivider: false) {
                     Text("© 2026 TermFlow")
                         .font(.system(size: 12))
@@ -896,6 +1486,54 @@ struct SettingsView: View {
             .resizable()
             .scaledToFit()
             .frame(width: 88, height: 88)
+    }
+
+    private var isCheckingUpdate: Bool {
+        if case .checking = updateCheckState { return true }
+        return false
+    }
+
+    private var updateStatusText: String {
+        switch updateCheckState {
+        case .idle:
+            return "可检查 GitHub Releases 是否有新版本"
+        case .checking:
+            return "正在检查更新…"
+        case .upToDate(let latest):
+            return latest == appVersion ? "已是最新版本（\(latest)）" : "已是最新版本"
+        case .updateAvailable(let latest, _):
+            return "发现新版本 \(latest)（当前 \(appVersion)）"
+        case .unavailable(let message):
+            return message
+        }
+    }
+
+    private var updateStatusColor: Color {
+        switch updateCheckState {
+        case .updateAvailable:
+            return TermFlowPalette.statusOK
+        case .unavailable:
+            return TermFlowPalette.statusWarn
+        case .checking:
+            return TermFlowPalette.statusInfo
+        case .idle, .upToDate:
+            return TermFlowPalette.textSecondary
+        }
+    }
+
+    @MainActor
+    private func checkForUpdates() async {
+        guard !isCheckingUpdate else { return }
+        updateCheckState = .checking
+        let result = await UpdateChecker().check(currentVersion: appVersion)
+        switch result {
+        case .upToDate(let latest):
+            updateCheckState = .upToDate(latest)
+        case .updateAvailable(let latest, let releaseURL):
+            updateCheckState = .updateAvailable(latest, releaseURL)
+        case .unavailable(let message):
+            updateCheckState = .unavailable(message)
+        }
     }
 
     private func copyVersion() {
@@ -939,6 +1577,65 @@ struct SettingsView: View {
         if !monoFamilies.contains(settings.fontName) {
             monoFamilies.insert(settings.fontName, at: 0)
         }
+    }
+
+    private func loadLocalShells() {
+        guard localShells.isEmpty else { return }
+        localShells = LocalShell.discover()
+    }
+
+    /// 空字符串 = 跟随系统 `$SHELL`。
+    private var localShellOptions: [String] {
+        [""] + localShells.map(\.path)
+    }
+
+    private func localShellTitle(_ path: String) -> String {
+        guard !path.isEmpty else { return "系统默认（$SHELL）" }
+        if let shell = localShells.first(where: { $0.path == path }) {
+            return "\(shell.name) · \(path)"
+        }
+        return path
+    }
+
+    private func shortPath(_ path: String) -> String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        if path == home { return "~" }
+        if path.hasPrefix(home + "/") { return "~" + path.dropFirst(home.count) }
+        return path
+    }
+
+    private func chooseLocalTerminalDirectory() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        panel.directoryURL = URL(fileURLWithPath: settings.localTerminalStartDirectory.isEmpty
+                                 ? FileManager.default.homeDirectoryForCurrentUser.path
+                                 : settings.localTerminalStartDirectory)
+        panel.prompt = "选择"
+        if panel.runModal() == .OK, let url = panel.url {
+            settings.localTerminalStartDirectory = url.path
+        }
+    }
+
+    private func chooseScreenshotDirectory() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        panel.directoryURL = ConnectionLogStore.shared.screenshotsDirectory()
+        panel.prompt = "选择"
+        if panel.runModal() == .OK, let url = panel.url {
+            settings.screenshotDirectory = url.path
+        }
+    }
+
+    private func openScreenshotDirectory() {
+        let directory = ConnectionLogStore.shared.screenshotsDirectory()
+        try? ConnectionLogStore.shared.ensureDirectory(directory)
+        NSWorkspace.shared.open(directory)
     }
 
     private var fontOptions: [String] {

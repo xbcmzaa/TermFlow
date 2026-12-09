@@ -27,6 +27,38 @@ enum SessionProtocol: String, Codable, CaseIterable, Hashable, Sendable {
 }
 
 /// 协议专属参数（v0.26.0；SSH 不使用，保留跳板/主题等既有字段）
+/// RDP 本地共享目录（多目录，TF-RDP-RDPDR-02）。
+/// - `id` 是跨次编辑稳定的 shareID（配置/测试按它识别同一共享）；
+/// - `shareName` 是用户可见名，持久化前会清洗并在会话内大小写不敏感去重；
+/// - 注册状态/设备 ID 是运行时信息，不落配置（连接时由 C 层按 1000+序号分配）。
+/// 只读由 IronRDP 的 Rust 文件操作层强制拦截写/删/改/锁。
+struct RDPDriveShare: Codable, Hashable, Identifiable, Sendable {
+    var id: UUID = UUID()
+    var shareName: String
+    var path: String
+    /// 每个共享目录独立只读（旧配置缺省为 false）。
+    var readOnly: Bool = false
+
+    init(id: UUID = UUID(), shareName: String, path: String, readOnly: Bool = false) {
+        self.id = id
+        self.shareName = shareName
+        self.path = path
+        self.readOnly = readOnly
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        shareName = try container.decode(String.self, forKey: .shareName)
+        path = try container.decode(String.self, forKey: .path)
+        readOnly = try container.decodeIfPresent(Bool.self, forKey: .readOnly) ?? false
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, shareName, path, readOnly
+    }
+}
+
 struct ProtocolSettings: Codable, Hashable, Sendable {
     // Telnet / 串口 终端
     var terminalEncoding: String = "UTF-8"
@@ -50,6 +82,16 @@ struct ProtocolSettings: Codable, Hashable, Sendable {
     var resolution: String = "auto"
     var colorDepth: Int = 32
     var gateway: String = ""
+    /// 本地驱动器映射（TF-NETCATTY-01）：用户显式选择的单个目录；nil = 不映射。
+    /// 仅为兼容旧配置保留；新配置写入 `rdpDriveShares`。
+    var rdpDrivePath: String? = nil
+    /// 多共享目录（TF-RDP-RDPDR-02）；nil/空时回退旧 rdpDrivePath。
+    /// 必须是 Optional：ProtocolSettings 使用合成 Codable，非可选字段缺失键会解码失败，
+    /// 旧版本配置（无此键）将无法打开。空数组统一归一化为 nil。
+    var rdpDriveShares: [RDPDriveShare]? = nil
+    /// 旧版单共享目录只读（TF-IRONRDP-EGFX-01 Phase 5）；仅为兼容旧配置保留。
+    /// 编辑器会把旧值迁移进 `RDPDriveShare.readOnly`，新配置不再写入该字段。
+    var rdpDriveReadOnly: Bool? = nil
 
     // VNC
     /// fit（适应窗口）/ sharp（清晰优先）/ actual（原始大小，1:1 物理像素 + 滚动）；旧值 cover 视为 fit
@@ -100,6 +142,22 @@ enum AuthMethod: String, Codable, CaseIterable, Hashable {
     }
 }
 
+/// 代理使用模式（TF-OPS-01）。
+/// - `direct`：明确直连，不使用代理；
+/// - `profile`：使用 `proxyProfileID` 指向的代理配置。
+/// 旧配置没有该字段 → 解码为 `direct`；空代理配置不得等同于继承。
+enum ProxyMode: String, Codable, CaseIterable, Hashable, Sendable {
+    case direct
+    case profile
+
+    var label: String {
+        switch self {
+        case .direct: return "直连"
+        case .profile: return "代理"
+        }
+    }
+}
+
 /// 端口转发规则（SSH -L 本地转发；存 SessionConfig，v0.7.0）
 struct ForwardRule: Codable, Identifiable, Equatable, Hashable, Sendable {
     var id = UUID()
@@ -124,6 +182,14 @@ struct SessionConfig: Codable, Identifiable, Hashable {
     var auth: AuthMethod = .password
     /// 私钥文件路径（auth == .key 时有效），支持 ~ 展开
     var keyPath: String = "~/.ssh/id_ed25519"
+    /// TF-OPS-01：稳定 Identity 引用。nil = 继续使用旧 auth/keyPath/SecretStore(sessionID) 路径。
+    var identityID: UUID? = nil
+    /// TF-OPS-01：代理模式；旧配置解码为 direct。
+    var proxyMode: ProxyMode = .direct
+    /// TF-OPS-01：Proxy Profile 引用；proxyMode == .profile 时有效。
+    var proxyProfileID: UUID? = nil
+    /// TF-OPS-01：RDP 独立凭据引用；nil = 旧 RDP 登录流程。不得复用 SSH Identity。
+    var rdpCredentialID: UUID? = nil
     /// 分组名（空 = 未分组）
     var group: String = ""
     /// 稳定分组标识（v0.28.123，schema v19）：策略按此绑定，不按分组名绑定
@@ -157,6 +223,7 @@ struct SessionConfig: Codable, Identifiable, Hashable {
         case id, name, host, port, username, auth, keyPath, group, groupID, lastUsed, isFavorite, forwards, jumpSessionID, themeID
         case note, loginCommand, connectTimeoutSeconds, proto, protoSettings
         case cpuCores, memTotalBytes, hostSpecAt, osName
+        case identityID, proxyMode, proxyProfileID, rdpCredentialID
     }
 
     /// 默认构造（自定义 init(from:) 会抑制默认构造器，须显式补回）
@@ -172,6 +239,10 @@ struct SessionConfig: Codable, Identifiable, Hashable {
         username = try c.decodeIfPresent(String.self, forKey: .username) ?? "root"
         auth = try c.decodeIfPresent(AuthMethod.self, forKey: .auth) ?? .password
         keyPath = try c.decodeIfPresent(String.self, forKey: .keyPath) ?? ""
+        identityID = try c.decodeIfPresent(UUID.self, forKey: .identityID)
+        proxyMode = try c.decodeIfPresent(ProxyMode.self, forKey: .proxyMode) ?? .direct
+        proxyProfileID = try c.decodeIfPresent(UUID.self, forKey: .proxyProfileID)
+        rdpCredentialID = try c.decodeIfPresent(UUID.self, forKey: .rdpCredentialID)
         group = try c.decodeIfPresent(String.self, forKey: .group) ?? ""
         groupID = try c.decodeIfPresent(String.self, forKey: .groupID) ?? ""
         lastUsed = try c.decodeIfPresent(Date.self, forKey: .lastUsed)

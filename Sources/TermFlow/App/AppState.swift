@@ -1,6 +1,8 @@
 import SwiftUI
 import Combine
+import Darwin
 import os
+import TermFlowIronRDPAdapter
 
 /// 打开的标签：终端 / 文件管理 / RDP / VNC / Telnet / 串口
 /// v0.33.0：VNC、Telnet、串口与 RDP 同构——统一入主工作区标签，不再弹独立窗口
@@ -80,6 +82,15 @@ final class AppState: ObservableObject {
     let knownHosts: KnownHostsStore
     /// 自管加密凭据库（v0.18.0：替代每条密码一个钥匙串条目；测试可注入隔离实例）
     let secretVault: SecretVault
+    /// 运维工作台资源仓储（TF-OPS-01 Phase 1：与 session 表同库）
+    private(set) lazy var workbenchRepository = WorkbenchRepository(db: store.database)
+    /// 钥匙串（TF-OPS-01 Phase 2）：Identity / SSH Key / Credential
+    private(set) lazy var keychain = WorkbenchKeyStore(repository: workbenchRepository,
+                                                       vault: secretVault)
+    /// 端口转发规则与运行实例（TF-OPS-01 Phase 4）
+    private(set) lazy var tunnels = makeTunnelManager()
+    /// 笔记库（TF-OPS-01 Phase 6）
+    private(set) lazy var notes = NotesStore(repository: workbenchRepository)
     /// 自定义命令库（v0.31.0 命令中心：Telnet/串口独立窗口快捷栏需要；
     /// 由 TermFlowApp 启动时注入同一实例，与主工作区联动；测试可注入隔离实例）
     var snippetStore: SnippetStore?
@@ -153,11 +164,6 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// RDP 拖出独立窗口会话登记（Phase 4）：从 openTabs 移除的运行时 RDP 会话
-    /// 引擎不销毁，由 RDPStandaloneWindow 接管（移动语义——单渲染路径，避免
-    /// 双视图抢占 engine.onFrameReady）。窗口关闭时 close+移除；不持久化
-    ///（与 RDP Tab 快照语义一致：远程会话不自动重连）。
-    @Published var rdpDetachedSessions: [UUID: RDPNativeSession] = [:]
     /// 当前活跃 Sheet（单一枚举，避免多 sheet 修饰符冲突）
     @Published var activeSheet: ActiveSheet? { didSet { handleSheetDismiss(oldValue) } }
     /// 进行中的连接过程（v0.28.1：连接弹窗数据源；nil = 无弹窗）
@@ -189,6 +195,8 @@ final class AppState: ObservableObject {
         // 仓储必须与 AppState 自己的库一致：测试用临时库创建 AppState 时，
         // 共享传输管理器只写临时库，避免测试任务落进用户正式库（历史缺陷）。
         TransferManager.shared.bootstrap(repository: TransferRepository(db: store.database))
+        // TF-NETCATTY-01：让「最大并发上传数」设置真正作用于调度器（此前无调用点）。
+        TransferManager.shared.applyMaxConcurrentUploads(TerminalSettings.shared.sftpMaxConcurrentUploads)
         // TF-FMTS：重启后恢复中断任务时按 configID 重建文件会话（等待连接就绪再交给传输层）
         TransferManager.shared.sessionProvider = { [weak self] configID in
             guard let self else { return nil }
@@ -214,6 +222,11 @@ final class AppState: ObservableObject {
             self?.updateSessionHostSpec(configID: configID, cpuCores: cores,
                                         memTotalBytes: mem, osName: osName,
                                         initSystem: initSystem, loginShell: loginShell)
+        }
+        // TF-OPS-01 Phase 4：启动时自动启动标记 autoStart 的端口转发规则
+        Task { [weak self] in
+            guard let self else { return }
+            await self.tunnels.autoStartRules()
         }
         // 探活结果（willSet 语义）延后一拍转发，订阅方读到的已是新结果
         reachabilityCancellable = reachability.objectWillChange
@@ -371,6 +384,13 @@ final class AppState: ObservableObject {
         case .vnc:
             Task { await openVNCTab(config) }
         case .rdp:
+            // 设置「RDP → 打开方式」为 Windows App 时，直接交给系统客户端；
+            // 未安装则静默回落到内置远程桌面，避免连接入口失效。
+            if TerminalSettings.shared.rdpOpenMode == "windowsApp",
+               let appURL = RDPWindowsAppLauncher.installedApplicationURL() {
+                openRDPInWindowsApp(config, applicationURL: appURL)
+                return
+            }
             Task { await openRDPWindow(config) }
         }
     }
@@ -429,17 +449,13 @@ final class AppState: ObservableObject {
         session.start()
     }
 
-    /// RDP 外部进程（FreeRDP SDL 客户端，独立窗口）
-    private var rdpLaunchers: [UUID: RDPLauncher] = [:]
-    /// RDP 原生认证窗口（v0.28.12 P1：按会话隔离；与 rdpLaunchers 同键）
+    /// RDP 原生认证窗口（按会话隔离）
     private var rdpAuthWindows: [UUID: RDPAuthenticationWindow] = [:]
-    /// RDP 证书确认窗口（v0.28.13 P2：探针收割证书后由用户决策信任，需求 §3.5）
+    /// RDP 证书确认窗口（证书指纹探针后由用户决策信任，需求 §3.5）
     private var rdpCertWindows: [UUID: RDPCertificateWindow] = [:]
-    /// RDP 探针进程（P2：+auth-only 凭据验证 + 证书收割；与真实会话分离管理）
-    private var rdpProbeLaunchers: [UUID: RDPLauncher] = [:]
-    /// 探针在飞标记：防止探针期间重复点击连接造成双连
+    /// 证书探针在飞标记：防止探针期间重复点击连接造成双连
     private var rdpConnectInFlight: Set<UUID> = []
-    /// RDP 服务器证书信任库（P2：host:port → SHA256 指纹；真实会话钉死用）
+    /// RDP 服务器证书信任库（host:port → SHA256 指纹；真实会话钉死用）
     private let rdpCertTrustStore = RDPCertificateTrustStore()
 
     /// VNC 独立窗口（v0.33.1：可选承载；默认仍在主工作区标签，按会话 id 管理）
@@ -565,14 +581,36 @@ final class AppState: ObservableObject {
         model.stop()
     }
 
+    /// 设置默认打开方式为 Windows App 时，生成 `.rdp` 并交给系统客户端。
+    private func openRDPInWindowsApp(_ config: SessionConfig, applicationURL: URL) {
+        let settings = TerminalSettings.shared
+        do {
+            let prepared = try RDPWindowsAppLauncher.prepareSession(
+                config: config,
+                audioEnabled: settings.rdpAudioOutputEnabled,
+                clipboardEnabled: settings.rdpClipboardSync)
+            RDPWindowsAppLauncher.open(prepared, applicationURL: applicationURL) { error in
+                guard let error else { return }
+                DispatchQueue.main.async {
+                    let alert = NSAlert()
+                    alert.alertStyle = .warning
+                    alert.messageText = "打开 Windows App 失败"
+                    alert.informativeText = error.localizedDescription
+                    alert.addButton(withTitle: "好")
+                    alert.runModal()
+                }
+            }
+        } catch {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "生成远程桌面配置失败"
+            alert.informativeText = error.localizedDescription
+            alert.addButton(withTitle: "好")
+            alert.runModal()
+        }
+    }
+
     private func openRDPWindow(_ config: SessionConfig) async {
-        guard RDPLauncher.isEngineAvailable else {
-            RDPLauncher.presentMissingEngineAlert(host: config.host)
-            return
-        }
-        if let running = rdpLaunchers[config.id], running.isRunning {
-            return
-        }
         // 认证卡已在显示：前置（用户可能切走了焦点）
         if let authWindow = rdpAuthWindows[config.id], !authWindow.isClosed {
             authWindow.show()
@@ -583,132 +621,119 @@ final class AppState: ObservableObject {
             certWindow.show()
             return
         }
-        // 探针在飞（双击防护）：等本次流程出结果
+        // 证书探针在飞（双击防护）：等本次流程出结果
         if rdpConnectInFlight.contains(config.id) { return }
 
-        // v0.28.10 P0：RDP 凭据读写经统一抽象（CredentialStoring → 当前 SecretVault 实现）
-        let credentials: CredentialStoring = secretVault
-        let saved = await credentials.readCredential(sessionID: config.id) ?? ""
+        // RDP 凭据读写经统一抽象（CredentialStoring → 当前 SecretVault 实现）
+        // TF-OPS-01 Phase 2：若会话引用 RDP Credential，则读写该 Credential 的安全存储账号
+        let saved = await rdpStoredPassword(for: config) ?? ""
 
-        if RDPLauncher.isLegacyModeEnabled {
-            // P2 回退开关（TERMFLOW_RDP_LEGACY=1）：严格 P0/P1 行为——无探针、无证书卡，
-            // 直接拉起真实会话（/cert:tofu + 纯 stdin）
-            if saved.isEmpty {
-                presentRDPAuthentication(config: config, initialOutcome: nil)
-            } else {
-                rdpLaunchRealSession(config, password: saved, pinnedFingerprintSHA256: nil)
-            }
+        if saved.isEmpty || config.username.isEmpty {
+            // 无凭据/无用户名：弹 TermFlow 原生认证卡
+            presentRDPAuthentication(config: config, initialOutcome: nil)
             return
         }
 
-        if saved.isEmpty || config.username.isEmpty {
-            // 无凭据/无用户名：弹 TermFlow 原生认证卡（探针需用户名 + settings 密码）
-            presentRDPAuthentication(config: config, initialOutcome: nil)
-        } else if RDPNativeBridge.isNativeEnabled,
-                  let trusted = rdpCertTrustStore.trusted(host: config.host,
-                                                          port: config.port == 0 ? 3389 : config.port) {
-            // 快速路径：证书已信任 → 立即打开连接过程 Tab（引擎启动挂起），
-            // 凭据探针在窗口内进行；验证通过才真正发起 RDP 连接（不再先等探针）
-            var opened: RDPNativeSession?
-            let domain = config.protoSettings.domain.isEmpty ? nil : config.protoSettings.domain
-            let openError = RDPNativeBridge.openNativeTab(
-                appState: self, config: config, username: config.username,
-                domain: domain, password: saved,
-                fingerprint: trusted.fingerprintSHA256, holdStart: true) { opened = $0 }
-            if openError == nil, let session = opened {
-                rdpConnectInFlight.insert(config.id)
-                await rdpProbeHeldSession(config,
-                                          session: session,
-                                          password: saved,
-                                          expectedFingerprint: trusted.fingerprintSHA256)
-            } else {
-                // 打开失败：回退到「先探针、后建会话」
-                rdpConnectInFlight.insert(config.id)
-                await rdpProbeAndConnect(config, password: saved, hasAuthCard: false)
-            }
+        let port = config.port == 0 ? 3389 : config.port
+        if let trusted = rdpCertTrustStore.trusted(host: config.host, port: port) {
+            // 快速路径：证书已信任 → 直接打开原生 Tab 并释放启动闸门。
+            // 凭据由真实 IronRDP 会话的 NLA 校验，不再额外登录一次远端会话。
+            rdpLaunchRealSession(config, password: saved,
+                                 pinnedFingerprintSHA256: trusted.fingerprintSHA256)
         } else {
-            // P2：已存凭据也先探针——凭据确定性验证 + 证书变更检测（成功判定事件化的
-            // 基石：验证通过才拉起真实会话，不再依赖 P1 的 10s 启发式）
+            // 无信任记录/证书变更：仅做 TLS 握手取指纹，再决定直连或弹信任卡。
             rdpConnectInFlight.insert(config.id)
-            await rdpProbeAndConnect(config, password: saved, hasAuthCard: false)
+            await rdpBeginConnection(config, password: saved, hasAuthCard: false)
         }
     }
 
-    /// 快速路径：连接过程 Tab 已在屏（引擎挂起），探针通过后释放启动；
-    /// 失败/证书变更则关闭 Tab 并回到认证卡或证书卡。
-    private func rdpProbeHeldSession(_ config: SessionConfig,
-                                     session: RDPNativeSession,
-                                     password: String,
-                                     expectedFingerprint: String) async {
-        defer { rdpConnectInFlight.remove(config.id) }
-        let probe = RDPLauncher(config: config)
-        rdpProbeLaunchers[config.id] = probe
-        defer { rdpProbeLaunchers[config.id] = nil }
-        let result = await probe.runProbe(password: password)
+    // MARK: RDP 凭据适配（TF-OPS-01 Phase 2）
 
-        switch result.outcome {
-        case .exitedCleanly:
-            if let pem = result.harvestedPEM,
-               let cert = RDPServerCertificate(pemData: pem),
-               cert.fingerprintSHA256 != expectedFingerprint {
-                // 证书在已信任后发生变化：关闭占位 Tab，走变更确认卡
-                closeTab(id: session.id)
-                presentRDPCertificateCard(config, cert: cert, hasAuthCard: false,
-                                          mode: .changed(oldFingerprint: expectedFingerprint),
-                                          password: password)
-            } else {
-                session.releaseHeldStart()
-            }
-        case .credentialsRejected, .securityNegotiationFailed, .connectFailed:
-            closeTab(id: session.id)
-            rdpPresentFailure(config, outcome: result.outcome)
-        case .cancelled:
-            closeTab(id: session.id)
+    /// RDP 凭据账号：显式引用 Credential 时用其安全账号，否则沿用旧 session 账号
+    private func rdpCredentialAccount(for config: SessionConfig) -> String {
+        if let credentialID = config.rdpCredentialID,
+           let credential = try? workbenchRepository.credential(id: credentialID),
+           !credential.secretAccount.isEmpty {
+            return credential.secretAccount
+        }
+        return sessionAccount(config.id)
+    }
+
+    private func rdpStoredPassword(for config: SessionConfig) async -> String? {
+        await secretVault.readSecretAsync(account: rdpCredentialAccount(for: config))
+    }
+
+    private func rdpHasStoredPassword(for config: SessionConfig) -> Bool {
+        secretVault.has(account: rdpCredentialAccount(for: config))
+    }
+
+    private func rdpSavePassword(_ password: String, for config: SessionConfig) {
+        do {
+            try secretVault.save(password, account: rdpCredentialAccount(for: config))
+        } catch {
+            NSLog("TermFlow：RDP 凭据保存失败（会话 %@）：%@",
+                  config.id.uuidString, String(describing: error))
         }
     }
 
-    // MARK: RDP 原生认证编排（P1 布局 → P2 探针事件化）
+    // MARK: RDP 证书探针与连接编排
 
-    /// 探针验证凭据 → 证书判定 → 真启动。失败按来源回卡/弹卡；取消静默。
-    private func rdpProbeAndConnect(_ config: SessionConfig, password: String, hasAuthCard: Bool) async {
+    /// 轻量 TLS 握手探针：只取服务器叶子证书 SHA-256 指纹，
+    /// 不发送任何 RDP/凭据数据、不建立会话（凭据由真实会话的 NLA 校验）。
+    private func rdpProbeCertificate(_ config: SessionConfig) async -> String? {
+        let port = UInt16(config.port == 0 ? 3389 : config.port)
+        let host = config.host
+        let started = Date()
+        let fingerprint = await Task.detached(priority: .userInitiated) {
+            RDPIronCertificateProbe.certificateSHA256(host: host, port: port, timeout: 5)
+        }.value
+        NSLog("TermFlow RDP：证书探针完成 host=%@ 用时=%dms fingerprint=%@",
+              config.host,
+              Int(Date().timeIntervalSince(started) * 1000),
+              fingerprint ?? "nil")
+        return fingerprint
+    }
+
+    /// 证书判定 → 直连或弹首次信任/变更卡。调用方负责维护 `rdpConnectInFlight`。
+    private func rdpBeginConnection(_ config: SessionConfig,
+                                    password: String,
+                                    hasAuthCard: Bool) async {
         defer { rdpConnectInFlight.remove(config.id) }
-        let probe = RDPLauncher(config: config)
-        rdpProbeLaunchers[config.id] = probe
-        defer { rdpProbeLaunchers[config.id] = nil }
-        let result = await probe.runProbe(password: password)
+        let port = config.port == 0 ? 3389 : config.port
 
-        switch result.outcome {
-        case .exitedCleanly:
-            // 凭据验证通过（auth-only 确定性退出码 + stderr 无错误标记）→ 证书判定
-            guard let pem = result.harvestedPEM,
-                  let cert = RDPServerCertificate(pemData: pem) else {
-                // 无 PEM = 证书经系统信任链验证通过（tls.c:1881，未写 store）→ 直连
-                rdpLaunchRealSession(config, password: password, pinnedFingerprintSHA256: nil)
-                return
-            }
-            let port = config.port == 0 ? 3389 : config.port
-            let record = rdpCertTrustStore.trusted(host: config.host, port: port)
-            if let record, record.fingerprintSHA256 == cert.fingerprintSHA256 {
-                // 已信任且指纹一致 → 静默直连（指纹钉死）
+        // 已有信任记录：直接以钉死指纹拉起真实会话（不再二次登录）。
+        if let trusted = rdpCertTrustStore.trusted(host: config.host, port: port) {
+            rdpLaunchRealSession(config, password: password,
+                                 pinnedFingerprintSHA256: trusted.fingerprintSHA256)
+            return
+        }
+
+        guard let fingerprint = await rdpProbeCertificate(config) else {
+            // TLS 握手失败：无法确认服务器身份，按连接失败展示（不归因密码）。
+            rdpPresentFailure(config, outcome: .securityNegotiationFailed)
+            return
+        }
+        let cert = RDPServerCertificate(
+            fingerprintSHA256: fingerprint,
+            subjectSummary: "\(config.host):\(port)"
+        )
+        if let record = rdpCertTrustStore.trusted(host: config.host, port: port) {
+            if record.fingerprintSHA256.lowercased() == fingerprint.lowercased() {
+                // 探针期间信任库恰好写入且一致 → 静默直连（指纹钉死）
                 rdpLaunchRealSession(config, password: password,
-                                     pinnedFingerprintSHA256: cert.fingerprintSHA256)
-            } else if let record {
-                // §3.5：已信任证书变化不得自动放行——变更警告卡（认证卡让位）
+                                     pinnedFingerprintSHA256: fingerprint)
+            } else {
+                // §3.5：已信任证书变化不得自动放行——变更警告卡
                 rdpAuthWindows[config.id]?.dismiss()
                 presentRDPCertificateCard(config, cert: cert, hasAuthCard: hasAuthCard,
                                           mode: .changed(oldFingerprint: record.fingerprintSHA256),
                                           password: password)
-            } else {
-                // 首次遇到：信任确认卡（认证卡让位）
-                rdpAuthWindows[config.id]?.dismiss()
-                presentRDPCertificateCard(config, cert: cert, hasAuthCard: hasAuthCard,
-                                          mode: .firstUse, password: password)
             }
-        case .credentialsRejected, .securityNegotiationFailed, .connectFailed:
-            // 失败上卡：在屏原卡回错误，否则新弹（覆盖已存凭据直连/提交重试两路）
-            rdpPresentFailure(config, outcome: result.outcome)
-        case .cancelled:
-            break   // 用户取消（关卡/杀探针）：不再回弹
+        } else {
+            // 首次遇到：信任确认卡（认证卡让位）
+            rdpAuthWindows[config.id]?.dismiss()
+            presentRDPCertificateCard(config, cert: cert, hasAuthCard: hasAuthCard,
+                                      mode: .firstUse, password: password)
         }
     }
 
@@ -721,88 +746,30 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// 拉起真实会话并挂失败回执路由（P2：探针验证后调用；askpass 通道随进程创建）。
-    /// Phase 2（v0.28.18）：默认走**原生 Tab 渲染**（TERMFLOW_RDP_NATIVE=0 回退旧
-    /// sdl-freerdp 子进程路径）——探针/证书/凭据编排零改动，仅真连落点分流。
+    /// 拉起真实原生会话（证书已判定）：连接过程 Tab 先出现，随后立即启动引擎；
+    /// 凭据由 IronRDP 会话的 NLA 校验，失败会在 Tab 内展示。
     private func rdpLaunchRealSession(_ config: SessionConfig,
                                       password: String,
                                       pinnedFingerprintSHA256: String?) {
-        if RDPNativeBridge.isNativeEnabled {
-            let domain = config.protoSettings.domain.isEmpty ? nil : config.protoSettings.domain
-            if let error = RDPNativeBridge.openNativeTab(
-                appState: self, config: config, username: config.username,
-                domain: domain, password: password, fingerprint: pinnedFingerprintSHA256) {
-                // 引擎启动即失败（创建/线程）：上屏错误（原生 Tab 卡内展示失败态）
-                let alert = NSAlert()
-                alert.alertStyle = .warning
-                alert.messageText = "RDP 原生连接启动失败"
-                alert.informativeText = error
-                alert.addButton(withTitle: "好")
-                alert.runModal()
-            } else {
-                rdpAuthWindows[config.id]?.closeAsSuccess()
-            }
+        let domain = config.protoSettings.domain.isEmpty ? nil : config.protoSettings.domain
+        var opened: RDPNativeSession?
+        if let error = RDPNativeBridge.openNativeTab(
+            appState: self, config: config, username: config.username,
+            domain: domain, password: password, fingerprint: pinnedFingerprintSHA256,
+            holdStart: true,
+            onSession: { opened = $0 }) {
+            // 引擎启动即失败（创建/线程）：上屏错误（原生 Tab 卡内展示失败态）
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "RDP 原生连接启动失败"
+            alert.informativeText = error
+            alert.addButton(withTitle: "好")
+            alert.runModal()
             return
         }
-        let launcher = RDPLauncher(config: config)
-        launcher.onOutcome = { [weak self] outcome in
-            guard let self, outcome != .exitedCleanly, outcome != .cancelled else { return }
-            self.rdpPresentFailure(config, outcome: outcome)
-        }
-        if let error = launcher.launch(password: password,
-                                        mode: .session(pinnedFingerprintSHA256: pinnedFingerprintSHA256)) {
-            // 认证卡在屏时错误上卡（如引擎启动失败），否则 NSAlert 兜底
-            if let authWindow = rdpAuthWindows[config.id], !authWindow.isClosed {
-                authWindow.presentFailure(.connectFailed)
-                authWindow.show()
-            } else {
-                let alert = NSAlert()
-                alert.alertStyle = .warning
-                alert.messageText = "RDP 启动失败"
-                alert.informativeText = error
-                alert.addButton(withTitle: "好")
-                alert.runModal()
-            }
-            return
-        }
-        rdpLaunchers[config.id] = launcher
-        // P2：askpass 第 2+ 次请求 → 原生重认证卡（上游门闩限制见 P2 报告；
-        // 机制就绪，上游放开即生效）
-        launcher.askpassServer?.onReauthRequest = { [weak self] prompt in
-            guard let self else { return .deny }
-            return await self.rdpServeReauthRequest(sessionID: config.id, prompt: prompt)
-        }
-        // P2 事件化成功判定：探针已确定性验证凭据，真实会话已拉起 → 关卡退场
-        //（P1 的 10s 无失败启发式已移除）
+        // 启动闸门在屏后立刻释放：证书已确认，无需再等待任何登录探针。
+        opened?.releaseHeldStart()
         rdpAuthWindows[config.id]?.closeAsSuccess()
-    }
-
-    /// askpass 第 2+ 次凭据请求：呈原生重认证卡（区分网关/主机目标），
-    /// 提交 → 应答密码；取消 → 应答 DENY（进程认证失败退出）
-    private func rdpServeReauthRequest(sessionID: UUID, prompt: String) async -> RDPAskpassDecision {
-        guard let launcher = rdpLaunchers[sessionID] else { return .deny }
-        let config = launcher.config
-        let target = RDPAskpassProtocol.target(from: prompt)
-        return await withCheckedContinuation { (cont: CheckedContinuation<RDPAskpassDecision, Never>) in
-            rdpAuthWindows[sessionID]?.dismiss()
-            let window = RDPAuthenticationWindow(
-                config: config,
-                savedCredentialExists: false,
-                reauthTarget: target.isEmpty ? prompt : target,
-                onSubmitRequest: { [weak self] _, _, password, _ in
-                    cont.resume(returning: .password(password))
-                    self?.rdpAuthWindows[sessionID]?.dismiss()
-                },
-                onCancelRequest: {
-                    cont.resume(returning: .deny)   // 窗口自行走取消关闭路径
-                },
-                onClosed: { [weak self] in
-                    self?.rdpAuthWindows[sessionID] = nil
-                }
-            )
-            rdpAuthWindows[sessionID] = window
-            window.show()
-        }
     }
 
     /// 证书确认卡（P2 需求 §3.5：首连信任/变更警告两态；信任 → 记库 → 真启动）
@@ -831,7 +798,7 @@ final class AppState: ObservableObject {
                                             pinnedFingerprintSHA256: cert.fingerprintSHA256)
             },
             onDenyRequest: {
-                // 不信任/中止：探针已退出、真实会话未拉起——无进程需清理；
+                // 不信任/中止：证书探针已完成、真实会话未拉起——无进程需清理；
                 // 认证卡已被证书卡取代（dismiss），用户可重新发起连接
             },
             onClosed: { [weak self] in
@@ -847,7 +814,7 @@ final class AppState: ObservableObject {
         let credentials: CredentialStoring = secretVault
         let authWindow = RDPAuthenticationWindow(
             config: config,
-            savedCredentialExists: credentials.hasCredential(sessionID: config.id),
+            savedCredentialExists: rdpHasStoredPassword(for: config),
             initialOutcome: initialOutcome,
             onSubmitRequest: { [weak self] username, domain, password, remember in
                 self?.rdpHandleAuthenticationSubmit(
@@ -866,8 +833,8 @@ final class AppState: ObservableObject {
         authWindow.show()
     }
 
-    /// 认证卡提交：写回用户名/域（非机密配置项）→ 按勾选保存/删除凭据 → 探针流程
-    ///（P2：提交后先探针验证，验证通过才拉起真实会话；回退开关则直连）
+    /// 认证卡提交：写回用户名/域（非机密配置项）→ 按勾选保存/删除凭据 →
+    /// 证书判定后拉起真实会话（凭据由 NLA 校验）。
     private func rdpHandleAuthenticationSubmit(_ originalConfig: SessionConfig,
                                                username: String,
                                                domain: String,
@@ -890,34 +857,22 @@ final class AppState: ObservableObject {
             // 勾选：保存（与既有路径行为一致——提交即存；若密码有误，失败回卡
             // 修正后重存覆盖，最终留存的是最后提交值）
             Task { @MainActor in
-                try? await credentials.saveCredential(password, sessionID: config.id)
+                rdpSavePassword(password, for: config)
             }
-        } else {
-            // 未勾选：不得擅自保留旧凭据（需求 3.2）——删除已存，下次连接重新询问
+        } else if config.rdpCredentialID == nil {
+            // 未勾选：不得擅自保留旧凭据（需求 3.2）——删除已存，下次连接重新询问。
+            // 共享的 RDP Credential 属于其他会话的引用，不因单会话取消勾选而删除。
             credentials.deleteCredential(sessionID: config.id)
         }
 
-        if RDPLauncher.isLegacyModeEnabled {
-            // 回退开关：直连（P0/P1 行为）
-            rdpLaunchRealSession(config, password: password, pinnedFingerprintSHA256: nil)
-            return
-        }
         rdpConnectInFlight.insert(config.id)
         Task { @MainActor in
-            await self.rdpProbeAndConnect(config, password: password, hasAuthCard: true)
+            await self.rdpBeginConnection(config, password: password, hasAuthCard: true)
         }
     }
 
-    /// 认证卡取消（按钮/Esc/红绿灯）：终止探针/真实会话进程（探针被杀 → 探针流程
-    /// 静默终止不回弹；子进程被 SIGTERM，onOutcome 分类为 cancelled 不回弹）
-    private func rdpHandleAuthenticationCancel(configID: UUID) {
-        if let probe = rdpProbeLaunchers[configID], probe.isRunning {
-            probe.terminate()
-        }
-        if let launcher = rdpLaunchers[configID], launcher.isRunning {
-            launcher.terminate()
-        }
-    }
+    /// 认证卡取消：仅关闭认证窗口；真实会话尚未启动，无需清理进程。
+    private func rdpHandleAuthenticationCancel(configID: UUID) { }
 
     /// 打开文件管理（SFTP）
     func openFileBrowser(_ config: SessionConfig) {
@@ -959,7 +914,8 @@ final class AppState: ObservableObject {
             config: terminal.config,
             credentials: terminal.credentials,
             hostKeyDecider: makeHostKeyDecider(config: terminal.config),
-            jumpPlan: terminal.jumpPlan
+            jumpPlan: terminal.jumpPlan,
+            proxyRoute: terminal.proxyRoute
         )
         session.preferredInitialPath = terminal.currentDirectory
         sidebarFileSessions[terminal.config.id] = session
@@ -983,7 +939,8 @@ final class AppState: ObservableObject {
             config: config,
             credentials: credentials,
             hostKeyDecider: makeHostKeyDecider(config: config),
-            jumpPlan: jumpPlan
+            jumpPlan: jumpPlan,
+            proxyRoute: resolveProxyRoute(for: config)
         )
         sidebarFileSessions[configID] = session
         session.connect()
@@ -1117,15 +1074,21 @@ final class AppState: ObservableObject {
             return
         }
         let jumpPlan = await resolveJumpPlanAsync(for: config)
+        let proxyRoute = resolveProxyRoute(for: config)
 
         switch intent {
         case .terminal:
-            let session = installTerminal(config, credentials: credentials, restored: false, insertAt: insertIndex, jumpPlan: jumpPlan)
-            attachPanes(to: session, count: paneCount, credentials: credentials, jumpPlan: jumpPlan)
+            let session = installTerminal(config, credentials: credentials, restored: false,
+                                          insertAt: insertIndex, jumpPlan: jumpPlan,
+                                          proxyRoute: proxyRoute)
+            attachPanes(to: session, count: paneCount, credentials: credentials,
+                        jumpPlan: jumpPlan, proxyRoute: proxyRoute)
             if showProgress { beginConnectFlow(for: session) }
             session.start()
         case .files:
-            installFileBrowser(config, credentials: credentials, restored: false, insertAt: insertIndex, jumpPlan: jumpPlan).connect()
+            installFileBrowser(config, credentials: credentials, restored: false,
+                               insertAt: insertIndex, jumpPlan: jumpPlan,
+                               proxyRoute: proxyRoute).connect()
         }
     }
 
@@ -1164,18 +1127,23 @@ final class AppState: ObservableObject {
             vncDetachedWindows[modelID] = nil
         }
         for id in ids {
-            if let launcher = rdpLaunchers[id] {
-                launcher.terminate()
-                rdpLaunchers[id] = nil
-            }
             rdpAuthWindows[id]?.close()
             rdpAuthWindows[id] = nil
             rdpCertWindows[id]?.close()
             rdpCertWindows[id] = nil
-            rdpProbeLaunchers[id]?.terminate()
-            rdpProbeLaunchers[id] = nil
+            // TF-OPS-01 Phase 8：会话整合——停止并清理其监控 / 转发 / 笔记关联
+            monitor.detach(configID: id)
+            tunnels.stopSession(id)
+            try? workbenchRepository.deleteForwardRules(sessionID: id)
+            try? workbenchRepository.removeHostLinks(sessionID: id)
             store.delete(id: id)
         }
+        tunnels.reload()
+    }
+
+    /// 单条删除入口：统一清理监控 / 转发 / 笔记关联后再移除配置。
+    func deleteSession(_ id: UUID) {
+        deleteLocalSessions([id])
     }
 
     /// 主机规格回写（v0.28.2：MonitorSession 采集 → SessionStore，表格缓存展示；
@@ -1285,15 +1253,10 @@ final class AppState: ObservableObject {
             }
     }
 
-    /// 该配置当前是否有已建立的连接：终端 / SFTP / RDP 标签，以及拖出的 RDP 独立窗口。
+    /// 该配置当前是否有已建立的连接：终端 / SFTP / RDP 标签。
     /// 会话列表在线点与中央表格 isLive 共用同一口径——不能只看终端标签
     func isConfigOnline(_ configID: UUID) -> Bool {
-        if openTabs.contains(where: { $0.configID == configID && $0.isConnected }) {
-            return true
-        }
-        return rdpDetachedSessions.values.contains {
-            $0.config.id == configID && $0.phase == .connected
-        }
+        openTabs.contains(where: { $0.configID == configID && $0.isConnected })
     }
 
     /// 终端相位 → 监控 Provider 生命周期（V2.0 阶段 2）。
@@ -1606,14 +1569,16 @@ final class AppState: ObservableObject {
 
     /// 给终端标签附加分屏 pane 并启动（重连/分屏共用；凭据与跳板计划复用主会话已解析的）
     private func attachPanes(to session: TerminalSession, count: Int,
-                             credentials: TerminalSession.Credentials, jumpPlan: SSHJumpPlan) {
+                             credentials: TerminalSession.Credentials, jumpPlan: SSHJumpPlan,
+                             proxyRoute: SSHProxyRoute) {
         guard count > 0 else { return }
         for _ in 0..<min(count, 8) {
             let pane = TerminalSession(
                 config: session.config,
                 credentials: credentials,
                 hostKeyDecider: makeHostKeyDecider(config: session.config),
-                jumpPlan: jumpPlan
+                jumpPlan: jumpPlan,
+                proxyRoute: proxyRoute
             )
             forwardPhaseChanges(of: pane)
             wireSessionLifecycle(pane)
@@ -1685,8 +1650,11 @@ final class AppState: ObservableObject {
     @discardableResult
     private func installTerminal(_ config: SessionConfig, credentials: TerminalSession.Credentials,
                                  restored: Bool, insertAt: Int? = nil,
-                                 jumpPlan: SSHJumpPlan = .direct) -> TerminalSession {
-        let session = TerminalSession(config: config, credentials: credentials, hostKeyDecider: makeHostKeyDecider(config: config), jumpPlan: jumpPlan)
+                                 jumpPlan: SSHJumpPlan = .direct,
+                                 proxyRoute: SSHProxyRoute = .direct) -> TerminalSession {
+        let session = TerminalSession(config: config, credentials: credentials,
+                                      hostKeyDecider: makeHostKeyDecider(config: config),
+                                      jumpPlan: jumpPlan, proxyRoute: proxyRoute)
         session.isRestored = restored
         forwardPhaseChanges(of: session)
         wireSessionLifecycle(session)
@@ -1704,8 +1672,11 @@ final class AppState: ObservableObject {
     @discardableResult
     private func installFileBrowser(_ config: SessionConfig, credentials: TerminalSession.Credentials,
                                     restored: Bool, insertAt: Int? = nil,
-                                    jumpPlan: SSHJumpPlan = .direct) -> SFTPSession {
-        let session = SFTPSession(config: config, credentials: credentials, hostKeyDecider: makeHostKeyDecider(config: config), jumpPlan: jumpPlan)
+                                    jumpPlan: SSHJumpPlan = .direct,
+                                    proxyRoute: SSHProxyRoute = .direct) -> SFTPSession {
+        let session = SFTPSession(config: config, credentials: credentials,
+                                  hostKeyDecider: makeHostKeyDecider(config: config),
+                                  jumpPlan: jumpPlan, proxyRoute: proxyRoute)
         session.isRestored = restored
         forwardPhaseChanges(of: session)
         // 若同配置有活跃终端，用它的 OSC 7 目录作起始目录
@@ -1735,14 +1706,16 @@ final class AppState: ObservableObject {
             ? placeholderCredentials(for: config)
             : resolveCredentialsSync(config, overridePassword: overridePassword)
         let session = installTerminal(config, credentials: credentials, restored: restored,
-                                       jumpPlan: resolveJumpPlanSync(for: config))
+                                      jumpPlan: resolveJumpPlanSync(for: config),
+                                      proxyRoute: resolveProxyRoute(for: config))
         if restored {
             // 恢复的分屏 pane：占位态不连接，点击"连接"时与主会话一起重建
             for _ in 0..<min(restoredPaneCount, SSHWorkspaceLayout.maxPanes - 1) {
                 let pane = TerminalSession(
                     config: config,
                     credentials: placeholderCredentials(for: config),
-                    hostKeyDecider: makeHostKeyDecider(config: config)
+                    hostKeyDecider: makeHostKeyDecider(config: config),
+                    proxyRoute: resolveProxyRoute(for: config)
                 )
                 pane.isRestored = true
                 forwardPhaseChanges(of: pane)
@@ -1759,7 +1732,8 @@ final class AppState: ObservableObject {
             ? placeholderCredentials(for: config)
             : resolveCredentialsSync(config, overridePassword: overridePassword)
         let session = installFileBrowser(config, credentials: credentials, restored: restored,
-                                          jumpPlan: resolveJumpPlanSync(for: config))
+                                         jumpPlan: resolveJumpPlanSync(for: config),
+                                         proxyRoute: resolveProxyRoute(for: config))
         if !restored { session.connect() }
     }
 
@@ -1798,6 +1772,9 @@ final class AppState: ObservableObject {
             activeTabID = openTabs.last(where: { $0.id != tab.id })?.id
         }
         openTabs.removeAll { $0.id == tab.id }
+        // 重负载会话（RDP 帧缓冲 / SSH 终端）关闭后归还 malloc 空闲页：
+        // Darwin 默认保留脏页，关闭后 footprint 可长期高出数十 MB。
+        scheduleAllocatorPressureRelief()
         // 广播目标：被关闭标签下的全部 Shell（主会话 + pane）退出目标集合；
         // 是否退出广播由 reconcile 统一裁决——目标未全失效就不关
         //（v0.11.0 的「连接数 ≤ 1 强制关」在 Workspace 模型下不成立：单一有效目标
@@ -1816,6 +1793,19 @@ final class AppState: ObservableObject {
     func closeTab(id: UUID) {
         guard let tab = openTabs.first(where: { $0.id == id }) else { return }
         close(tab)
+    }
+
+    /// 分配器空闲页归还（合并 2s 内的连续关闭，后台执行不阻塞 UI）。
+    /// 仅释放已 free 的页，不影响仍在使用的会话内存。
+    private var allocatorReliefTask: Task<Void, Never>?
+
+    private func scheduleAllocatorPressureRelief() {
+        allocatorReliefTask?.cancel()
+        allocatorReliefTask = Task.detached(priority: .utility) {
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            malloc_zone_pressure_relief(nil, 0)
+        }
     }
 
     /// 一级标签拖动排序：把 `id` 插到 `targetID` 之前（顺序随 openTabs 持久化到工作区快照）
@@ -1861,76 +1851,13 @@ final class AppState: ObservableObject {
         }
     }
 
-    // MARK: - RDP 窗口宿主切换（Phase 4 移动语义；v0.28.39 双向）
-
-    /// RDP Tab → 独立窗口：从 openTabs 移除但不断开引擎（视图层随后调
-    /// openWindow(id: "rdp-window", value: session.id) 打开窗口）。
-    /// 引擎与帧通道由独立窗口的 RDPWorkspaceView 接管——单渲染路径不变。
-    func detachRDPSession(_ session: RDPNativeSession) {
-        guard !session.isDetached else { return }
-        session.isDetached = true  // RDPWorkspaceView.onDisappear 兜底不 close
-        if let idx = openTabs.firstIndex(where: { $0.id == session.id }) {
-            session.detachedTabIndex = idx
-        }
-        if activeTabID == session.id {
-            activeTabID = openTabs.last(where: { $0.id != session.id })?.id
-        }
-        openTabs.removeAll { $0.id == session.id }
-        rdpDetachedSessions[session.id] = session
-    }
-
-    /// 独立窗口 → 工作区：把同一会话按原标签位置插回 openTabs（不重连、
-    /// 不重建引擎——画面/DPI/分辨率/剪贴板状态全部保留）。
-    /// 若原位置越界（期间关闭过其他标签），插到末尾。
-    func attachRDPSessionToWorkspace(_ session: RDPNativeSession) {
-        guard session.isDetached else { return }
-        session.isDetached = false
-        rdpDetachedSessions.removeValue(forKey: session.id)
-        // 同一会话只能有一个视图宿主：若独立窗口还在，先收起（否则双视图争帧通道）
-        if let close = detachedWindowClosers.removeValue(forKey: session.id) {
-            close()
-        }
-        if !openTabs.contains(where: { $0.id == session.id }) {
-            let idx = min(max(0, session.detachedTabIndex ?? openTabs.count), openTabs.count)
-            openTabs.insert(.rdp(session), at: idx)
-        }
-        session.detachedTabIndex = nil
-        activeTabID = session.id
-        // 回到前台让用户看到归还后的标签；测试进程可能没有 NSApplication（NSApp=nil）
-        if let app = NSApp {
-            app.activate(ignoringOtherApps: true)
-        }
-    }
-
-    /// 独立窗口关闭句柄（v0.28.39）：会话返回工作区/终止时收起对应 SwiftUI 窗口。
-    private var detachedWindowClosers: [UUID: () -> Void] = [:]
-
-    func registerDetachedWindow(sessionID: UUID, close: @escaping () -> Void) {
-        detachedWindowClosers[sessionID] = close
-    }
-
-    func unregisterDetachedWindow(sessionID: UUID) {
-        detachedWindowClosers.removeValue(forKey: sessionID)
-    }
-
-    /// 独立窗口关闭（真正断开）：断开引擎 + 移除登记（RDPStandaloneWindow 调）。
-    /// 同时清 isDetached——否则窗口 onDisappear 会把这个已断开会话「归还工作区」，
-    /// 留下一个死标签（v0.28.39）。
-    func closeDetachedRDPSession(_ session: RDPNativeSession) {
-        session.close()
-        session.isDetached = false
-        rdpDetachedSessions.removeValue(forKey: session.id)
-        session.detachedTabIndex = nil
-        detachedWindowClosers.removeValue(forKey: session.id)
-    }
-
     // MARK: - 退出收尾（v0.28.39）
 
-    /// App 正在退出：独立窗口/工作区视图的 onDisappear 不得把会话「归还工作区」，
+    /// App 正在退出：视图 onDisappear 不得再触发会话归还等窗口迁移逻辑，
     /// 由 shutdownForTermination 统一断开（保证 RDP 线程 join、不留后台线程）。
     private(set) var isTerminating = false
 
-    /// 退出收尾：断开全部 RDP 引擎（独立窗口 + 工作区标签），清空登记。
+    /// 退出收尾：断开全部 RDP 引擎（工作区标签），清空登记。
     /// 幂等；仅由 willTerminate 通知调用。
     func shutdownForTermination() {
         guard !isTerminating else { return }
@@ -1938,6 +1865,8 @@ final class AppState: ObservableObject {
         // 正常退出前 flush 流式节流窗口内的聊天内容（重启后仍会按 interrupted 恢复）
         aiAssistant.flushPendingWrites()
         monitor.shutdown()
+        // TF-OPS-01 Phase 4：退出前统一停止端口转发（监听器、自动恢复任务与代理桥）。
+        tunnels.stopAllSessions()
         // TF-OPS-PARK：未初始化过运维中心时不做任何收尾（也不触发其惰性构造）
         if didInitializeOps {
             ops.stop()
@@ -1949,10 +1878,6 @@ final class AppState: ObservableObject {
         TransferManager.shared.shutdown()
         // 方案 A / A3：退出前统一释放 Surface 登记与输出订阅（进程结束兜底）
         TerminalSurfaceRegistry.shared.purgeAll()
-        for session in rdpDetachedSessions.values {
-            session.close()
-        }
-        rdpDetachedSessions.removeAll()
         for tab in openTabs {
             if case .rdp(let session) = tab { session.close() }
         }
@@ -2008,6 +1933,11 @@ final class AppState: ObservableObject {
             case .key: return .keyFile(config.keyPath, passphrase: overridePassword)
             }
         }
+        // TF-OPS-01 Phase 2：Identity 引用优先；解析失败回退旧会话凭据（不丢既有配置）
+        if let identityID = config.identityID,
+           let resolved = await keychain.resolveIdentityCredentials(identityID: identityID) {
+            return resolved
+        }
         let secret = await secretVault.readSecretAsync(account: sessionAccount(config.id))
         switch config.auth {
         case .password:
@@ -2020,6 +1950,7 @@ final class AppState: ObservableObject {
 
     /// 同步凭据解析（快速路径：只用内存缓存的主密钥，不碰磁盘；测试与占位标签用）
     private func resolveCredentialsSync(_ config: SessionConfig, overridePassword: String?) -> TerminalSession.Credentials {
+        // 同步快速路径无法安全解密 Identity 凭据时回退旧逻辑；真实连接走异步解析
         let stored = secretVault.read(account: sessionAccount(config.id), allowKeychainLoad: false)
         switch config.auth {
         case .password:
@@ -2110,7 +2041,8 @@ final class AppState: ObservableObject {
             hops.append(SSHHop(
                 config: bastion,
                 credentials: await resolveCredentials(bastion, overridePassword: nil),
-                hostKeyDecider: makeHostKeyDecider(config: bastion)
+                hostKeyDecider: makeHostKeyDecider(config: bastion),
+                proxy: resolveProxyRoute(for: bastion)
             ))
         }
         return .via(hops)
@@ -2126,10 +2058,73 @@ final class AppState: ObservableObject {
             SSHHop(
                 config: bastion,
                 credentials: resolveCredentialsSync(bastion, overridePassword: nil),
-                hostKeyDecider: makeHostKeyDecider(config: bastion)
+                hostKeyDecider: makeHostKeyDecider(config: bastion),
+                proxy: resolveProxyRoute(for: bastion)
             )
         }
         return .via(hops)
+    }
+
+    // MARK: - 端口转发（TF-OPS-01 Phase 4）
+
+    private func makeTunnelManager() -> TunnelManager {
+        let manager = TunnelManager(repository: workbenchRepository)
+        manager.configProvider = { [weak self] id in
+            self?.store.sessions.first { $0.id == id }
+        }
+        manager.makeSession = { [weak self] config, rules in
+            guard let self else { return nil }
+            let credentials = await self.resolveCredentials(config, overridePassword: nil)
+            return TunnelSession(
+                config: config,
+                credentials: credentials,
+                hostKeyDecider: self.makeHostKeyDecider(config: config),
+                jumpPlan: await self.resolveJumpPlanAsync(for: config),
+                proxyRoute: self.resolveProxyRoute(for: config),
+                rules: rules
+            )
+        }
+        return manager
+    }
+
+    // MARK: - 代理路由解析（TF-OPS-01 Phase 3）
+    /// 把会话配置解析为可直接跨域传输的代理路由。
+    /// 配置不可用（引用缺失 / 已禁用 / 参数非法）时返回 `.broken`：连接明确失败，
+    /// 绝不静默降级为直连（避免用户以为流量经过了代理）。
+    private func resolveProxyRoute(for config: SessionConfig) -> SSHProxyRoute {
+        guard config.proxyMode == .profile else { return .direct }
+        guard let profileID = config.proxyProfileID else {
+            return .broken("已启用代理模式，但没有选择代理配置")
+        }
+        guard let profile = try? workbenchRepository.proxyProfile(id: profileID) else {
+            return .broken("引用的代理配置不存在（可能已被删除）")
+        }
+        guard profile.enabled else {
+            return .broken("代理配置「\(profile.name)」已禁用")
+        }
+        let issues = profile.validationIssues()
+        guard issues.isEmpty else {
+            return .broken(issues.joined(separator: "；"))
+        }
+        switch profile.kind {
+        case .http, .socks5:
+            var username = profile.username.trimmingCharacters(in: .whitespacesAndNewlines)
+            var password: String?
+            if let credentialID = profile.credentialID,
+               let credential = try? workbenchRepository.credential(id: credentialID) {
+                if username.isEmpty {
+                    username = (credential.username ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                password = secretVault.read(account: credential.secretAccount)
+            }
+            let endpoint = SSHProxyEndpoint(host: profile.host,
+                                            port: profile.port,
+                                            username: username.isEmpty ? nil : username,
+                                            password: password)
+            return profile.kind == .http ? .http(endpoint) : .socks5(endpoint)
+        case .command:
+            return .command(profile.command)
+        }
     }
 
     /// 编辑器过滤：candidate 能否作为 target 的跳板（排除自身 + 经 candidate 链路回到 target 的环）
@@ -2224,7 +2219,8 @@ final class AppState: ObservableObject {
             config: session.config,
             credentials: session.credentials,
             hostKeyDecider: makeHostKeyDecider(config: session.config),
-            jumpPlan: session.jumpPlan
+            jumpPlan: session.jumpPlan,
+            proxyRoute: session.proxyRoute
         )
         // 新 Shell 不自动加入广播目标（任务书 §5 默认规则）；相位转发用于目标失效收敛
         forwardPhaseChanges(of: pane)
@@ -2244,7 +2240,8 @@ final class AppState: ObservableObject {
             config: session.config,
             credentials: session.credentials,
             hostKeyDecider: makeHostKeyDecider(config: session.config),
-            jumpPlan: session.jumpPlan
+            jumpPlan: session.jumpPlan,
+            proxyRoute: session.proxyRoute
         )
         // 同上：新 Shell 不进广播目标，只订阅相位变化
         forwardPhaseChanges(of: pane)
@@ -2302,7 +2299,8 @@ final class AppState: ObservableObject {
             config: config,
             credentials: resolved,
             hostKeyDecider: makeHostKeyDecider(config: config),
-            jumpPlan: await resolveJumpPlanAsync(for: config)
+            jumpPlan: await resolveJumpPlanAsync(for: config),
+            proxyRoute: resolveProxyRoute(for: config)
         )
     }
 
@@ -2329,7 +2327,8 @@ final class AppState: ObservableObject {
             config: config,
             credentials: await resolveCredentials(config, overridePassword: nil),
             hostKeyDecider: makeHostKeyDecider(config: config),
-            jumpPlan: await resolveJumpPlanAsync(for: config)
+            jumpPlan: await resolveJumpPlanAsync(for: config),
+            proxyRoute: resolveProxyRoute(for: config)
         )
     }
 
@@ -2372,13 +2371,13 @@ final class AppState: ObservableObject {
     // MARK: - 会话库操作（侧栏调用）
 
     func createSession() {
-        // v0.28.14：连接默认值——设置「连接」页（SSH 建连超时 / RDP 分辨率 / VNC 画质）
+        // v0.28.14：连接默认值——设置「连接」页（SSH 建连超时 / VNC 画质）
         // 预填新会话初始值；编辑器内仍可单独调整（applyProtocolChange 只换协议与端口，
-        // 不重置 protoSettings，预置值可安全存活），已有会话不受影响
+        // 不重置 protoSettings，预置值可安全存活），已有会话不受影响。
+        // RDP 分辨率/缩放由连接后的「显示」面板与全局设置接管，不再在会话里预填。
         var config = SessionConfig()
         let settings = TerminalSettings.shared
         config.connectTimeoutSeconds = settings.sshConnectTimeoutSeconds
-        config.protoSettings.resolution = settings.rdpDefaultResolution
         config.protoSettings.quality = settings.vncDefaultQuality
         activeSheet = .editor(SessionEditorModel(config: config, isNew: true))
     }
@@ -2389,14 +2388,14 @@ final class AppState: ObservableObject {
 
     /// 编辑器"保存并连接"
     func saveAndConnect(_ model: SessionEditorModel) {
-        let saved = model.save(store: store, vault: secretVault)
+        let saved = model.save(store: store, vault: secretVault, keychain: keychain)
         activeSheet = nil
         connect(saved)
     }
 
     /// 编辑器"保存"
     func saveEditor(_ model: SessionEditorModel) {
-        model.save(store: store, vault: secretVault)
+        model.save(store: store, vault: secretVault, keychain: keychain)
         activeSheet = nil
     }
 }

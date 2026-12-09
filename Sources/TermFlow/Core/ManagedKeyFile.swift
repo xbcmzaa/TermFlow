@@ -14,6 +14,9 @@ enum ManagedKeyFile {
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
+        // 若目录是旧版本以更宽权限创建的，收敛到 0700（幂等、失败不阻塞）。
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700],
+                                               ofItemAtPath: dir.path)
         return dir
     }
 

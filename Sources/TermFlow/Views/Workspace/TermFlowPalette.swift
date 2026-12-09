@@ -96,6 +96,28 @@ enum TermFlowPalette {
 
 // MARK: - 基础扩展（v0.9.1 旧 UI 清理时自 GlassStyle 迁入；dyn() 依赖）
 
+// MARK: - 文件图标类别色（TF-NETCATTY-01）
+// 与 Netcatty 的类别划分一致，但颜色全部取 TermFlow 既有令牌，不引入新资源。
+
+extension FileIconTint {
+    var color: Color {
+        switch self {
+        case .folder: return TermFlowPalette.accent
+        case .blue: return TermFlowPalette.chartBlue
+        case .green: return TermFlowPalette.chartGreen
+        case .orange: return TermFlowPalette.chartOrange
+        case .red: return TermFlowPalette.chartRed
+        case .yellow: return TermFlowPalette.chartYellow
+        case .purple: return TermFlowPalette.chartPurple
+        case .pink: return TermFlowPalette.chartPurple
+        case .cyan: return TermFlowPalette.statusInfo
+        case .amber: return TermFlowPalette.chartYellow
+        case .gray: return TermFlowPalette.textTertiary
+        case .secondary: return TermFlowPalette.textSecondary
+        }
+    }
+}
+
 extension Color {
     init(hex: UInt32) {
         let r = Double((hex >> 16) & 0xFF) / 255

@@ -52,6 +52,7 @@ struct TerminalThemeSystemTests {
         let (defaults, suite) = makeDefaults("theme-decouple")
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = TerminalSettings(defaults: defaults)
+        settings.themeMode = .alwaysDark
         settings.darkThemeID = "monokai"
 
         settings.appearance = "light"
@@ -63,6 +64,82 @@ struct TerminalThemeSystemTests {
 
         settings.appearance = "dark"
         #expect(settings.theme.id == "monokai")
+    }
+
+    @Test("全新安装：终端默认跟随应用外观")
+    func freshInstallDefaultsToFollowApp() {
+        let (defaults, suite) = makeDefaults("theme-fresh-follow")
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = TerminalSettings(defaults: defaults)
+        #expect(settings.themeMode == .followApp)
+        #expect(defaults.string(forKey: "terminal.theme.mode.v1") == "followApp")
+
+        settings.appearance = "light"
+        #expect(settings.theme.id == settings.lightThemeID)
+        #expect(settings.theme.appearance == .light)
+
+        settings.appearance = "dark"
+        #expect(settings.theme.id == settings.darkThemeID)
+        #expect(settings.theme.appearance == .dark)
+    }
+
+    @Test("旧版默认暗色迁移：未显式选主题时改为跟随外观")
+    func legacyDefaultThemeMigratesToFollowApp() {
+        let (defaults, suite) = makeDefaults("theme-legacy-default-follow")
+        defer { defaults.removePersistentDomain(forName: suite) }
+        // 复刻旧版迁移写入的完整状态（用户从未改过主题）。
+        defaults.set(TerminalTheme.termFlowDark.id, forKey: "terminal.themeID")
+        defaults.set("alwaysDark", forKey: "terminal.theme.mode.v1")
+        defaults.set(TerminalTheme.termFlowDark.id, forKey: "terminal.theme.darkID")
+        defaults.set(TerminalTheme.termFlowLight.id, forKey: "terminal.theme.lightID")
+        defaults.set(TerminalTheme.termFlowDark.id, forKey: "terminal.theme.customID")
+
+        let settings = TerminalSettings(defaults: defaults)
+        #expect(settings.themeMode == .followApp)
+        #expect(defaults.string(forKey: "terminal.theme.mode.v1") == "followApp")
+
+        settings.appearance = "light"
+        #expect(settings.theme.id == TerminalTheme.termFlowLight.id)
+        settings.appearance = "dark"
+        #expect(settings.theme.id == TerminalTheme.termFlowDark.id)
+    }
+
+    @Test("用户显式选择「始终深色」后不被默认迁移改写")
+    func explicitAlwaysDarkIsPreserved() {
+        let (defaults, suite) = makeDefaults("theme-explicit-dark")
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(TerminalTheme.termFlowDark.id, forKey: "terminal.themeID")
+        defaults.set("alwaysDark", forKey: "terminal.theme.mode.v1")
+        defaults.set(TerminalTheme.termFlowDark.id, forKey: "terminal.theme.darkID")
+        defaults.set(true, forKey: "terminal.theme.mode.explicit.v1")
+
+        let settings = TerminalSettings(defaults: defaults)
+        #expect(settings.themeMode == .alwaysDark)
+        settings.appearance = "light"
+        #expect(settings.theme.id == TerminalTheme.termFlowDark.id)
+    }
+
+    @Test("自定义主题不受应用外观切换影响")
+    func customThemeUnaffectedByAppearance() {
+        let (defaults, suite) = makeDefaults("theme-custom-appearance")
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = TerminalSettings(defaults: defaults)
+        settings.themeMode = .custom
+        settings.customThemeID = "dracula"
+
+        settings.appearance = "light"
+        #expect(settings.theme.id == "dracula")
+        settings.appearance = "dark"
+        #expect(settings.theme.id == "dracula")
+        #expect(settings.themeMode == .custom)
+    }
+
+    @Test("followApp 解析：应用显式深浅优先，系统模式回落系统值")
+    func followAppResolutionMapping() {
+        #expect(TerminalSettings.themeAppearance(appAppearance: "light", system: .dark) == .light)
+        #expect(TerminalSettings.themeAppearance(appAppearance: "dark", system: .light) == .dark)
+        #expect(TerminalSettings.themeAppearance(appAppearance: "system", system: .light) == .light)
+        #expect(TerminalSettings.themeAppearance(appAppearance: "legacy", system: .dark) == .dark)
     }
 
     @Test("内置主题覆盖深浅两种外观，且每套 16 色")

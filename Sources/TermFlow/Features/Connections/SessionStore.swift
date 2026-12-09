@@ -208,7 +208,8 @@ final class SessionStore: ObservableObject {
             """
             SELECT id, name, host, port, username, auth, keyPath, groupName, lastUsed, sortKey, isFavorite,
                    jumpSessionID, themeID, forwardsJSON, note, loginCommand, connectTimeoutSeconds,
-                   proto, protoSettingsJSON, cpuCores, memTotalBytes, hostSpecAt, osName, groupID
+                   proto, protoSettingsJSON, cpuCores, memTotalBytes, hostSpecAt, osName, groupID,
+                   identityID, proxyMode, proxyProfileID, rdpCredentialID
             FROM session ORDER BY sortKey
             """,
             map: SessionStore.rowToConfig
@@ -256,8 +257,9 @@ final class SessionStore: ObservableObject {
             """
             INSERT INTO session (id, name, host, port, username, auth, keyPath, groupName, groupID, lastUsed, sortKey, isFavorite,
                                  jumpSessionID, themeID, forwardsJSON, note, loginCommand, connectTimeoutSeconds,
-                                 proto, protoSettingsJSON, cpuCores, memTotalBytes, hostSpecAt, osName)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                 proto, protoSettingsJSON, cpuCores, memTotalBytes, hostSpecAt, osName,
+                                 identityID, proxyMode, proxyProfileID, rdpCredentialID)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name, host = excluded.host, port = excluded.port,
                 username = excluded.username, auth = excluded.auth, keyPath = excluded.keyPath,
@@ -270,7 +272,9 @@ final class SessionStore: ObservableObject {
                 connectTimeoutSeconds = excluded.connectTimeoutSeconds,
                 proto = excluded.proto, protoSettingsJSON = excluded.protoSettingsJSON,
                 cpuCores = excluded.cpuCores, memTotalBytes = excluded.memTotalBytes,
-                hostSpecAt = excluded.hostSpecAt, osName = excluded.osName
+                hostSpecAt = excluded.hostSpecAt, osName = excluded.osName,
+                identityID = excluded.identityID, proxyMode = excluded.proxyMode,
+                proxyProfileID = excluded.proxyProfileID, rdpCredentialID = excluded.rdpCredentialID
             """,
             [
                 .text(config.id.uuidString),
@@ -338,6 +342,11 @@ final class SessionStore: ObservableObject {
         config.osName = osText.isEmpty ? nil : osText
         // v0.28.123：稳定分组 ID（schema v19）
         config.groupID = row.text(23)
+        // TF-OPS-01（schema v26）：资源引用；列可空，旧库/旧 JSON 回落 nil / direct。
+        config.identityID = UUID(uuidString: row.text(24))
+        config.proxyMode = ProxyMode(rawValue: row.text(25)) ?? .direct
+        config.proxyProfileID = UUID(uuidString: row.text(26))
+        config.rdpCredentialID = UUID(uuidString: row.text(27))
         return config
     }
 
@@ -357,6 +366,11 @@ final class SessionStore: ObservableObject {
             config.memTotalBytes.map { SQLValue.real(Double($0)) } ?? .null,
             config.hostSpecAt.map { SQLValue.real($0.timeIntervalSince1970) } ?? .null,
             config.osName.map { SQLValue.text($0) } ?? .null,
+            // TF-OPS-01（schema v26）：资源引用与代理模式
+            config.identityID.map { SQLValue.text($0.uuidString) } ?? .null,
+            .text(config.proxyMode.rawValue),
+            config.proxyProfileID.map { SQLValue.text($0.uuidString) } ?? .null,
+            config.rdpCredentialID.map { SQLValue.text($0.uuidString) } ?? .null,
         ]
     }
 
@@ -383,8 +397,9 @@ final class SessionStore: ObservableObject {
             """
             INSERT INTO session (id, name, host, port, username, auth, keyPath, groupName, lastUsed, sortKey, isFavorite,
                                  jumpSessionID, themeID, forwardsJSON, note, loginCommand, connectTimeoutSeconds,
-                                 proto, protoSettingsJSON, cpuCores, memTotalBytes, hostSpecAt, osName)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                 proto, protoSettingsJSON, cpuCores, memTotalBytes, hostSpecAt, osName,
+                                 identityID, proxyMode, proxyProfileID, rdpCredentialID)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO NOTHING
             """,
             [

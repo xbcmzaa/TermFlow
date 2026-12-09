@@ -20,6 +20,8 @@ struct RightSidebarView: View {
     @ObservedObject private var settings = TerminalSettings.shared
     /// 不支持实时监控时的提示文案（点击监控入口直接说明，不打开空页面）
     @State private var monitorUnsupportedMessage: String?
+    /// 右侧终端首次打开后保持挂载：切回 AI/监控再回来时不丢滚动历史。
+    @State private var terminalPageOpened = false
 
     private var page: RightSidebarPage? {
         guard let rendered = sidebar.renderedPage else { return nil }
@@ -78,6 +80,13 @@ struct RightSidebarView: View {
                     .allowsHitTesting(page == .assistant)
                     .accessibilityHidden(page != .assistant)
 
+                if terminalPageOpened || page == .terminal {
+                    RightSidebarTerminalPanel()
+                        .opacity(page == .terminal ? 1 : 0)
+                        .allowsHitTesting(page == .terminal)
+                        .accessibilityHidden(page != .terminal)
+                }
+
                 // TF-OPS-PARK：运维中心已从主产品撤下，不再构建其视图，
                 // 也不再触发 AppState.ops 的惰性初始化。
             }
@@ -112,7 +121,13 @@ struct RightSidebarView: View {
         }
         .frame(width: (page == nil ? 0 : contentWidth) + 10 + TermFlowPalette.rightRailWidth)
         .frame(maxHeight: .infinity)
-        .onAppear { collapseMonitorIfUnsupported() }
+        .onAppear {
+            collapseMonitorIfUnsupported()
+            if page == .terminal { terminalPageOpened = true }
+        }
+        .onChange(of: page) { _, newPage in
+            if newPage == .terminal { terminalPageOpened = true }
+        }
         .onChange(of: monitorMode) { _, _ in
             collapseMonitorIfUnsupported()
         }
@@ -164,9 +179,9 @@ private struct RightSidebarRail: View {
         Button(action: onOpenPalette) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 16, weight: .regular))
-                .foregroundStyle(TermFlowPalette.textSecondary)
                 .frame(width: TermFlowPalette.rightRailSelectionSize,
                        height: TermFlowPalette.rightRailSelectionSize)
+                .termFlowIconHover(cornerRadius: 9)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain).clickableCursor()
@@ -186,20 +201,9 @@ private struct RightSidebarRail: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
             }
-            .foregroundStyle(isActive ? TermFlowPalette.accent : TermFlowPalette.textSecondary)
             .frame(width: TermFlowPalette.rightRailSelectionSize,
                    height: TermFlowPalette.rightRailSelectionSize)
-            .background(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(isActive ? TermFlowPalette.accent.opacity(0.12) : Color.clear)
-            )
-            .overlay(alignment: .leading) {
-                RoundedRectangle(cornerRadius: 1)
-                    .fill(isActive ? TermFlowPalette.accent : Color.clear)
-                    .frame(width: 3)
-                    .frame(maxHeight: 24)
-                    .padding(.leading, 4)
-            }
+            .termFlowIconHover(isActive: isActive, cornerRadius: 9)
             .overlay(alignment: .topTrailing) {
                 if item == .assistant && settings.aiAssistantEnabled {
                     RailAttentionBadge(aiOps: aiOps)

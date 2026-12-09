@@ -35,6 +35,19 @@ enum CommandCenterSourceFilter: String, CaseIterable, Identifiable, Sendable {
 
     var id: String { rawValue }
 
+    /// 分段筛选栏的短标签；完整名称走 tooltip
+    var shortLabel: String {
+        switch self {
+        case .all: return "全部"
+        case .mine: return "我的"
+        case .favorites: return "收藏"
+        case .recent: return "最近"
+        case .presets: return "预设"
+        case .shell: return "Shell"
+        case .network: return "网络"
+        }
+    }
+
     var icon: String {
         switch self {
         case .all: return "square.grid.2x2"

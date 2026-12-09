@@ -442,11 +442,14 @@ private struct AISecurityPolicyEditor: View {
                             TermFlowTextField("例如：禁止数据库目录删除", text: $policy.name)
                         }
                         formRow("作用范围") {
-                            TermFlowSegmentedPicker(items: AISecurityPolicyScope.allCases,
-                                                    selection: $policy.scope,
-                                                    title: { $0.label },
-                                                    icon: { scopeIcon($0) })
-                                .frame(maxWidth: .infinity)
+                            TermFlowStandardSegmentedPicker(
+                                segments: AISecurityPolicyScope.allCases.map {
+                                    TermFlowSegment(item: $0,
+                                                    title: $0.label,
+                                                    systemImage: scopeIcon($0))
+                                },
+                                selection: $policy.scope)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         if policy.scope == .group {
                             formRow("服务器分组") {
@@ -482,11 +485,14 @@ private struct AISecurityPolicyEditor: View {
                                           width: 180) { $0.label }
                         }
                         formRow("匹配方式") {
-                            TermFlowSegmentedPicker(items: availableMatchKinds,
-                                                    selection: $policy.matchKind,
-                                                    title: { $0.label },
-                                                    icon: { matchIcon($0) })
-                                .frame(maxWidth: .infinity)
+                            TermFlowStandardSegmentedPicker(
+                                segments: availableMatchKinds.map {
+                                    TermFlowSegment(item: $0,
+                                                    title: $0.label,
+                                                    systemImage: matchIcon($0))
+                                },
+                                selection: $policy.matchKind)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         if policy.matchKind != .any {
                             formRow(policy.matchKind == .commandRegex ? "命令正则" : "路径前缀") {
@@ -501,11 +507,14 @@ private struct AISecurityPolicyEditor: View {
                                      : "对文件读取/写入工具的规范化路径做前缀匹配。")
                         }
                         formRow("处置动作") {
-                            TermFlowSegmentedPicker(items: AISecurityPolicyAction.allCases,
-                                                    selection: $policy.action,
-                                                    title: { $0.label },
-                                                    icon: { $0.systemImage })
-                                .frame(maxWidth: .infinity)
+                            TermFlowStandardSegmentedPicker(
+                                segments: AISecurityPolicyAction.allCases.map {
+                                    TermFlowSegment(item: $0,
+                                                    title: $0.label,
+                                                    systemImage: $0.systemImage)
+                                },
+                                selection: $policy.action)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         formHint(actionHint)
                     }

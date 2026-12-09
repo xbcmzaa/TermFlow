@@ -71,6 +71,16 @@ struct FilePaneQueryControls: View {
     @Binding var query: FilePaneQuery
     /// 本栏视图模式（P8-B）：列表 / 图标 / 详细信息
     @Binding var viewMode: PaneViewMode
+    /// 本栏列可见性 / 密度（TF-NETCATTY-01，按栏持久化）
+    @Binding var columns: FilePaneColumns
+    @Binding var density: FileListDensity
+    /// 当前展示的匹配数与总数（仅有关键词时显示）
+    var matchCount: Int = 0
+    var totalCount: Int = 0
+    /// 窄窗口下只保留搜索框，其余动作由栏位 ⋮ 菜单承担
+    var compact: Bool = false
+    /// ⌘F 聚焦请求（值变化即聚焦本栏搜索框）
+    var focusRequest: Int = 0
 
     @FocusState private var searchFocused: Bool
 
@@ -84,18 +94,23 @@ struct FilePaneQueryControls: View {
                     .textFieldStyle(.plain)
                     .font(.system(size: 10))
                     .focused($searchFocused)
-                    .frame(width: 72)
+                    .frame(width: compact ? 64 : 72)
+                    .onExitCommand { query.searchText = "" }
                 if !query.searchText.isEmpty {
+                    Text("\(matchCount)/\(totalCount)")
+                        .font(.system(size: 8.5, design: .monospaced))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                        .fixedSize()
                     Button {
                         query.searchText = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.system(size: 9))
-                            .foregroundStyle(TermFlowPalette.textTertiary)
+                            .termFlowIconHover(tint: TermFlowPalette.textTertiary, cornerRadius: 3)
                     }
                     .buttonStyle(.plain)
                     .clickableCursor()
-                    .help("清空筛选")
+                    .help("清空筛选（Esc）")
                 }
             }
             .padding(.horizontal, 6)
@@ -109,6 +124,7 @@ struct FilePaneQueryControls: View {
                                   lineWidth: 0.5)
             )
 
+            if !compact {
             Menu {
                 ForEach(FileSortKey.allCases, id: \.self) { key in
                     Button {
@@ -174,6 +190,11 @@ struct FilePaneQueryControls: View {
                         }
                     }
                 }
+                Section("列（详细模式）") {
+                    columnToggle("大小", isOn: $columns.showsSize)
+                    columnToggle("修改时间", isOn: $columns.showsModified)
+                    columnToggle("权限", isOn: $columns.showsPermissions)
+                }
             } label: {
                 Image(systemName: "eye")
                     .font(.system(size: 10))
@@ -185,6 +206,34 @@ struct FilePaneQueryControls: View {
             .menuIndicator(.hidden)
             .clickableCursor()
             .help("显示：\(viewMode.label)\(query.showsHidden ? " · 含隐藏文件" : "")\(query.groupByTime ? " · 按时间分组" : "")")
+
+            Button {
+                density = density.opposite
+            } label: {
+                Image(systemName: density.icon)
+                    .font(.system(size: 10))
+                    .frame(width: TermFlowControlTokens.hitCompact, height: TermFlowControlTokens.hitCompact)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .clickableCursor()
+            .help("当前\(density.label)列表 · \(density.toggleHelp)")
+            }
+        }
+        .onChange(of: focusRequest) { _, _ in
+            searchFocused = true
+        }
+    }
+
+    private func columnToggle(_ title: String, isOn: Binding<Bool>) -> some View {
+        Button {
+            isOn.wrappedValue.toggle()
+        } label: {
+            if isOn.wrappedValue {
+                Label(title, systemImage: "checkmark")
+            } else {
+                Text(title)
+            }
         }
     }
 }
@@ -203,6 +252,65 @@ enum FilePaneFormatting {
     static func modifiedLabel(_ date: Date?) -> String {
         guard let date else { return "—" }
         return modifiedFormatter.string(from: date)
+    }
+}
+
+// MARK: - 详细模式表头（TF-NETCATTY-01）
+//
+// 名称/修改时间/大小可点击排序；权限列只显示。列顺序与文件行保持一致。
+
+struct FileColumnHeader: View {
+    @Binding var query: FilePaneQuery
+    let columns: FilePaneColumns
+    let density: FileListDensity
+    let showsPermissions: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            sortButton(.name, title: "名称")
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if showsPermissions {
+                Text("权限")
+                    .frame(width: 64, alignment: .trailing)
+            }
+            if columns.showsModified {
+                sortButton(.modified, title: "修改时间")
+                    .frame(width: 108, alignment: .trailing)
+            }
+            if columns.showsSize {
+                sortButton(.size, title: "大小")
+                    .frame(width: 62, alignment: .trailing)
+            }
+        }
+        .font(.system(size: density.metaFontSize, design: .monospaced))
+        .foregroundStyle(TermFlowPalette.textTertiary)
+        .padding(.horizontal, 10)
+        .frame(height: density == .compact ? 18 : 20)
+        .background(TermFlowPalette.panelSubBackground.opacity(0.6))
+    }
+
+    private func sortButton(_ key: FileSortKey, title: String) -> some View {
+        Button {
+            if query.sortKey == key {
+                query.ascending.toggle()
+            } else {
+                query.sortKey = key
+                query.ascending = true
+            }
+        } label: {
+            HStack(spacing: 2) {
+                Text(title)
+                if query.sortKey == key {
+                    Image(systemName: query.ascending ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 7, weight: .semibold))
+                }
+            }
+            .foregroundStyle(query.sortKey == key ? TermFlowPalette.textSecondary : TermFlowPalette.textTertiary)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .clickableCursor()
+        .help("按\(title)排序：\(query.sortKey == key ? (query.ascending ? "升序" : "降序") : "点击升序")")
     }
 }
 
@@ -305,6 +413,7 @@ struct FilePathInputView: View {
                 Image(systemName: "arrow.turn.down.left")
                     .font(.system(size: 9))
                     .frame(width: 16, height: 16)
+                    .termFlowIconHover(cornerRadius: 3)
             }
             .buttonStyle(.plain)
             .clickableCursor()
@@ -315,6 +424,7 @@ struct FilePathInputView: View {
                 Image(systemName: "xmark")
                     .font(.system(size: 9))
                     .frame(width: 16, height: 16)
+                    .termFlowIconHover(cornerRadius: 3)
             }
             .buttonStyle(.plain)
             .clickableCursor()
@@ -382,9 +492,10 @@ struct FileInspectorView: View {
     private func singleFile(_ item: FileInspectorInfo) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Image(systemName: item.isDirectory ? "folder.fill" : "doc")
+                let icon = FileIconResolver.resolve(name: item.name, isDirectory: item.isDirectory)
+                Image(systemName: icon.symbol)
                     .font(.system(size: 20, weight: .light))
-                    .foregroundStyle(item.isDirectory ? TermFlowPalette.chartBlue : TermFlowPalette.textSecondary)
+                    .foregroundStyle(icon.tint.color)
                 Text(item.name)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(TermFlowPalette.textPrimary)
@@ -442,7 +553,7 @@ struct FileInspectorView: View {
                 row("文件夹", "\(summary?.directoryCount ?? 0) 个")
                 row("文件", "\((summary?.count ?? 0) - (summary?.directoryCount ?? 0)) 个")
                 if let total = summary?.totalBytes {
-                    row("合计大小", ByteCountFormatter.string(fromByteCount: Int64(total), countStyle: .file))
+                    row("合计大小", FileSizeFormatter.string(UInt64(total)))
                     if summary?.hasUnknownSize == true {
                         row("大小未知项", "部分条目大小不可知，合计不含这些项")
                     }
@@ -658,9 +769,9 @@ struct QuickLookStatusView: View {
 
     /// 已下载 / 总量：总量未知 → 「计算中」，绝不外推
     private func sizeLine(downloaded: UInt64, total: UInt64?) -> String {
-        let got = ByteCountFormatter.string(fromByteCount: Int64(downloaded), countStyle: .file)
+        let got = FileSizeFormatter.string(downloaded)
         if let total {
-            return "\(got) / \(ByteCountFormatter.string(fromByteCount: Int64(total), countStyle: .file))"
+            return "\(got) / \(FileSizeFormatter.string(total))"
         }
         return "\(got) / 计算中"
     }

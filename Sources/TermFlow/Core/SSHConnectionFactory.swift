@@ -10,6 +10,18 @@ struct SSHHop: Sendable {
     let config: SessionConfig
     let credentials: TerminalSession.Credentials
     let hostKeyDecider: @Sendable (HostKeyChallenge) async -> Bool
+    /// TF-OPS-01 Phase 3：该跳的代理路由（已解析完毕，可直接跨域）。
+    let proxy: SSHProxyRoute
+
+    init(config: SessionConfig,
+         credentials: TerminalSession.Credentials,
+         hostKeyDecider: @escaping @Sendable (HostKeyChallenge) async -> Bool,
+         proxy: SSHProxyRoute = .direct) {
+        self.config = config
+        self.credentials = credentials
+        self.hostKeyDecider = hostKeyDecider
+        self.proxy = proxy
+    }
 }
 
 /// 连接计划（决定目标会话如何建连；Sendable）
@@ -30,12 +42,17 @@ struct SSHConnection {
     let client: SSHClient
     /// 跳板链（外 → 内，非空时连接关闭须联动）
     private(set) var bastions: [SSHClient]
+    /// 本次连接使用的本地代理桥（关闭时回收监听器；通常 0 或 1 个）
+    private(set) var bridges: [LocalProxyBridge] = []
 
-    /// 关闭目标后按内 → 外关闭跳板
+    /// 关闭目标后按内 → 外关闭跳板，最后停止代理桥监听
     func close() async {
         try? await client.close()
         for bastion in bastions.reversed() {
             try? await bastion.close()
+        }
+        for bridge in bridges {
+            bridge.stop()
         }
     }
 }
@@ -119,8 +136,9 @@ enum SSHConnectionFactory {
     nonisolated static func connect(target: SSHHop, plan: SSHJumpPlan) async throws -> SSHConnection {
         switch plan {
         case .direct:
-            let client = try await directConnect(hop: target)
-            return SSHConnection(client: client, bastions: [])
+            let established = try await directConnect(hop: target)
+            return SSHConnection(client: established.client, bastions: [],
+                                 bridges: established.bridge.map { [$0] } ?? [])
 
         case .broken(let reason):
             throw SSHConnectionFactoryError.brokenChain(reason)
@@ -133,25 +151,35 @@ enum SSHConnectionFactory {
                 }
             }
             var bastions: [SSHClient] = []
+            var bridges: [LocalProxyBridge] = []
             do {
                 var carrier: SSHClient?
                 for hop in hops {
-                    let client = try await connectHop(hop, via: carrier, name: hop.config.displayName)
-                    bastions.append(client)
-                    carrier = client
+                    let established = try await connectHop(hop, via: carrier,
+                                                           name: hop.config.displayName)
+                    if let bridge = established.bridge { bridges.append(bridge) }
+                    bastions.append(established.client)
+                    carrier = established.client
                 }
                 // 目标失败不包装：保留 TerminalSession 对 channelFailure/HostKeyRejected 的既有判定
                 let targetClient: SSHClient
                 if let carrier {
+                    // 经跳板时目标行走 direct-tcpip 子通道；目标自身的代理配置不生效
+                    // （与 OpenSSH 一致：ProxyJump 优先于 ProxyCommand）。
                     targetClient = try await carrier.jump(to: settings(for: target))
                 } else {
-                    targetClient = try await directConnect(hop: target)
+                    let established = try await directConnect(hop: target)
+                    if let bridge = established.bridge { bridges.append(bridge) }
+                    targetClient = established.client
                 }
-                return SSHConnection(client: targetClient, bastions: bastions)
+                return SSHConnection(client: targetClient, bastions: bastions, bridges: bridges)
             } catch {
-                // 失败收尾：关闭已建立的跳板链（内 → 外）
+                // 失败收尾：关闭已建立的跳板链（内 → 外）与本地代理桥
                 for bastion in bastions.reversed() {
                     try? await bastion.close()
+                }
+                for bridge in bridges {
+                    bridge.stop()
                 }
                 throw error
             }
@@ -160,24 +188,63 @@ enum SSHConnectionFactory {
 
     // MARK: - 单跳连接
 
-    private nonisolated static func directConnect(hop: SSHHop) async throws -> SSHClient {
+    private struct EstablishedHop {
+        let client: SSHClient
+        /// 非直连时由本地 loopback 桥承接代理；关闭连接时必须回收。
+        let bridge: LocalProxyBridge?
+    }
+
+    /// 直连目标（必要时先建立本地代理桥；SSH 主机密钥仍校验真实目标）。
+    private nonisolated static func directConnect(hop: SSHHop) async throws -> EstablishedHop {
         let auth = try AuthFactory.make(config: hop.config, credentials: hop.credentials)
-        return try await SSHClient.connect(
-            host: hop.config.host,
-            port: hop.config.port,
-            authenticationMethod: auth,
-            hostKeyValidator: .custom(TOFUHostKeyValidator(decide: hop.hostKeyDecider)),
-            reconnect: .never,
-            connectTimeout: timeout(for: hop.config)
-        )
+        switch hop.proxy {
+        case .direct:
+            let client = try await SSHClient.connect(
+                host: hop.config.host,
+                port: hop.config.port,
+                authenticationMethod: auth,
+                hostKeyValidator: .custom(TOFUHostKeyValidator(decide: hop.hostKeyDecider)),
+                reconnect: .never,
+                connectTimeout: timeout(for: hop.config)
+            )
+            return EstablishedHop(client: client, bridge: nil)
+
+        case .broken(let reason):
+            throw SSHProxyError.invalidRoute(reason)
+
+        case .http, .socks5, .command:
+            let bridge = try await LocalProxyBridge.start(
+                route: hop.proxy,
+                targetHost: hop.config.host,
+                targetPort: hop.config.port,
+                timeout: timeout(for: hop.config)
+            )
+            do {
+                let client = try await SSHClient.connect(
+                    host: "127.0.0.1",
+                    port: bridge.localPort,
+                    authenticationMethod: auth,
+                    hostKeyValidator: .custom(TOFUHostKeyValidator(decide: hop.hostKeyDecider)),
+                    reconnect: .never,
+                    connectTimeout: timeout(for: hop.config)
+                )
+                return EstablishedHop(client: client, bridge: bridge)
+            } catch {
+                bridge.stop()
+                throw error
+            }
+        }
     }
 
     /// 经上一跳（carrier）连接本跳；carrier 为 nil 时直连。
     /// 跳板层失败包装为 hopFailed（HostKeyRejected 除外——用户明确拒绝，须原样透传给会话层"不重试"判定）
-    private nonisolated static func connectHop(_ hop: SSHHop, via carrier: SSHClient?, name: String) async throws -> SSHClient {
+    private nonisolated static func connectHop(_ hop: SSHHop, via carrier: SSHClient?,
+                                               name: String) async throws -> EstablishedHop {
         do {
             if let carrier {
-                return try await carrier.jump(to: settings(for: hop))
+                // 内层跳板经上一跳的 direct-tcpip 子通道建立：无法再叠加本地代理。
+                return EstablishedHop(client: try await carrier.jump(to: settings(for: hop)),
+                                      bridge: nil)
             }
             return try await directConnect(hop: hop)
         } catch let error as HostKeyRejected {

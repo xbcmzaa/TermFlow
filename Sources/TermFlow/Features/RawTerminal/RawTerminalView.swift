@@ -50,6 +50,8 @@ struct RawTerminalHostView<Session: RawTerminalSession & ObservableObject>: View
                 RawTerminalSurface(session: session, settings: settings, theme: theme,
                                    suggestionController: suggestion,
                                    localEcho: serial == nil ? false : serialLocalEcho)
+                    .padding(.horizontal, settings.terminalPadding)
+                    .background(Color(nsColor: theme.nsBackgroundColor))
                 if showConnectOverlay {
                     connectOverlay
                         .transition(.opacity)

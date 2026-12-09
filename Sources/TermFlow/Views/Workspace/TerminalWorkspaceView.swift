@@ -113,6 +113,8 @@ struct TerminalWorkspaceView: View {
     @State private var layoutRegistry = SSHWorkspaceLayoutRegistry()
     /// 文件页右键「广播此文件夹」：待广播的远程来源（sheet 展示广播向导）
     @State private var remoteBroadcastSource: RemoteBroadcastSource?
+    /// RDP 原生全屏：隐藏一级会话标签行，让远端画面独占窗口。
+    @State private var rdpFullscreenActive = false
 
     // MARK: 选择模型（context.activeServerID 统一承载终端/文件会话 UUID）
 
@@ -180,7 +182,9 @@ struct TerminalWorkspaceView: View {
         VStack(spacing: 0) {
             // v0.28.5：无任何打开标签时隐藏一级标签行（右侧「新建会话」按钮已于
             // v0.28.67 移除——与服务器页头部的蓝色主按钮重复，用户反馈多余）
-            if !realSessions.isEmpty || !fileSessions.isEmpty || !rdpSessions.isEmpty
+            // 沉浸全屏：会话标签行一并隐藏（与工具栏/侧栏同步）
+            if !rdpFullscreenActive,
+               !realSessions.isEmpty || !fileSessions.isEmpty || !rdpSessions.isEmpty
                 || !rawTabs.isEmpty || !vncTabs.isEmpty {
                 serverTabs
             }
@@ -286,6 +290,15 @@ struct TerminalWorkspaceView: View {
         .onReceive(NotificationCenter.default.publisher(for: .termFlowOpenSFTPBrowserFromVNC)) { note in
             guard let id = note.object as? UUID else { return }
             openWindow(id: "sftp-dual", value: id)
+        }
+        // RDP 原生全屏进出：只隐藏/恢复标签行，不改用户标签与会话状态
+        .onReceive(NotificationCenter.default.publisher(
+            for: .termFlowRDPFullscreenEntered)) { _ in
+            rdpFullscreenActive = true
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: .termFlowRDPFullscreenExited)) { _ in
+            rdpFullscreenActive = false
         }
     }
 
@@ -786,6 +799,25 @@ private struct RealPaneTabs: View {
 
             Spacer(minLength: 4)
 
+            // 会话文本日志（TF-SESSION-LOGS：默认自动记录，会话内不提供开关）
+            if let active = panes.first(where: { $0.id == activePaneID }) {
+                // 每行输出时间戳（本地渲染，按会话记忆）
+                Button {
+                    active.showLineTimestamps.toggle()
+                } label: {
+                    Image(systemName: active.showLineTimestamps ? "clock.fill" : "clock")
+                        .font(.system(size: 11))
+                        .frame(width: 22, height: 22)
+                        .termFlowIconHover(isActive: active.showLineTimestamps, cornerRadius: 4)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .clickableCursor()
+                .help(active.showLineTimestamps
+                      ? "隐藏每行输出时间戳"
+                      : "显示每行输出时间戳（仅本地显示，不写入远端）")
+            }
+
             // 广播输入入口（TF-BROADCAST-MULTISHELL）：开关 + Shell 级目标选择
             BroadcastTargetButton(broadcast: broadcast, focusedShellID: activePaneID)
 
@@ -809,9 +841,7 @@ private struct RealPaneTabs: View {
             Image(systemName: mode.symbol)
                 .font(.system(size: 11))
                 .frame(width: 22, height: 22)
-                .foregroundStyle(layoutMode == mode ? TermFlowPalette.accent : TermFlowPalette.textSecondary)
-                .background(layoutMode == mode ? TermFlowPalette.accent.opacity(0.14) : Color.clear)
-                .clipShape(RoundedRectangle(cornerRadius: 4))
+                .termFlowIconHover(isActive: layoutMode == mode, cornerRadius: 4)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -830,6 +860,7 @@ private struct RealPaneTabs: View {
             Image(systemName: "chevron.down")
                 .font(.system(size: 9, weight: .semibold))
                 .frame(width: 16, height: 22)
+                .termFlowIconHover(cornerRadius: 4)
                 .contentShape(Rectangle())
         }
         .menuStyle(.borderlessButton)
@@ -865,6 +896,13 @@ private struct RealPaneTabs: View {
         // 单独添加 / 移除广播目标（身份 = ShellID，与布局位置无关）
         Button(broadcast.isTarget(pane.id) ? "从广播目标移除" : "加入广播目标") {
             broadcast.toggleTarget(pane.id)
+        }
+        Divider()
+        Button("在访达中显示会话日志") {
+            pane.revealSessionLog()
+        }
+        Button("打开连接日志文件夹") {
+            ConnectionLogStore.shared.openBaseDirectory()
         }
         Divider()
         Button("关闭", role: .destructive) { close(pane: pane) }
@@ -1070,16 +1108,15 @@ struct ServerHubView: View {
                         .fill(TermFlowPalette.segmentTrack)
                 )
             Spacer()
-            TermFlowSegmentedPicker(items: ServerHubViewMode.allCases,
-                                    selection: $viewMode,
-                                    title: { $0.title },
-                                    icon: { $0.icon },
-                                    // 选中项保持主文字色（黑），不用强调蓝：这是模式切换，不是主操作
-                                    selectedTint: { _ in TermFlowPalette.textPrimary },
-                                    // 与运维页签同一套液态玻璃：按住/拖动时才浮起透镜
-                                    glass: true)
-                .frame(width: 122)
-                .help("切换服务器展示方式")
+            TermFlowStandardSegmentedPicker(
+                segments: ServerHubViewMode.allCases.map {
+                    TermFlowSegment(item: $0,
+                                    title: $0.title,
+                                    systemImage: $0.icon)
+                },
+                selection: $viewMode)
+            .frame(width: 122, alignment: .leading)
+            .help("切换服务器展示方式")
             TermFlowIconButton(systemImage: "arrow.clockwise", size: .toolbar,
                                help: "重新探测全部服务器的端口可达性（TCP）") {
                 probeTick += 1
@@ -1114,19 +1151,19 @@ struct ServerHubView: View {
                                 items: [SessionProtocol.ssh, .rdp, .vnc, .telnet, .serial],
                                 selection: protocolFilter,
                                 allTitle: "全部协议",
-                                title: { $0.label },
+                                    title: { $0.label },
                                 onSelect: { protocolFilter = $0 })
             ServerHubFilterMenu(label: "状态", icon: "circle.dotted",
                                 items: [ServerRuntimeStatus.online, .offline, .probing, .unknown],
                                 selection: statusFilter,
                                 allTitle: "全部状态",
-                                title: { $0.text },
+                                    title: { $0.text },
                                 onSelect: { statusFilter = $0 })
             ServerHubFilterMenu(label: "分组", icon: "folder",
                                 items: groupFilterOptions,
                                 selection: groupFilter,
                                 allTitle: "全部分组",
-                                title: { $0.isEmpty ? ConnectionsPane.ungroupedLabel : $0 },
+                                    title: { $0.isEmpty ? ConnectionsPane.ungroupedLabel : $0 },
                                 onSelect: { groupFilter = $0 })
             sortMenu
             if hasActiveFilters {
@@ -1169,7 +1206,7 @@ struct ServerHubView: View {
                 } label: {
                     if sortKey == key {
                         Label("\(key.title) \(sortAscending ? "升序" : "降序")",
-                              systemImage: sortAscending ? "chevron.up" : "chevron.down")
+                                    systemImage: sortAscending ? "chevron.up" : "chevron.down")
                     } else {
                         Text(key.title)
                     }
@@ -1225,7 +1262,7 @@ struct ServerHubView: View {
                         onDuplicate: {
                             if let copy = sessionStore.duplicate(config.id) { onEditSession(copy) }
                         },
-                        onDelete: { sessionStore.delete(id: config.id) },
+                        onDelete: { appState.deleteSession(config.id) },
                         onToggleFavorite: { sessionStore.toggleFavorite(config.id) }
                     )
                 }
@@ -1256,7 +1293,7 @@ struct ServerHubView: View {
                         onDuplicate: {
                             if let copy = sessionStore.duplicate(config.id) { onEditSession(copy) }
                         },
-                        onDelete: { sessionStore.delete(id: config.id) },
+                        onDelete: { appState.deleteSession(config.id) },
                         onToggleFavorite: { sessionStore.toggleFavorite(config.id) }
                     )
                 }

@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 // MARK: - 模型管理（v0.28.109）
 //
@@ -1015,10 +1016,11 @@ private struct CustomModelFormView: View {
                             } label: {
                                 Image(systemName: "xmark")
                                     .font(.system(size: 8, weight: .semibold))
-                                    .foregroundStyle(TermFlowPalette.textTertiary)
+                                    .termFlowIconHover(tint: TermFlowPalette.textTertiary, cornerRadius: 3)
                             }
                             .buttonStyle(.plain)
                             .clickableCursor()
+                            .help("移除该可选值")
                         }
                         .padding(.horizontal, 6)
                         .padding(.vertical, 3)
@@ -1310,25 +1312,61 @@ private struct CustomModelFormView: View {
     }
 }
 
-/// 服务商徽标：统一使用品牌色圆角底 + 字标（`preset.brand.mark`）。
-/// 不使用厂商官方 Logo 图片，避免引入未确认授权的第三方品牌素材；
-/// 品牌名称仅用于必要的服务商识别，不表示官方合作或商标授权。
+/// 厂商官方 Logo 加载器：随包内置的 SVG 矢量资源，离线可用、Retina 下清晰。
+/// 图标以 `currentColor` 占位，运行时按明暗模式替换为可读中性色，保证深浅色都可辨识；
+/// 风格与系统符号一致（单色），不引入额外底色/字标。
+@MainActor
+enum AIProviderLogo {
+    private static var cache: [String: NSImage] = [:]
+
+    /// 指定预设 id 的官方 Logo；无内置素材返回 nil（调用方回退系统符号）。
+    static func image(id: String, isDark: Bool) -> NSImage? {
+        let key = "\(id)-\(isDark ? "dark" : "light")"
+        if let cached = cache[key] { return cached }
+        guard let url = url(for: id),
+              var svg = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        svg = svg.replacingOccurrences(of: "currentColor", with: isDark ? "#F5F5F7" : "#1D1D1F")
+        guard let data = svg.data(using: .utf8),
+              let image = NSImage(data: data) else { return nil }
+        cache[key] = image
+        return image
+    }
+
+    private static func url(for id: String) -> URL? {
+        Bundle.module.url(forResource: id, withExtension: "svg", subdirectory: "ProviderLogos")
+            ?? Bundle.module.url(forResource: id, withExtension: "svg")
+    }
+}
+
+/// 服务商徽标：优先显示厂商官方 Logo；无内置素材的（自定义模型 / 天翼云）回退系统符号。
 struct ProviderMark: View {
     let preset: AIProviderPreset
     var size: CGFloat = 28
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
-            .fill(Color(hex: preset.brand.color))
-            .overlay {
-                Text(preset.brand.mark)
-                    .font(.system(size: size * 0.46, weight: .bold, design: .rounded))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.6)
+        Group {
+            if let logo = AIProviderLogo.image(id: preset.id, isDark: colorScheme == .dark) {
+                Image(nsImage: logo)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+                    .frame(width: size, height: size)
+            } else {
+                Image(systemName: fallbackSymbol)
+                    .font(.system(size: size * 0.66, weight: .regular))
+                    .foregroundStyle(TermFlowPalette.textSecondary)
+                    .frame(width: size, height: size)
             }
-        .frame(width: size, height: size)
-        .clipShape(RoundedRectangle(cornerRadius: size * 0.26, style: .continuous))
+        }
+        .accessibilityHidden(true)
+    }
+
+    private var fallbackSymbol: String {
+        switch preset.id {
+        case "tianyi": return "cloud.fill"
+        default: return "sparkles"
+        }
     }
 }
 
@@ -1436,8 +1474,8 @@ private struct FormSecureField: View {
             } label: {
                 Image(systemName: showText ? "eye.slash" : "eye")
                     .font(.system(size: 11))
-                    .foregroundStyle(TermFlowPalette.textTertiary)
                     .frame(width: 30, height: 34)
+                    .termFlowIconHover(tint: TermFlowPalette.textTertiary, cornerRadius: 5)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)

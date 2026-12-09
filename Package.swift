@@ -2,18 +2,79 @@
 import PackageDescription
 import Foundation
 
-// Phase 2：FreeRDP 3.33.0 进程内客户端——链接随包分发的核心 dylib（与 sdl-freerdp
-// 同源同版本；unsafeFlags 仅限根包使用）。dylib 安装名为 @loader_path 形态，
-// 打包脚本负责主二进制 install_name_tool -change 重写；sdl-freerdp 探针不受影响。
 let packageRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-let freerdpVendorLib = packageRoot.appendingPathComponent("Vendor/FreeRDP/lib")
+
+// IronRDP 协议核心（Rust，MIT OR Apache-2.0）。产物由
+// `Scripts/build-ironrdp.sh` 生成。INTEGRATION-03 起为硬依赖：产物缺失时
+// manifest 直接失败，不做静默回退（下方 fatalError）。
+let ironRdpBuildDir = packageRoot.appendingPathComponent("Rust/termflow-rdp/build")
+let ironRdpDylib = ironRdpBuildDir.appendingPathComponent("libtermflow_rdp.dylib")
+let hasIronRdp = FileManager.default.fileExists(atPath: ironRdpDylib.path)
+
+var ironProducts: [Product] = []
+var ironTargets: [Target] = []
+var ironTestTargets: [Target] = []
+
+// TF-RDP-IRONRDP-INTEGRATION-03：IronRDP 是正式会话引擎，缺失产物必须
+// 构建期明确失败。先运行 Scripts/build-ironrdp.sh release。
+if !hasIronRdp {
+    fatalError("""
+        IronRDP artifacts missing at \(ironRdpDylib.path).
+        Run `Scripts/build-ironrdp.sh release` before building TermFlow.
+        """)
+}
+
+ironProducts = [
+    .library(name: "TermFlowIronRDPAdapter", type: .dynamic, targets: ["TermFlowIronRDPAdapter"])
+]
+ironTargets = [
+        // C ABI 载体：公开 Rust 侧头文件，链接 Rust 产物（@rpath 由安装名决定）。
+        .target(
+            name: "TermFlowIronRDP",
+            path: "Rust/termflow-rdp",
+            exclude: ["src", "Cargo.toml", "Cargo.lock", "target", "build"],
+            sources: ["swiftpm/TermFlowIronRDPShim.c"],
+            publicHeadersPath: "include",
+            linkerSettings: [
+                .unsafeFlags([
+                    "-L\(ironRdpBuildDir.path)",
+                    "-ltermflow_rdp",
+                    "-Xlinker", "-rpath", "-Xlinker", ironRdpBuildDir.path,
+                ]),
+            ]
+        ),
+        // Swift 适配层：RDPIronEngine（会话/帧通道）+ RDPIronMetalPresenter。
+        .target(
+            name: "TermFlowIronRDPAdapter",
+            dependencies: ["TermFlowIronRDP"],
+            path: "Sources/TermFlowIronRDPAdapter"
+        ),
+    ]
+    ironTestTargets = [
+        .testTarget(
+            name: "TermFlowIronRDPTests",
+            dependencies: ["TermFlowIronRDP", "TermFlowIronRDPAdapter"],
+            path: "Tests/TermFlowIronRDPTests"
+        ),
+    ]
+    // Phase 1 真机探针：无 Metal/UI，连接 Windows 并保存首帧，供用户复现验收。
+    ironProducts.append(
+        .executable(name: "TermFlowIronRDPProbe", targets: ["TermFlowIronRDPProbe"])
+    )
+    ironTargets.append(
+        .executableTarget(
+            name: "TermFlowIronRDPProbe",
+            dependencies: ["TermFlowIronRDPAdapter"],
+            path: "Sources/TermFlowIronRDPProbe"
+        )
+    )
 
 let package = Package(
     name: "TermFlow",
     platforms: [
         .macOS(.v15)
     ],
-    products: [
+    products: ironProducts + [
         .executable(name: "TermFlow", targets: ["TermFlow"])
     ],
     dependencies: [
@@ -29,28 +90,11 @@ let package = Package(
         // 能力推断与 ExtendedDesktopSize 结果回传（上游 main 分支无这些能力）。
         .package(path: "Vendor/royalvnc"),
     ],
-    targets: [
+    targets: ironTargets + [
         // vendored OpenBSD bcrypt_pbkdf（OpenSSH 加密私钥 KDF；符号加 xt_ 前缀避免与 Citadel 内置副本冲突）
         .target(
             name: "TermFlowCBcrypt",
             path: "Sources/TermFlowCBcrypt"
-        ),
-        // Phase 2：FreeRDP 3.33.0 进程内客户端 C shim——vendored 头（Apache-2.0，与
-        // Vendor/FreeRDP dylib 同版本；含 bottle 生成的 config/buildflags/settings_keys）
-        // + 精简公开接口 TermFlowFreeRDP.h
-        .target(
-            name: "TermFlowFreeRDP",
-            path: "Sources/TermFlowFreeRDP",
-            cSettings: [
-                .headerSearchPath("vendor"),
-            ],
-            linkerSettings: [
-                .unsafeFlags([
-                    "\(freerdpVendorLib.path)/libfreerdp3.3.dylib",
-                    "\(freerdpVendorLib.path)/libfreerdp-client3.3.dylib",
-                    "\(freerdpVendorLib.path)/libwinpr3.3.dylib",
-                ]),
-            ]
         ),
         // vendored SwiftTerm（含语义高亮渲染钩子；见 Vendor/SwiftTerm/README）
         .executableTarget(
@@ -81,7 +125,7 @@ let package = Package(
                 "SwiftTerm",
                 .product(name: "Citadel", package: "Citadel"),
                 .target(name: "TermFlowCBcrypt"),
-                .target(name: "TermFlowFreeRDP"),
+                "TermFlowIronRDPAdapter",
             ],
             path: "Sources/TermFlow",
             resources: [
@@ -89,6 +133,8 @@ let package = Package(
                 .process("Resources/CommandSpecs"),
                 // 网络设备补全知识库（v0.32.0：四厂商独立维护，不与 Shell 命令库合并）
                 .process("Resources/NetworkCommandSpecs"),
+                // AI 服务商官方 Logo（SVG 矢量，随包内置、离线可用、Retina 清晰）
+                .process("Resources/ProviderLogos"),
                 // Phase 9：页签栏液态玻璃透镜的折射着色器（编译为 default.metallib）
                 .process("Resources/Shaders.metal")
             ]
@@ -120,5 +166,5 @@ let package = Package(
             ],
             path: "Tests/TermFlowTests"
         )
-    ]
+    ] + ironTestTargets
 )

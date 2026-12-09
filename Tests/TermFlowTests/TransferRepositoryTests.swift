@@ -47,7 +47,7 @@ struct TransferRepositoryTests {
         defer { try? FileManager.default.removeItem(atPath: path) }
 
         let db = try AppDatabase.openDatabase(at: path)
-        #expect(try db.scalarInt("PRAGMA user_version") == 25)
+        #expect(try db.scalarInt("PRAGMA user_version") == 26)
 
         let tables = try db.query("SELECT name FROM sqlite_master WHERE type='table'", map: { $0.text(0) })
         #expect(tables.contains("transfer_job"))
@@ -84,7 +84,7 @@ struct TransferRepositoryTests {
 
         // 2) 重新打开：迁移应只补表，不动其他表
         let db = try AppDatabase.openDatabase(at: path)
-        #expect(try db.scalarInt("PRAGMA user_version") == 25)
+        #expect(try db.scalarInt("PRAGMA user_version") == 26)
         let tables = try db.query("SELECT name FROM sqlite_master WHERE type='table'", map: { $0.text(0) })
         #expect(tables.contains("transfer_job"))
         let payload = try db.query("SELECT payload FROM probe_legacy WHERE id = 'p1'", map: { $0.text(0) })
@@ -92,7 +92,7 @@ struct TransferRepositoryTests {
 
         // 3) 幂等：再次打开不报错、版本不变
         let again = try AppDatabase.openDatabase(at: path)
-        #expect(try again.scalarInt("PRAGMA user_version") == 25)
+        #expect(try again.scalarInt("PRAGMA user_version") == 26)
     }
 
     @Test func 迁移_半迁移库缺少temp_path时自动补齐() throws {
@@ -112,7 +112,7 @@ struct TransferRepositoryTests {
         let columns = try reopened.query("SELECT name FROM pragma_table_info('transfer_job')",
                                          map: { $0.text(0) })
         #expect(columns.contains("temp_path"), "重新打开后应自动补列（幂等迁移）")
-        #expect(try reopened.scalarInt("PRAGMA user_version") == 25)
+        #expect(try reopened.scalarInt("PRAGMA user_version") == 26)
     }
 
     @Test func 迁移_重复打开不产生重复表或报错() throws {
@@ -120,7 +120,7 @@ struct TransferRepositoryTests {
         defer { try? FileManager.default.removeItem(atPath: path) }
         for _ in 0..<3 {
             let db = try AppDatabase.openDatabase(at: path)
-            #expect(try db.scalarInt("PRAGMA user_version") == 25)
+            #expect(try db.scalarInt("PRAGMA user_version") == 26)
         }
     }
 

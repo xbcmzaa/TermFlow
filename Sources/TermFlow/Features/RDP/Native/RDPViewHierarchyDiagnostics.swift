@@ -10,7 +10,7 @@ import SwiftUI
 ///   （macOS 15 SDK 起该符号 obsoleted，二进制兼容仍可用——同 TermFlowApp 截图通道）。
 ///   落盘：~/Desktop/termflow-rdp-dump/view-hierarchy-<tag>-<时间戳>.txt / window-*.png
 ///
-/// 红线（任务书）：不碰 RDPMetalView、FreeRDP、GDI、纹理上传逻辑——本文件只读层级与截图。
+/// 红线（任务书）：不碰 RDPMetalView、GDI、纹理上传逻辑——本文件只读层级与截图。
 /// 注：v0.28.93 起顶部工具条（GlobalToolbar）已移除，原 TERMFLOW_RDP_HIDEGLASS 开关随之失效。
 @MainActor
 enum RDPViewHierarchyDiagnostics {

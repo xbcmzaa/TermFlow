@@ -5,8 +5,9 @@ RDP、VNC 与 AI 辅助整合在同一窗口中，面向开发者、运维与网
 
 **官网：** [xbcmzaa.github.io/TermFlow-Website](https://xbcmzaa.github.io/TermFlow-Website/)
 
-> 当前处于公开发布准备阶段。源码可见，但**不是** OSI 定义的开源软件，
-> 许可证为自定义的 **TermFlow Source Available License (TSAL)**，商业使用需另行授权。
+> 源码可见发布，但**不是** OSI 定义的开源软件，许可证为自定义的
+> **TermFlow Source Available License (TSAL)**，商业使用需另行授权。
+> 安装包与更新日志见 [Releases](https://github.com/xbcmzaa/TermFlow/releases)。
 
 ---
 

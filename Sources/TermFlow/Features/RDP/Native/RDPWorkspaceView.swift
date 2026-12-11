@@ -1128,7 +1128,7 @@ struct RDPWorkspaceView: View {
 
     private var clipboardButton: some View {
         Button { showClipboardPanel = true } label: {
-            RDPToolbarIcon(systemName: "doc.on.clipboard")
+            RDPToolbarIcon(systemName: "clipboard")
         }
         .buttonStyle(RDPToolbarIconButtonStyle(isActive: showClipboardPanel))
         .clickableCursor()
@@ -1398,7 +1398,7 @@ struct RDPWorkspaceView: View {
             Button("截取整屏") { captureVisionImage() }
             Button("框选区域") { startVisionRegionSelection() }
         } label: {
-            RDPToolbarIcon(systemName: "sparkles.rectangle.stack")
+            RDPToolbarIcon(systemName: "sparkles")
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
@@ -1411,7 +1411,7 @@ struct RDPWorkspaceView: View {
             Button("复制 PNG 到剪贴板") { session.copyScreenshot() }
             Button("保存 PNG 截图…") { session.saveScreenshot() }
         } label: {
-            RDPToolbarIcon(systemName: "camera")
+            RDPToolbarIcon(systemName: "camera.viewfinder")
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)

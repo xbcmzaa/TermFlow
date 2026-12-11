@@ -13,7 +13,7 @@ TSAL 是 TermFlow 自有代码的**自定义 Source Available 许可证**：
 - 源码公开可见，但不是 OSI 认证的“开源许可证”。
 - 它**不是** MIT、Apache-2.0、GPL 或 AGPL。
 - 它只适用于 **TermFlow 自有代码**，**不适用于第三方组件**。
-- 第三方组件（如 SwiftTerm、Citadel、RoyalVNCKit、FreeRDP、FFmpeg 等）继续按其各自许可证授权。
+- 第三方组件（如 SwiftTerm、Citadel、RoyalVNCKit、IronRDP 等）继续按其各自许可证授权。
 
 ---
 
@@ -65,7 +65,7 @@ TSAL 是 TermFlow 自有代码的**自定义 Source Available 许可证**：
 - TermFlow 仓库中包含第三方代码、二进制与资源，它们**不适用 TSAL**。
 - 每个第三方组件按其原许可证授权；TSAL 不改变、不限制、也不再授权这些组件。
 - 完整清单见 `THIRD_PARTY_NOTICES.md`。
-- 尤其注意：内置的 FreeRDP 运行时可能包含 GPL/LGPL 组件；**分发二进制**时须遵守其各自义务，
+- 第三方组件按其各自许可证授权；**分发二进制**时须遵守其各自义务，
   商业授权不能免除第三方许可证的义务。
 
 ---

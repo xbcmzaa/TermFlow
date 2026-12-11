@@ -22,8 +22,10 @@
 
 ## Coding expectations
 
-- macOS 15+, Swift 6.2, SwiftPM. Build with `Scripts/bootstrap-deps.sh` then
-  `swift build`.
+- macOS 15+, Swift 6.2+, SwiftPM, and Xcode (the `metal` compiler is required for
+  the tab-bar shader). Build the Rust RDP core first with
+  `Scripts/build-ironrdp.sh release` (Rust MSRV 1.94), then run
+  `Scripts/bootstrap-deps.sh` and `swift build`.
 - Do **not** modify the protected files listed below without explicit approval from
   the project owner.
 - Keep changes focused; avoid unrelated refactors in the same pull request.

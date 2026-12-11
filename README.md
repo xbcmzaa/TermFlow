@@ -29,21 +29,26 @@ RDP、VNC 与 AI 辅助整合在同一窗口中，面向开发者、运维与网
 ## 系统要求
 
 - macOS **15.0** 或更高版本
-- 构建：Xcode Command Line Tools（Swift **6.2**）、SwiftPM
-- 运行时依赖：内置 FreeRDP 运行时（由脚本准备，见下）
+- 构建：Swift **6.2** 或更高版本、SwiftPM
+- Xcode（含 Metal 编译器）：页签栏着色器需要 `metal`，仅安装 Command Line Tools 无法完成构建
+- Rust 工具链（rustup，MSRV 1.94）：仅在需要重新构建 RDP 协议核心时使用
+- 运行时依赖：无额外外部运行时（RDP 由随包分发的 IronRDP 动态库提供）
 
 ---
 
 ## 本地构建
 
 ```bash
-# 1. 解析依赖并准备 FreeRDP 运行时（需要 Homebrew）
+# 1. 解析 Swift 依赖
 Scripts/bootstrap-deps.sh
 
-# 2. 编译
+# 2. 构建 Rust IronRDP 协议核心（产物缺失时 Package.swift 直接失败）
+Scripts/build-ironrdp.sh release
+
+# 3. 编译
 swift build -c release
 
-# 3. 打包为 DMG（可选，本地验证用）
+# 4. 打包为 DMG（可选，本地验证用）
 Scripts/package-app.sh release
 ```
 
@@ -52,9 +57,10 @@ Scripts/package-app.sh release
 - 默认使用 GitHub 官方直连；若所在网络需要镜像，请显式设置
   `TERMFLOW_GIT_MIRROR`（例如 `TERMFLOW_GIT_MIRROR="https://gh-proxy.com/https://github.com/"`），
   不会默认强制使用第三方代理。
-- `Vendor/FreeRDP/` 不纳入版本库，由 `Scripts/prepare-freerdp.py` 从 Homebrew bottle 组装；
-  该脚本会记录实际使用的 bottle 与 SHA-256 到 `Vendor/FreeRDP/BUILD-DEPENDENCIES.txt`。
-- 源码依赖版本见 `Package.resolved`；依赖与构建环境说明见 [BUILD-DEPENDENCIES.txt](BUILD-DEPENDENCIES.txt)。
+- `Rust/termflow-rdp/build/` 不纳入版本库，由 `Scripts/build-ironrdp.sh` 生成；
+  `Package.swift` 将其视为硬依赖，干净检出必须先执行该脚本。
+- 源码依赖版本见 `Package.resolved` 与 `Rust/termflow-rdp/Cargo.lock`；
+  依赖与构建环境说明见 [BUILD-DEPENDENCIES.txt](BUILD-DEPENDENCIES.txt)。
 - `docs/` 下的内部开发文档默认不入库；仅 `docs/licensing/` 面向公开仓库。
 
 ---
@@ -68,7 +74,7 @@ Scripts/package-app.sh release
 - [SwiftNIO](https://github.com/apple/swift-nio)（Apache-2.0）/ [swift-nio-ssh](https://github.com/Wellz26/swift-nio-ssh)（Apache-2.0，Wellz26 fork）
 - [Swift Crypto](https://github.com/apple/swift-crypto)（Apache-2.0）
 - [RoyalVNCKit](https://github.com/royalapplications/royalvnc)（MIT，含本项目增量修改）
-- [FreeRDP](https://github.com/FreeRDP/FreeRDP)（Apache-2.0，内置运行时）
+- [IronRDP](https://github.com/Devolutions/IronRDP)（MIT OR Apache-2.0，Rust 协议核心）
 - 以及 OpenBSD bcrypt（ISC / BSD-4-Clause）等。
 
 完整清单、版权声明、修改说明与许可证边界见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

@@ -3,6 +3,8 @@
 TermFlow 是一款面向 macOS 的多协议终端与远程运维工作台，将本地终端、SSH、SFTP、
 RDP、VNC 与 AI 辅助整合在同一窗口中，面向开发者、运维与网络工程师的日常服务器管理场景。
 
+**官网：** [xbcmzaa.github.io/TermFlow-Website](https://xbcmzaa.github.io/TermFlow-Website/)
+
 > 当前处于公开发布准备阶段。源码可见，但**不是** OSI 定义的开源软件，
 > 许可证为自定义的 **TermFlow Source Available License (TSAL)**，商业使用需另行授权。
 

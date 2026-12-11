@@ -266,6 +266,10 @@ final class AppState: ObservableObject {
         self.aiAssistant.resolveTarget = { [weak self] conversationID in
             self?.resolveAITarget(conversationID: conversationID) ?? .none
         }
+        // RDP 视觉目标：发送时抓取当前画面（SSH 等目标不参与）
+        self.aiAssistant.captureTargetVision = { [weak self] configID in
+            self?.captureTargetVision(for: configID) ?? .notApplicable
+        }
         // Phase 12-C：把真实任务摘要注入上下文（单独注入，不参与压缩）
         self.aiAssistant.taskDigestProvider = { [weak self] conversationID in
             self?.aiOps.contextDigest(conversationID: conversationID)
@@ -1348,6 +1352,27 @@ final class AppState: ObservableObject {
             return session
         }
         return nil
+    }
+
+    /// RDP 视觉目标：发送前抓取该会话当前画面；非 RDP 目标返回 .notApplicable。
+    private func captureTargetVision(for configID: UUID) -> AIAssistantStore.TargetVisionCapture {
+        guard let config = store.sessions.first(where: { $0.id == configID }),
+              config.proto == .rdp else {
+            return .notApplicable
+        }
+        guard let tab = openTabs.first(where: { $0.configID == configID }),
+              case .rdp(let session) = tab else {
+            return .failed(reason: "该 RDP 会话尚未打开，请先连接")
+        }
+        guard session.phase == .connected else {
+            return .failed(reason: "该 RDP 会话未连接，请先连接")
+        }
+        guard let png = session.capture.snapshotPNG(), !png.isEmpty else {
+            return .failed(reason: "当前没有可截取的远程画面")
+        }
+        return .captured(imagePNG: png,
+                         sessionID: session.id,
+                         sessionTitle: config.displayName)
     }
 
     /// 切换 AI 目标服务器：先失效本对话旧绑定与附加状态，再保存选择。

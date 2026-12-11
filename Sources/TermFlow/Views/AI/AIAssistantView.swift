@@ -1339,16 +1339,21 @@ struct AIAssistantView: View {
             )
     }
 
-    // MARK: 服务器选择弹窗（多选，仅 SSH）
+    // MARK: 服务器选择弹窗（SSH 多选 + RDP 视觉目标）
+
+    /// 可选目标：SSH 可执行命令；RDP 作为视觉目标（发送时自动截图）。
+    private var selectableSessions: [SessionConfig] {
+        appState.store.sessions.filter { $0.proto == .ssh || $0.proto == .rdp }
+    }
 
     private var sshSessions: [SessionConfig] {
         appState.store.sessions.filter { $0.proto == .ssh }
     }
 
-    /// 已选中的 SSH 服务器数量（RDP / VNC 等协议不计入）
-    private var selectedSSHCount: Int {
-        let sshIDs = Set(sshSessions.map(\.id))
-        return store.activeTargetConfigIDs.filter { sshIDs.contains($0) }.count
+    /// 已选中的目标数量（SSH / RDP）
+    private var selectedTargetCount: Int {
+        let ids = Set(selectableSessions.map(\.id))
+        return store.activeTargetConfigIDs.filter { ids.contains($0) }.count
     }
 
     private var groupedSessions: [(String, [SessionConfig])] {
@@ -1379,7 +1384,7 @@ struct AIAssistantView: View {
                     Text("选择服务器")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(TermFlowPalette.textPrimary)
-                    Text("已选 \(selectedSSHCount) / \(sshSessions.count) 台 SSH 服务器")
+                    Text("已选 \(selectedTargetCount) / \(selectableSessions.count) 台服务器")
                         .font(.system(size: 11))
                         .foregroundStyle(TermFlowPalette.textTertiary)
                 }
@@ -1419,7 +1424,7 @@ struct AIAssistantView: View {
                 .buttonStyle(.plain)
                 .font(.system(size: 11.5))
                 .foregroundStyle(TermFlowPalette.textTertiary)
-                .disabled(selectedSSHCount == 0)
+                .disabled(selectedTargetCount == 0)
                 .clickableCursor()
             }
             .padding(.horizontal, 16)
@@ -1452,7 +1457,7 @@ struct AIAssistantView: View {
 
             Divider().overlay(TermFlowPalette.divider)
 
-            Text("仅支持选择 SSH 会话")
+            Text("SSH 支持命令执行；RDP 作为视觉目标，发送时自动附上当前画面")
                 .font(.system(size: 10.5))
                 .foregroundStyle(TermFlowPalette.textTertiary)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1500,11 +1505,20 @@ struct AIAssistantView: View {
 
     private func serverRow(_ config: SessionConfig) -> some View {
         let isSSH = config.proto == .ssh
+        let isRDP = config.proto == .rdp
+        let isSelectable = isSSH || isRDP
         let selected = store.activeTargetConfigIDs.contains(config.id)
         let isPrimary = targetConfigID == config.id
         return Button {
-            guard isSSH else { return }
-            var ids = store.activeTargetConfigIDs
+            guard isSelectable else { return }
+            if isRDP {
+                // RDP 是单图视觉目标，与 SSH 多选互斥
+                appState.setAITargetServers(selected ? [] : [config.id])
+                return
+            }
+            var ids = store.activeTargetConfigIDs.filter { id in
+                appState.store.sessions.first(where: { $0.id == id })?.proto == .ssh
+            }
             if let index = ids.firstIndex(of: config.id) {
                 ids.remove(at: index)
             } else {
@@ -1537,7 +1551,7 @@ struct AIAssistantView: View {
                                 .background(Capsule().fill(TermFlowPalette.panelSubBackground))
                         }
                         if isPrimary, selected {
-                            Text("执行")
+                            Text(isSSH ? "执行" : "视觉")
                                 .font(.system(size: 8, weight: .medium))
                                 .foregroundStyle(TermFlowPalette.accent)
                                 .padding(.horizontal, 4)
@@ -1562,10 +1576,12 @@ struct AIAssistantView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(!isSSH)
-        .opacity(isSSH ? 1 : 0.5)
+        .disabled(!isSelectable)
+        .opacity(isSelectable ? 1 : 0.5)
         .clickableCursor()
-        .help(isSSH ? "选择 / 取消选择该服务器" : "仅支持选择 SSH 会话")
+        .help(isSSH ? "选择 / 取消选择该服务器"
+                    : isRDP ? "选择后发送时自动读取该会话当前画面"
+                            : "仅支持选择 SSH 与 RDP 会话")
     }
 
     private func serverCheckbox(selected: Bool) -> some View {

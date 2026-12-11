@@ -301,6 +301,16 @@ final class AIAssistantStore: ObservableObject {
 
     // MARK: 右侧 AI 面板接入 RDP 读屏
 
+    /// 视觉目标在发送前抓取画面的结果（RDP 由 AppState 注入）。
+    enum TargetVisionCapture {
+        case notApplicable
+        case captured(imagePNG: Data, sessionID: UUID, sessionTitle: String)
+        case failed(reason: String)
+    }
+
+    /// 发送前为目标服务器准备视觉输入；非视觉目标（如 SSH）返回 .notApplicable。
+    var captureTargetVision: ((UUID) -> TargetVisionCapture)?
+
     /// 把截图挂到当前对话的下一轮输入。截图只驻留内存，不会写库。
     /// - Returns: 当前正在生成时返回 false，由调用方向用户提示。
     @discardableResult
@@ -613,6 +623,24 @@ final class AIAssistantStore: ObservableObject {
         }
         let conversationID = activeConversationID
         guard let index = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
+
+        // RDP 视觉目标：发送时抓取该会话当前画面，作为本轮视觉输入。
+        if pendingVisionImage == nil,
+           conversations[index].targetConfigIDs.count == 1,
+           let onlyTarget = conversations[index].targetConfigIDs.first,
+           let capture = captureTargetVision?(onlyTarget) {
+            switch capture {
+            case .captured(let imagePNG, let sessionID, let sessionTitle):
+                pendingVisionImage = imagePNG
+                visionSources[conversationID] = VisionCaptureSource(sessionID: sessionID,
+                                                                    title: sessionTitle)
+            case .failed(let reason):
+                appendSystemMessage("未读取 RDP 画面：\(reason)。", to: conversationID)
+                return
+            case .notApplicable:
+                break
+            }
+        }
 
         guard let provider, let model else {
             let user = Message(role: .user, content: text, imagePNG: pendingVisionImage)

@@ -75,7 +75,9 @@ let package = Package(
         .macOS(.v15)
     ],
     products: ironProducts + [
-        .executable(name: "TermFlow", targets: ["TermFlow"])
+        .executable(name: "TermFlow", targets: ["TermFlow"]),
+        // TF-LIQUID-GLASS-02：Liquid Glass 光学实验台（开发期视觉验收，不随正式 App 发布）
+        .executable(name: "TermFlowOpticalGlassLab", targets: ["TermFlowOpticalGlassLab"])
     ],
     dependencies: [
         // 终端模拟：vendored SwiftTerm 1.99.2（a183c15）+ 语义高亮渲染扩展（Vendor/SwiftTerm）
@@ -126,6 +128,8 @@ let package = Package(
                 .product(name: "Citadel", package: "Citadel"),
                 .target(name: "TermFlowCBcrypt"),
                 "TermFlowIronRDPAdapter",
+                // TF-LIQUID-GLASS-02：独立 Liquid Glass 光学组件（与业务 UI 解耦）
+                "TermFlowOpticalGlass",
             ],
             path: "Sources/TermFlow",
             resources: [
@@ -134,10 +138,23 @@ let package = Package(
                 // 网络设备补全知识库（v0.32.0：四厂商独立维护，不与 Shell 命令库合并）
                 .process("Resources/NetworkCommandSpecs"),
                 // AI 服务商官方 Logo（SVG 矢量，随包内置、离线可用、Retina 清晰）
-                .process("Resources/ProviderLogos"),
-                // Phase 9：页签栏液态玻璃透镜的折射着色器（编译为 default.metallib）
-                .process("Resources/Shaders.metal")
+                .process("Resources/ProviderLogos")
             ]
+        ),
+        // TF-LIQUID-GLASS-02：Liquid Glass 光学实验组件（独立模块，可被 App 与实验台共用）
+        .target(
+            name: "TermFlowOpticalGlass",
+            path: "Sources/TermFlowOpticalGlass",
+            resources: [
+                // 折射（distortionEffect）与边缘光照（layerEffect）着色器 → default.metallib
+                .process("Resources/OpticalGlass.metal")
+            ]
+        ),
+        // TF-LIQUID-GLASS-02：独立的视觉验收实验台（仅开发期使用，不进入正式界面）
+        .executableTarget(
+            name: "TermFlowOpticalGlassLab",
+            dependencies: ["TermFlowOpticalGlass"],
+            path: "Sources/TermFlowOpticalGlassLab"
         ),
         // 开发调试用：本地真 SSH 服务器（127.0.0.1:2222，test/test，代理真实 zsh）
         .executableTarget(
@@ -157,6 +174,8 @@ let package = Package(
             dependencies: [
                 "TermFlow",
                 "SwiftTerm",
+                // TF-LIQUID-GLASS-02：光学组件的形变/参数测试
+                "TermFlowOpticalGlass",
                 // 协议编解码测试（SetDesktopSize / ExtendedDesktopSize）
                 .product(name: "RoyalVNCKit", package: "royalvnc"),
                 .product(name: "Citadel", package: "Citadel"),

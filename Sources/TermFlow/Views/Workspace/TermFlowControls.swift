@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import TermFlowOpticalGlass
 
 /// 统一滚动条样式：覆盖式（只显示滑块，不绘制轨道）。
 /// 系统若设置为「始终显示滚动条」，TextEditor 会出现整条轨道；在窗口内递归切换为 overlay。
@@ -370,37 +371,9 @@ struct TermFlowIconButton: View {
 /// 透镜玻璃泡相对闲置灰块的外扩量
 private let termFlowLensBubbleGrow: CGFloat = 6.5
 
-/// 液态玻璃透镜的折射：把**玻璃下面**的内容（页签栏描边、页签文字）按透镜形状弯折。
-///
-/// 系统 glassEffect 只做采样 + 模糊 + 染色，不做像素位移，所以文字与描边经过镜片时
-/// 不会弯。这里用 distortionEffect 对内容层做一次位移（着色器见
-/// Resources/Shaders.metal 的 lensWarp），玻璃材质本身仍然交给系统。
-private struct LensRefraction: ViewModifier {
-    /// 透镜矩形（内容层自身坐标系，单位 pt）
-    var lens: LiquidSelectionGeometry
-    var isActive: Bool
-
-    /// 发生折射的边缘厚度
-    private static let edgeWidth: CGFloat = 11
-    /// 边缘最大位移；必须与 maxSampleOffset 一致
-    private static let bend: CGFloat = 5
-
-    /// 着色器随包分发才启用：缺 metallib 时保持原样，绝不能让内容层消失
-    private static let isShaderAvailable = Bundle.module
-        .url(forResource: "default", withExtension: "metallib") != nil
-
-    func body(content: Content) -> some View {
-        content.distortionEffect(
-            ShaderLibrary.bundle(Bundle.module).lensWarp(
-                .float4(lens.left, lens.top, lens.width, lens.height),
-                .float(LiquidSelectionShape.cornerRadius(for: lens)),
-                .float(Self.edgeWidth),
-                .float(Self.bend)
-            ),
-            maxSampleOffset: CGSize(width: Self.bend, height: Self.bend),
-            isEnabled: isActive && Self.isShaderAvailable
-        )
-    }
+/// 透镜圆角：与页签栏玻璃形状使用同一个比例，保证形状与着色器的 SDF 完全一致
+private func termFlowLensCornerRadius(for rect: CGRect) -> CGFloat {
+    max(min(rect.height * 0.46, rect.width / 2), 0.5)
 }
 
 /// 分段项的展示数据：保留旧调用点的数据描述，实际渲染统一走 TermFlowSegmentedPicker。
@@ -631,37 +604,65 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
 
     /// 当前透镜几何：减弱动态效果时用简化分支的位置（不逐帧推进）
     private var currentLensGeometry: LiquidSelectionGeometry {
-        reduceMotion ? (simpleSelection ?? liquidSelection.geometry) : liquidSelection.advance()
+        reduceMotion ? (simpleSelection ?? liquidSelection.geometry)
+                     : liquidSelection.advance(parameters: opticalParameters)
+    }
+
+    /// 明暗两套光学参数（TF-LIQUID-GLASS-02：参数集中在 TermFlowOpticalGlass 模块）
+    private var opticalParameters: OpticalGlassParameters {
+        colorScheme == .dark ? .dark : .light
+    }
+
+    /// 当前形变量：速度驱动的拉伸 / 回弹；Reduce Motion 时不形变
+    private var currentStretch: OpticalGlassStretch {
+        reduceMotion ? .neutral : liquidSelection.stretch
+    }
+
+    /// 玻璃所处状态
+    private var opticalPhase: OpticalGlassPhase {
+        if isDraggingLens { return .dragging }
+        if holdGlass { return .pressed }
+        return .resting
+    }
+
+    /// 一帧的玻璃几何：操作中外扩成玻璃泡，闲置贴合页签；形变量落在矩形上，
+    /// 圆角与着色器的 SDF 共用同一个比例，保证轮廓与光学严格对齐。
+    private func lensGeometry(for geometry: LiquidSelectionGeometry) -> OpticalGlassGeometry {
+        let base = isGlassActive
+            ? geometry.expanded(dx: termFlowLensBubbleGrow, dy: termFlowLensBubbleGrow)
+            : geometry
+        let rect = currentStretch.applied(to: base.cgRect)
+        return OpticalGlassGeometry(rect: rect, cornerRadius: termFlowLensCornerRadius(for: rect))
     }
 
     /// 内容层 + 选中玻璃。
     /// 底板描边与页签文字都要被透镜**折射**，所以各自挂一次着色器，玻璃夹在两者之间：
     /// 文字仍在玻璃之上（选中文字保持清晰），但经过透镜时会跟着弯折。
     private func barLayers(geometry: LiquidSelectionGeometry) -> some View {
-        let bubble = geometry.expanded(dx: termFlowLensBubbleGrow, dy: termFlowLensBubbleGrow)
-        // 操作中（按住不放 / 拖动）才有玻璃与折射；直接点击只是灰块平移
-        let refracting = isGlassActive && !reduceTransparency && !reduceMotion
+        let lens = lensGeometry(for: geometry)
+        // 折射只在系统辅助功能允许时启用；静止态也保留，透镜才有持续的光学存在感
+        let refracting = !reduceTransparency && !reduceMotion
         return ZStack(alignment: .topLeading) {
             barBackground
-                .modifier(LensRefraction(lens: bubble, isActive: refracting))
-            glassLayers(geometry: geometry)
+                .opticalGlassRefraction(geometry: lens,
+                                        parameters: opticalParameters,
+                                        isEnabled: refracting)
+            glassLayers(lens: lens)
             // 标签必须在玻璃容器之外：容器会把自己的内容当作玻璃素材一起合成，
             // 放在里面会让文字被玻璃的前景效果糊掉
             segments
                 .padding(2)
-                .modifier(LensRefraction(lens: bubble, isActive: refracting))
+                .opticalGlassRefraction(geometry: lens,
+                                        parameters: opticalParameters,
+                                        isEnabled: refracting)
         }
     }
 
     /// 选中玻璃。底板不在这一层：它要参与折射，必须沉到玻璃下面。
     /// 玻璃必须经由容器渲染才会落到内容层之后（否则会盖住页签文字）。
-    private func glassLayers(geometry: LiquidSelectionGeometry) -> some View {
+    private func glassLayers(lens: OpticalGlassGeometry) -> some View {
         ZStack(alignment: .topLeading) {
-            if #available(macOS 26.0, *) {
-                GlassEffectContainer(spacing: 0) { selectionGlassView(geometry: geometry) }
-            } else {
-                selectionGlassView(geometry: geometry)
-            }
+            OpticalGlassContainer(spacing: 0) { liquidGlassChrome(lens: lens) }
         }
         .allowsHitTesting(false)
     }
@@ -673,111 +674,37 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
     /// 页签栏高度：与页签自身高度 + 上下 2pt 内边距一致（不改变原有布局尺寸）
     private var barHeight: CGFloat { compact ? 38 : 34 }
 
-    /// 选中玻璃：同一块玻璃持续存在（不做插入/移除），形态逐帧由自定义 Shape 生成。
-    /// Reduce Motion 时退回胶囊 + 位置/尺寸过渡，不执行形态变形。
-    @ViewBuilder
-    private func selectionGlassView(geometry: LiquidSelectionGeometry) -> some View {
-        if reduceMotion {
-            reducedMotionSelectionGlass
-        } else if geometry.width < 4 {
-            // 首帧尚未量到页签 frame：不渲染，避免选中玻璃在左端闪一下
-            Color.clear
-        } else {
-            liquidGlassChrome(geometry: geometry)
-        }
-    }
-
     /// 当前屏幕的刷新上限（60…120Hz）
     private var glassFrameInterval: Double {
         let fps = min(120, max(60, NSScreen.main?.maximumFramesPerSecond ?? 60))
         return 1.0 / Double(fps)
     }
 
-    /// 闲置态：浅灰实心胶囊（无玻璃边、无投影），与参考图一致
-    @ViewBuilder
-    private func liquidGlassChrome(geometry: LiquidSelectionGeometry) -> some View {
-        // 操作中（按住不放 / 拖动）才出现玻璃；其余时间只是浅灰块
-        let active = isGlassActive && !reduceTransparency
-        let bubbleGeometry = geometry.expanded(dx: termFlowLensBubbleGrow,
-                                               dy: termFlowLensBubbleGrow)
-        let bubble = LiquidSelectionShape(geometry: bubbleGeometry)
-        ZStack {
-            LiquidSelectionShape(geometry: geometry)
-                .fill(solidSelectionFill)
-                .opacity(active ? 0 : 1)
-            // 用 .identity 切换玻璃，而不是增删视图：结构身份稳定，开关可动画
-            glassSurface(active: active, shape: bubble)
-        }
-    }
-
-    /// 系统玻璃材质本身（折射、边缘镜面、内阴影全部交给系统）。
+    /// 选中玻璃本体。
     ///
-    /// 之前用自定义白色填充 + 多圈描边"画"玻璃，把系统材质整个盖掉了，
-    /// 所以只剩一块白片、没有边缘折射。现在只保留系统材质和一层投影：
-    /// 折射需要镜片后面有可弯折的东西——页签栏这点由渐变底 + 描边 + 相邻页签提供。
+    /// 材质全部交给 `TermFlowOpticalGlass`：系统玻璃负责透射，Metal 着色器负责折射与边缘厚度，
+    /// 形变由速度驱动。这里不再叠加任何灰色/白色填充——那正是"半透明灰色圆角矩形"的来源。
     @ViewBuilder
-    private func glassSurface<S: InsettableShape>(active: Bool, shape: S) -> some View {
-        if #available(macOS 26.0, *) {
-            // 投影单独画在玻璃下面：直接给玻璃加 shadow 会让系统材质离屏合成，折射会塌掉
-            ZStack {
-                if active {
-                    shape.fill(Color.black.opacity(0.001))
-                        .shadow(color: .black.opacity(colorScheme == .dark ? 0.45 : 0.14),
-                                radius: 6, y: 2)
-                }
-                Color.clear
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .glassEffect(active ? .regular.interactive() : .identity, in: shape)
-            }
-        } else if active {
-            shape.fill(.thinMaterial)
-                .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
+    private func liquidGlassChrome(lens: OpticalGlassGeometry) -> some View {
+        if glassEnabled {
+            OpticalGlassLens(geometry: lens,
+                             parameters: opticalParameters,
+                             phase: opticalPhase,
+                             reduceTransparency: reduceTransparency,
+                             sheenShift: currentStretch.sheenShift)
         } else {
-            Color.clear
+            // 降低透明度 / 提高对比度：退回实心选中块，保证可读性
+            OpticalGlassShape(geometry: lens)
+                .fill(solidSelectionFill)
         }
     }
 
-    /// 镜片边缘：外侧亮、内侧暗，模拟光在玻璃边缘被弯折
-    private var edgeBend: LinearGradient {
-        LinearGradient(
-            stops: [
-                .init(color: .white.opacity(colorScheme == .dark ? 0.30 : 0.60), location: 0),
-                .init(color: .black.opacity(colorScheme == .dark ? 0.26 : 0.10), location: 0.45),
-                .init(color: .black.opacity(colorScheme == .dark ? 0.34 : 0.16), location: 1)
-            ],
-            startPoint: .top, endPoint: .bottom
-        )
-    }
-
-    /// 外沿镜面高光
-    private var edgeHighlight: LinearGradient {
-        LinearGradient(
-            colors: colorScheme == .dark
-                ? [Color.white.opacity(0.65), Color.white.opacity(0.18)]
-                : [Color.white.opacity(0.95), Color.white.opacity(0.55)],
-            startPoint: .top, endPoint: .bottom
-        )
-    }
-
-    /// 折射色散：青→粉的极淡边缘
-    private var chromaticEdge: LinearGradient {
-        LinearGradient(
-            colors: [
-                Color(red: 0.55, green: 0.85, blue: 1.0).opacity(0.60),
-                Color.white.opacity(0.10),
-                Color(red: 1.0, green: 0.93, blue: 0.62).opacity(0.50),
-                Color(red: 1.0, green: 0.70, blue: 0.85).opacity(0.40)
-            ],
-            startPoint: .topLeading, endPoint: .bottomTrailing
-        )
-    }
-
-    /// 是否处于"操作中"（按住不放或拖动）——玻璃只在这个状态出现
+    /// 是否处于"操作中"（按住不放或拖动）
     private var isGlassActive: Bool {
         isDraggingLens || holdGlass
     }
 
-    /// 按住 0.2s 后才出现玻璃：直接点击切换不应出现玻璃
+    /// 按住 0.2s 后才进入操作态：直接点击切换不应触发玻璃形变
     private func scheduleHoldGlass() {
         holdTask?.cancel()
         holdTask = Task { @MainActor in
@@ -787,7 +714,7 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
         }
     }
 
-    /// 松手：结束按住/拖动状态，回到浅灰块
+    /// 松手：结束按住/拖动状态
     private func endPress() {
         holdTask?.cancel()
         holdTask = nil
@@ -814,20 +741,32 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
 
     @ViewBuilder
     private func simpleGlassChrome(width: CGFloat, height: CGFloat) -> some View {
-        let outer = Capsule(style: .continuous)
-        let active = isGlassActive && !reduceTransparency
+        // 减弱动态效果：胶囊 + 系统玻璃，不做折射、不做形变
+        let lens = OpticalGlassGeometry(rect: CGRect(x: 0, y: 0, width: width, height: height),
+                                        cornerRadius: height / 2)
         ZStack {
-            outer.fill(solidSelectionFill)
-                .opacity(active ? 0 : 1)
-            glassSurface(active: active, shape: outer.inset(by: -6.5))
+            if glassEnabled {
+                OpticalGlassLens(geometry: lens,
+                                 parameters: opticalParameters,
+                                 phase: opticalPhase,
+                                 reduceTransparency: reduceTransparency,
+                                 sheenShift: 0)
+            } else {
+                Capsule(style: .continuous).fill(solidSelectionFill)
+            }
         }
         .frame(width: width, height: height)
         .allowsHitTesting(false)
     }
 
-    /// 闲置态选中底色（参考图取样 #D5D5D5）：白底栏上读成一块浅灰胶囊
+    /// 降级选中底色（仅在辅助功能要求降低透明度 / 提高对比度时使用）
     private var solidSelectionFill: Color {
         colorScheme == .dark ? Color.white.opacity(0.18) : Color.black.opacity(0.165)
+    }
+
+    /// 是否可以绘制真正的玻璃：降低透明度或提高对比度时退回实心块
+    private var glassEnabled: Bool {
+        !reduceTransparency && colorSchemeContrast == .standard
     }
 
     /// 闲置态：透镜比页签略收 2.5pt（参考图里灰块小于底栏高度）

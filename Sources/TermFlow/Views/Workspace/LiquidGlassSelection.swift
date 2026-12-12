@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import TermFlowOpticalGlass
 
 // MARK: - 液态玻璃选中区（Phase 9）
 //
@@ -20,6 +21,11 @@ struct LiquidSelectionGeometry: Equatable, Sendable {
 
     var width: CGFloat { max(right - left, 0) }
     var midX: CGFloat { (left + right) / 2 }
+
+    /// 转成矩形（交给光学组件时使用绝对坐标）
+    var cgRect: CGRect {
+        CGRect(x: left, y: top, width: width, height: height)
+    }
 
     /// 向内收缩一份（用于画玻璃内圈边缘线）
     func inset(by distance: CGFloat) -> LiquidSelectionGeometry {
@@ -233,6 +239,8 @@ final class LiquidSelectionAnimator: ObservableObject {
     /// 是否处于运动状态（驱动 TimelineView 的 paused）
     @Published private(set) var isAnimating = false
     private(set) var motion: LiquidSelectionMotion
+    /// TF-LIQUID-GLASS-02：速度驱动的形变（拉伸 / 收缩 / 回弹），只输出形变量，不改位置策略
+    private var deformer = OpticalGlassDeformer()
     private var lastTick: Date?
     /// 已把「收口」排到下一轮主队列，避免每帧重复调度
     private var isSettleScheduled = false
@@ -258,6 +266,9 @@ final class LiquidSelectionAnimator: ObservableObject {
 
     var geometry: LiquidSelectionGeometry { motion.geometry }
 
+    /// 当前形变量（拉伸量 + 表面反射偏移）
+    var stretch: OpticalGlassStretch { deformer.stretch }
+
     init(target: LiquidSelectionTarget = LiquidSelectionTarget(left: 0, right: 0, top: 0, height: 0)) {
         motion = LiquidSelectionMotion(target: target)
     }
@@ -268,6 +279,8 @@ final class LiquidSelectionAnimator: ObservableObject {
         watchdog?.cancel()
         watchdog = nil
         motion.snap(to: target)
+        deformer.reset(anchor: motion.geometry.midX,
+                       at: Date().timeIntervalSinceReferenceDate)
         lastTick = Date()
         isSettleScheduled = false
         // 暂停中的 TimelineView 不会因几何变化自动重绘：先放行一帧，保证静止态被画出来，
@@ -326,12 +339,18 @@ final class LiquidSelectionAnimator: ObservableObject {
     }
 
     /// 在当前显示帧推进一次，返回本帧几何。
+    /// `parameters` 只影响形变的弹性与幅度，不参与位置积分。
     @discardableResult
-    func advance(now: Date = Date()) -> LiquidSelectionGeometry {
+    func advance(now: Date = Date(),
+                 parameters: OpticalGlassParameters = .dark) -> LiquidSelectionGeometry {
         if let last = lastTick {
             let raw = max(now.timeIntervalSince(last), 0)
             motion.step(dt: CGFloat(min(raw, 1.0 / 30)))
-            if motion.isAnimating { lastFrameAt = now }
+            deformer.update(anchor: motion.geometry.midX,
+                            at: now.timeIntervalSinceReferenceDate,
+                            parameters: parameters)
+            // 位置停下之后形变还在收口：这段时间仍要出帧，否则玻璃会停在拉长状态
+            if motion.isAnimating || !deformer.isSettled { lastFrameAt = now }
 #if DEBUG
             if Self.statsPath != nil, motion.isAnimating || isAnimating {
                 frameDeltas.append(raw)
@@ -339,7 +358,7 @@ final class LiquidSelectionAnimator: ObservableObject {
 #endif
         }
         lastTick = now
-        if !motion.isAnimating, isAnimating, !isSettleScheduled {
+        if !motion.isAnimating, deformer.isSettled, isAnimating, !isSettleScheduled {
             // 不在视图更新期间修改 @Published：下一轮主队列再关闭时间线
             isSettleScheduled = true
             let token = epoch

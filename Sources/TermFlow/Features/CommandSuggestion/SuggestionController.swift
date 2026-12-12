@@ -66,6 +66,8 @@ final class SuggestionController: ObservableObject {
     private var promptDetector = PromptModeDetector()
     /// SSH 连接状态订阅（断开/重连沿 → resetDetectionState）
     private var phaseSubscription: AnyCancellable?
+    /// TF-COMPLETION-02：远端 Shell 类型（参数知识库/原生补全用；unknown = 未识别）
+    private var activeShellType: ShellType = .unknown
 
     /// 是否处于网络设备 CLI 模式（键盘行为参数化依据）
     var isNetworkMode: Bool { networkEngine != nil }
@@ -87,6 +89,12 @@ final class SuggestionController: ObservableObject {
             ObservedCLIModeStore.shared.clear(sessionID: sessionID)
         }
         activeFingerprint = nil
+        // TF-COMPLETION-02：断开/重连清空服务/容器/分支/路径缓存，避免跨连接复用旧候选
+        remoteGeneration += 1
+        remoteDebounceTask?.cancel()
+        if let provider = remoteProvider {
+            Task { await provider.invalidateAll() }
+        }
         hide()
     }
 
@@ -207,6 +215,10 @@ final class SuggestionController: ObservableObject {
             for: adapter.config,
             isConnected: adapter.isConnected)
         activeProfile = profile
+        // TF-COMPLETION-02：Shell 类型来自命令上下文（手动指定 / 监控探测回写）
+        activeShellType = CommandCenterContext.resolve(for: adapter.config,
+                                                       isConnected: adapter.isConnected)?.shell
+            ?? .unknown
         if case .network(let vendor)? = CompletionEngineRouter.route(profile: profile) {
             networkEngine = NetworkCLICompletionEngine(vendor: vendor)
             promptDetector = PromptModeDetector()
@@ -292,7 +304,11 @@ final class SuggestionController: ObservableObject {
 
         let token = parsed.context.leadingToken
         // 最少触发字符（任务书 §8.3：至少 1 个有效字符后显示）+ Esc 同 token 抑制
-        guard token.count >= settings.suggestionMinChars, token != dismissedToken else {
+        // 例外：已停在“有静态枚举值”的选项值上（curl -X / netstat -A）——值候选应立即可见
+        let allowsEmptyValueToken = engine.hasStaticValueCandidates(for: parsed.context,
+                                                                    catalog: management.catalog)
+        guard token.count >= settings.suggestionMinChars || allowsEmptyValueToken,
+              token != dismissedToken else {
             hide()
             return
         }
@@ -311,14 +327,25 @@ final class SuggestionController: ObservableObject {
             return
         }
 
-        // P5：远程/本地扩展候选（路径/进程/SSH 主机；深位置由 valueType 驱动）
-        guard settings.remotePathCompletionEnabled,
-              let kind = RemoteCompletionTrigger.kind(for: parsed.context,
-                                                      catalog: management.catalog) else {
+        // P5：远程/本地扩展候选（路径/进程/服务/容器/分支/原生；深位置由 valueType 驱动）
+        guard settings.remotePathCompletionEnabled else {
             hide()
             return
         }
-        requestRemote(kind: kind, context: parsed.context)
+        if let request = RemoteCompletionTrigger.request(for: parsed.context,
+                                                         catalog: management.catalog) {
+            requestRemote(request: request, context: parsed.context)
+            return
+        }
+        // TF-COMPLETION-02：命令位置且知识库无候选 → Shell 原生补全（受控、异步、可回退）
+        if parsed.context.isAtCommandPosition,
+           !parsed.context.leadingToken.isEmpty,
+           activeShellType == .bash || activeShellType == .zsh {
+            requestNativeCommands(token: parsed.context.leadingToken,
+                                  context: parsed.context)
+            return
+        }
+        hide()
     }
 
     /// 呈现候选（本地/远程共用：变化重置选中、定位锚点）
@@ -430,7 +457,7 @@ final class SuggestionController: ObservableObject {
 
     // MARK: - 远程候选（P5：防抖 + 代次号 + 回填前重验）
 
-    private func requestRemote(kind: RemoteCandidate.Kind, context: CommandContext) {
+    private func requestRemote(request: RemoteCompletionRequest, context: CommandContext) {
         hideCandidates()
         remoteGeneration += 1
         let generation = remoteGeneration
@@ -439,7 +466,20 @@ final class SuggestionController: ObservableObject {
         remoteDebounceTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(150))
             guard !Task.isCancelled, let self else { return }
-            await self.performRemoteQuery(kind: kind, context: context, generation: generation)
+            await self.performRemoteQuery(request: request, context: context, generation: generation)
+        }
+    }
+
+    /// TF-COMPLETION-02：Shell 原生命令名请求（同一代次/防抖/超时通道）
+    private func requestNativeCommands(token: String, context: CommandContext) {
+        hideCandidates()
+        remoteGeneration += 1
+        let generation = remoteGeneration
+        remoteDebounceTask?.cancel()
+        remoteDebounceTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled, let self else { return }
+            await self.performNativeQuery(token: token, generation: generation)
         }
     }
 
@@ -468,19 +508,34 @@ final class SuggestionController: ObservableObject {
         return hasher.finalize()
     }
 
-    private func performRemoteQuery(kind: RemoteCandidate.Kind,
-                                     context: CommandContext, generation: Int) async {
+    private func performRemoteQuery(request: RemoteCompletionRequest,
+                                    context: CommandContext, generation: Int) async {
         guard let adapter = sessionAdapter, let provider = remoteProvider,
               generation == remoteGeneration else { return }
         let token = context.leadingToken
         let result: [RemoteCandidate]?
-        switch kind {
+        switch request.kind {
         case .path:
             result = await provider.paths(token: token, workingDirectory: adapter.currentDirectory)
         case .process:
-            result = await provider.processes(fillPID: context.completedTokens.first == "kill")
+            result = await provider.processes(fillPID: request.command == "kill")
         case .host:
             result = await provider.sshHosts()
+        case .service:
+            result = await provider.services(command: request.command, prefix: token)
+        case .container:
+            result = await provider.containers(command: request.command, prefix: token)
+        case .image:
+            result = await provider.images(command: request.command, prefix: token)
+        case .branch:
+            result = await provider.branches(workingDirectory: adapter.currentDirectory,
+                                              prefix: token)
+        case .user:
+            result = await provider.users(prefix: token)
+        case .port:
+            result = provider.ports(prefix: token)
+        case .command:
+            result = await provider.nativeCommands(shell: activeShellType, prefix: token)
         }
         // 代次号：期间发生了新查询/新输入 → 旧结果丢弃，不覆盖更新的输入
         guard generation == remoteGeneration else { return }
@@ -488,10 +543,27 @@ final class SuggestionController: ObservableObject {
         // 回填前重取活上下文：token 未变且仍是同一种远程位置才显示
         guard let parsed = resolveInputContext(),
               parsed.context.leadingToken == token,
-              RemoteCompletionTrigger.kind(for: parsed.context, catalog: management.catalog) == kind else { return }
+              let current = RemoteCompletionTrigger.request(for: parsed.context,
+                                                            catalog: management.catalog),
+              current.kind == request.kind else { return }
         present(result.prefix(settings.maxSuggestions).map {
             SuggestionCandidate.makeRemote($0, token: token,
-                                           parentCommand: context.completedTokens.first)
+                                           parentCommand: request.command)
+        })
+    }
+
+    /// TF-COMPLETION-02：原生命令名回填（仅命令位置；失败静默回退）
+    private func performNativeQuery(token: String, generation: Int) async {
+        guard let provider = remoteProvider, generation == remoteGeneration else { return }
+        guard let result = await provider.nativeCommands(shell: activeShellType, prefix: token),
+              !result.isEmpty else { return }
+        guard generation == remoteGeneration else { return }
+        guard let parsed = resolveInputContext(),
+              parsed.context.leadingToken == token,
+              parsed.context.isAtCommandPosition else { return }
+        present(result.prefix(settings.maxSuggestions).map {
+            SuggestionCandidate.makeRemote($0, token: token, parentCommand: nil,
+                                           source: .native)
         })
     }
 
@@ -544,7 +616,8 @@ final class SuggestionController: ObservableObject {
         let commandLine = String(line[inputStartIndex...])
         let context = CommandContextParser.parse(
             line: commandLine,
-            cursorOffset: snapshot.cursorColumn - promptEnd
+            cursorOffset: snapshot.cursorColumn - promptEnd,
+            shellType: activeShellType
         )
         return (context, .heuristic)
     }

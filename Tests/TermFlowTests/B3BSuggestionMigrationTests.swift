@@ -286,8 +286,8 @@ struct B3BFieldMappingTests {
         #expect(frozen.map { $0.options?.count ?? 0 } == migrated.map { $0.options?.count ?? 0 })
         // 而且这些命令的参数候选都为空（空表与 nil 走同一条 `?? []` 分支）
         let engine = CommandSuggestionEngine(specs: migrated, maxCandidates: 10)
-        let context = CommandContextParser.parse(line: "df -", cursorOffset: 4)
-        #expect(engine.suggestions(for: context).isEmpty, "df 无参数知识，不应给出参数候选")
+        let context = CommandContextParser.parse(line: "less -", cursorOffset: 6)
+        #expect(engine.suggestions(for: context).isEmpty, "less 无参数知识，不应给出参数候选")
     }
 
     @Test("详情读取（弹窗知识条）取到的仍是同一条知识")

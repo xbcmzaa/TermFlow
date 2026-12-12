@@ -91,9 +91,12 @@ enum GoldenCandidates {
         ("docker ps", ["ps:exact", "push:fuzzy", "compose:fuzzy"]),
         ("git ch", ["checkout:prefix", "fetch:fuzzy", "branch:fuzzy"]),
         ("docker -", ["-H:prefix"]),
-        ("tar -x", ["-x:exact"]),
+        // TF-COMPLETION-02：短选项组合候选（exact 当前 token + 仍可追加的短选项）
+        ("tar -x", ["-x:exact", "-C:prefix", "-c:prefix", "-z:prefix", "-j:prefix",
+                    "-J:prefix", "-v:prefix", "-f:prefix", "-t:prefix"]),
         ("systemctl --", ["--now:prefix", "--user:prefix", "--no-pager:prefix"]),
-        ("docker ps -", ["-H:prefix", "-a:prefix", "-q:prefix", "--format:prefix"]),
+        // TF-COMPLETION-02：短选项候选在前，长选项在后（± 父命令参数合并）
+        ("docker ps -", ["-a:prefix", "-q:prefix", "-H:prefix", "--format:prefix"]),
     ]
 
     static func label(_ kind: MatchKind) -> String {

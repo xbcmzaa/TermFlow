@@ -69,7 +69,9 @@ struct CommandSuggestionPopup: View {
               candidate.subcommand == nil,
               candidate.option == nil,
               candidate.remote == nil,
-              candidate.network == nil else { return nil }
+              candidate.network == nil,
+              candidate.argumentValue == nil,
+              candidate.source != .native else { return nil }
         return ShellKnowledgeHintProvider.shared.hint(named: candidate.spec.name)
     }
 
@@ -170,7 +172,9 @@ struct CommandSuggestionPopup: View {
     private func summary(for candidate: SuggestionCandidate) -> String {
         // 子命令/参数只有中文说明数据：英文模式下显示父命令英文名，说明保持中文
         if !settings.suggestionChineseDescriptions,
-           candidate.subcommand == nil, candidate.option == nil {
+           candidate.subcommand == nil, candidate.option == nil,
+           candidate.remote == nil, candidate.argumentValue == nil,
+           candidate.network == nil {
             return candidate.spec.summaryEN
         }
         return candidate.displaySummary

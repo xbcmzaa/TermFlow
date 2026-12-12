@@ -19,10 +19,24 @@ import os
 
 // MARK: 触发判定（纯函数）
 
+/// 一次动态补全请求（TF-COMPLETION-02：携带父命令/子命令，供 provider 选择只读查询）
+struct RemoteCompletionRequest: Hashable, Sendable {
+    let kind: RemoteCandidate.Kind
+    /// 目标命令（docker / systemctl / git …）
+    let command: String
+    /// 活跃子命令（docker start 的 start）
+    let subcommand: String?
+    /// 触发本次请求的选项名（选项值位置；nil = 位置参数）
+    let optionName: String?
+    /// 当前值前缀（用于 provider 侧过滤/缓存键）
+    let valuePrefix: String
+}
+
 /// 由命令上下文判定是否需要远程/本地扩展候选
 enum RemoteCompletionTrigger {
 
     /// 参数值位置接受路径候选的命令白名单（任务书 §4.2 核心场景 cd/cat/ls 等）
+    /// - note: 参数知识库覆盖的命令优先走语义分析；白名单是未知命令的降级路径。
     static let pathArgumentCommands: Set<String> = [
         "cd", "ls", "cat", "less", "more", "head", "tail", "vim", "vi", "nano",
         "rm", "cp", "mv", "touch", "mkdir", "find", "grep", "sed", "awk",
@@ -35,29 +49,121 @@ enum RemoteCompletionTrigger {
     static let hostCommands: Set<String> = ["ssh", "scp", "rsync", "sftp"]
 
     /// 判定需要哪种远程/本地扩展候选；nil = 不需要
-    /// - note: 本地引擎三级分派（命令/子命令/参数）先行，命中时不会走到这里；
-    ///         参数值位置（非 "-" token）才属于远程候选的领地。
-    /// - Parameter catalog: 命令知识库（深位置 valueType 驱动用；默认空 = 白名单判定降级）
-    static func kind(for context: CommandContext, catalog: [CommandSpec] = []) -> RemoteCandidate.Kind? {
+    static func kind(for context: CommandContext, catalog: [CommandSpec] = [],
+                     knowledge: CommandArgumentKnowledge = .shared) -> RemoteCandidate.Kind? {
+        request(for: context, catalog: catalog, knowledge: knowledge)?.kind
+    }
+
+    /// 判定一次动态补全请求（控制器消费；包含父命令/子命令用于只读查询）
+    static func request(for context: CommandContext, catalog: [CommandSpec] = [],
+                        knowledge: CommandArgumentKnowledge = .shared) -> RemoteCompletionRequest? {
         guard !context.isAtCommandPosition,
               let command = context.completedTokens.first else { return nil }
         let token = context.leadingToken
         // 空白 token（cd 后空格停顿）不出候选——"至少 1 个有效字符后显示"（§8.3）
         guard !token.isEmpty, !token.hasPrefix("-") else { return nil }
 
+        let base = catalog.first(where: { $0.name == command })
+        if let analysis = CommandLineAnalyzer.analyze(context, baseSpec: base,
+                                                     knowledge: knowledge) {
+            if let request = requestFromAnalysis(analysis, context: context, command: command) {
+                return request
+            }
+            // 路径类命令的未声明类型选项值：保持既有深位置路径补全（tar -C <dir>）
+            if case .optionValue = analysis.role, pathArgumentCommands.contains(command) {
+                return RemoteCompletionRequest(kind: .path, command: command,
+                                               subcommand: analysis.subcommand,
+                                               optionName: analysis.valueOption?.name,
+                                               valuePrefix: token)
+            }
+            // 分析器明确判定“该位置不是动态值”（如 cd 的第二参数位）→ 不降级
+            if analysis.signature.arguments.count > 0 || !analysis.options.isEmpty
+                || !analysis.signature.subcommands.isEmpty {
+                return nil
+            }
+        }
+        return legacyRequest(command: command, context: context, catalog: catalog)
+    }
+
+    /// 语义分析结果 → 动态请求
+    private static func requestFromAnalysis(_ analysis: CommandLineAnalysis,
+                                            context: CommandContext,
+                                            command: String) -> RemoteCompletionRequest? {
+        switch analysis.role {
+        case .optionValue(let value):
+            guard let type = value.option.valueType,
+                  let kind = dynamicKind(for: type) else { return nil }
+            return RemoteCompletionRequest(kind: kind, command: command,
+                                           subcommand: analysis.subcommand,
+                                           optionName: value.option.name,
+                                           valuePrefix: value.valuePrefix)
+        case .positional(let index, let argument):
+            guard let argument else { return nil }
+            var kind = dynamicKind(for: argument.valueType)
+            // scp/rsync 首参数既可能是 user@host:path，也可能是本地路径：
+            // 不含 ":" 且像路径时优先路径候选，否则保留主机候选（既有行为）
+            if kind == .host {
+                let token = context.leadingToken
+                if !token.contains(":"),
+                   token.contains("/") || token.hasPrefix(".") || token.hasPrefix("~") {
+                    kind = .path
+                }
+            }
+            guard let kind else { return nil }
+            _ = index
+            return RemoteCompletionRequest(kind: kind, command: command,
+                                           subcommand: analysis.subcommand,
+                                           optionName: nil,
+                                           valuePrefix: context.leadingToken)
+        default:
+            return nil
+        }
+    }
+
+    /// 值类型 → 远程候选 kind；nil = 由本地引擎处理（枚举/数字/布尔/端口）
+    static func dynamicKind(for type: CompletionValueType) -> RemoteCandidate.Kind? {
+        switch type {
+        case .file, .directory: return .path
+        case .process: return .process
+        case .host, .remote: return .host
+        case .service: return .service
+        case .container: return .container
+        case .image: return .image
+        case .branch: return .branch
+        case .username: return .user
+        case .port, .number, .boolean, .enumeration, .custom: return nil
+        }
+    }
+
+    /// 旧白名单降级（命令不在参数知识库时保持既有行为）
+    private static func legacyRequest(command: String, context: CommandContext,
+                                      catalog: [CommandSpec]) -> RemoteCompletionRequest? {
+        let token = context.leadingToken
         if context.completedTokens.count == 1 {
-            if hostCommands.contains(command) { return .host }
-            if processCommands.contains(command) { return .process }
-            if pathArgumentCommands.contains(command) { return .path }
+            if hostCommands.contains(command) {
+                return RemoteCompletionRequest(kind: .host, command: command,
+                                               subcommand: nil, optionName: nil,
+                                               valuePrefix: token)
+            }
+            if processCommands.contains(command) {
+                return RemoteCompletionRequest(kind: .process, command: command,
+                                               subcommand: nil, optionName: nil,
+                                               valuePrefix: token)
+            }
+            if pathArgumentCommands.contains(command) {
+                return RemoteCompletionRequest(kind: .path, command: command,
+                                               subcommand: nil, optionName: nil,
+                                               valuePrefix: token)
+            }
             return nil
         }
         // 深位置：路径类命令的后续参数位（tar -xzf <file> / grep -i pat <dir> / cp a <b>）
         if pathArgumentCommands.contains(command) {
             if command == "cd" || command == "." || command == "source" { return nil }
-            return .path
+            return RemoteCompletionRequest(kind: .path, command: command,
+                                           subcommand: nil, optionName: nil,
+                                           valuePrefix: token)
         }
-        // 深位置（白名单外）：前一个 token 是 requiresValue 参数且带 valueType → 按类型驱动
-        // （git -C <dir> / docker run -v <path> / curl -o <file> / grep --include <file>…）
         return valueTypeKind(for: context, catalog: catalog)
     }
 
@@ -65,7 +171,7 @@ enum RemoteCompletionTrigger {
     /// 且声明了 valueType（file/directory/process/host），当前值位置给对应候选。
     /// 参数表合并父命令与活跃子命令（docker run -v）。
     private static func valueTypeKind(for context: CommandContext,
-                                      catalog: [CommandSpec]) -> RemoteCandidate.Kind? {
+                                      catalog: [CommandSpec]) -> RemoteCompletionRequest? {
         guard let command = context.completedTokens.first,
               let spec = catalog.first(where: { $0.name == command }) else { return nil }
         var options = spec.options ?? []
@@ -77,13 +183,13 @@ enum RemoteCompletionTrigger {
         guard let previous = context.completedTokens.last,
               previous.hasPrefix("-"),
               let param = options.first(where: { $0.name == previous && $0.requiresValue }),
-              let valueType = param.valueType else { return nil }
-        switch valueType {
-        case .file, .directory: return .path
-        case .process: return .process
-        case .host: return .host
-        case .service, .container, .custom: return nil
-        }
+              let valueType = param.valueType,
+              let kind = dynamicKind(for: valueType) else { return nil }
+        return RemoteCompletionRequest(kind: kind, command: command,
+                                       subcommand: context.completedTokens.count >= 2
+                                        ? context.completedTokens[1] : nil,
+                                       optionName: param.name,
+                                       valuePrefix: context.leadingToken)
     }
 }
 
@@ -199,6 +305,69 @@ enum RemoteCommandTemplate {
     /// 进程候选：ps 只读列出（pid= 去表头）
     static let processListCommand = "ps -eo pid=,comm= 2>/dev/null"
 
+    // MARK: TF-COMPLETION-02：动态值只读查询模板
+
+    /// 服务名（systemd / SysV）
+    static func serviceListCommand(for command: String) -> String {
+        if command == "service" {
+            return "service --status-all 2>/dev/null"
+        }
+        return "systemctl list-unit-files --type=service --no-pager --no-legend 2>/dev/null"
+    }
+
+    /// 容器名/ID（docker / podman / kubectl）
+    static func containerListCommand(for command: String) -> String {
+        switch command {
+        case "kubectl":
+            return "kubectl get pods -o name 2>/dev/null"
+        case "podman":
+            return "podman ps -a --format '{{.Names}}\t{{.Image}}\t{{.Status}}' 2>/dev/null"
+        default:
+            return "docker ps -a --format '{{.Names}}\t{{.Image}}\t{{.Status}}' 2>/dev/null"
+        }
+    }
+
+    /// 镜像（docker / podman）
+    static func imageListCommand(for command: String) -> String {
+        switch command {
+        case "podman":
+            return "podman images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null"
+        case "kubectl":
+            return "kubectl get deploy,statefulset,daemonset -o name 2>/dev/null"
+        default:
+            return "docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null"
+        }
+    }
+
+    /// Git 分支（本地 + 远程）。需要 OSC 7 工作目录；否则返回 nil（不猜 HOME）
+    static func branchListCommand(workingDirectory: String?) -> String? {
+        guard let raw = workingDirectory,
+              let cwd = normalizedWorkingDirectory(raw) else { return nil }
+        return "cd \(ShellQuoting.singleQuote(cwd)) 2>/dev/null"
+            + " && git for-each-ref --format='%(refname:short)' refs/heads refs/remotes 2>/dev/null"
+    }
+
+    /// 用户名（/etc/passwd 只读）
+    static let userListCommand = "awk -F: '{print $1}' /etc/passwd 2>/dev/null"
+
+    /// Shell 原生命令名（受控：非交互、无 rc/profile）
+    /// - Bash：`compgen -c` 是内建，不加载用户配置、不执行用户命令。
+    /// - Zsh：`zsh -f` 跳过全部启动文件，用内建 commands 关联数组按前缀过滤。
+    static func nativeCommandListCommand(shell: ShellType, prefix: String) -> String? {
+        guard ShellQuoting.isSafePrefix(prefix) else { return nil }
+        let quoted = ShellQuoting.singleQuote(prefix)
+        switch shell {
+        case .bash:
+            // 外层双引号防止远端 shell 提前展开；内层单引号是传给 bash 的字面前缀
+            return "bash --noprofile --norc -c \"compgen -c -- \(quoted) 2>/dev/null | sort -u | head -200\" 2>/dev/null || true"
+        case .zsh:
+            // \$ 由外层 shell 保留给 zsh；zsh -f 跳过所有启动文件
+            return "zsh -f -c \"print -rl -- \\${(M)\\${(k)commands}:#\(quoted)*\" 2>/dev/null || true"
+        default:
+            return nil
+        }
+    }
+
     /// 命令存在性验证：command -v 只读探测（一次批量多个，避免逐条请求）。
     /// 退出码归零（|| true）：任一命令不存在时 command -v 退出非零会触发 Citadel CommandFailed，
     /// 而存在的命令输出仍留在 stdout——退出码不是本查询的有效信息。
@@ -261,6 +430,127 @@ enum RemoteSuggestionParser {
             names.insert((first as NSString).lastPathComponent)
         }
         return names
+    }
+
+    // MARK: TF-COMPLETION-02：动态值解析
+
+    /// systemctl / service 输出 → 服务候选
+    static func services(from output: String) -> [RemoteCandidate] {
+        var result: [RemoteCandidate] = []
+        var seen = Set<String>()
+        for rawLine in output.split(separator: "\n", omittingEmptySubsequences: true) {
+            guard result.count < 200 else { break }
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty else { continue }
+            let name: String
+            if line.contains("[") {
+                // SysV：`[ + ]  nginx`
+                guard let last = line.split(separator: " ").last else { continue }
+                name = String(last)
+            } else {
+                // systemd：`nginx.service enabled`
+                guard let first = line.split(separator: " ").first else { continue }
+                name = String(first)
+            }
+            var service = name
+            if service.hasSuffix(".service") {
+                service.removeLast(".service".count)
+            }
+            guard !service.isEmpty, seen.insert(service).inserted else { continue }
+            result.append(RemoteCandidate(kind: .service, displayName: service,
+                                          insertText: service, summary: "服务"))
+        }
+        return result
+    }
+
+    /// docker/podman/kubectl 输出 → 容器候选
+    static func containers(from output: String) -> [RemoteCandidate] {
+        var result: [RemoteCandidate] = []
+        var seen = Set<String>()
+        for rawLine in output.split(separator: "\n", omittingEmptySubsequences: true) {
+            guard result.count < 200 else { break }
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty else { continue }
+            let parts = line.split(separator: "\t", omittingEmptySubsequences: false)
+            let rawName = String(parts.first ?? "")
+            let name: String
+            if rawName.contains("/") {
+                name = (rawName as NSString).lastPathComponent
+            } else {
+                name = rawName
+            }
+            guard !name.isEmpty, seen.insert(name).inserted else { continue }
+            let detail = parts.dropFirst().map(String.init)
+                .filter { !$0.isEmpty }.joined(separator: " · ")
+            result.append(RemoteCandidate(kind: .container, displayName: name,
+                                          insertText: name,
+                                          summary: detail.isEmpty ? "容器" : detail))
+        }
+        return result
+    }
+
+    /// docker/podman/kubectl 输出 → 镜像候选
+    static func images(from output: String) -> [RemoteCandidate] {
+        var result: [RemoteCandidate] = []
+        var seen = Set<String>()
+        for rawLine in output.split(separator: "\n", omittingEmptySubsequences: true) {
+            guard result.count < 200 else { break }
+            var name = rawLine.trimmingCharacters(in: .whitespaces)
+            if name.contains("/") {
+                name = (name as NSString).lastPathComponent
+            }
+            guard !name.isEmpty, name != "<none>:<none>",
+                  seen.insert(name).inserted else { continue }
+            result.append(RemoteCandidate(kind: .image, displayName: name,
+                                          insertText: name, summary: "镜像"))
+        }
+        return result
+    }
+
+    /// git for-each-ref 输出 → 分支候选
+    static func branches(from output: String) -> [RemoteCandidate] {
+        var result: [RemoteCandidate] = []
+        var seen = Set<String>()
+        for rawLine in output.split(separator: "\n", omittingEmptySubsequences: true) {
+            guard result.count < 200 else { break }
+            let name = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !name.isEmpty, name != "HEAD", !name.hasSuffix("/HEAD"),
+                  seen.insert(name).inserted else { continue }
+            let isRemote = name.contains("/")
+            result.append(RemoteCandidate(kind: .branch, displayName: name,
+                                          insertText: name,
+                                          summary: isRemote ? "远程分支" : "本地分支"))
+        }
+        return result
+    }
+
+    /// /etc/passwd 用户名输出 → 用户候选
+    static func users(from output: String) -> [RemoteCandidate] {
+        var result: [RemoteCandidate] = []
+        var seen = Set<String>()
+        for rawLine in output.split(separator: "\n", omittingEmptySubsequences: true) {
+            guard result.count < 200 else { break }
+            let name = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !name.isEmpty, !name.contains(":"), seen.insert(name).inserted else { continue }
+            result.append(RemoteCandidate(kind: .user, displayName: name,
+                                          insertText: name, summary: "用户"))
+        }
+        return result
+    }
+
+    /// 原生命令名输出 → 命令候选（去重、去路径、限 200）
+    static func nativeCommands(from output: String) -> [RemoteCandidate] {
+        var result: [RemoteCandidate] = []
+        var seen = Set<String>()
+        for rawLine in output.split(separator: "\n", omittingEmptySubsequences: true) {
+            guard result.count < 200 else { break }
+            let first = rawLine.split(separator: " ").first.map(String.init) ?? String(rawLine)
+            let name = (first as NSString).lastPathComponent
+            guard !name.isEmpty, !name.hasPrefix("."), seen.insert(name).inserted else { continue }
+            result.append(RemoteCandidate(kind: .command, displayName: name,
+                                          insertText: name, summary: "Shell 原生命令"))
+        }
+        return result
     }
 }
 
@@ -359,6 +649,13 @@ final class RemoteCompletionProvider: Sendable {
     static let processTTL: TimeInterval = 3
     static let hostTTL: TimeInterval = 300
     static let validatedCommandTTL: TimeInterval = 300
+    // TF-COMPLETION-02：动态值缓存
+    static let serviceTTL: TimeInterval = 60
+    static let containerTTL: TimeInterval = 15
+    static let imageTTL: TimeInterval = 60
+    static let branchTTL: TimeInterval = 10
+    static let userTTL: TimeInterval = 300
+    static let nativeCommandTTL: TimeInterval = 120
     /// exec 整体超时（Citadel 只对开通道有 15s 超时，收集输出须自兜底）
     static let requestTimeout: TimeInterval = 2
 
@@ -369,6 +666,12 @@ final class RemoteCompletionProvider: Sendable {
     private let processCache = CompletionCache<[RemoteCandidate]>()
     private let hostCache = CompletionCache<[RemoteCandidate]>()
     private let validatedCache = CompletionCache<Set<String>>()
+    private let serviceCache = CompletionCache<[RemoteCandidate]>()
+    private let containerCache = CompletionCache<[RemoteCandidate]>()
+    private let imageCache = CompletionCache<[RemoteCandidate]>()
+    private let branchCache = CompletionCache<[RemoteCandidate]>()
+    private let userCache = CompletionCache<[RemoteCandidate]>()
+    private let nativeCommandCache = CompletionCache<[RemoteCandidate]>()
 
     init(exec: @escaping @Sendable (_ command: String) async -> String?) {
         self.exec = exec
@@ -422,6 +725,121 @@ final class RemoteCompletionProvider: Sendable {
         let found = RemoteSuggestionParser.existingCommandNames(from: output)
         await validatedCache.store(found, forKey: "all", ttl: Self.validatedCommandTTL)
         return found
+    }
+
+    // MARK: - 动态值（TF-COMPLETION-02）
+
+    /// 连接切换 / 断开时清空全部缓存（不同 SSH 会话不得共享候选）
+    func invalidateAll() async {
+        await pathCache.removeAll()
+        await processCache.removeAll()
+        await hostCache.removeAll()
+        await validatedCache.removeAll()
+        await serviceCache.removeAll()
+        await containerCache.removeAll()
+        await imageCache.removeAll()
+        await branchCache.removeAll()
+        await userCache.removeAll()
+        await nativeCommandCache.removeAll()
+    }
+
+    /// 服务名
+    func services(command: String, prefix: String) async -> [RemoteCandidate]? {
+        let key = command
+        let all = await load(serviceCache, key: key,
+                             command: RemoteCommandTemplate.serviceListCommand(for: command),
+                             ttl: Self.serviceTTL,
+                             parse: RemoteSuggestionParser.services(from:))
+        return filter(all, prefix: prefix)
+    }
+
+    /// 容器名/ID
+    func containers(command: String, prefix: String) async -> [RemoteCandidate]? {
+        let all = await load(containerCache, key: command,
+                             command: RemoteCommandTemplate.containerListCommand(for: command),
+                             ttl: Self.containerTTL,
+                             parse: RemoteSuggestionParser.containers(from:))
+        return filter(all, prefix: prefix)
+    }
+
+    /// 镜像名
+    func images(command: String, prefix: String) async -> [RemoteCandidate]? {
+        let all = await load(imageCache, key: command,
+                             command: RemoteCommandTemplate.imageListCommand(for: command),
+                             ttl: Self.imageTTL,
+                             parse: RemoteSuggestionParser.images(from:))
+        return filter(all, prefix: prefix)
+    }
+
+    /// Git 分支（无工作目录 → nil，不猜远端 HOME）
+    func branches(workingDirectory: String?, prefix: String) async -> [RemoteCandidate]? {
+        guard let command = RemoteCommandTemplate.branchListCommand(workingDirectory: workingDirectory) else {
+            return nil
+        }
+        let key = workingDirectory ?? "-"
+        let all = await load(branchCache, key: key, command: command,
+                             ttl: Self.branchTTL,
+                             parse: RemoteSuggestionParser.branches(from:))
+        return filter(all, prefix: prefix)
+    }
+
+    /// 用户名
+    func users(prefix: String) async -> [RemoteCandidate]? {
+        let all = await load(userCache, key: "all",
+                             command: RemoteCommandTemplate.userListCommand,
+                             ttl: Self.userTTL,
+                             parse: RemoteSuggestionParser.users(from:))
+        return filter(all, prefix: prefix)
+    }
+
+    /// 常见端口（本地静态，不发远程请求）
+    func ports(prefix: String) -> [RemoteCandidate]? {
+        let choices = CommandMatcher.defaultValueChoices(for: .port)
+        let matched = choices.filter {
+            prefix.isEmpty || $0.value.hasPrefix(prefix)
+        }
+        guard !matched.isEmpty else { return nil }
+        return matched.map {
+            RemoteCandidate(kind: .port, displayName: $0.value,
+                            insertText: $0.value, summary: $0.summary)
+        }
+    }
+
+    /// Shell 原生命令名（受控、非交互、无 rc/profile；失败回退 nil）
+    func nativeCommands(shell: ShellType, prefix: String) async -> [RemoteCandidate]? {
+        guard shell == .bash || shell == .zsh,
+              let command = RemoteCommandTemplate.nativeCommandListCommand(shell: shell,
+                                                                           prefix: prefix) else {
+            return nil
+        }
+        let key = "\(shell.rawValue)|\(prefix)"
+        let all = await load(nativeCommandCache, key: key, command: command,
+                             ttl: Self.nativeCommandTTL,
+                             parse: RemoteSuggestionParser.nativeCommands(from:))
+        return filter(all, prefix: prefix)
+    }
+
+    // MARK: 通用加载/过滤
+
+    private func load(_ cache: CompletionCache<[RemoteCandidate]>,
+                      key: String, command: String, ttl: TimeInterval,
+                      parse: (String) -> [RemoteCandidate]) async -> [RemoteCandidate]? {
+        if let cached = await cache.value(forKey: key) { return cached }
+        guard let output = await run(command) else { return nil }
+        let parsed = parse(output)
+        guard !parsed.isEmpty else { return nil }
+        await cache.store(parsed, forKey: key, ttl: ttl)
+        return parsed
+    }
+
+    /// 前缀过滤（动态列表可能很大；控制器只展示有限条）
+    private func filter(_ candidates: [RemoteCandidate]?, prefix: String) -> [RemoteCandidate]? {
+        guard let candidates else { return nil }
+        let matched = prefix.isEmpty
+            ? candidates
+            : candidates.filter { $0.insertText.lowercased().hasPrefix(prefix.lowercased()) }
+        guard !matched.isEmpty else { return nil }
+        return Array(matched.prefix(200))
     }
 
     // MARK: 执行（超时竞速）

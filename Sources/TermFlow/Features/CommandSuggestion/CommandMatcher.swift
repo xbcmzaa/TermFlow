@@ -255,3 +255,204 @@ extension CommandMatcher {
             .map(\.candidate)
     }
 }
+
+// MARK: - TF-COMPLETION-02：短选项组合 / 长选项 / 选项值候选
+
+extension CommandMatcher {
+
+    /// 短选项组合候选。
+    ///
+    /// 语义（以 GNU netstat 为验收）：
+    /// - `netstat -`    → 全部可组合短选项
+    /// - `netstat -n`   → 当前 token 精确候选（`-n`）+ 仍可追加的选项（插入 `-nt`）
+    /// - `netstat -nt`  → 已用 n/t 被过滤，追加候选插入 `-nt<x>`
+    /// - `netstat -ntlp`→ 整个组合被识别，不再重复推荐已用选项
+    ///
+    /// 候选的 displayName 仍是单个选项名，插入文本是“完整组合”（insertTextOverride），
+    /// 因此接受候选时不会把用户已经输入的 `-n` 清掉。
+    static func shortOptionCandidates(cluster: ShortOptionCluster,
+                                      options: [OptionSpec],
+                                      usedOptions: Set<String>,
+                                      parent: CommandSpec,
+                                      maxCount: Int = 10) -> [SuggestionCandidate] {
+        let token = cluster.token
+        var scored: [(candidate: SuggestionCandidate, kind: MatchKind, order: Int)] = []
+
+        // 多字符单横线选项（kill -HUP）整体精确匹配
+        if let exact = cluster.exactOption {
+            return [SuggestionCandidate(spec: parent, matchKind: .exact,
+                                        highlightRanges: fullRanges(of: exact.name),
+                                        option: exact,
+                                        insertTextOverride: token)]
+        }
+
+        // 单字符 token 精确命中：保留既有体验（ls -h 时 -h 排第一）
+        if cluster.flags.count == 1, let flag = cluster.flags.first,
+           let option = options.first(where: { $0.shortFlag == flag }) {
+            scored.append((SuggestionCandidate(spec: parent, matchKind: .exact,
+                                               highlightRanges: fullRanges(of: option.name),
+                                               option: option,
+                                               insertTextOverride: token),
+                           .exact, -1))
+            // 该选项需要值：继续追加字符会被当成值，因此只保留精确候选
+            if option.requiresValue {
+                return scored.map(\.candidate)
+            }
+        }
+
+        for (index, option) in options.enumerated() {
+            guard let flag = option.shortFlag else { continue }
+            // 非组合选项只在 token 恰为 "-" 时作为独立候选出现
+            if !option.isCombinable && token != "-" { continue }
+            guard optionAvailable(option, usedOptions: usedOptions,
+                                  usedFlags: cluster.usedFlags) else { continue }
+            // 已作为精确候选出现的不重复
+            if cluster.flags.count == 1, cluster.flags.first == flag { continue }
+
+            let insert = token + String(flag)
+            let hint = option.requiresValue ? "（需要参数，组合 \(insert)）" : "（组合 \(insert)）"
+            scored.append((SuggestionCandidate(spec: parent, matchKind: .prefix,
+                                               highlightRanges: [],
+                                               option: option.withSummary(option.summary + hint),
+                                               insertTextOverride: insert),
+                           .prefix, index))
+        }
+
+        // 单独的 "-" 同时展示长选项（GNU 惯例；docker ps - / journalctl -）
+        if token == "-" {
+            for (index, option) in options.enumerated() where option.isLongOption {
+                guard optionAvailable(option, usedOptions: usedOptions, usedFlags: []) else { continue }
+                scored.append((SuggestionCandidate(spec: parent, matchKind: .prefix,
+                                                   highlightRanges: [],
+                                                   option: option),
+                               .prefix, options.count + index))
+            }
+        }
+
+        return scored
+            .sorted {
+                if $0.kind != $1.kind { return $0.kind < $1.kind }
+                return $0.order < $1.order
+            }
+            .prefix(maxCount)
+            .map(\.candidate)
+    }
+
+    /// 长选项候选（`--` / `--out` 前缀）
+    static func longOptionCandidates(parsed: LongOptionToken,
+                                     options: [OptionSpec],
+                                     usedOptions: Set<String>,
+                                     parent: CommandSpec,
+                                     maxCount: Int = 10) -> [SuggestionCandidate] {
+        let token = parsed.token
+        var scored: [(candidate: SuggestionCandidate, kind: MatchKind, nameLength: Int)] = []
+        for option in options where option.isLongOption {
+            guard optionAvailable(option, usedOptions: usedOptions, usedFlags: []) else { continue }
+            if option.name == token {
+                scored.append((SuggestionCandidate(spec: parent, matchKind: .exact,
+                                                   highlightRanges: fullRanges(of: option.name),
+                                                   option: option), .exact, option.name.count))
+            } else if token == "--" || option.name.hasPrefix(token) {
+                let highlight = token == "--" ? [] : prefixRanges(token)
+                scored.append((SuggestionCandidate(spec: parent, matchKind: .prefix,
+                                                   highlightRanges: highlight,
+                                                   option: option), .prefix, option.name.count))
+            }
+        }
+        return scored
+            .sorted {
+                if $0.kind != $1.kind { return $0.kind < $1.kind }
+                if $0.nameLength != $1.nameLength { return $0.nameLength < $1.nameLength }
+                return $0.candidate.displayName < $1.candidate.displayName
+            }
+            .prefix(maxCount)
+            .map(\.candidate)
+    }
+
+    /// 选项值候选（枚举 / 布尔 / 端口 / 自定义 values）
+    static func valueCandidates(option: OptionSpec,
+                                valuePrefix: String,
+                                attachedPrefix: String?,
+                                parent: CommandSpec,
+                                maxCount: Int = 10) -> [SuggestionCandidate] {
+        let choices = option.values ?? defaultValueChoices(for: option.valueType)
+        let matched = choices.filter {
+            valuePrefix.isEmpty
+                || $0.value.lowercased().hasPrefix(valuePrefix.lowercased())
+        }
+        return matched.prefix(maxCount).map { choice in
+            let insert = attachedPrefix.map { $0 + choice.value } ?? choice.value
+            let common = zip(valuePrefix.unicodeScalars, choice.value.unicodeScalars)
+                .prefix { $0 == $1 }.count
+            return SuggestionCandidate(
+                spec: parent,
+                matchKind: common >= choice.value.utf16.count && !choice.value.isEmpty ? .exact : .prefix,
+                highlightRanges: common > 0 ? [0..<common] : [],
+                argumentValue: ArgumentValueSuggestion(value: choice.value,
+                                                      summary: choice.summary,
+                                                      valueType: option.valueType ?? .custom,
+                                                      optionName: option.name,
+                                                      sourceLabel: "TermFlow 知识库"),
+                insertTextOverride: insert,
+                source: .knowledge)
+        }
+    }
+
+    /// 位置参数值候选（知识库显式枚举）
+    static func positionalValueCandidates(argument: PositionalArgumentSpec,
+                                          values: [OptionValueSpec],
+                                          valuePrefix: String,
+                                          parent: CommandSpec,
+                                          maxCount: Int = 10) -> [SuggestionCandidate] {
+        let matched = values.filter {
+            valuePrefix.isEmpty || $0.value.lowercased().hasPrefix(valuePrefix.lowercased())
+        }
+        return matched.prefix(maxCount).map { choice in
+            let common = zip(valuePrefix.unicodeScalars, choice.value.unicodeScalars)
+                .prefix { $0 == $1 }.count
+            return SuggestionCandidate(
+                spec: parent,
+                matchKind: common >= choice.value.utf16.count && !choice.value.isEmpty ? .exact : .prefix,
+                highlightRanges: common > 0 ? [0..<common] : [],
+                argumentValue: ArgumentValueSuggestion(value: choice.value,
+                                                      summary: choice.summary,
+                                                      valueType: argument.valueType,
+                                                      optionName: nil,
+                                                      sourceLabel: "TermFlow 知识库"),
+                source: .knowledge)
+        }
+    }
+
+    // MARK: - 过滤
+
+    /// 选项是否仍可作为候选出现
+    static func optionAvailable(_ option: OptionSpec,
+                                usedOptions: Set<String>,
+                                usedFlags: Set<Character>) -> Bool {
+        if !option.isRepeatable {
+            if usedOptions.contains(option.name) { return false }
+            if let flag = option.shortFlag, usedFlags.contains(flag) { return false }
+        }
+        if let exclusions = option.mutuallyExclusive,
+           exclusions.contains(where: { usedOptions.contains($0) }) { return false }
+        if let dependencies = option.requiresOptions,
+           !dependencies.allSatisfy({ usedOptions.contains($0) }) { return false }
+        return true
+    }
+
+    /// 无显式 values 时的默认值候选
+    static func defaultValueChoices(for type: CompletionValueType?) -> [OptionValueSpec] {
+        switch type {
+        case .boolean:
+            return [OptionValueSpec(value: "true", summary: "开启"),
+                    OptionValueSpec(value: "false", summary: "关闭")]
+        case .port:
+            return [("22", "SSH"), ("80", "HTTP"), ("443", "HTTPS"),
+                    ("3306", "MySQL"), ("5432", "PostgreSQL"),
+                    ("6379", "Redis"), ("8080", "HTTP 备用")]
+                .map { OptionValueSpec(value: $0.0, summary: $0.0 + " · " + $0.1) }
+        default:
+            return []
+        }
+    }
+}

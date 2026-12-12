@@ -1,0 +1,6497 @@
+{
+  "commands": [
+    {
+      "name": "netstat",
+      "summary": "查看网络连接/路由/端口（net-tools）",
+      "category": "network",
+      "options": [
+        {
+          "name": "-a",
+          "summary": "显示所有连接与监听端口",
+          "requiresValue": false
+        },
+        {
+          "name": "-t",
+          "summary": "仅 TCP 连接",
+          "requiresValue": false
+        },
+        {
+          "name": "-u",
+          "summary": "仅 UDP 连接",
+          "requiresValue": false
+        },
+        {
+          "name": "-l",
+          "summary": "仅显示监听中的套接字",
+          "requiresValue": false
+        },
+        {
+          "name": "-n",
+          "summary": "数字形式显示地址/端口/用户（不解析名称）",
+          "requiresValue": false
+        },
+        {
+          "name": "-p",
+          "summary": "显示 PID 与程序名（通常需要 root）",
+          "requiresValue": false
+        },
+        {
+          "name": "-r",
+          "summary": "显示内核路由表",
+          "requiresValue": false
+        },
+        {
+          "name": "-i",
+          "summary": "显示网络接口统计",
+          "requiresValue": false
+        },
+        {
+          "name": "-s",
+          "summary": "显示各协议统计",
+          "requiresValue": false
+        },
+        {
+          "name": "-e",
+          "summary": "显示扩展信息",
+          "requiresValue": false
+        },
+        {
+          "name": "-o",
+          "summary": "显示计时器",
+          "requiresValue": false
+        },
+        {
+          "name": "-c",
+          "summary": "持续刷新输出",
+          "requiresValue": false,
+          "combinable": false
+        },
+        {
+          "name": "-W",
+          "summary": "不截断 IP/端口",
+          "requiresValue": false
+        },
+        {
+          "name": "-A",
+          "summary": "指定地址族",
+          "requiresValue": true,
+          "valueType": "enumeration",
+          "combinable": false,
+          "values": [
+            {
+              "value": "inet",
+              "summary": "IPv4"
+            },
+            {
+              "value": "inet6",
+              "summary": "IPv6"
+            },
+            {
+              "value": "unix",
+              "summary": "Unix 套接字"
+            },
+            {
+              "value": "ipx",
+              "summary": "IPX"
+            }
+          ]
+        },
+        {
+          "name": "-F",
+          "summary": "读取指定路由表文件",
+          "requiresValue": true,
+          "valueType": "file",
+          "combinable": false
+        },
+        {
+          "name": "-C",
+          "summary": "显示路由缓存",
+          "requiresValue": false,
+          "combinable": false
+        },
+        {
+          "name": "-g",
+          "summary": "显示多播成员",
+          "requiresValue": false
+        },
+        {
+          "name": "-M",
+          "summary": "显示伪装连接",
+          "requiresValue": false,
+          "combinable": false
+        },
+        {
+          "name": "-v",
+          "summary": "详细输出",
+          "requiresValue": false
+        },
+        {
+          "name": "-N",
+          "summary": "读取指定符号表文件",
+          "requiresValue": true,
+          "valueType": "file",
+          "combinable": false
+        },
+        {
+          "name": "--numeric-hosts",
+          "summary": "不解析主机名",
+          "requiresValue": false
+        },
+        {
+          "name": "--numeric-ports",
+          "summary": "不解析端口名",
+          "requiresValue": false
+        },
+        {
+          "name": "--numeric-users",
+          "summary": "不解析用户名",
+          "requiresValue": false
+        },
+        {
+          "name": "--wide",
+          "summary": "不截断地址",
+          "requiresValue": false
+        },
+        {
+          "name": "--all",
+          "summary": "显示全部连接",
+          "requiresValue": false
+        },
+        {
+          "name": "--listening",
+          "summary": "仅监听",
+          "requiresValue": false
+        },
+        {
+          "name": "--tcp",
+          "summary": "仅 TCP",
+          "requiresValue": false
+        },
+        {
+          "name": "--udp",
+          "summary": "仅 UDP",
+          "requiresValue": false
+        },
+        {
+          "name": "--route",
+          "summary": "显示路由表",
+          "requiresValue": false
+        },
+        {
+          "name": "--interfaces",
+          "summary": "显示接口统计",
+          "requiresValue": false
+        },
+        {
+          "name": "--statistics",
+          "summary": "协议统计",
+          "requiresValue": false
+        },
+        {
+          "name": "--program",
+          "summary": "显示程序名",
+          "requiresValue": false
+        },
+        {
+          "name": "--extend",
+          "summary": "扩展信息",
+          "requiresValue": false
+        },
+        {
+          "name": "--timers",
+          "summary": "计时器",
+          "requiresValue": false
+        },
+        {
+          "name": "--help",
+          "summary": "显示帮助",
+          "requiresValue": false
+        },
+        {
+          "name": "--version",
+          "summary": "显示版本",
+          "requiresValue": false
+        }
+      ],
+      "arguments": [
+        {
+          "name": "netstat 无位置参数",
+          "summary": "netstat 不接受普通位置参数",
+          "valueType": "custom",
+          "repeatable": false
+        }
+      ]
+    },
+    {
+      "name": "ss",
+      "summary": "查看 socket 连接统计（netstat 替代）",
+      "category": "network",
+      "options": [
+        {
+          "name": "-t",
+          "summary": "仅 TCP",
+          "requiresValue": false
+        },
+        {
+          "name": "-u",
+          "summary": "仅 UDP",
+          "requiresValue": false
+        },
+        {
+          "name": "-l",
+          "summary": "仅监听",
+          "requiresValue": false
+        },
+        {
+          "name": "-n",
+          "summary": "数字形式",
+          "requiresValue": false
+        },
+        {
+          "name": "-p",
+          "summary": "显示进程",
+          "requiresValue": false
+        },
+        {
+          "name": "-a",
+          "summary": "全部套接字",
+          "requiresValue": false
+        },
+        {
+          "name": "-r",
+          "summary": "解析服务名",
+          "requiresValue": false
+        },
+        {
+          "name": "-s",
+          "summary": "汇总统计",
+          "requiresValue": false
+        },
+        {
+          "name": "-e",
+          "summary": "扩展信息",
+          "requiresValue": false
+        },
+        {
+          "name": "-o",
+          "summary": "计时器",
+          "requiresValue": false
+        },
+        {
+          "name": "-i",
+          "summary": "内部 TCP 信息",
+          "requiresValue": false
+        },
+        {
+          "name": "-m",
+          "summary": "socket 内存",
+          "requiresValue": false
+        },
+        {
+          "name": "-4",
+          "summary": "仅 IPv4",
+          "requiresValue": false
+        },
+        {
+          "name": "-6",
+          "summary": "仅 IPv6",
+          "requiresValue": false
+        },
+        {
+          "name": "-0",
+          "summary": "仅 PACKET",
+          "requiresValue": false
+        },
+        {
+          "name": "-H",
+          "summary": "不输出表头",
+          "requiresValue": false
+        },
+        {
+          "name": "-f",
+          "summary": "指定地址族",
+          "requiresValue": true,
+          "valueType": "enumeration",
+          "combinable": false,
+          "values": [
+            {
+              "value": "inet",
+              "summary": "IPv4"
+            },
+            {
+              "value": "inet6",
+              "summary": "IPv6"
+            },
+            {
+              "value": "unix",
+              "summary": "Unix"
+            },
+            {
+              "value": "link",
+              "summary": "链路层"
+            }
+          ]
+        },
+        {
+          "name": "-A",
+          "summary": "指定 socket 表",
+          "requiresValue": true,
+          "valueType": "custom",
+          "combinable": false
+        },
+        {
+          "name": "-D",
+          "summary": "读取 RAW 文件",
+          "requiresValue": true,
+          "valueType": "file",
+          "combinable": false
+        },
+        {
+          "name": "-F",
+          "summary": "读取过滤文件",
+          "requiresValue": true,
+          "valueType": "file",
+          "combinable": false
+        },
+        {
+          "name": "-h",
+          "summary": "显示帮助",
+          "requiresValue": false
+        },
+        {
+          "name": "-V",
+          "summary": "显示版本",
+          "requiresValue": false
+        },
+        {
+          "name": "--tcp",
+          "summary": "仅 TCP",
+          "requiresValue": false
+        },
+        {
+          "name": "--udp",
+          "summary": "仅 UDP",
+          "requiresValue": false
+        },
+        {
+          "name": "--all",
+          "summary": "全部",
+          "requiresValue": false
+        },
+        {
+          "name": "--listening",
+          "summary": "仅监听",
+          "requiresValue": false
+        },
+        {
+          "name": "--numeric",
+          "summary": "数字形式",
+          "requiresValue": false
+        },
+        {
+          "name": "--processes",
+          "summary": "显示进程",
+          "requiresValue": false
+        },
+        {
+          "name": "--info",
+          "summary": "内部信息",
+          "requiresValue": false
+        },
+        {
+          "name": "--summary",
+          "summary": "汇总",
+          "requiresValue": false
+        },
+        {
+          "name": "--options",
+          "summary": "计时器",
+          "requiresValue": false
+        },
+        {
+          "name": "--extended",
+          "summary": "扩展",
+          "requiresValue": false
+        },
+        {
+          "name": "--ipv4",
+          "summary": "仅 IPv4",
+          "requiresValue": false
+        },
+        {
+          "name": "--ipv6",
+          "summary": "仅 IPv6",
+          "requiresValue": false
+        },
+        {
+          "name": "--help",
+          "summary": "帮助",
+          "requiresValue": false
+        },
+        {
+          "name": "--version",
+          "summary": "版本",
+          "requiresValue": false
+        }
+      ]
+    },
+    {
+      "name": "ip",
+      "summary": "网络配置与路由管理",
+      "category": "network",
+      "options": [
+        {
+          "name": "-4",
+          "summary": "仅 IPv4",
+          "requiresValue": false
+        },
+        {
+          "name": "-6",
+          "summary": "仅 IPv6",
+          "requiresValue": false
+        },
+        {
+          "name": "-o",
+          "summary": "单行输出",
+          "requiresValue": false
+        },
+        {
+          "name": "-n",
+          "summary": "数字形式",
+          "requiresValue": false
+        },
+        {
+          "name": "-s",
+          "summary": "统计信息",
+          "requiresValue": false
+        },
+        {
+          "name": "-b",
+          "summary": "批量模式",
+          "requiresValue": false
+        },
+        {
+          "name": "-d",
+          "summary": "详细输出",
+          "requiresValue": false
+        },
+        {
+          "name": "-j",
+          "summary": "JSON 输出",
+          "requiresValue": false
+        },
+        {
+          "name": "-p",
+          "summary": "pretty 输出",
+          "requiresValue": false
+        },
+        {
+          "name": "-V",
+          "summary": "版本",
+          "requiresValue": false
+        },
+        {
+          "name": "-h",
+          "summary": "帮助",
+          "requiresValue": false
+        },
+        {
+          "name": "-f",
+          "summary": "地址族",
+          "requiresValue": true,
+          "valueType": "enumeration",
+          "combinable": false,
+          "values": [
+            {
+              "value": "inet",
+              "summary": "IPv4"
+            },
+            {
+              "value": "inet6",
+              "summary": "IPv6"
+            },
+            {
+              "value": "link",
+              "summary": "链路层"
+            },
+            {
+              "value": "mpls",
+              "summary": "MPLS"
+            }
+          ]
+        }
+      ],
+      "subcommands": [
+        {
+          "name": "address",
+          "summary": "地址管理",
+          "options": [],
+          "arguments": []
+        },
+        {
+          "name": "link",
+          "summary": "链路管理",
+          "options": [],
+          "arguments": []
+        },
+        {
+          "name": "route",
+          "summary": "路由表",
+          "options": [],
+          "arguments": []
+        },
+        {
+          "name": "neigh",
+          "summary": "邻居表",
+          "options": [],
+          "arguments": []
+        },
+        {
+          "name": "rule",
+          "summary": "策略路由",
+          "options": [],
+          "arguments": []
+        },
+        {
+          "name": "tunnel",
+          "summary": "隧道",
+          "options": [],
+          "arguments": []
+        },
+        {
+          "name": "maddress",
+          "summary": "多播地址",
+          "options": [],
+          "arguments": []
+        },
+        {
+          "name": "netns",
+          "summary": "网络命名空间",
+          "options": [],
+          "arguments": []
+        },
+        {
+          "name": "mroute",
+          "summary": "多播路由",
+          "options": [],
+          "arguments": []
+        },
+        {
+          "name": "monitor",
+          "summary": "监听事件",
+          "options": [],
+          "arguments": []
+        },
+        {
+          "name": "help",
+          "summary": "帮助",
+          "options": [],
+          "arguments": []
+        }
+      ]
+    },
+    {
+      "name": "ping",
+      "summary": "测试网络连通性",
+      "category": "network",
+      "options": [
+        {
+          "name": "-c",
+          "summary": "发送次数",
+          "requiresValue": true,
+          "valueType": "number"
+        },
+        {
+          "name": "-i",
+          "summary": "发送间隔秒",
+          "requiresValue": true,
+          "valueType": "number"
+        },
+        {
+          "name": "-s",
+          "summary": "数据包大小",
+          "requiresValue": true,
+          "valueType": "number"
+        },
+        {
+          "name": "-W",
+          "summary": "等待响应超时",
+          "requiresValue": true,
+          "valueType": "number"
+        },
+        {
+          "name": "-w",
+          "summary": "总超时",
+          "requiresValue": true,
+          "valueType": "number"
+        },
+        {
+          "name": "-t",
+          "summary": "TTL",
+          "requiresValue": true,
+          "valueType": "number"
+        },
+        {
+          "name": "-4",
+          "summary": "仅 IPv4",
+          "requiresValue": false
+        },
+        {
+          "name": "-6",
+          "summary": "仅 IPv6",
+          "requiresValue": false
+        },
+        {
+          "name": "-n",
+          "summary": "不解析主机名",
+          "requiresValue": false
+        },
+        {
+          "name": "-q",
+          "summary": "安静模式",
+          "requiresValue": false
+        },
+        {
+          "name": "-v",
+          "summary": "详细输出",
+          "requiresValue": false
+        },
+        {
+          "name": "-f",
+          "summary": "洪泛模式",
+          "requiresValue": false
+        },
+        {
+          "name": "-I",
+          "summary": "指定接口/源地址",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "--help",
+          "summary": "帮助",
+          "requiresValue": false
+        },
+        {
+          "name": "--version",
+          "summary": "版本",
+          "requiresValue": false
+        }
+      ],
+      "arguments": [
+        {
+          "name": "host",
+          "summary": "目标主机",
+          "valueType": "host",
+          "repeatable": false
+        }
+      ]
+    },
+    {
+      "name": "traceroute",
+      "summary": "跟踪数据包到目标主机的路径",
+      "category": "network",
+      "options": [
+        {
+          "name": "-m",
+          "summary": "最大跳数",
+          "requiresValue": true,
+          "valueType": "number"
+        },
+        {
+          "name": "-n",
+          "summary": "不解析主机名",
+          "requiresValue": false
+        },
+        {
+          "name": "-p",
+          "summary": "目标端口",
+          "requiresValue": true,
+          "valueType": "port"
+        },
+        {
+          "name": "-q",
+          "summary": "每跳探测次数",
+          "requiresValue": true,
+          "valueType": "number"
+        },
+        {
+          "name": "-w",
+          "summary": "等待响应秒数",
+          "requiresValue": true,
+          "valueType": "number"
+        },
+        {
+          "name": "-I",
+          "summary": "使用 ICMP",
+          "requiresValue": false
+        },
+        {
+          "name": "-T",
+          "summary": "使用 TCP",
+          "requiresValue": false
+        },
+        {
+          "name": "-U",
+          "summary": "使用 UDP",
+          "requiresValue": false
+        },
+        {
+          "name": "-4",
+          "summary": "仅 IPv4",
+          "requiresValue": false
+        },
+        {
+          "name": "-6",
+          "summary": "仅 IPv6",
+          "requiresValue": false
+        },
+        {
+          "name": "--help",
+          "summary": "帮助",
+          "requiresValue": false
+        }
+      ],
+      "arguments": [
+        {
+          "name": "host",
+          "summary": "目标主机",
+          "valueType": "host",
+          "repeatable": false
+        }
+      ]
+    },
+    {
+      "name": "curl",
+      "summary": "HTTP/URL 数据传输客户端",
+      "category": "network",
+      "options": [
+        {
+          "name": "-X",
+          "summary": "指定请求方法",
+          "requiresValue": true,
+          "valueType": "enumeration",
+          "values": [
+            {
+              "value": "GET",
+              "summary": "读取资源"
+            },
+            {
+              "value": "POST",
+              "summary": "提交数据"
+            },
+            {
+              "value": "PUT",
+              "summary": "整体更新"
+            },
+            {
+              "value": "PATCH",
+              "summary": "部分更新"
+            },
+            {
+              "value": "DELETE",
+              "summary": "删除资源"
+            },
+            {
+              "value": "HEAD",
+              "summary": "仅取响应头"
+            },
+            {
+              "value": "OPTIONS",
+              "summary": "查询支持的方法"
+            }
+          ]
+        },
+        {
+          "name": "-H",
+          "summary": "添加请求头（可重复）",
+          "requiresValue": true,
+          "valueType": "custom",
+          "repeatable": true
+        },
+        {
+          "name": "-d",
+          "summary": "请求体数据（可重复）",
+          "requiresValue": true,
+          "valueType": "custom",
+          "repeatable": true
+        },
+        {
+          "name": "-o",
+          "summary": "保存到指定文件",
+          "requiresValue": true,
+          "valueType": "file"
+        },
+        {
+          "name": "-O",
+          "summary": "按远端文件名保存",
+          "requiresValue": false
+        },
+        {
+          "name": "-L",
+          "summary": "跟随重定向",
+          "requiresValue": false
+        },
+        {
+          "name": "-k",
+          "summary": "忽略证书校验",
+          "requiresValue": false
+        },
+        {
+          "name": "-s",
+          "summary": "静默模式",
+          "requiresValue": false
+        },
+        {
+          "name": "-S",
+          "summary": "显示错误",
+          "requiresValue": false
+        },
+        {
+          "name": "-i",
+          "summary": "输出含响应头",
+          "requiresValue": false
+        },
+        {
+          "name": "-I",
+          "summary": "仅取响应头",
+          "requiresValue": false
+        },
+        {
+          "name": "-u",
+          "summary": "认证 user:password",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "-w",
+          "summary": "输出格式模板",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "-A",
+          "summary": "User-Agent",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "-e",
+          "summary": "Referer",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "-b",
+          "summary": "Cookie 字符串/文件",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "-c",
+          "summary": "写入 Cookie 文件",
+          "requiresValue": true,
+          "valueType": "file"
+        },
+        {
+          "name": "-F",
+          "summary": "表单上传",
+          "requiresValue": true,
+          "valueType": "custom",
+          "repeatable": true
+        },
+        {
+          "name": "-v",
+          "summary": "详细输出",
+          "requiresValue": false
+        },
+        {
+          "name": "-f",
+          "summary": "HTTP 错误时失败",
+          "requiresValue": false
+        },
+        {
+          "name": "-N",
+          "summary": "禁用输出缓冲",
+          "requiresValue": false
+        },
+        {
+          "name": "--connect-timeout",
+          "summary": "连接超时秒数",
+          "requiresValue": true,
+          "valueType": "number"
+        },
+        {
+          "name": "--max-time",
+          "summary": "总超时秒数",
+          "requiresValue": true,
+          "valueType": "number"
+        },
+        {
+          "name": "--retry",
+          "summary": "失败重试次数",
+          "requiresValue": true,
+          "valueType": "number"
+        },
+        {
+          "name": "--compressed",
+          "summary": "请求压缩响应",
+          "requiresValue": false
+        },
+        {
+          "name": "--http1.1",
+          "summary": "强制 HTTP/1.1",
+          "requiresValue": false
+        },
+        {
+          "name": "--http2",
+          "summary": "强制 HTTP/2",
+          "requiresValue": false
+        },
+        {
+          "name": "--cacert",
+          "summary": "CA 证书文件",
+          "requiresValue": true,
+          "valueType": "file"
+        },
+        {
+          "name": "--cert",
+          "summary": "客户端证书",
+          "requiresValue": true,
+          "valueType": "file"
+        },
+        {
+          "name": "--key",
+          "summary": "客户端私钥",
+          "requiresValue": true,
+          "valueType": "file"
+        },
+        {
+          "name": "--data",
+          "summary": "POST 数据",
+          "requiresValue": true,
+          "valueType": "custom",
+          "repeatable": true
+        },
+        {
+          "name": "--header",
+          "summary": "请求头",
+          "requiresValue": true,
+          "valueType": "custom",
+          "repeatable": true
+        },
+        {
+          "name": "--request",
+          "summary": "指定请求方法",
+          "requiresValue": true,
+          "valueType": "enumeration",
+          "values": [
+            {
+              "value": "GET",
+              "summary": "读取资源"
+            },
+            {
+              "value": "POST",
+              "summary": "提交数据"
+            },
+            {
+              "value": "PUT",
+              "summary": "整体更新"
+            },
+            {
+              "value": "PATCH",
+              "summary": "部分更新"
+            },
+            {
+              "value": "DELETE",
+              "summary": "删除资源"
+            },
+            {
+              "value": "HEAD",
+              "summary": "仅取响应头"
+            }
+          ]
+        },
+        {
+          "name": "--output",
+          "summary": "保存到指定文件",
+          "requiresValue": true,
+          "valueType": "file"
+        }
+      ],
+      "arguments": [
+        {
+          "name": "url",
+          "summary": "请求地址",
+          "valueType": "custom",
+          "repeatable": true
+        }
+      ]
+    },
+    {
+      "name": "wget",
+      "summary": "命令行下载工具",
+      "category": "network",
+      "options": [
+        {
+          "name": "-O",
+          "summary": "保存为指定文件",
+          "requiresValue": true,
+          "valueType": "file"
+        },
+        {
+          "name": "-P",
+          "summary": "保存到指定目录",
+          "requiresValue": true,
+          "valueType": "directory"
+        },
+        {
+          "name": "-c",
+          "summary": "断点续传",
+          "requiresValue": false
+        },
+        {
+          "name": "-q",
+          "summary": "安静模式",
+          "requiresValue": false
+        },
+        {
+          "name": "-b",
+          "summary": "后台下载",
+          "requiresValue": false
+        },
+        {
+          "name": "-r",
+          "summary": "递归下载",
+          "requiresValue": false
+        },
+        {
+          "name": "-p",
+          "summary": "下载页面所需资源",
+          "requiresValue": false
+        },
+        {
+          "name": "-np",
+          "summary": "不向上递归",
+          "requiresValue": false
+        },
+        {
+          "name": "-k",
+          "summary": "转换链接为本地",
+          "requiresValue": false
+        },
+        {
+          "name": "-U",
+          "summary": "User-Agent",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "-t",
+          "summary": "重试次数",
+          "requiresValue": true,
+          "valueType": "number"
+        },
+        {
+          "name": "--limit-rate",
+          "summary": "限速",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "--spider",
+          "summary": "只检查链接",
+          "requiresValue": false
+        },
+        {
+          "name": "--no-check-certificate",
+          "summary": "忽略证书校验",
+          "requiresValue": false
+        },
+        {
+          "name": "--header",
+          "summary": "附加请求头",
+          "requiresValue": true,
+          "valueType": "custom",
+          "repeatable": true
+        },
+        {
+          "name": "--timeout",
+          "summary": "超时秒数",
+          "requiresValue": true,
+          "valueType": "number"
+        }
+      ],
+      "arguments": [
+        {
+          "name": "url",
+          "summary": "下载地址",
+          "valueType": "custom",
+          "repeatable": true
+        }
+      ]
+    },
+    {
+      "name": "dig",
+      "summary": "DNS 查询工具",
+      "category": "network",
+      "options": [
+        {
+          "name": "-x",
+          "summary": "反向解析",
+          "requiresValue": false
+        },
+        {
+          "name": "-t",
+          "summary": "记录类型",
+          "requiresValue": true,
+          "valueType": "enumeration",
+          "values": [
+            {
+              "value": "A",
+              "summary": "IPv4 地址"
+            },
+            {
+              "value": "AAAA",
+              "summary": "IPv6 地址"
+            },
+            {
+              "value": "MX",
+              "summary": "邮件交换"
+            },
+            {
+              "value": "NS",
+              "summary": "域名服务器"
+            },
+            {
+              "value": "TXT",
+              "summary": "文本记录"
+            },
+            {
+              "value": "CNAME",
+              "summary": "别名"
+            },
+            {
+              "value": "SOA",
+              "summary": "权威起始"
+            },
+            {
+              "value": "PTR",
+              "summary": "反向解析"
+            },
+            {
+              "value": "SRV",
+              "summary": "服务记录"
+            },
+            {
+              "value": "ANY",
+              "summary": "全部记录"
+            }
+          ]
+        },
+        {
+          "name": "-4",
+          "summary": "仅 IPv4",
+          "requiresValue": false
+        },
+        {
+          "name": "-6",
+          "summary": "仅 IPv6",
+          "requiresValue": false
+        },
+        {
+          "name": "-p",
+          "summary": "DNS 端口",
+          "requiresValue": true,
+          "valueType": "port"
+        },
+        {
+          "name": "+short",
+          "summary": "简洁输出",
+          "requiresValue": false
+        },
+        {
+          "name": "+trace",
+          "summary": "跟踪解析过程",
+          "requiresValue": false
+        },
+        {
+          "name": "+dnssec",
+          "summary": "请求 DNSSEC",
+          "requiresValue": false
+        }
+      ],
+      "arguments": [
+        {
+          "name": "domain",
+          "summary": "域名",
+          "valueType": "remote",
+          "repeatable": false
+        },
+        {
+          "name": "type",
+          "summary": "记录类型",
+          "valueType": "enumeration",
+          "repeatable": false,
+          "values": [
+            {
+              "value": "A",
+              "summary": "IPv4 地址"
+            },
+            {
+              "value": "AAAA",
+              "summary": "IPv6 地址"
+            },
+            {
+              "value": "MX",
+              "summary": "邮件交换"
+            },
+            {
+              "value": "NS",
+              "summary": "域名服务器"
+            },
+            {
+              "value": "TXT",
+              "summary": "文本记录"
+            },
+            {
+              "value": "CNAME",
+              "summary": "别名"
+            },
+            {
+              "value": "SOA",
+              "summary": "权威起始"
+            },
+            {
+              "value": "PTR",
+              "summary": "反向解析"
+            },
+            {
+              "value": "SRV",
+              "summary": "服务记录"
+            },
+            {
+              "value": "ANY",
+              "summary": "全部记录"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "nslookup",
+      "summary": "查询 DNS 记录",
+      "category": "network",
+      "options": [
+        {
+          "name": "-type",
+          "summary": "记录类型",
+          "requiresValue": true,
+          "valueType": "enumeration",
+          "values": [
+            {
+              "value": "A",
+              "summary": "IPv4 地址"
+            },
+            {
+              "value": "AAAA",
+              "summary": "IPv6 地址"
+            },
+            {
+              "value": "MX",
+              "summary": "邮件交换"
+            },
+            {
+              "value": "NS",
+              "summary": "域名服务器"
+            },
+            {
+              "value": "TXT",
+              "summary": "文本记录"
+            },
+            {
+              "value": "CNAME",
+              "summary": "别名"
+            },
+            {
+              "value": "SOA",
+              "summary": "权威起始"
+            },
+            {
+              "value": "PTR",
+              "summary": "反向解析"
+            },
+            {
+              "value": "SRV",
+              "summary": "服务记录"
+            },
+            {
+              "value": "ANY",
+              "summary": "全部记录"
+            }
+          ]
+        },
+        {
+          "name": "-query",
+          "summary": "记录类型",
+          "requiresValue": true,
+          "valueType": "enumeration",
+          "values": [
+            {
+              "value": "A",
+              "summary": "IPv4 地址"
+            },
+            {
+              "value": "AAAA",
+              "summary": "IPv6 地址"
+            },
+            {
+              "value": "MX",
+              "summary": "邮件交换"
+            },
+            {
+              "value": "NS",
+              "summary": "域名服务器"
+            },
+            {
+              "value": "TXT",
+              "summary": "文本记录"
+            },
+            {
+              "value": "CNAME",
+              "summary": "别名"
+            },
+            {
+              "value": "SOA",
+              "summary": "权威起始"
+            },
+            {
+              "value": "PTR",
+              "summary": "反向解析"
+            },
+            {
+              "value": "SRV",
+              "summary": "服务记录"
+            },
+            {
+              "value": "ANY",
+              "summary": "全部记录"
+            }
+          ]
+        },
+        {
+          "name": "-port",
+          "summary": "DNS 端口",
+          "requiresValue": true,
+          "valueType": "port"
+        },
+        {
+          "name": "-timeout",
+          "summary": "超时秒数",
+          "requiresValue": true,
+          "valueType": "number"
+        },
+        {
+          "name": "-debug",
+          "summary": "调试输出",
+          "requiresValue": false
+        },
+        {
+          "name": "-v",
+          "summary": "详细输出",
+          "requiresValue": false
+        }
+      ],
+      "arguments": [
+        {
+          "name": "domain",
+          "summary": "域名",
+          "valueType": "remote",
+          "repeatable": false
+        }
+      ]
+    },
+    {
+      "name": "tcpdump",
+      "summary": "抓包分析",
+      "category": "network",
+      "options": [
+        {
+          "name": "-i",
+          "summary": "监听接口",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "-w",
+          "summary": "写入抓包文件",
+          "requiresValue": true,
+          "valueType": "file"
+        },
+        {
+          "name": "-r",
+          "summary": "读取抓包文件",
+          "requiresValue": true,
+          "valueType": "file"
+        },
+        {
+          "name": "-c",
+          "summary": "抓取包数",
+          "requiresValue": true,
+          "valueType": "number"
+        },
+        {
+          "name": "-s",
+          "summary": "抓取长度",
+          "requiresValue": true,
+          "valueType": "number"
+        },
+        {
+          "name": "-nn",
+          "summary": "不解析主机名与端口",
+          "requiresValue": false
+        },
+        {
+          "name": "-A",
+          "summary": "ASCII 输出",
+          "requiresValue": false
+        },
+        {
+          "name": "-X",
+          "summary": "十六进制输出",
+          "requiresValue": false
+        },
+        {
+          "name": "-e",
+          "summary": "链路层头",
+          "requiresValue": false
+        },
+        {
+          "name": "-l",
+          "summary": "行缓冲",
+          "requiresValue": false
+        },
+        {
+          "name": "-v",
+          "summary": "详细输出",
+          "requiresValue": false
+        },
+        {
+          "name": "-D",
+          "summary": "列出接口",
+          "requiresValue": false
+        },
+        {
+          "name": "-Q",
+          "summary": "方向",
+          "requiresValue": true,
+          "valueType": "enumeration",
+          "values": [
+            {
+              "value": "in",
+              "summary": "入站"
+            },
+            {
+              "value": "out",
+              "summary": "出站"
+            },
+            {
+              "value": "inout",
+              "summary": "双向"
+            }
+          ]
+        }
+      ],
+      "arguments": [
+        {
+          "name": "filter",
+          "summary": "抓包过滤表达式",
+          "valueType": "custom",
+          "repeatable": false
+        }
+      ]
+    },
+    {
+      "name": "systemctl",
+      "summary": "systemd 服务与单元管理",
+      "category": "service",
+      "options": [
+        {
+          "name": "-l",
+          "summary": "不截断输出",
+          "requiresValue": false
+        },
+        {
+          "name": "-a",
+          "summary": "显示全部",
+          "requiresValue": false
+        },
+        {
+          "name": "-f",
+          "summary": "持续跟踪日志",
+          "requiresValue": false
+        },
+        {
+          "name": "-q",
+          "summary": "安静模式",
+          "requiresValue": false
+        },
+        {
+          "name": "-n",
+          "summary": "显示行数",
+          "requiresValue": true,
+          "valueType": "number"
+        },
+        {
+          "name": "-o",
+          "summary": "日志输出格式",
+          "requiresValue": true,
+          "valueType": "enumeration",
+          "values": [
+            {
+              "value": "short",
+              "summary": "默认"
+            },
+            {
+              "value": "short-precise",
+              "summary": "精确时间"
+            },
+            {
+              "value": "cat",
+              "summary": "原始消息"
+            },
+            {
+              "value": "json",
+              "summary": "JSON"
+            }
+          ]
+        },
+        {
+          "name": "--no-pager",
+          "summary": "不分页",
+          "requiresValue": false
+        },
+        {
+          "name": "--no-legend",
+          "summary": "不输出表头",
+          "requiresValue": false
+        },
+        {
+          "name": "--failed",
+          "summary": "仅失败单元",
+          "requiresValue": false
+        },
+        {
+          "name": "--now",
+          "summary": "同时启动/停止",
+          "requiresValue": false
+        },
+        {
+          "name": "--user",
+          "summary": "用户实例",
+          "requiresValue": false
+        },
+        {
+          "name": "--system",
+          "summary": "系统实例",
+          "requiresValue": false
+        },
+        {
+          "name": "--type",
+          "summary": "单元类型",
+          "requiresValue": true,
+          "valueType": "enumeration",
+          "values": [
+            {
+              "value": "service",
+              "summary": "服务"
+            },
+            {
+              "value": "socket",
+              "summary": "套接字"
+            },
+            {
+              "value": "target",
+              "summary": "目标"
+            },
+            {
+              "value": "mount",
+              "summary": "挂载"
+            },
+            {
+              "value": "timer",
+              "summary": "定时器"
+            },
+            {
+              "value": "path",
+              "summary": "路径"
+            }
+          ]
+        },
+        {
+          "name": "--state",
+          "summary": "单元状态",
+          "requiresValue": true,
+          "valueType": "enumeration",
+          "values": [
+            {
+              "value": "active",
+              "summary": "运行中"
+            },
+            {
+              "value": "inactive",
+              "summary": "未运行"
+            },
+            {
+              "value": "failed",
+              "summary": "失败"
+            },
+            {
+              "value": "enabled",
+              "summary": "已启用"
+            },
+            {
+              "value": "disabled",
+              "summary": "已禁用"
+            }
+          ]
+        },
+        {
+          "name": "-H",
+          "summary": "远程主机",
+          "requiresValue": true,
+          "valueType": "host"
+        }
+      ],
+      "subcommands": [
+        {
+          "name": "start",
+          "summary": "对指定服务执行 start",
+          "options": [],
+          "arguments": [
+            {
+              "name": "service",
+              "summary": "服务名",
+              "valueType": "service",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "stop",
+          "summary": "对指定服务执行 stop",
+          "options": [],
+          "arguments": [
+            {
+              "name": "service",
+              "summary": "服务名",
+              "valueType": "service",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "restart",
+          "summary": "对指定服务执行 restart",
+          "options": [],
+          "arguments": [
+            {
+              "name": "service",
+              "summary": "服务名",
+              "valueType": "service",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "reload",
+          "summary": "对指定服务执行 reload",
+          "options": [],
+          "arguments": [
+            {
+              "name": "service",
+              "summary": "服务名",
+              "valueType": "service",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "enable",
+          "summary": "对指定服务执行 enable",
+          "options": [],
+          "arguments": [
+            {
+              "name": "service",
+              "summary": "服务名",
+              "valueType": "service",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "disable",
+          "summary": "对指定服务执行 disable",
+          "options": [],
+          "arguments": [
+            {
+              "name": "service",
+              "summary": "服务名",
+              "valueType": "service",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "mask",
+          "summary": "对指定服务执行 mask",
+          "options": [],
+          "arguments": [
+            {
+              "name": "service",
+              "summary": "服务名",
+              "valueType": "service",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "unmask",
+          "summary": "对指定服务执行 unmask",
+          "options": [],
+          "arguments": [
+            {
+              "name": "service",
+              "summary": "服务名",
+              "valueType": "service",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "is-active",
+          "summary": "对指定服务执行 is-active",
+          "options": [],
+          "arguments": [
+            {
+              "name": "service",
+              "summary": "服务名",
+              "valueType": "service",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "is-enabled",
+          "summary": "对指定服务执行 is-enabled",
+          "options": [],
+          "arguments": [
+            {
+              "name": "service",
+              "summary": "服务名",
+              "valueType": "service",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "status",
+          "summary": "查看服务状态",
+          "options": [],
+          "arguments": [
+            {
+              "name": "service",
+              "summary": "服务名",
+              "valueType": "service",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "list-units",
+          "summary": "列出单元",
+          "options": [],
+          "arguments": []
+        },
+        {
+          "name": "daemon-reload",
+          "summary": "重新加载 systemd 配置",
+          "options": [],
+          "arguments": []
+        },
+        {
+          "name": "try-restart",
+          "summary": "仅在运行中时重启",
+          "options": [],
+          "arguments": [
+            {
+              "name": "service",
+              "summary": "服务名",
+              "valueType": "service",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "reload-or-restart",
+          "summary": "重载或重启",
+          "options": [],
+          "arguments": [
+            {
+              "name": "service",
+              "summary": "服务名",
+              "valueType": "service",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "cat",
+          "summary": "查看单元配置",
+          "options": [],
+          "arguments": [
+            {
+              "name": "service",
+              "summary": "服务名",
+              "valueType": "service",
+              "repeatable": true
+            }
+          ]
+        }
+      ],
+      "arguments": [
+        {
+          "name": "unit",
+          "summary": "服务/单元名",
+          "valueType": "service",
+          "repeatable": true
+        }
+      ]
+    },
+    {
+      "name": "service",
+      "summary": "SysV 服务管理",
+      "category": "service",
+      "options": [
+        {
+          "name": "--status-all",
+          "summary": "列出全部服务状态",
+          "requiresValue": false
+        },
+        {
+          "name": "-f",
+          "summary": "强制",
+          "requiresValue": false
+        },
+        {
+          "name": "-h",
+          "summary": "帮助",
+          "requiresValue": false
+        }
+      ],
+      "subcommands": [
+        {
+          "name": "status",
+          "summary": "对指定服务执行 status",
+          "options": [],
+          "arguments": [
+            {
+              "name": "service",
+              "summary": "服务名",
+              "valueType": "service",
+              "repeatable": false
+            }
+          ]
+        },
+        {
+          "name": "start",
+          "summary": "对指定服务执行 start",
+          "options": [],
+          "arguments": [
+            {
+              "name": "service",
+              "summary": "服务名",
+              "valueType": "service",
+              "repeatable": false
+            }
+          ]
+        },
+        {
+          "name": "stop",
+          "summary": "对指定服务执行 stop",
+          "options": [],
+          "arguments": [
+            {
+              "name": "service",
+              "summary": "服务名",
+              "valueType": "service",
+              "repeatable": false
+            }
+          ]
+        },
+        {
+          "name": "restart",
+          "summary": "对指定服务执行 restart",
+          "options": [],
+          "arguments": [
+            {
+              "name": "service",
+              "summary": "服务名",
+              "valueType": "service",
+              "repeatable": false
+            }
+          ]
+        },
+        {
+          "name": "reload",
+          "summary": "对指定服务执行 reload",
+          "options": [],
+          "arguments": [
+            {
+              "name": "service",
+              "summary": "服务名",
+              "valueType": "service",
+              "repeatable": false
+            }
+          ]
+        }
+      ],
+      "arguments": [
+        {
+          "name": "service",
+          "summary": "服务名",
+          "valueType": "service",
+          "repeatable": false
+        }
+      ]
+    },
+    {
+      "name": "journalctl",
+      "summary": "systemd 日志查询",
+      "category": "service",
+      "options": [
+        {
+          "name": "-u",
+          "summary": "按服务过滤",
+          "requiresValue": true,
+          "valueType": "service"
+        },
+        {
+          "name": "-f",
+          "summary": "持续跟踪",
+          "requiresValue": false
+        },
+        {
+          "name": "-n",
+          "summary": "显示最近 N 行",
+          "requiresValue": true,
+          "valueType": "number"
+        },
+        {
+          "name": "--since",
+          "summary": "起始时间",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "--until",
+          "summary": "结束时间",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "-p",
+          "summary": "优先级",
+          "requiresValue": true,
+          "valueType": "enumeration",
+          "values": [
+            {
+              "value": "emerg",
+              "summary": "紧急"
+            },
+            {
+              "value": "alert",
+              "summary": "告警"
+            },
+            {
+              "value": "crit",
+              "summary": "严重"
+            },
+            {
+              "value": "err",
+              "summary": "错误"
+            },
+            {
+              "value": "warning",
+              "summary": "警告"
+            },
+            {
+              "value": "notice",
+              "summary": "通知"
+            },
+            {
+              "value": "info",
+              "summary": "信息"
+            },
+            {
+              "value": "debug",
+              "summary": "调试"
+            }
+          ]
+        },
+        {
+          "name": "-b",
+          "summary": "本次启动",
+          "requiresValue": false
+        },
+        {
+          "name": "-k",
+          "summary": "内核日志",
+          "requiresValue": false
+        },
+        {
+          "name": "-x",
+          "summary": "附加解释",
+          "requiresValue": false
+        },
+        {
+          "name": "-r",
+          "summary": "倒序",
+          "requiresValue": false
+        },
+        {
+          "name": "-o",
+          "summary": "输出格式",
+          "requiresValue": true,
+          "valueType": "enumeration",
+          "values": [
+            {
+              "value": "short",
+              "summary": "默认"
+            },
+            {
+              "value": "json",
+              "summary": "JSON"
+            },
+            {
+              "value": "cat",
+              "summary": "原始"
+            },
+            {
+              "value": "verbose",
+              "summary": "详细"
+            }
+          ]
+        },
+        {
+          "name": "--no-pager",
+          "summary": "不分页",
+          "requiresValue": false
+        },
+        {
+          "name": "--disk-usage",
+          "summary": "显示日志占用",
+          "requiresValue": false
+        },
+        {
+          "name": "--vacuum-time",
+          "summary": "清理早于指定时间的日志",
+          "requiresValue": true,
+          "valueType": "custom"
+        }
+      ],
+      "arguments": []
+    },
+    {
+      "name": "ps",
+      "summary": "查看进程状态",
+      "category": "system",
+      "options": [
+        {
+          "name": "-e",
+          "summary": "全部进程",
+          "requiresValue": false
+        },
+        {
+          "name": "-f",
+          "summary": "完整格式",
+          "requiresValue": false
+        },
+        {
+          "name": "-l",
+          "summary": "长格式",
+          "requiresValue": false
+        },
+        {
+          "name": "-a",
+          "summary": "终端相关进程",
+          "requiresValue": false
+        },
+        {
+          "name": "-u",
+          "summary": "按用户过滤",
+          "requiresValue": true,
+          "valueType": "username"
+        },
+        {
+          "name": "-p",
+          "summary": "按 PID 过滤",
+          "requiresValue": true,
+          "valueType": "process"
+        },
+        {
+          "name": "-o",
+          "summary": "自定义列",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "--sort",
+          "summary": "排序字段",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "-A",
+          "summary": "全部进程",
+          "requiresValue": false
+        },
+        {
+          "name": "-x",
+          "summary": "无控制终端进程",
+          "requiresValue": false
+        },
+        {
+          "name": "-j",
+          "summary": "作业格式",
+          "requiresValue": false
+        },
+        {
+          "name": "-H",
+          "summary": "线程视图",
+          "requiresValue": false
+        }
+      ],
+      "arguments": []
+    },
+    {
+      "name": "top",
+      "summary": "实时进程监控",
+      "category": "system",
+      "options": [
+        {
+          "name": "-d",
+          "summary": "刷新间隔秒",
+          "requiresValue": true,
+          "valueType": "number"
+        },
+        {
+          "name": "-n",
+          "summary": "刷新次数",
+          "requiresValue": true,
+          "valueType": "number"
+        },
+        {
+          "name": "-p",
+          "summary": "监控指定 PID",
+          "requiresValue": true,
+          "valueType": "process",
+          "repeatable": true
+        },
+        {
+          "name": "-u",
+          "summary": "按用户过滤",
+          "requiresValue": true,
+          "valueType": "username"
+        },
+        {
+          "name": "-b",
+          "summary": "批处理模式",
+          "requiresValue": false
+        },
+        {
+          "name": "-H",
+          "summary": "线程视图",
+          "requiresValue": false
+        },
+        {
+          "name": "-c",
+          "summary": "显示完整命令行",
+          "requiresValue": false
+        },
+        {
+          "name": "-i",
+          "summary": "隐藏空闲进程",
+          "requiresValue": false
+        },
+        {
+          "name": "-M",
+          "summary": "按内存单位显示",
+          "requiresValue": false
+        },
+        {
+          "name": "-E",
+          "summary": "内存单位",
+          "requiresValue": true,
+          "valueType": "enumeration",
+          "values": [
+            {
+              "value": "k",
+              "summary": "KB"
+            },
+            {
+              "value": "m",
+              "summary": "MB"
+            },
+            {
+              "value": "g",
+              "summary": "GB"
+            },
+            {
+              "value": "t",
+              "summary": "TB"
+            }
+          ]
+        }
+      ],
+      "arguments": []
+    },
+    {
+      "name": "kill",
+      "summary": "向进程发送信号",
+      "category": "system",
+      "options": [
+        {
+          "name": "-9",
+          "summary": "SIGKILL 强制终止",
+          "requiresValue": false,
+          "combinable": false
+        },
+        {
+          "name": "-15",
+          "summary": "SIGTERM 优雅终止",
+          "requiresValue": false,
+          "combinable": false
+        },
+        {
+          "name": "-HUP",
+          "summary": "SIGHUP 重载配置",
+          "requiresValue": false,
+          "combinable": false
+        },
+        {
+          "name": "-l",
+          "summary": "列出全部信号名",
+          "requiresValue": false,
+          "combinable": false
+        },
+        {
+          "name": "-s",
+          "summary": "指定信号",
+          "requiresValue": true,
+          "valueType": "enumeration",
+          "combinable": false,
+          "values": [
+            {
+              "value": "TERM",
+              "summary": "优雅终止"
+            },
+            {
+              "value": "KILL",
+              "summary": "强制终止"
+            },
+            {
+              "value": "HUP",
+              "summary": "重载"
+            },
+            {
+              "value": "INT",
+              "summary": "中断"
+            },
+            {
+              "value": "QUIT",
+              "summary": "退出"
+            },
+            {
+              "value": "STOP",
+              "summary": "暂停"
+            },
+            {
+              "value": "CONT",
+              "summary": "继续"
+            }
+          ]
+        }
+      ],
+      "arguments": [
+        {
+          "name": "pid",
+          "summary": "进程 PID",
+          "valueType": "process",
+          "repeatable": true
+        }
+      ]
+    },
+    {
+      "name": "free",
+      "summary": "查看内存使用",
+      "category": "system",
+      "options": [
+        {
+          "name": "-h",
+          "summary": "人类可读",
+          "requiresValue": false
+        },
+        {
+          "name": "-m",
+          "summary": "MB",
+          "requiresValue": false
+        },
+        {
+          "name": "-g",
+          "summary": "GB",
+          "requiresValue": false
+        },
+        {
+          "name": "-k",
+          "summary": "KB",
+          "requiresValue": false
+        },
+        {
+          "name": "-b",
+          "summary": "字节",
+          "requiresValue": false
+        },
+        {
+          "name": "-s",
+          "summary": "持续刷新间隔",
+          "requiresValue": true,
+          "valueType": "number"
+        },
+        {
+          "name": "-c",
+          "summary": "刷新次数",
+          "requiresValue": true,
+          "valueType": "number"
+        },
+        {
+          "name": "-t",
+          "summary": "显示总计",
+          "requiresValue": false
+        },
+        {
+          "name": "-w",
+          "summary": "宽格式",
+          "requiresValue": false
+        }
+      ],
+      "arguments": []
+    },
+    {
+      "name": "df",
+      "summary": "查看文件系统磁盘空间",
+      "category": "system",
+      "options": [
+        {
+          "name": "-h",
+          "summary": "人类可读",
+          "requiresValue": false
+        },
+        {
+          "name": "-H",
+          "summary": "1000 进制",
+          "requiresValue": false
+        },
+        {
+          "name": "-T",
+          "summary": "显示文件系统类型",
+          "requiresValue": false
+        },
+        {
+          "name": "-i",
+          "summary": "inode 使用",
+          "requiresValue": false
+        },
+        {
+          "name": "-a",
+          "summary": "包含伪文件系统",
+          "requiresValue": false
+        },
+        {
+          "name": "-P",
+          "summary": "POSIX 输出",
+          "requiresValue": false
+        },
+        {
+          "name": "-t",
+          "summary": "仅指定类型",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "-x",
+          "summary": "排除指定类型",
+          "requiresValue": true,
+          "valueType": "custom"
+        }
+      ],
+      "arguments": [
+        {
+          "name": "file",
+          "summary": "文件或挂载点",
+          "valueType": "file",
+          "repeatable": true
+        }
+      ]
+    },
+    {
+      "name": "du",
+      "summary": "统计目录占用空间",
+      "category": "system",
+      "options": [
+        {
+          "name": "-h",
+          "summary": "人类可读",
+          "requiresValue": false
+        },
+        {
+          "name": "-s",
+          "summary": "仅汇总",
+          "requiresValue": false
+        },
+        {
+          "name": "-a",
+          "summary": "包含文件",
+          "requiresValue": false
+        },
+        {
+          "name": "-c",
+          "summary": "显示总计",
+          "requiresValue": false
+        },
+        {
+          "name": "-d",
+          "summary": "最大深度",
+          "requiresValue": true,
+          "valueType": "number"
+        },
+        {
+          "name": "--max-depth",
+          "summary": "最大深度",
+          "requiresValue": true,
+          "valueType": "number"
+        },
+        {
+          "name": "-x",
+          "summary": "不跨文件系统",
+          "requiresValue": false
+        },
+        {
+          "name": "-L",
+          "summary": "跟随符号链接",
+          "requiresValue": false
+        },
+        {
+          "name": "--exclude",
+          "summary": "排除模式",
+          "requiresValue": true,
+          "valueType": "custom"
+        }
+      ],
+      "arguments": [
+        {
+          "name": "path",
+          "summary": "目录或文件",
+          "valueType": "directory",
+          "repeatable": true
+        }
+      ]
+    },
+    {
+      "name": "mount",
+      "summary": "挂载文件系统",
+      "category": "system",
+      "options": [
+        {
+          "name": "-t",
+          "summary": "文件系统类型",
+          "requiresValue": true,
+          "valueType": "enumeration",
+          "values": [
+            {
+              "value": "ext4",
+              "summary": "ext4"
+            },
+            {
+              "value": "xfs",
+              "summary": "XFS"
+            },
+            {
+              "value": "nfs",
+              "summary": "NFS"
+            },
+            {
+              "value": "cifs",
+              "summary": "SMB/CIFS"
+            },
+            {
+              "value": "tmpfs",
+              "summary": "tmpfs"
+            },
+            {
+              "value": "iso9660",
+              "summary": "ISO"
+            }
+          ]
+        },
+        {
+          "name": "-o",
+          "summary": "挂载选项",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "-r",
+          "summary": "只读挂载",
+          "requiresValue": false
+        },
+        {
+          "name": "-w",
+          "summary": "读写挂载",
+          "requiresValue": false
+        },
+        {
+          "name": "-a",
+          "summary": "挂载 fstab 全部",
+          "requiresValue": false
+        },
+        {
+          "name": "-n",
+          "summary": "不写 mtab",
+          "requiresValue": false
+        },
+        {
+          "name": "-v",
+          "summary": "详细输出",
+          "requiresValue": false
+        },
+        {
+          "name": "--bind",
+          "summary": "绑定挂载",
+          "requiresValue": false
+        },
+        {
+          "name": "--move",
+          "summary": "移动挂载点",
+          "requiresValue": false
+        },
+        {
+          "name": "--make-rprivate",
+          "summary": "递归私有传播",
+          "requiresValue": false
+        }
+      ],
+      "arguments": [
+        {
+          "name": "device",
+          "summary": "设备或远程路径",
+          "valueType": "file",
+          "repeatable": false
+        },
+        {
+          "name": "mountpoint",
+          "summary": "挂载点",
+          "valueType": "directory",
+          "repeatable": false
+        }
+      ]
+    },
+    {
+      "name": "umount",
+      "summary": "卸载文件系统",
+      "category": "system",
+      "options": [
+        {
+          "name": "-f",
+          "summary": "强制卸载",
+          "requiresValue": false
+        },
+        {
+          "name": "-l",
+          "summary": "延迟卸载",
+          "requiresValue": false
+        },
+        {
+          "name": "-n",
+          "summary": "不写 mtab",
+          "requiresValue": false
+        },
+        {
+          "name": "-r",
+          "summary": "失败时只读重挂",
+          "requiresValue": false
+        },
+        {
+          "name": "-v",
+          "summary": "详细输出",
+          "requiresValue": false
+        },
+        {
+          "name": "-a",
+          "summary": "卸载 fstab 全部",
+          "requiresValue": false
+        },
+        {
+          "name": "-t",
+          "summary": "按类型过滤",
+          "requiresValue": true,
+          "valueType": "custom"
+        }
+      ],
+      "arguments": [
+        {
+          "name": "mountpoint",
+          "summary": "挂载点或设备",
+          "valueType": "directory",
+          "repeatable": true
+        }
+      ]
+    },
+    {
+      "name": "ls",
+      "summary": "列出目录内容",
+      "category": "basic",
+      "options": [
+        {
+          "name": "-l",
+          "summary": "长格式",
+          "requiresValue": false
+        },
+        {
+          "name": "-a",
+          "summary": "包含隐藏文件",
+          "requiresValue": false
+        },
+        {
+          "name": "-A",
+          "summary": "包含隐藏文件但不含 . 与 ..",
+          "requiresValue": false
+        },
+        {
+          "name": "-h",
+          "summary": "人类可读大小",
+          "requiresValue": false
+        },
+        {
+          "name": "-R",
+          "summary": "递归列出",
+          "requiresValue": false
+        },
+        {
+          "name": "-t",
+          "summary": "按修改时间排序",
+          "requiresValue": false
+        },
+        {
+          "name": "-S",
+          "summary": "按大小排序",
+          "requiresValue": false
+        },
+        {
+          "name": "-r",
+          "summary": "反向排序",
+          "requiresValue": false
+        },
+        {
+          "name": "-F",
+          "summary": "追加类型标识",
+          "requiresValue": false
+        },
+        {
+          "name": "-d",
+          "summary": "列出目录本身",
+          "requiresValue": false
+        },
+        {
+          "name": "-1",
+          "summary": "每行一个",
+          "requiresValue": false
+        },
+        {
+          "name": "-G",
+          "summary": "彩色输出",
+          "requiresValue": false
+        },
+        {
+          "name": "-i",
+          "summary": "显示 inode",
+          "requiresValue": false
+        },
+        {
+          "name": "-n",
+          "summary": "数字形式 UID/GID",
+          "requiresValue": false
+        },
+        {
+          "name": "-u",
+          "summary": "按访问时间",
+          "requiresValue": false
+        },
+        {
+          "name": "-c",
+          "summary": "按状态变更时间",
+          "requiresValue": false
+        },
+        {
+          "name": "-X",
+          "summary": "按扩展名排序",
+          "requiresValue": false
+        },
+        {
+          "name": "-Z",
+          "summary": "显示 SELinux 上下文",
+          "requiresValue": false
+        },
+        {
+          "name": "--color",
+          "summary": "着色策略",
+          "requiresValue": true,
+          "valueType": "enumeration",
+          "values": [
+            {
+              "value": "always",
+              "summary": "始终着色"
+            },
+            {
+              "value": "auto",
+              "summary": "自动"
+            },
+            {
+              "value": "never",
+              "summary": "不着色"
+            }
+          ]
+        },
+        {
+          "name": "--group-directories-first",
+          "summary": "目录优先",
+          "requiresValue": false
+        }
+      ],
+      "arguments": [
+        {
+          "name": "path",
+          "summary": "文件或目录",
+          "valueType": "file",
+          "repeatable": true
+        }
+      ]
+    },
+    {
+      "name": "cp",
+      "summary": "复制文件或目录",
+      "category": "basic",
+      "options": [
+        {
+          "name": "-r",
+          "summary": "递归复制目录",
+          "requiresValue": false
+        },
+        {
+          "name": "-R",
+          "summary": "递归复制目录",
+          "requiresValue": false
+        },
+        {
+          "name": "-p",
+          "summary": "保留属性",
+          "requiresValue": false
+        },
+        {
+          "name": "-f",
+          "summary": "强制覆盖",
+          "requiresValue": false
+        },
+        {
+          "name": "-i",
+          "summary": "覆盖前询问",
+          "requiresValue": false
+        },
+        {
+          "name": "-u",
+          "summary": "仅复制更新的文件",
+          "requiresValue": false
+        },
+        {
+          "name": "-v",
+          "summary": "显示过程",
+          "requiresValue": false
+        },
+        {
+          "name": "-a",
+          "summary": "归档模式",
+          "requiresValue": false
+        },
+        {
+          "name": "-L",
+          "summary": "跟随符号链接",
+          "requiresValue": false
+        },
+        {
+          "name": "-P",
+          "summary": "不跟随符号链接",
+          "requiresValue": false
+        },
+        {
+          "name": "-t",
+          "summary": "目标目录",
+          "requiresValue": true,
+          "valueType": "directory"
+        },
+        {
+          "name": "--preserve",
+          "summary": "保留指定属性",
+          "requiresValue": true,
+          "valueType": "custom"
+        }
+      ],
+      "arguments": [
+        {
+          "name": "source",
+          "summary": "源文件/目录",
+          "valueType": "file",
+          "repeatable": true
+        },
+        {
+          "name": "destination",
+          "summary": "目标",
+          "valueType": "file",
+          "repeatable": false
+        }
+      ]
+    },
+    {
+      "name": "mv",
+      "summary": "移动或重命名文件",
+      "category": "basic",
+      "options": [
+        {
+          "name": "-f",
+          "summary": "强制覆盖",
+          "requiresValue": false
+        },
+        {
+          "name": "-i",
+          "summary": "覆盖前询问",
+          "requiresValue": false
+        },
+        {
+          "name": "-u",
+          "summary": "仅移动更新的文件",
+          "requiresValue": false
+        },
+        {
+          "name": "-v",
+          "summary": "显示过程",
+          "requiresValue": false
+        },
+        {
+          "name": "-n",
+          "summary": "不覆盖已存在文件",
+          "requiresValue": false
+        },
+        {
+          "name": "-t",
+          "summary": "目标目录",
+          "requiresValue": true,
+          "valueType": "directory"
+        }
+      ],
+      "arguments": [
+        {
+          "name": "source",
+          "summary": "源文件/目录",
+          "valueType": "file",
+          "repeatable": true
+        },
+        {
+          "name": "destination",
+          "summary": "目标",
+          "valueType": "file",
+          "repeatable": false
+        }
+      ]
+    },
+    {
+      "name": "rm",
+      "summary": "删除文件或目录",
+      "category": "basic",
+      "options": [
+        {
+          "name": "-r",
+          "summary": "递归删除目录",
+          "requiresValue": false
+        },
+        {
+          "name": "-R",
+          "summary": "递归删除目录",
+          "requiresValue": false
+        },
+        {
+          "name": "-f",
+          "summary": "强制删除",
+          "requiresValue": false
+        },
+        {
+          "name": "-i",
+          "summary": "删除前询问",
+          "requiresValue": false
+        },
+        {
+          "name": "-v",
+          "summary": "显示过程",
+          "requiresValue": false
+        },
+        {
+          "name": "-d",
+          "summary": "删除空目录",
+          "requiresValue": false
+        },
+        {
+          "name": "--preserve-root",
+          "summary": "保护根目录",
+          "requiresValue": false
+        }
+      ],
+      "arguments": [
+        {
+          "name": "path",
+          "summary": "要删除的文件/目录",
+          "valueType": "file",
+          "repeatable": true
+        }
+      ]
+    },
+    {
+      "name": "find",
+      "summary": "按条件查找文件",
+      "category": "basic",
+      "options": [
+        {
+          "name": "-name",
+          "summary": "按名称匹配",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "-iname",
+          "summary": "忽略大小写名称匹配",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "-type",
+          "summary": "文件类型",
+          "requiresValue": true,
+          "valueType": "enumeration",
+          "values": [
+            {
+              "value": "f",
+              "summary": "普通文件"
+            },
+            {
+              "value": "d",
+              "summary": "目录"
+            },
+            {
+              "value": "l",
+              "summary": "符号链接"
+            },
+            {
+              "value": "s",
+              "summary": "套接字"
+            },
+            {
+              "value": "p",
+              "summary": "管道"
+            }
+          ]
+        },
+        {
+          "name": "-size",
+          "summary": "按大小匹配",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "-mtime",
+          "summary": "按修改天数匹配",
+          "requiresValue": true,
+          "valueType": "number"
+        },
+        {
+          "name": "-maxdepth",
+          "summary": "最大深度",
+          "requiresValue": true,
+          "valueType": "number"
+        },
+        {
+          "name": "-mindepth",
+          "summary": "最小深度",
+          "requiresValue": true,
+          "valueType": "number"
+        },
+        {
+          "name": "-user",
+          "summary": "按属主过滤",
+          "requiresValue": true,
+          "valueType": "username"
+        },
+        {
+          "name": "-group",
+          "summary": "按属组过滤",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "-perm",
+          "summary": "按权限匹配",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "-newer",
+          "summary": "比指定文件新",
+          "requiresValue": true,
+          "valueType": "file"
+        },
+        {
+          "name": "-exec",
+          "summary": "对结果执行命令",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "-delete",
+          "summary": "删除命中项",
+          "requiresValue": false
+        },
+        {
+          "name": "-print",
+          "summary": "输出命中项",
+          "requiresValue": false
+        }
+      ],
+      "arguments": [
+        {
+          "name": "path",
+          "summary": "搜索起点",
+          "valueType": "directory",
+          "repeatable": true
+        }
+      ]
+    },
+    {
+      "name": "grep",
+      "summary": "文本搜索",
+      "category": "basic",
+      "options": [
+        {
+          "name": "-r",
+          "summary": "递归搜索目录",
+          "requiresValue": false
+        },
+        {
+          "name": "-R",
+          "summary": "递归并跟随符号链接",
+          "requiresValue": false
+        },
+        {
+          "name": "-i",
+          "summary": "忽略大小写",
+          "requiresValue": false
+        },
+        {
+          "name": "-n",
+          "summary": "显示行号",
+          "requiresValue": false
+        },
+        {
+          "name": "-v",
+          "summary": "反向匹配",
+          "requiresValue": false
+        },
+        {
+          "name": "-E",
+          "summary": "扩展正则",
+          "requiresValue": false
+        },
+        {
+          "name": "-F",
+          "summary": "固定字符串",
+          "requiresValue": false
+        },
+        {
+          "name": "-c",
+          "summary": "统计命中行数",
+          "requiresValue": false
+        },
+        {
+          "name": "-l",
+          "summary": "只列文件名",
+          "requiresValue": false
+        },
+        {
+          "name": "-L",
+          "summary": "只列未命中文件",
+          "requiresValue": false
+        },
+        {
+          "name": "-w",
+          "summary": "全词匹配",
+          "requiresValue": false
+        },
+        {
+          "name": "-o",
+          "summary": "只输出命中部分",
+          "requiresValue": false
+        },
+        {
+          "name": "-A",
+          "summary": "命中后 N 行",
+          "requiresValue": true,
+          "valueType": "number"
+        },
+        {
+          "name": "-B",
+          "summary": "命中前 N 行",
+          "requiresValue": true,
+          "valueType": "number"
+        },
+        {
+          "name": "-C",
+          "summary": "命中前后 N 行",
+          "requiresValue": true,
+          "valueType": "number"
+        },
+        {
+          "name": "-e",
+          "summary": "指定模式",
+          "requiresValue": true,
+          "valueType": "custom",
+          "repeatable": true
+        },
+        {
+          "name": "-f",
+          "summary": "从文件读取模式",
+          "requiresValue": true,
+          "valueType": "file"
+        },
+        {
+          "name": "--include",
+          "summary": "包含文件模式",
+          "requiresValue": true,
+          "valueType": "file"
+        },
+        {
+          "name": "--exclude",
+          "summary": "排除文件模式",
+          "requiresValue": true,
+          "valueType": "file"
+        },
+        {
+          "name": "--exclude-dir",
+          "summary": "排除目录",
+          "requiresValue": true,
+          "valueType": "directory"
+        }
+      ],
+      "arguments": [
+        {
+          "name": "pattern",
+          "summary": "搜索模式",
+          "valueType": "custom",
+          "repeatable": false
+        },
+        {
+          "name": "path",
+          "summary": "文件或目录",
+          "valueType": "file",
+          "repeatable": true
+        }
+      ]
+    },
+    {
+      "name": "sed",
+      "summary": "流式文本编辑",
+      "category": "basic",
+      "options": [
+        {
+          "name": "-i",
+          "summary": "原地修改",
+          "requiresValue": false
+        },
+        {
+          "name": "-e",
+          "summary": "追加脚本",
+          "requiresValue": true,
+          "valueType": "custom",
+          "repeatable": true
+        },
+        {
+          "name": "-n",
+          "summary": "不自动输出",
+          "requiresValue": false
+        },
+        {
+          "name": "-E",
+          "summary": "扩展正则",
+          "requiresValue": false
+        },
+        {
+          "name": "-r",
+          "summary": "扩展正则",
+          "requiresValue": false
+        },
+        {
+          "name": "-f",
+          "summary": "脚本文件",
+          "requiresValue": true,
+          "valueType": "file"
+        },
+        {
+          "name": "-z",
+          "summary": "以 NUL 分隔",
+          "requiresValue": false
+        }
+      ],
+      "arguments": [
+        {
+          "name": "script",
+          "summary": "编辑脚本",
+          "valueType": "custom",
+          "repeatable": false
+        },
+        {
+          "name": "file",
+          "summary": "输入文件",
+          "valueType": "file",
+          "repeatable": true
+        }
+      ]
+    },
+    {
+      "name": "awk",
+      "summary": "文本处理与报表",
+      "category": "basic",
+      "options": [
+        {
+          "name": "-F",
+          "summary": "字段分隔符",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "-f",
+          "summary": "程序文件",
+          "requiresValue": true,
+          "valueType": "file"
+        },
+        {
+          "name": "-v",
+          "summary": "变量赋值",
+          "requiresValue": true,
+          "valueType": "custom",
+          "repeatable": true
+        },
+        {
+          "name": "--posix",
+          "summary": "POSIX 模式",
+          "requiresValue": false
+        }
+      ],
+      "arguments": [
+        {
+          "name": "program",
+          "summary": "awk 程序",
+          "valueType": "custom",
+          "repeatable": false
+        },
+        {
+          "name": "file",
+          "summary": "输入文件",
+          "valueType": "file",
+          "repeatable": true
+        }
+      ]
+    },
+    {
+      "name": "tar",
+      "summary": "归档打包/解包",
+      "category": "basic",
+      "options": [
+        {
+          "name": "-C",
+          "summary": "切换目录",
+          "requiresValue": true,
+          "valueType": "directory"
+        },
+        {
+          "name": "-x",
+          "summary": "解包",
+          "requiresValue": false
+        },
+        {
+          "name": "-c",
+          "summary": "创建归档",
+          "requiresValue": false
+        },
+        {
+          "name": "-z",
+          "summary": "gzip",
+          "requiresValue": false
+        },
+        {
+          "name": "-j",
+          "summary": "bzip2",
+          "requiresValue": false
+        },
+        {
+          "name": "-J",
+          "summary": "xz",
+          "requiresValue": false
+        },
+        {
+          "name": "-v",
+          "summary": "显示过程",
+          "requiresValue": false
+        },
+        {
+          "name": "-f",
+          "summary": "归档文件",
+          "requiresValue": true,
+          "valueType": "file"
+        },
+        {
+          "name": "-t",
+          "summary": "列出内容",
+          "requiresValue": false
+        },
+        {
+          "name": "-p",
+          "summary": "保留权限",
+          "requiresValue": false
+        },
+        {
+          "name": "-P",
+          "summary": "保留绝对路径",
+          "requiresValue": false
+        },
+        {
+          "name": "--exclude",
+          "summary": "排除模式",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "--strip-components",
+          "summary": "剥离路径层数",
+          "requiresValue": true,
+          "valueType": "number"
+        }
+      ],
+      "arguments": [
+        {
+          "name": "file",
+          "summary": "归档文件或成员",
+          "valueType": "file",
+          "repeatable": true
+        }
+      ]
+    },
+    {
+      "name": "gzip",
+      "summary": "gzip 压缩/解压",
+      "category": "basic",
+      "options": [
+        {
+          "name": "-d",
+          "summary": "解压",
+          "requiresValue": false
+        },
+        {
+          "name": "-c",
+          "summary": "输出到标准输出",
+          "requiresValue": false
+        },
+        {
+          "name": "-f",
+          "summary": "强制",
+          "requiresValue": false
+        },
+        {
+          "name": "-k",
+          "summary": "保留原文件",
+          "requiresValue": false
+        },
+        {
+          "name": "-l",
+          "summary": "列出压缩信息",
+          "requiresValue": false
+        },
+        {
+          "name": "-r",
+          "summary": "递归处理目录",
+          "requiresValue": false
+        },
+        {
+          "name": "-t",
+          "summary": "测试压缩文件",
+          "requiresValue": false
+        },
+        {
+          "name": "-v",
+          "summary": "详细输出",
+          "requiresValue": false
+        },
+        {
+          "name": "-1",
+          "summary": "最快压缩",
+          "requiresValue": false,
+          "combinable": false
+        },
+        {
+          "name": "-9",
+          "summary": "最高压缩",
+          "requiresValue": false,
+          "combinable": false
+        },
+        {
+          "name": "--best",
+          "summary": "最高压缩",
+          "requiresValue": false
+        },
+        {
+          "name": "--fast",
+          "summary": "最快压缩",
+          "requiresValue": false
+        }
+      ],
+      "arguments": [
+        {
+          "name": "file",
+          "summary": "压缩文件",
+          "valueType": "file",
+          "repeatable": true
+        }
+      ]
+    },
+    {
+      "name": "chmod",
+      "summary": "修改文件权限",
+      "category": "basic",
+      "options": [
+        {
+          "name": "-R",
+          "summary": "递归处理",
+          "requiresValue": false
+        },
+        {
+          "name": "-v",
+          "summary": "显示过程",
+          "requiresValue": false
+        },
+        {
+          "name": "-c",
+          "summary": "仅显示变更",
+          "requiresValue": false
+        },
+        {
+          "name": "-f",
+          "summary": "忽略错误",
+          "requiresValue": false
+        },
+        {
+          "name": "--reference",
+          "summary": "参照文件权限",
+          "requiresValue": true,
+          "valueType": "file"
+        }
+      ],
+      "arguments": [
+        {
+          "name": "mode",
+          "summary": "权限模式（如 755 / +x）",
+          "valueType": "custom",
+          "repeatable": false
+        },
+        {
+          "name": "path",
+          "summary": "文件或目录",
+          "valueType": "file",
+          "repeatable": true
+        }
+      ]
+    },
+    {
+      "name": "chown",
+      "summary": "修改文件属主/属组",
+      "category": "basic",
+      "options": [
+        {
+          "name": "-R",
+          "summary": "递归处理",
+          "requiresValue": false
+        },
+        {
+          "name": "-v",
+          "summary": "显示过程",
+          "requiresValue": false
+        },
+        {
+          "name": "-c",
+          "summary": "仅显示变更",
+          "requiresValue": false
+        },
+        {
+          "name": "-f",
+          "summary": "忽略错误",
+          "requiresValue": false
+        },
+        {
+          "name": "-h",
+          "summary": "修改符号链接本身",
+          "requiresValue": false
+        },
+        {
+          "name": "--reference",
+          "summary": "参照文件",
+          "requiresValue": true,
+          "valueType": "file"
+        }
+      ],
+      "arguments": [
+        {
+          "name": "owner",
+          "summary": "属主:属组",
+          "valueType": "custom",
+          "repeatable": false
+        },
+        {
+          "name": "path",
+          "summary": "文件或目录",
+          "valueType": "file",
+          "repeatable": true
+        }
+      ]
+    },
+    {
+      "name": "docker",
+      "summary": "Docker 容器管理",
+      "category": "devops",
+      "options": [
+        {
+          "name": "-H",
+          "summary": "Docker 守护进程地址",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "--context",
+          "summary": "上下文",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "-D",
+          "summary": "调试模式",
+          "requiresValue": false
+        },
+        {
+          "name": "--log-level",
+          "summary": "日志级别",
+          "requiresValue": true,
+          "valueType": "enumeration",
+          "values": [
+            {
+              "value": "debug",
+              "summary": "调试"
+            },
+            {
+              "value": "info",
+              "summary": "信息"
+            },
+            {
+              "value": "warn",
+              "summary": "警告"
+            },
+            {
+              "value": "error",
+              "summary": "错误"
+            }
+          ]
+        },
+        {
+          "name": "--version",
+          "summary": "版本",
+          "requiresValue": false
+        },
+        {
+          "name": "--help",
+          "summary": "帮助",
+          "requiresValue": false
+        }
+      ],
+      "subcommands": [
+        {
+          "name": "ps",
+          "summary": "列出容器",
+          "options": [
+            {
+              "name": "-a",
+              "summary": "包含已停止",
+              "requiresValue": false
+            },
+            {
+              "name": "-q",
+              "summary": "仅 ID",
+              "requiresValue": false
+            },
+            {
+              "name": "-l",
+              "summary": "最近创建",
+              "requiresValue": false
+            },
+            {
+              "name": "-s",
+              "summary": "显示大小",
+              "requiresValue": false
+            },
+            {
+              "name": "--no-trunc",
+              "summary": "不截断",
+              "requiresValue": false
+            },
+            {
+              "name": "--format",
+              "summary": "格式化输出",
+              "requiresValue": true,
+              "valueType": "custom"
+            },
+            {
+              "name": "-f",
+              "summary": "过滤条件",
+              "requiresValue": true,
+              "valueType": "custom"
+            },
+            {
+              "name": "--filter",
+              "summary": "过滤条件",
+              "requiresValue": true,
+              "valueType": "custom"
+            }
+          ],
+          "arguments": []
+        },
+        {
+          "name": "images",
+          "summary": "列出镜像",
+          "options": [
+            {
+              "name": "-a",
+              "summary": "全部镜像",
+              "requiresValue": false
+            },
+            {
+              "name": "-q",
+              "summary": "仅 ID",
+              "requiresValue": false
+            },
+            {
+              "name": "--format",
+              "summary": "格式化输出",
+              "requiresValue": true,
+              "valueType": "custom"
+            },
+            {
+              "name": "--filter",
+              "summary": "过滤条件",
+              "requiresValue": true,
+              "valueType": "custom"
+            }
+          ],
+          "arguments": []
+        },
+        {
+          "name": "logs",
+          "summary": "查看容器日志",
+          "options": [
+            {
+              "name": "-f",
+              "summary": "持续输出",
+              "requiresValue": false
+            },
+            {
+              "name": "--tail",
+              "summary": "显示末尾行数",
+              "requiresValue": true,
+              "valueType": "number"
+            },
+            {
+              "name": "--since",
+              "summary": "起始时间",
+              "requiresValue": true,
+              "valueType": "custom"
+            },
+            {
+              "name": "-t",
+              "summary": "显示时间戳",
+              "requiresValue": false
+            }
+          ],
+          "arguments": [
+            {
+              "name": "container",
+              "summary": "容器名/ID",
+              "valueType": "container",
+              "repeatable": false
+            }
+          ]
+        },
+        {
+          "name": "exec",
+          "summary": "在容器内执行命令",
+          "options": [
+            {
+              "name": "-i",
+              "summary": "交互输入",
+              "requiresValue": false
+            },
+            {
+              "name": "-t",
+              "summary": "分配 TTY",
+              "requiresValue": false
+            },
+            {
+              "name": "-d",
+              "summary": "后台执行",
+              "requiresValue": false
+            },
+            {
+              "name": "-u",
+              "summary": "用户",
+              "requiresValue": true,
+              "valueType": "username"
+            },
+            {
+              "name": "-w",
+              "summary": "工作目录",
+              "requiresValue": true,
+              "valueType": "directory"
+            },
+            {
+              "name": "-e",
+              "summary": "环境变量",
+              "requiresValue": true,
+              "valueType": "custom",
+              "repeatable": true
+            }
+          ],
+          "arguments": [
+            {
+              "name": "container",
+              "summary": "容器名/ID",
+              "valueType": "container",
+              "repeatable": false
+            },
+            {
+              "name": "command",
+              "summary": "命令与参数",
+              "valueType": "custom",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "start",
+          "summary": "启动容器",
+          "options": [
+            {
+              "name": "-i",
+              "summary": "附加输入",
+              "requiresValue": false
+            }
+          ],
+          "arguments": [
+            {
+              "name": "container",
+              "summary": "容器名/ID",
+              "valueType": "container",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "stop",
+          "summary": "停止容器",
+          "options": [
+            {
+              "name": "-t",
+              "summary": "超时秒数",
+              "requiresValue": true,
+              "valueType": "number"
+            }
+          ],
+          "arguments": [
+            {
+              "name": "container",
+              "summary": "容器名/ID",
+              "valueType": "container",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "restart",
+          "summary": "重启容器",
+          "options": [
+            {
+              "name": "-t",
+              "summary": "超时秒数",
+              "requiresValue": true,
+              "valueType": "number"
+            }
+          ],
+          "arguments": [
+            {
+              "name": "container",
+              "summary": "容器名/ID",
+              "valueType": "container",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "rm",
+          "summary": "删除容器",
+          "options": [
+            {
+              "name": "-f",
+              "summary": "强制删除",
+              "requiresValue": false
+            },
+            {
+              "name": "-v",
+              "summary": "同时删除卷",
+              "requiresValue": false
+            }
+          ],
+          "arguments": [
+            {
+              "name": "container",
+              "summary": "容器名/ID",
+              "valueType": "container",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "rmi",
+          "summary": "删除镜像",
+          "options": [
+            {
+              "name": "-f",
+              "summary": "强制删除",
+              "requiresValue": false
+            }
+          ],
+          "arguments": [
+            {
+              "name": "image",
+              "summary": "镜像名/ID",
+              "valueType": "image",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "inspect",
+          "summary": "查看容器/镜像详情",
+          "options": [
+            {
+              "name": "--format",
+              "summary": "格式化输出",
+              "requiresValue": true,
+              "valueType": "custom"
+            }
+          ],
+          "arguments": [
+            {
+              "name": "target",
+              "summary": "容器或镜像",
+              "valueType": "container",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "pull",
+          "summary": "拉取镜像",
+          "options": [],
+          "arguments": [
+            {
+              "name": "image",
+              "summary": "镜像名",
+              "valueType": "image",
+              "repeatable": false
+            }
+          ]
+        },
+        {
+          "name": "push",
+          "summary": "推送镜像",
+          "options": [],
+          "arguments": [
+            {
+              "name": "image",
+              "summary": "镜像名",
+              "valueType": "image",
+              "repeatable": false
+            }
+          ]
+        },
+        {
+          "name": "build",
+          "summary": "构建镜像",
+          "options": [
+            {
+              "name": "-t",
+              "summary": "镜像标签",
+              "requiresValue": true,
+              "valueType": "custom"
+            },
+            {
+              "name": "-f",
+              "summary": "Dockerfile",
+              "requiresValue": true,
+              "valueType": "file"
+            },
+            {
+              "name": "--no-cache",
+              "summary": "不使用缓存",
+              "requiresValue": false
+            },
+            {
+              "name": "--build-arg",
+              "summary": "构建参数",
+              "requiresValue": true,
+              "valueType": "custom",
+              "repeatable": true
+            }
+          ],
+          "arguments": [
+            {
+              "name": "path",
+              "summary": "构建上下文",
+              "valueType": "directory",
+              "repeatable": false
+            }
+          ]
+        },
+        {
+          "name": "run",
+          "summary": "运行容器",
+          "options": [
+            {
+              "name": "-d",
+              "summary": "后台运行",
+              "requiresValue": false
+            },
+            {
+              "name": "-i",
+              "summary": "交互输入",
+              "requiresValue": false
+            },
+            {
+              "name": "-t",
+              "summary": "分配 TTY",
+              "requiresValue": false
+            },
+            {
+              "name": "--rm",
+              "summary": "退出后删除",
+              "requiresValue": false
+            },
+            {
+              "name": "--name",
+              "summary": "容器名",
+              "requiresValue": true,
+              "valueType": "custom"
+            },
+            {
+              "name": "-p",
+              "summary": "端口映射",
+              "requiresValue": true,
+              "valueType": "custom",
+              "repeatable": true
+            },
+            {
+              "name": "-v",
+              "summary": "卷/目录映射",
+              "requiresValue": true,
+              "valueType": "directory",
+              "repeatable": true
+            },
+            {
+              "name": "-e",
+              "summary": "环境变量",
+              "requiresValue": true,
+              "valueType": "custom",
+              "repeatable": true
+            },
+            {
+              "name": "--network",
+              "summary": "网络",
+              "requiresValue": true,
+              "valueType": "custom"
+            },
+            {
+              "name": "-w",
+              "summary": "工作目录",
+              "requiresValue": true,
+              "valueType": "directory"
+            },
+            {
+              "name": "-u",
+              "summary": "用户",
+              "requiresValue": true,
+              "valueType": "username"
+            }
+          ],
+          "arguments": [
+            {
+              "name": "image",
+              "summary": "镜像名",
+              "valueType": "image",
+              "repeatable": false
+            },
+            {
+              "name": "command",
+              "summary": "命令与参数",
+              "valueType": "custom",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "stats",
+          "summary": "容器资源统计",
+          "options": [
+            {
+              "name": "--no-stream",
+              "summary": "只输出一次",
+              "requiresValue": false
+            },
+            {
+              "name": "-a",
+              "summary": "全部容器",
+              "requiresValue": false
+            }
+          ],
+          "arguments": []
+        },
+        {
+          "name": "compose",
+          "summary": "Docker Compose",
+          "options": [
+            {
+              "name": "-f",
+              "summary": "Compose 文件",
+              "requiresValue": true,
+              "valueType": "file"
+            }
+          ],
+          "arguments": []
+        },
+        {
+          "name": "version",
+          "summary": "显示版本",
+          "options": [],
+          "arguments": []
+        }
+      ]
+    },
+    {
+      "name": "podman",
+      "summary": "Podman 容器管理（无守护进程）",
+      "category": "devops",
+      "options": [
+        {
+          "name": "--context",
+          "summary": "上下文",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "--log-level",
+          "summary": "日志级别",
+          "requiresValue": true,
+          "valueType": "enumeration",
+          "values": [
+            {
+              "value": "debug",
+              "summary": "调试"
+            },
+            {
+              "value": "info",
+              "summary": "信息"
+            },
+            {
+              "value": "warn",
+              "summary": "警告"
+            },
+            {
+              "value": "error",
+              "summary": "错误"
+            }
+          ]
+        },
+        {
+          "name": "--version",
+          "summary": "版本",
+          "requiresValue": false
+        }
+      ],
+      "subcommands": [
+        {
+          "name": "ps",
+          "summary": "列出容器",
+          "options": [
+            {
+              "name": "-a",
+              "summary": "包含已停止",
+              "requiresValue": false
+            },
+            {
+              "name": "-q",
+              "summary": "仅 ID",
+              "requiresValue": false
+            },
+            {
+              "name": "--format",
+              "summary": "格式化输出",
+              "requiresValue": true,
+              "valueType": "custom"
+            }
+          ],
+          "arguments": []
+        },
+        {
+          "name": "images",
+          "summary": "列出镜像",
+          "options": [
+            {
+              "name": "-a",
+              "summary": "全部镜像",
+              "requiresValue": false
+            },
+            {
+              "name": "-q",
+              "summary": "仅 ID",
+              "requiresValue": false
+            }
+          ],
+          "arguments": []
+        },
+        {
+          "name": "logs",
+          "summary": "查看日志",
+          "options": [
+            {
+              "name": "-f",
+              "summary": "持续输出",
+              "requiresValue": false
+            },
+            {
+              "name": "--tail",
+              "summary": "末尾行数",
+              "requiresValue": true,
+              "valueType": "number"
+            }
+          ],
+          "arguments": [
+            {
+              "name": "container",
+              "summary": "容器名/ID",
+              "valueType": "container",
+              "repeatable": false
+            }
+          ]
+        },
+        {
+          "name": "run",
+          "summary": "运行容器",
+          "options": [
+            {
+              "name": "-d",
+              "summary": "后台运行",
+              "requiresValue": false
+            },
+            {
+              "name": "-i",
+              "summary": "交互",
+              "requiresValue": false
+            },
+            {
+              "name": "-t",
+              "summary": "TTY",
+              "requiresValue": false
+            },
+            {
+              "name": "--rm",
+              "summary": "退出后删除",
+              "requiresValue": false
+            },
+            {
+              "name": "--name",
+              "summary": "容器名",
+              "requiresValue": true,
+              "valueType": "custom"
+            },
+            {
+              "name": "-p",
+              "summary": "端口映射",
+              "requiresValue": true,
+              "valueType": "custom"
+            },
+            {
+              "name": "-v",
+              "summary": "卷映射",
+              "requiresValue": true,
+              "valueType": "directory"
+            },
+            {
+              "name": "-e",
+              "summary": "环境变量",
+              "requiresValue": true,
+              "valueType": "custom",
+              "repeatable": true
+            }
+          ],
+          "arguments": [
+            {
+              "name": "image",
+              "summary": "镜像名",
+              "valueType": "image",
+              "repeatable": false
+            },
+            {
+              "name": "command",
+              "summary": "命令与参数",
+              "valueType": "custom",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "exec",
+          "summary": "在容器内执行",
+          "options": [
+            {
+              "name": "-i",
+              "summary": "交互",
+              "requiresValue": false
+            },
+            {
+              "name": "-t",
+              "summary": "TTY",
+              "requiresValue": false
+            },
+            {
+              "name": "-u",
+              "summary": "用户",
+              "requiresValue": true,
+              "valueType": "username"
+            }
+          ],
+          "arguments": [
+            {
+              "name": "container",
+              "summary": "容器名/ID",
+              "valueType": "container",
+              "repeatable": false
+            },
+            {
+              "name": "command",
+              "summary": "命令与参数",
+              "valueType": "custom",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "start",
+          "summary": "启动容器",
+          "options": [],
+          "arguments": [
+            {
+              "name": "container",
+              "summary": "容器名/ID",
+              "valueType": "container",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "stop",
+          "summary": "停止容器",
+          "options": [],
+          "arguments": [
+            {
+              "name": "container",
+              "summary": "容器名/ID",
+              "valueType": "container",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "rm",
+          "summary": "删除容器",
+          "options": [
+            {
+              "name": "-f",
+              "summary": "强制删除",
+              "requiresValue": false
+            }
+          ],
+          "arguments": [
+            {
+              "name": "container",
+              "summary": "容器名/ID",
+              "valueType": "container",
+              "repeatable": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "kubectl",
+      "summary": "Kubernetes 集群管理",
+      "category": "devops",
+      "requires_remote_validation": true,
+      "options": [
+        {
+          "name": "-n",
+          "summary": "命名空间",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "--namespace",
+          "summary": "命名空间",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "-o",
+          "summary": "输出格式",
+          "requiresValue": true,
+          "valueType": "enumeration",
+          "values": [
+            {
+              "value": "wide",
+              "summary": "宽表"
+            },
+            {
+              "value": "yaml",
+              "summary": "YAML"
+            },
+            {
+              "value": "json",
+              "summary": "JSON"
+            },
+            {
+              "value": "name",
+              "summary": "仅名称"
+            }
+          ]
+        },
+        {
+          "name": "-A",
+          "summary": "全部命名空间",
+          "requiresValue": false
+        },
+        {
+          "name": "--all-namespaces",
+          "summary": "全部命名空间",
+          "requiresValue": false
+        },
+        {
+          "name": "--context",
+          "summary": "上下文",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "--kubeconfig",
+          "summary": "kubeconfig 文件",
+          "requiresValue": true,
+          "valueType": "file"
+        },
+        {
+          "name": "-f",
+          "summary": "资源清单文件",
+          "requiresValue": true,
+          "valueType": "file"
+        },
+        {
+          "name": "-v",
+          "summary": "日志级别",
+          "requiresValue": true,
+          "valueType": "number"
+        }
+      ],
+      "subcommands": [
+        {
+          "name": "get",
+          "summary": "查看资源",
+          "options": [],
+          "arguments": [
+            {
+              "name": "resource",
+              "summary": "资源类型",
+              "valueType": "custom",
+              "repeatable": false
+            },
+            {
+              "name": "name",
+              "summary": "资源名",
+              "valueType": "container",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "describe",
+          "summary": "查看资源详情",
+          "options": [],
+          "arguments": [
+            {
+              "name": "resource",
+              "summary": "资源类型",
+              "valueType": "custom",
+              "repeatable": false
+            },
+            {
+              "name": "name",
+              "summary": "资源名",
+              "valueType": "container",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "logs",
+          "summary": "查看 Pod 日志",
+          "options": [
+            {
+              "name": "-f",
+              "summary": "持续输出",
+              "requiresValue": false
+            },
+            {
+              "name": "--tail",
+              "summary": "末尾行数",
+              "requiresValue": true,
+              "valueType": "number"
+            },
+            {
+              "name": "-c",
+              "summary": "容器名",
+              "requiresValue": true,
+              "valueType": "custom"
+            }
+          ],
+          "arguments": [
+            {
+              "name": "pod",
+              "summary": "Pod 名称",
+              "valueType": "container",
+              "repeatable": false
+            }
+          ]
+        },
+        {
+          "name": "exec",
+          "summary": "在 Pod 内执行命令",
+          "options": [
+            {
+              "name": "-i",
+              "summary": "交互",
+              "requiresValue": false
+            },
+            {
+              "name": "-t",
+              "summary": "TTY",
+              "requiresValue": false
+            },
+            {
+              "name": "-c",
+              "summary": "容器名",
+              "requiresValue": true,
+              "valueType": "custom"
+            }
+          ],
+          "arguments": [
+            {
+              "name": "pod",
+              "summary": "Pod 名称",
+              "valueType": "container",
+              "repeatable": false
+            },
+            {
+              "name": "command",
+              "summary": "命令与参数",
+              "valueType": "custom",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "apply",
+          "summary": "应用清单",
+          "options": [
+            {
+              "name": "-f",
+              "summary": "清单文件",
+              "requiresValue": true,
+              "valueType": "file"
+            }
+          ],
+          "arguments": []
+        },
+        {
+          "name": "delete",
+          "summary": "删除资源",
+          "options": [
+            {
+              "name": "-f",
+              "summary": "清单文件",
+              "requiresValue": true,
+              "valueType": "file"
+            }
+          ],
+          "arguments": [
+            {
+              "name": "resource",
+              "summary": "资源类型",
+              "valueType": "custom",
+              "repeatable": false
+            },
+            {
+              "name": "name",
+              "summary": "资源名",
+              "valueType": "container",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "create",
+          "summary": "创建资源",
+          "options": [
+            {
+              "name": "-f",
+              "summary": "清单文件",
+              "requiresValue": true,
+              "valueType": "file"
+            }
+          ],
+          "arguments": []
+        },
+        {
+          "name": "rollout",
+          "summary": "滚动发布管理",
+          "options": [],
+          "arguments": [
+            {
+              "name": "action",
+              "summary": "status/restart/undo",
+              "valueType": "custom",
+              "repeatable": false
+            }
+          ]
+        },
+        {
+          "name": "config",
+          "summary": "kubeconfig 管理",
+          "options": [],
+          "arguments": [
+            {
+              "name": "action",
+              "summary": "view/use-context/get-contexts",
+              "valueType": "custom",
+              "repeatable": false
+            }
+          ]
+        },
+        {
+          "name": "top",
+          "summary": "资源使用",
+          "options": [],
+          "arguments": [
+            {
+              "name": "resource",
+              "summary": "pod/node",
+              "valueType": "custom",
+              "repeatable": false
+            }
+          ]
+        },
+        {
+          "name": "version",
+          "summary": "显示版本",
+          "options": [],
+          "arguments": []
+        }
+      ]
+    },
+    {
+      "name": "git",
+      "summary": "分布式版本控制",
+      "category": "devops",
+      "options": [
+        {
+          "name": "-C",
+          "summary": "在指定目录执行 git",
+          "requiresValue": true,
+          "valueType": "directory",
+          "combinable": false
+        },
+        {
+          "name": "-c",
+          "summary": "临时配置",
+          "requiresValue": true,
+          "valueType": "custom",
+          "combinable": false
+        },
+        {
+          "name": "--git-dir",
+          "summary": "Git 目录",
+          "requiresValue": true,
+          "valueType": "directory",
+          "combinable": false
+        },
+        {
+          "name": "--work-tree",
+          "summary": "工作树",
+          "requiresValue": true,
+          "valueType": "directory",
+          "combinable": false
+        },
+        {
+          "name": "--no-pager",
+          "summary": "不分页",
+          "requiresValue": false
+        },
+        {
+          "name": "--bare",
+          "summary": "裸仓库",
+          "requiresValue": false
+        },
+        {
+          "name": "-p",
+          "summary": "分页输出",
+          "requiresValue": false
+        },
+        {
+          "name": "--version",
+          "summary": "版本",
+          "requiresValue": false
+        }
+      ],
+      "subcommands": [
+        {
+          "name": "status",
+          "summary": "查看工作区状态",
+          "options": [
+            {
+              "name": "-s",
+              "summary": "短格式",
+              "requiresValue": false
+            },
+            {
+              "name": "--porcelain",
+              "summary": "机器可读",
+              "requiresValue": false
+            },
+            {
+              "name": "-b",
+              "summary": "分支信息",
+              "requiresValue": false
+            }
+          ],
+          "arguments": []
+        },
+        {
+          "name": "switch",
+          "summary": "切换分支",
+          "options": [
+            {
+              "name": "-c",
+              "summary": "创建并切换",
+              "requiresValue": true,
+              "valueType": "branch",
+              "combinable": false
+            },
+            {
+              "name": "--detach",
+              "summary": "分离 HEAD",
+              "requiresValue": false
+            }
+          ],
+          "arguments": [
+            {
+              "name": "branch",
+              "summary": "分支名",
+              "valueType": "branch",
+              "repeatable": false
+            }
+          ]
+        },
+        {
+          "name": "checkout",
+          "summary": "检出分支或文件",
+          "options": [
+            {
+              "name": "-b",
+              "summary": "创建并切换",
+              "requiresValue": true,
+              "valueType": "branch",
+              "combinable": false
+            },
+            {
+              "name": "-B",
+              "summary": "重置并切换",
+              "requiresValue": true,
+              "valueType": "branch",
+              "combinable": false
+            },
+            {
+              "name": "--detach",
+              "summary": "分离 HEAD",
+              "requiresValue": false
+            },
+            {
+              "name": "-f",
+              "summary": "强制",
+              "requiresValue": false
+            }
+          ],
+          "arguments": [
+            {
+              "name": "target",
+              "summary": "分支或路径",
+              "valueType": "branch",
+              "repeatable": false
+            }
+          ]
+        },
+        {
+          "name": "branch",
+          "summary": "分支管理",
+          "options": [
+            {
+              "name": "-a",
+              "summary": "包含远程分支",
+              "requiresValue": false
+            },
+            {
+              "name": "-r",
+              "summary": "仅远程分支",
+              "requiresValue": false
+            },
+            {
+              "name": "-d",
+              "summary": "删除分支",
+              "requiresValue": true,
+              "valueType": "branch",
+              "combinable": false
+            },
+            {
+              "name": "-D",
+              "summary": "强制删除",
+              "requiresValue": true,
+              "valueType": "branch",
+              "combinable": false
+            },
+            {
+              "name": "-m",
+              "summary": "重命名",
+              "requiresValue": true,
+              "valueType": "branch",
+              "combinable": false
+            },
+            {
+              "name": "-v",
+              "summary": "显示最后提交",
+              "requiresValue": false
+            }
+          ],
+          "arguments": [
+            {
+              "name": "branch",
+              "summary": "分支名",
+              "valueType": "branch",
+              "repeatable": false
+            }
+          ]
+        },
+        {
+          "name": "merge",
+          "summary": "合并分支",
+          "options": [
+            {
+              "name": "--no-ff",
+              "summary": "禁止快进",
+              "requiresValue": false
+            },
+            {
+              "name": "--squash",
+              "summary": "压缩提交",
+              "requiresValue": false
+            },
+            {
+              "name": "-m",
+              "summary": "合并说明",
+              "requiresValue": true,
+              "valueType": "custom"
+            }
+          ],
+          "arguments": [
+            {
+              "name": "branch",
+              "summary": "被合并分支",
+              "valueType": "branch",
+              "repeatable": false
+            }
+          ]
+        },
+        {
+          "name": "rebase",
+          "summary": "变基",
+          "options": [
+            {
+              "name": "-i",
+              "summary": "交互式变基",
+              "requiresValue": false
+            },
+            {
+              "name": "--continue",
+              "summary": "继续",
+              "requiresValue": false
+            },
+            {
+              "name": "--abort",
+              "summary": "中止",
+              "requiresValue": false
+            }
+          ],
+          "arguments": [
+            {
+              "name": "branch",
+              "summary": "目标分支",
+              "valueType": "branch",
+              "repeatable": false
+            }
+          ]
+        },
+        {
+          "name": "log",
+          "summary": "查看提交历史",
+          "options": [
+            {
+              "name": "--oneline",
+              "summary": "单行",
+              "requiresValue": false
+            },
+            {
+              "name": "--graph",
+              "summary": "图形",
+              "requiresValue": false
+            },
+            {
+              "name": "-n",
+              "summary": "提交数",
+              "requiresValue": true,
+              "valueType": "number"
+            },
+            {
+              "name": "--all",
+              "summary": "全部分支",
+              "requiresValue": false
+            },
+            {
+              "name": "--author",
+              "summary": "按作者",
+              "requiresValue": true,
+              "valueType": "custom"
+            },
+            {
+              "name": "--since",
+              "summary": "起始时间",
+              "requiresValue": true,
+              "valueType": "custom"
+            },
+            {
+              "name": "--until",
+              "summary": "结束时间",
+              "requiresValue": true,
+              "valueType": "custom"
+            },
+            {
+              "name": "-p",
+              "summary": "显示补丁",
+              "requiresValue": false
+            },
+            {
+              "name": "--stat",
+              "summary": "统计",
+              "requiresValue": false
+            },
+            {
+              "name": "--pretty",
+              "summary": "格式化",
+              "requiresValue": true,
+              "valueType": "enumeration",
+              "values": [
+                {
+                  "value": "oneline",
+                  "summary": "单行"
+                },
+                {
+                  "value": "short",
+                  "summary": "简短"
+                },
+                {
+                  "value": "full",
+                  "summary": "完整"
+                },
+                {
+                  "value": "format:",
+                  "summary": "自定义"
+                }
+              ]
+            }
+          ],
+          "arguments": [
+            {
+              "name": "path",
+              "summary": "路径",
+              "valueType": "file",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "add",
+          "summary": "暂存文件",
+          "options": [
+            {
+              "name": "-A",
+              "summary": "全部变更",
+              "requiresValue": false
+            },
+            {
+              "name": "-p",
+              "summary": "交互式",
+              "requiresValue": false
+            },
+            {
+              "name": "-u",
+              "summary": "仅已跟踪文件",
+              "requiresValue": false
+            }
+          ],
+          "arguments": [
+            {
+              "name": "path",
+              "summary": "文件或目录",
+              "valueType": "file",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "commit",
+          "summary": "提交变更",
+          "options": [
+            {
+              "name": "-m",
+              "summary": "提交说明",
+              "requiresValue": true,
+              "valueType": "custom"
+            },
+            {
+              "name": "-a",
+              "summary": "自动暂存已跟踪",
+              "requiresValue": false
+            },
+            {
+              "name": "--amend",
+              "summary": "修正上次提交",
+              "requiresValue": false
+            },
+            {
+              "name": "--no-edit",
+              "summary": "不修改说明",
+              "requiresValue": false
+            }
+          ],
+          "arguments": []
+        },
+        {
+          "name": "diff",
+          "summary": "查看差异",
+          "options": [
+            {
+              "name": "--cached",
+              "summary": "暂存区差异",
+              "requiresValue": false
+            },
+            {
+              "name": "--stat",
+              "summary": "统计",
+              "requiresValue": false
+            },
+            {
+              "name": "--name-only",
+              "summary": "仅文件名",
+              "requiresValue": false
+            }
+          ],
+          "arguments": [
+            {
+              "name": "path",
+              "summary": "路径",
+              "valueType": "file",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "pull",
+          "summary": "拉取并合并",
+          "options": [
+            {
+              "name": "--rebase",
+              "summary": "变基拉取",
+              "requiresValue": false
+            },
+            {
+              "name": "--ff-only",
+              "summary": "仅快进",
+              "requiresValue": false
+            }
+          ],
+          "arguments": []
+        },
+        {
+          "name": "push",
+          "summary": "推送",
+          "options": [
+            {
+              "name": "-u",
+              "summary": "设置上游",
+              "requiresValue": false
+            },
+            {
+              "name": "--force-with-lease",
+              "summary": "安全强推",
+              "requiresValue": false
+            },
+            {
+              "name": "--tags",
+              "summary": "推送标签",
+              "requiresValue": false
+            }
+          ],
+          "arguments": []
+        },
+        {
+          "name": "fetch",
+          "summary": "获取远程更新",
+          "options": [
+            {
+              "name": "--all",
+              "summary": "全部远程",
+              "requiresValue": false
+            },
+            {
+              "name": "--prune",
+              "summary": "清理失效远程分支",
+              "requiresValue": false
+            }
+          ],
+          "arguments": []
+        },
+        {
+          "name": "clone",
+          "summary": "克隆仓库",
+          "options": [
+            {
+              "name": "--depth",
+              "summary": "浅克隆深度",
+              "requiresValue": true,
+              "valueType": "number"
+            },
+            {
+              "name": "-b",
+              "summary": "分支",
+              "requiresValue": true,
+              "valueType": "branch"
+            }
+          ],
+          "arguments": [
+            {
+              "name": "url",
+              "summary": "仓库地址",
+              "valueType": "custom",
+              "repeatable": false
+            },
+            {
+              "name": "destination",
+              "summary": "目标目录",
+              "valueType": "directory",
+              "repeatable": false
+            }
+          ]
+        },
+        {
+          "name": "stash",
+          "summary": "暂存工作区",
+          "options": [
+            {
+              "name": "list",
+              "summary": "列出",
+              "requiresValue": false
+            },
+            {
+              "name": "pop",
+              "summary": "恢复并删除",
+              "requiresValue": false
+            },
+            {
+              "name": "apply",
+              "summary": "恢复",
+              "requiresValue": false
+            },
+            {
+              "name": "drop",
+              "summary": "删除",
+              "requiresValue": false
+            }
+          ],
+          "arguments": []
+        },
+        {
+          "name": "reset",
+          "summary": "重置",
+          "options": [
+            {
+              "name": "--soft",
+              "summary": "保留暂存",
+              "requiresValue": false
+            },
+            {
+              "name": "--mixed",
+              "summary": "默认",
+              "requiresValue": false
+            },
+            {
+              "name": "--hard",
+              "summary": "丢弃变更",
+              "requiresValue": false
+            }
+          ],
+          "arguments": [
+            {
+              "name": "target",
+              "summary": "提交或分支",
+              "valueType": "custom",
+              "repeatable": false
+            }
+          ]
+        },
+        {
+          "name": "tag",
+          "summary": "标签管理",
+          "options": [
+            {
+              "name": "-a",
+              "summary": "附注标签",
+              "requiresValue": false
+            },
+            {
+              "name": "-d",
+              "summary": "删除标签",
+              "requiresValue": false
+            },
+            {
+              "name": "-l",
+              "summary": "列出",
+              "requiresValue": false
+            }
+          ],
+          "arguments": [
+            {
+              "name": "tag",
+              "summary": "标签名",
+              "valueType": "custom",
+              "repeatable": false
+            }
+          ]
+        },
+        {
+          "name": "remote",
+          "summary": "远程仓库管理",
+          "options": [
+            {
+              "name": "-v",
+              "summary": "显示地址",
+              "requiresValue": false
+            },
+            {
+              "name": "add",
+              "summary": "添加",
+              "requiresValue": false
+            },
+            {
+              "name": "remove",
+              "summary": "删除",
+              "requiresValue": false
+            }
+          ],
+          "arguments": [
+            {
+              "name": "name",
+              "summary": "远程名",
+              "valueType": "custom",
+              "repeatable": false
+            }
+          ]
+        },
+        {
+          "name": "restore",
+          "summary": "恢复文件",
+          "options": [
+            {
+              "name": "--staged",
+              "summary": "从暂存区恢复",
+              "requiresValue": false
+            },
+            {
+              "name": "--source",
+              "summary": "指定来源",
+              "requiresValue": true,
+              "valueType": "branch"
+            }
+          ],
+          "arguments": [
+            {
+              "name": "path",
+              "summary": "路径",
+              "valueType": "file",
+              "repeatable": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "npm",
+      "summary": "Node.js 包管理",
+      "category": "devops",
+      "options": [
+        {
+          "name": "-g",
+          "summary": "全局安装",
+          "requiresValue": false
+        },
+        {
+          "name": "--global",
+          "summary": "全局安装",
+          "requiresValue": false
+        },
+        {
+          "name": "--save-dev",
+          "summary": "保存为开发依赖",
+          "requiresValue": false
+        },
+        {
+          "name": "--save",
+          "summary": "保存为依赖",
+          "requiresValue": false
+        },
+        {
+          "name": "--production",
+          "summary": "仅生产依赖",
+          "requiresValue": false
+        },
+        {
+          "name": "--registry",
+          "summary": "镜像源",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "--prefix",
+          "summary": "安装目录",
+          "requiresValue": true,
+          "valueType": "directory"
+        },
+        {
+          "name": "--loglevel",
+          "summary": "日志级别",
+          "requiresValue": true,
+          "valueType": "enumeration",
+          "values": [
+            {
+              "value": "silent",
+              "summary": "静默"
+            },
+            {
+              "value": "error",
+              "summary": "错误"
+            },
+            {
+              "value": "warn",
+              "summary": "警告"
+            },
+            {
+              "value": "info",
+              "summary": "信息"
+            },
+            {
+              "value": "verbose",
+              "summary": "详细"
+            }
+          ]
+        },
+        {
+          "name": "--version",
+          "summary": "版本",
+          "requiresValue": false
+        },
+        {
+          "name": "--help",
+          "summary": "帮助",
+          "requiresValue": false
+        }
+      ],
+      "subcommands": [
+        {
+          "name": "install",
+          "summary": "安装依赖",
+          "options": [],
+          "arguments": [
+            {
+              "name": "package",
+              "summary": "包名",
+              "valueType": "custom",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "run",
+          "summary": "运行脚本",
+          "options": [],
+          "arguments": [
+            {
+              "name": "script",
+              "summary": "脚本名",
+              "valueType": "custom",
+              "repeatable": false
+            }
+          ]
+        },
+        {
+          "name": "test",
+          "summary": "运行测试",
+          "options": [],
+          "arguments": []
+        },
+        {
+          "name": "update",
+          "summary": "更新依赖",
+          "options": [],
+          "arguments": []
+        },
+        {
+          "name": "uninstall",
+          "summary": "卸载包",
+          "options": [],
+          "arguments": [
+            {
+              "name": "package",
+              "summary": "包名",
+              "valueType": "custom",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "publish",
+          "summary": "发布包",
+          "options": [],
+          "arguments": []
+        },
+        {
+          "name": "init",
+          "summary": "初始化项目",
+          "options": [],
+          "arguments": []
+        }
+      ]
+    },
+    {
+      "name": "pnpm",
+      "summary": "高性能 Node.js 包管理",
+      "category": "devops",
+      "options": [
+        {
+          "name": "-r",
+          "summary": "递归执行",
+          "requiresValue": false
+        },
+        {
+          "name": "--recursive",
+          "summary": "递归执行",
+          "requiresValue": false
+        },
+        {
+          "name": "--filter",
+          "summary": "过滤包",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "--frozen-lockfile",
+          "summary": "锁定文件校验",
+          "requiresValue": false
+        },
+        {
+          "name": "--prod",
+          "summary": "仅生产依赖",
+          "requiresValue": false
+        },
+        {
+          "name": "--dev",
+          "summary": "仅开发依赖",
+          "requiresValue": false
+        },
+        {
+          "name": "--version",
+          "summary": "版本",
+          "requiresValue": false
+        },
+        {
+          "name": "--help",
+          "summary": "帮助",
+          "requiresValue": false
+        }
+      ],
+      "subcommands": [
+        {
+          "name": "install",
+          "summary": "安装依赖",
+          "options": [],
+          "arguments": [
+            {
+              "name": "package",
+              "summary": "包名",
+              "valueType": "custom",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "add",
+          "summary": "添加依赖",
+          "options": [],
+          "arguments": [
+            {
+              "name": "package",
+              "summary": "包名",
+              "valueType": "custom",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "remove",
+          "summary": "移除依赖",
+          "options": [],
+          "arguments": [
+            {
+              "name": "package",
+              "summary": "包名",
+              "valueType": "custom",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "run",
+          "summary": "运行脚本",
+          "options": [],
+          "arguments": [
+            {
+              "name": "script",
+              "summary": "脚本名",
+              "valueType": "custom",
+              "repeatable": false
+            }
+          ]
+        },
+        {
+          "name": "test",
+          "summary": "运行测试",
+          "options": [],
+          "arguments": []
+        },
+        {
+          "name": "build",
+          "summary": "构建",
+          "options": [],
+          "arguments": []
+        },
+        {
+          "name": "update",
+          "summary": "更新依赖",
+          "options": [],
+          "arguments": []
+        },
+        {
+          "name": "init",
+          "summary": "初始化项目",
+          "options": [],
+          "arguments": []
+        }
+      ]
+    },
+    {
+      "name": "yarn",
+      "summary": "Yarn 包管理",
+      "category": "devops",
+      "options": [
+        {
+          "name": "--frozen-lockfile",
+          "summary": "锁定文件校验",
+          "requiresValue": false
+        },
+        {
+          "name": "--production",
+          "summary": "仅生产依赖",
+          "requiresValue": false
+        },
+        {
+          "name": "--dev",
+          "summary": "开发依赖",
+          "requiresValue": false
+        },
+        {
+          "name": "--verbose",
+          "summary": "详细输出",
+          "requiresValue": false
+        },
+        {
+          "name": "--silent",
+          "summary": "静默",
+          "requiresValue": false
+        },
+        {
+          "name": "--version",
+          "summary": "版本",
+          "requiresValue": false
+        },
+        {
+          "name": "--help",
+          "summary": "帮助",
+          "requiresValue": false
+        }
+      ],
+      "subcommands": [
+        {
+          "name": "install",
+          "summary": "安装依赖",
+          "options": [],
+          "arguments": [
+            {
+              "name": "package",
+              "summary": "包名",
+              "valueType": "custom",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "add",
+          "summary": "添加依赖",
+          "options": [],
+          "arguments": [
+            {
+              "name": "package",
+              "summary": "包名",
+              "valueType": "custom",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "remove",
+          "summary": "移除依赖",
+          "options": [],
+          "arguments": [
+            {
+              "name": "package",
+              "summary": "包名",
+              "valueType": "custom",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "run",
+          "summary": "运行脚本",
+          "options": [],
+          "arguments": [
+            {
+              "name": "script",
+              "summary": "脚本名",
+              "valueType": "custom",
+              "repeatable": false
+            }
+          ]
+        },
+        {
+          "name": "test",
+          "summary": "运行测试",
+          "options": [],
+          "arguments": []
+        },
+        {
+          "name": "build",
+          "summary": "构建",
+          "options": [],
+          "arguments": []
+        },
+        {
+          "name": "upgrade",
+          "summary": "升级依赖",
+          "options": [],
+          "arguments": []
+        },
+        {
+          "name": "init",
+          "summary": "初始化项目",
+          "options": [],
+          "arguments": []
+        }
+      ]
+    },
+    {
+      "name": "python",
+      "summary": "Python 解释器",
+      "category": "devops",
+      "options": [
+        {
+          "name": "-m",
+          "summary": "以模块方式运行",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "-c",
+          "summary": "执行代码字符串",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "-V",
+          "summary": "版本",
+          "requiresValue": false
+        },
+        {
+          "name": "-u",
+          "summary": "无缓冲输出",
+          "requiresValue": false
+        },
+        {
+          "name": "-i",
+          "summary": "交互模式",
+          "requiresValue": false
+        },
+        {
+          "name": "-O",
+          "summary": "优化模式",
+          "requiresValue": false
+        },
+        {
+          "name": "-B",
+          "summary": "不写字节码",
+          "requiresValue": false
+        },
+        {
+          "name": "-W",
+          "summary": "警告控制",
+          "requiresValue": true,
+          "valueType": "custom"
+        }
+      ],
+      "arguments": [
+        {
+          "name": "script",
+          "summary": "脚本文件",
+          "valueType": "file",
+          "repeatable": false
+        },
+        {
+          "name": "args",
+          "summary": "脚本参数",
+          "valueType": "custom",
+          "repeatable": true
+        }
+      ]
+    },
+    {
+      "name": "pip",
+      "summary": "Python 包管理",
+      "category": "devops",
+      "options": [
+        {
+          "name": "-r",
+          "summary": "从需求文件安装",
+          "requiresValue": true,
+          "valueType": "file"
+        },
+        {
+          "name": "-U",
+          "summary": "升级",
+          "requiresValue": false
+        },
+        {
+          "name": "--upgrade",
+          "summary": "升级",
+          "requiresValue": false
+        },
+        {
+          "name": "--user",
+          "summary": "用户目录安装",
+          "requiresValue": false
+        },
+        {
+          "name": "-q",
+          "summary": "安静",
+          "requiresValue": false
+        },
+        {
+          "name": "-v",
+          "summary": "详细",
+          "requiresValue": false
+        },
+        {
+          "name": "-i",
+          "summary": "镜像源",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "--index-url",
+          "summary": "镜像源",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "--no-cache-dir",
+          "summary": "不使用缓存",
+          "requiresValue": false
+        },
+        {
+          "name": "-e",
+          "summary": "可编辑安装",
+          "requiresValue": true,
+          "valueType": "directory"
+        }
+      ],
+      "subcommands": [
+        {
+          "name": "install",
+          "summary": "安装包",
+          "options": [],
+          "arguments": [
+            {
+              "name": "package",
+              "summary": "包名",
+              "valueType": "custom",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "uninstall",
+          "summary": "卸载包",
+          "options": [],
+          "arguments": [
+            {
+              "name": "package",
+              "summary": "包名",
+              "valueType": "custom",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "show",
+          "summary": "查看包信息",
+          "options": [],
+          "arguments": [
+            {
+              "name": "package",
+              "summary": "包名",
+              "valueType": "custom",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "list",
+          "summary": "列出已安装包",
+          "options": [],
+          "arguments": []
+        },
+        {
+          "name": "freeze",
+          "summary": "输出依赖清单",
+          "options": [],
+          "arguments": []
+        }
+      ]
+    },
+    {
+      "name": "cargo",
+      "summary": "Rust 包管理与构建",
+      "category": "devops",
+      "options": [
+        {
+          "name": "--release",
+          "summary": "发布构建",
+          "requiresValue": false
+        },
+        {
+          "name": "-p",
+          "summary": "指定包",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "--workspace",
+          "summary": "整个工作区",
+          "requiresValue": false
+        },
+        {
+          "name": "-v",
+          "summary": "详细输出",
+          "requiresValue": false
+        },
+        {
+          "name": "-q",
+          "summary": "安静",
+          "requiresValue": false
+        },
+        {
+          "name": "--offline",
+          "summary": "离线模式",
+          "requiresValue": false
+        },
+        {
+          "name": "--locked",
+          "summary": "使用锁定依赖",
+          "requiresValue": false
+        }
+      ],
+      "subcommands": [
+        {
+          "name": "build",
+          "summary": "构建项目",
+          "options": [],
+          "arguments": []
+        },
+        {
+          "name": "run",
+          "summary": "运行项目",
+          "options": [],
+          "arguments": []
+        },
+        {
+          "name": "test",
+          "summary": "运行测试",
+          "options": [],
+          "arguments": []
+        },
+        {
+          "name": "add",
+          "summary": "添加依赖",
+          "options": [],
+          "arguments": [
+            {
+              "name": "crate",
+              "summary": "crate 名",
+              "valueType": "custom",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "update",
+          "summary": "更新依赖",
+          "options": [],
+          "arguments": []
+        },
+        {
+          "name": "check",
+          "summary": "检查编译",
+          "options": [],
+          "arguments": []
+        },
+        {
+          "name": "fmt",
+          "summary": "格式化代码",
+          "options": [],
+          "arguments": []
+        }
+      ]
+    },
+    {
+      "name": "go",
+      "summary": "Go 工具链",
+      "category": "devops",
+      "options": [
+        {
+          "name": "-o",
+          "summary": "输出文件",
+          "requiresValue": true,
+          "valueType": "file"
+        },
+        {
+          "name": "-v",
+          "summary": "详细输出",
+          "requiresValue": false
+        },
+        {
+          "name": "-race",
+          "summary": "竞态检测",
+          "requiresValue": false
+        },
+        {
+          "name": "-mod",
+          "summary": "模块模式",
+          "requiresValue": true,
+          "valueType": "enumeration",
+          "values": [
+            {
+              "value": "readonly",
+              "summary": "只读"
+            },
+            {
+              "value": "vendor",
+              "summary": "vendor"
+            },
+            {
+              "value": "mod",
+              "summary": "自动更新"
+            }
+          ]
+        },
+        {
+          "name": "-tags",
+          "summary": "构建标签",
+          "requiresValue": true,
+          "valueType": "custom"
+        }
+      ],
+      "subcommands": [
+        {
+          "name": "build",
+          "summary": "编译",
+          "options": [],
+          "arguments": [
+            {
+              "name": "package",
+              "summary": "包或文件",
+              "valueType": "file",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "run",
+          "summary": "运行",
+          "options": [],
+          "arguments": [
+            {
+              "name": "file",
+              "summary": "Go 源文件",
+              "valueType": "file",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "test",
+          "summary": "测试",
+          "options": [],
+          "arguments": [
+            {
+              "name": "package",
+              "summary": "包",
+              "valueType": "file",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "mod",
+          "summary": "模块管理",
+          "options": [],
+          "arguments": [
+            {
+              "name": "action",
+              "summary": "tidy/download/vendor",
+              "valueType": "custom",
+              "repeatable": false
+            }
+          ]
+        },
+        {
+          "name": "fmt",
+          "summary": "格式化",
+          "options": [],
+          "arguments": []
+        },
+        {
+          "name": "get",
+          "summary": "获取依赖",
+          "options": [],
+          "arguments": [
+            {
+              "name": "package",
+              "summary": "包路径",
+              "valueType": "custom",
+              "repeatable": true
+            }
+          ]
+        },
+        {
+          "name": "vet",
+          "summary": "静态检查",
+          "options": [],
+          "arguments": []
+        }
+      ]
+    },
+    {
+      "name": "node",
+      "summary": "Node.js 运行时",
+      "category": "devops",
+      "options": [
+        {
+          "name": "-e",
+          "summary": "执行代码字符串",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "-p",
+          "summary": "执行并打印",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "-v",
+          "summary": "版本",
+          "requiresValue": false
+        },
+        {
+          "name": "--inspect",
+          "summary": "调试监听",
+          "requiresValue": false
+        },
+        {
+          "name": "--version",
+          "summary": "版本",
+          "requiresValue": false
+        },
+        {
+          "name": "--help",
+          "summary": "帮助",
+          "requiresValue": false
+        }
+      ],
+      "arguments": [
+        {
+          "name": "script",
+          "summary": "脚本文件",
+          "valueType": "file",
+          "repeatable": false
+        },
+        {
+          "name": "args",
+          "summary": "脚本参数",
+          "valueType": "custom",
+          "repeatable": true
+        }
+      ]
+    },
+    {
+      "name": "ssh",
+      "summary": "安全远程登录",
+      "category": "network",
+      "options": [
+        {
+          "name": "-p",
+          "summary": "目标端口",
+          "requiresValue": true,
+          "valueType": "port"
+        },
+        {
+          "name": "-i",
+          "summary": "私钥文件",
+          "requiresValue": true,
+          "valueType": "file"
+        },
+        {
+          "name": "-l",
+          "summary": "登录用户",
+          "requiresValue": true,
+          "valueType": "username"
+        },
+        {
+          "name": "-o",
+          "summary": "SSH 选项",
+          "requiresValue": true,
+          "valueType": "custom",
+          "repeatable": true
+        },
+        {
+          "name": "-F",
+          "summary": "配置文件",
+          "requiresValue": true,
+          "valueType": "file"
+        },
+        {
+          "name": "-J",
+          "summary": "跳板机",
+          "requiresValue": true,
+          "valueType": "remote"
+        },
+        {
+          "name": "-L",
+          "summary": "本地端口转发",
+          "requiresValue": true,
+          "valueType": "custom",
+          "repeatable": true
+        },
+        {
+          "name": "-R",
+          "summary": "远程端口转发",
+          "requiresValue": true,
+          "valueType": "custom",
+          "repeatable": true
+        },
+        {
+          "name": "-D",
+          "summary": "动态转发（SOCKS）",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "-v",
+          "summary": "详细日志",
+          "requiresValue": false
+        },
+        {
+          "name": "-C",
+          "summary": "启用压缩",
+          "requiresValue": false
+        },
+        {
+          "name": "-N",
+          "summary": "仅转发不执行命令",
+          "requiresValue": false
+        },
+        {
+          "name": "-t",
+          "summary": "强制分配 TTY",
+          "requiresValue": false
+        },
+        {
+          "name": "-A",
+          "summary": "转发认证代理",
+          "requiresValue": false
+        },
+        {
+          "name": "-X",
+          "summary": "X11 转发",
+          "requiresValue": false
+        },
+        {
+          "name": "-Y",
+          "summary": "可信 X11 转发",
+          "requiresValue": false
+        }
+      ],
+      "arguments": [
+        {
+          "name": "destination",
+          "summary": "目标主机",
+          "valueType": "remote",
+          "repeatable": false
+        },
+        {
+          "name": "command",
+          "summary": "远程命令",
+          "valueType": "custom",
+          "repeatable": true
+        }
+      ]
+    },
+    {
+      "name": "scp",
+      "summary": "安全复制文件",
+      "category": "network",
+      "options": [
+        {
+          "name": "-P",
+          "summary": "目标端口",
+          "requiresValue": true,
+          "valueType": "port"
+        },
+        {
+          "name": "-r",
+          "summary": "递归复制",
+          "requiresValue": false
+        },
+        {
+          "name": "-p",
+          "summary": "保留时间戳",
+          "requiresValue": false
+        },
+        {
+          "name": "-q",
+          "summary": "安静",
+          "requiresValue": false
+        },
+        {
+          "name": "-v",
+          "summary": "详细",
+          "requiresValue": false
+        },
+        {
+          "name": "-C",
+          "summary": "压缩",
+          "requiresValue": false
+        },
+        {
+          "name": "-i",
+          "summary": "私钥文件",
+          "requiresValue": true,
+          "valueType": "file"
+        },
+        {
+          "name": "-o",
+          "summary": "SSH 选项",
+          "requiresValue": true,
+          "valueType": "custom",
+          "repeatable": true
+        },
+        {
+          "name": "-l",
+          "summary": "限速 Kbit/s",
+          "requiresValue": true,
+          "valueType": "number"
+        },
+        {
+          "name": "-J",
+          "summary": "跳板机",
+          "requiresValue": true,
+          "valueType": "remote"
+        }
+      ],
+      "arguments": [
+        {
+          "name": "source",
+          "summary": "源路径（可 user@host:path）",
+          "valueType": "remote",
+          "repeatable": true
+        },
+        {
+          "name": "destination",
+          "summary": "目标路径",
+          "valueType": "file",
+          "repeatable": false
+        }
+      ]
+    },
+    {
+      "name": "sftp",
+      "summary": "安全文件传输",
+      "category": "network",
+      "options": [
+        {
+          "name": "-P",
+          "summary": "目标端口",
+          "requiresValue": true,
+          "valueType": "port"
+        },
+        {
+          "name": "-i",
+          "summary": "私钥文件",
+          "requiresValue": true,
+          "valueType": "file"
+        },
+        {
+          "name": "-b",
+          "summary": "批处理文件",
+          "requiresValue": true,
+          "valueType": "file"
+        },
+        {
+          "name": "-r",
+          "summary": "递归",
+          "requiresValue": false
+        },
+        {
+          "name": "-v",
+          "summary": "详细",
+          "requiresValue": false
+        },
+        {
+          "name": "-o",
+          "summary": "SSH 选项",
+          "requiresValue": true,
+          "valueType": "custom",
+          "repeatable": true
+        },
+        {
+          "name": "-J",
+          "summary": "跳板机",
+          "requiresValue": true,
+          "valueType": "remote"
+        }
+      ],
+      "arguments": [
+        {
+          "name": "destination",
+          "summary": "目标主机",
+          "valueType": "remote",
+          "repeatable": false
+        }
+      ]
+    },
+    {
+      "name": "rsync",
+      "summary": "增量文件同步",
+      "category": "network",
+      "options": [
+        {
+          "name": "-a",
+          "summary": "归档模式",
+          "requiresValue": false
+        },
+        {
+          "name": "-v",
+          "summary": "详细输出",
+          "requiresValue": false
+        },
+        {
+          "name": "-z",
+          "summary": "传输压缩",
+          "requiresValue": false
+        },
+        {
+          "name": "-P",
+          "summary": "进度+断点续传",
+          "requiresValue": false
+        },
+        {
+          "name": "-n",
+          "summary": "演练（不实际传输）",
+          "requiresValue": false
+        },
+        {
+          "name": "-r",
+          "summary": "递归",
+          "requiresValue": false
+        },
+        {
+          "name": "-u",
+          "summary": "仅更新较新文件",
+          "requiresValue": false
+        },
+        {
+          "name": "-h",
+          "summary": "人类可读",
+          "requiresValue": false
+        },
+        {
+          "name": "-e",
+          "summary": "远程 Shell",
+          "requiresValue": true,
+          "valueType": "custom"
+        },
+        {
+          "name": "--delete",
+          "summary": "删除目标端多余文件",
+          "requiresValue": false
+        },
+        {
+          "name": "--exclude",
+          "summary": "排除模式",
+          "requiresValue": true,
+          "valueType": "custom",
+          "repeatable": true
+        },
+        {
+          "name": "--include",
+          "summary": "包含模式",
+          "requiresValue": true,
+          "valueType": "custom",
+          "repeatable": true
+        },
+        {
+          "name": "--progress",
+          "summary": "显示进度",
+          "requiresValue": false
+        }
+      ],
+      "arguments": [
+        {
+          "name": "source",
+          "summary": "源路径（可 user@host:path）",
+          "valueType": "remote",
+          "repeatable": true
+        },
+        {
+          "name": "destination",
+          "summary": "目标路径",
+          "valueType": "file",
+          "repeatable": false
+        }
+      ]
+    }
+  ]
+}

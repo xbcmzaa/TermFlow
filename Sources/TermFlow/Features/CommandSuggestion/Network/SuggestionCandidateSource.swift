@@ -8,7 +8,7 @@ import Foundation
 //   - source 是运行时机制标注（弹窗徽标、来源过滤）；
 //   - knowledgeSource 是静态知识出处标注（如「Cisco 官方配置指南整理」）。
 //
-// 本阶段四值；native 仅枚举占位，零实现零出现（设备原生命令回传属后续阶段）。
+// 本阶段四值；native 已由 TF-COMPLETION-02 的受控 Shell 原生桥产生（命令名候选）。
 
 /// 一条补全候选的产生来源
 enum SuggestionCandidateSource: String, Codable, Hashable, Sendable {
@@ -18,7 +18,7 @@ enum SuggestionCandidateSource: String, Codable, Hashable, Sendable {
     case history
     /// 远程只读查询候选（P5：路径 / 进程 / SSH 主机）
     case remote
-    /// 设备原生命令回传（占位：本阶段不实现，引擎不产生该来源候选）
+    /// Shell 原生补全回传（TF-COMPLETION-02：bash compgen / zsh commands）
     case native
 
     /// 弹窗徽标文案（UI 标注用；Phase 4 渲染）

@@ -36,7 +36,7 @@ enum CommandCategory: String, Codable, CaseIterable, Hashable, Sendable {
     }
 }
 
-/// 参数值类型（P2/P5 生成器用；P1 仅声明结构）
+/// 参数值类型（P2/P5 生成器用；P1 仅声明结构；TF-COMPLETION-02 扩充）
 enum CompletionValueType: String, Codable, Hashable, Sendable {
     case file
     case directory
@@ -45,14 +45,185 @@ enum CompletionValueType: String, Codable, Hashable, Sendable {
     case container
     case service
     case custom
+    // TF-COMPLETION-02：选项/位置参数值类型
+    case number
+    case boolean
+    case username
+    case port
+    case branch
+    case enumeration
+    case image
+    case remote        // 远端主机名（known_hosts / ssh config）
+
+    /// 未知值降级为 custom：知识库新增类型不得让旧客户端解码失败
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = CompletionValueType(rawValue: raw) ?? .custom
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+
+    /// 展示用类型名
+    var label: String {
+        switch self {
+        case .file: return "文件"
+        case .directory: return "目录"
+        case .process: return "进程"
+        case .host: return "主机"
+        case .container: return "容器"
+        case .service: return "服务"
+        case .custom: return "候选值"
+        case .number: return "数字"
+        case .boolean: return "布尔值"
+        case .username: return "用户名"
+        case .port: return "端口"
+        case .branch: return "Git 分支"
+        case .enumeration: return "枚举值"
+        case .image: return "镜像"
+        case .remote: return "远程主机"
+        }
+    }
+
+    /// 是否由远程只读查询提供
+    var isRemoteDynamic: Bool {
+        switch self {
+        case .file, .directory, .process, .host, .container, .service,
+             .username, .branch, .image, .remote:
+            return true
+        case .custom, .number, .boolean, .port, .enumeration:
+            return false
+        }
+    }
+}
+
+/// 选项枚举值（如 curl -X GET / --color=auto）
+struct OptionValueSpec: Codable, Hashable, Sendable {
+    let value: String
+    let summary: String
+
+    init(value: String, summary: String) {
+        self.value = value
+        self.summary = summary
+    }
 }
 
 /// 选项（P2 参数补全数据；P1 知识库可为空）
+///
+/// TF-COMPLETION-02：新增可组合/可重复/互斥/依赖/枚举值/示例/来源字段，
+/// 全部带缺省值，旧 JSON 无需改写即可解码。
 struct OptionSpec: Codable, Hashable, Sendable {
     let name: String          // 如 "-l" / "--all"
     let summary: String       // 中文说明
     let requiresValue: Bool
     let valueType: CompletionValueType?
+    /// 短选项是否允许出现在组合中（nil = 短选项默认 true，长选项默认 false）
+    let combinable: Bool?
+    /// 是否允许重复出现（nil = 不允许；如 curl -H 可重复需显式声明）
+    let repeatable: Bool?
+    /// 互斥选项（出现其中任意一个时不再提示本选项）
+    let mutuallyExclusive: [String]?
+    /// 依赖选项（仅当这些选项都已出现时才提示本选项）
+    let requiresOptions: [String]?
+    /// 枚举候选值（valueType == .enumeration / .boolean 时使用）
+    let values: [OptionValueSpec]?
+    /// 典型示例（弹窗说明/文档用）
+    let examples: [String]?
+    /// 知识来源标注（可选；不参与候选来源 source）
+    let source: String?
+
+    /// 短选项组合判定
+    var isCombinable: Bool {
+        if let combinable { return combinable }
+        return name.hasPrefix("-") && !name.hasPrefix("--")
+    }
+
+    var isRepeatable: Bool { repeatable ?? false }
+
+    /// 复制并替换说明（候选展示用，例如附带组合示例）
+    func withSummary(_ newSummary: String) -> OptionSpec {
+        OptionSpec(name: name, summary: newSummary, requiresValue: requiresValue,
+                   valueType: valueType, combinable: combinable, repeatable: repeatable,
+                   mutuallyExclusive: mutuallyExclusive, requiresOptions: requiresOptions,
+                   values: values, examples: examples, source: source)
+    }
+
+    /// 短选项字符（"-n" → "n"；长选项/非法 → nil）
+    var shortFlag: Character? {
+        guard name.hasPrefix("-"), !name.hasPrefix("--"), name.count == 2 else { return nil }
+        return name.last
+    }
+
+    var isLongOption: Bool { name.hasPrefix("--") }
+
+    enum CodingKeys: String, CodingKey {
+        case name, summary, requiresValue, valueType, combinable, repeatable
+        case mutuallyExclusive, requiresOptions, values, examples, source
+    }
+
+    /// 任务书字段名 `takesValue`（与 requiresValue 同义，仅解码兼容）
+    private enum LegacyKeys: String, CodingKey { case takesValue }
+
+    init(name: String, summary: String, requiresValue: Bool,
+         valueType: CompletionValueType? = nil,
+         combinable: Bool? = nil, repeatable: Bool? = nil,
+         mutuallyExclusive: [String]? = nil, requiresOptions: [String]? = nil,
+         values: [OptionValueSpec]? = nil, examples: [String]? = nil,
+         source: String? = nil) {
+        self.name = name
+        self.summary = summary
+        self.requiresValue = requiresValue
+        self.valueType = valueType
+        self.combinable = combinable
+        self.repeatable = repeatable
+        self.mutuallyExclusive = mutuallyExclusive
+        self.requiresOptions = requiresOptions
+        self.values = values
+        self.examples = examples
+        self.source = source
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        let requires = try c.decodeIfPresent(Bool.self, forKey: .requiresValue)
+        let legacy = try decoder.container(keyedBy: LegacyKeys.self)
+        let takes = try legacy.decodeIfPresent(Bool.self, forKey: .takesValue)
+        requiresValue = requires ?? takes ?? false
+        valueType = try c.decodeIfPresent(CompletionValueType.self, forKey: .valueType)
+        combinable = try c.decodeIfPresent(Bool.self, forKey: .combinable)
+        repeatable = try c.decodeIfPresent(Bool.self, forKey: .repeatable)
+        mutuallyExclusive = try c.decodeIfPresent([String].self, forKey: .mutuallyExclusive)
+        requiresOptions = try c.decodeIfPresent([String].self, forKey: .requiresOptions)
+        values = try c.decodeIfPresent([OptionValueSpec].self, forKey: .values)
+        examples = try c.decodeIfPresent([String].self, forKey: .examples)
+        source = try c.decodeIfPresent(String.self, forKey: .source)
+    }
+}
+
+/// 位置参数（TF-COMPLETION-02：命令/子命令的第 N 个非选项参数）
+struct PositionalArgumentSpec: Codable, Hashable, Sendable {
+    let name: String
+    let summary: String
+    let valueType: CompletionValueType
+    /// 是否可重复接收（如 cp 的多个源文件）
+    let repeatable: Bool?
+    /// 枚举候选值
+    let values: [OptionValueSpec]?
+
+    init(name: String, summary: String, valueType: CompletionValueType,
+         repeatable: Bool? = nil, values: [OptionValueSpec]? = nil) {
+        self.name = name
+        self.summary = summary
+        self.valueType = valueType
+        self.repeatable = repeatable
+        self.values = values
+    }
+
+    var isRepeatable: Bool { repeatable ?? false }
 }
 
 /// 子命令（P2；如 git 的 status/checkout）
@@ -60,6 +231,16 @@ struct SubcommandSpec: Codable, Hashable, Sendable {
     let name: String
     let summary: String
     let options: [OptionSpec]?
+    /// TF-COMPLETION-02：该子命令的位置参数（systemctl restart <service>）
+    let arguments: [PositionalArgumentSpec]?
+
+    init(name: String, summary: String, options: [OptionSpec]? = nil,
+         arguments: [PositionalArgumentSpec]? = nil) {
+        self.name = name
+        self.summary = summary
+        self.options = options
+        self.arguments = arguments
+    }
 }
 
 /// 命令来源（v0.32.0：内存标注，不入 JSON/DB——由目录组装层填充，
@@ -140,13 +321,21 @@ struct CommandSpec: Codable, Hashable, Identifiable, Sendable {
 
 // MARK: - 远程补全候选（P5）
 
-/// 一条远程/本地扩展候选（路径/进程/SSH 主机）
+/// 一条远程/本地扩展候选（路径/进程/SSH 主机/服务/容器/镜像/分支/用户）
 /// 经 SuggestionCandidate.remote 载荷进入同一弹窗管线（高亮/填入/键选全复用）
 struct RemoteCandidate: Hashable, Sendable {
     enum Kind: String, Hashable, Sendable {
         case path      // 远程目录/文件（cd / cat / ls …，只读 ls 列出）
         case process   // 远程进程（kill / pkill，ps 只读列出）
         case host      // ssh/scp 目标主机（本地 ~/.ssh/config + known_hosts，零网络）
+        // TF-COMPLETION-02：位置/选项值的动态候选
+        case service   // systemd / service 服务名
+        case container // docker/podman 容器名或 ID
+        case image     // docker/podman 镜像
+        case branch    // git 分支
+        case user      // 用户名
+        case port      // 常见端口（本地静态）
+        case command   // Shell 原生命令名（compgen / zsh commands）
     }
     let kind: Kind
     /// 展示名（相对当前输入：路径取 basename，目录带尾 /；进程为 “PID 命令名”）
@@ -155,6 +344,21 @@ struct RemoteCandidate: Hashable, Sendable {
     let insertText: String
     /// 弹窗说明
     let summary: String
+}
+
+/// 参数值候选载荷（TF-COMPLETION-02）
+/// 与 remote 载荷分离：值候选可能来自本地枚举/静态端口，也可能来自远程动态查询。
+struct ArgumentValueSuggestion: Hashable, Sendable {
+    /// 候选值（展示基准）
+    let value: String
+    /// 中文说明
+    let summary: String
+    /// 值类型（决定图标/来源展示）
+    let valueType: CompletionValueType
+    /// 所属选项（nil = 位置参数）
+    let optionName: String?
+    /// 来源标注（TermFlow 知识库 / Shell 原生 / 远程动态）
+    let sourceLabel: String
 }
 
 /// 匹配方式（值越小排序越靠前）
@@ -202,7 +406,11 @@ struct SuggestionCandidate: Identifiable, Hashable, Sendable {
     let remote: RemoteCandidate?
     /// v0.32.0：非 nil = 网络设备知识库候选（spec 为合成占位）
     let network: NetworkSuggestionInfo?
-    /// v0.32.0：候选产生来源（知识库/历史/远程/原生占位；默认知识库，§2.5）
+    /// TF-COMPLETION-02：非 nil = 选项/位置参数值候选
+    let argumentValue: ArgumentValueSuggestion?
+    /// TF-COMPLETION-02：覆盖插入文本（短选项组合 -n + -t → -nt）
+    let insertTextOverride: String?
+    /// v0.32.0：候选产生来源（知识库/历史/远程/原生；默认知识库，§2.5）
     let source: SuggestionCandidateSource
 
     var id: String {
@@ -211,46 +419,91 @@ struct SuggestionCandidate: Identifiable, Hashable, Sendable {
         if let option { key += " ▸ \(option.name)" }
         if let remote { key += " ▸ remote(\(remote.kind.rawValue)) \(remote.displayName)" }
         if let network { key += " ▸ network(\(network.vendor.rawValue)) \(network.fullCommandText)" }
+        if let argumentValue {
+            key += " ▸ value(\(argumentValue.optionName ?? "-")) \(argumentValue.value)"
+        }
+        if let insertTextOverride { key += " ▸ insert(\(insertTextOverride))" }
         return key
     }
 
-    /// UI 展示名（子命令/参数/远程/网络候选时为其自身名称）
+    /// UI 展示名（值候选 → 值；子命令/参数/远程/网络候选时为其自身名称）
     var displayName: String {
-        remote?.displayName ?? subcommand?.name ?? option?.name ?? spec.name
+        argumentValue?.value ?? remote?.displayName ?? subcommand?.name
+            ?? option?.name ?? spec.name
     }
     /// UI 说明
     var displaySummary: String {
-        remote?.summary ?? subcommand?.summary ?? option?.summary ?? spec.summary
+        argumentValue?.summary ?? remote?.summary ?? subcommand?.summary
+            ?? option?.summary ?? spec.summary
     }
-    /// 填入目标文本（远程填 insertText；子命令/参数填自身名；命令填 insertText；
-    /// 网络候选由合成 spec 的 insertText 承载节点名，走末尾分支）
+    /// 填入目标文本（覆盖文本优先；值候选 → 值；远程填 insertText；子命令/参数填自身名）
     var effectiveInsertText: String {
-        remote?.insertText ?? subcommand?.name ?? option?.name ?? spec.effectiveInsertText
+        insertTextOverride ?? argumentValue?.value ?? remote?.insertText
+            ?? subcommand?.name ?? option?.name ?? spec.effectiveInsertText
     }
     /// 弹窗分类图标（子命令/参数沿用父命令分类；远程候选按 kind）
     var displayCategory: CommandCategory { spec.category }
 
-    /// 弹窗分类图标（远程候选按 kind 专属图标；其余沿用父命令分类图标）
+    /// 弹窗分类图标（值候选按值类型；远程候选按 kind；其余沿用父命令分类图标）
     var displayIcon: String {
+        if let argumentValue {
+            switch argumentValue.valueType {
+            case .file, .image: return "doc"
+            case .directory: return "folder"
+            case .process: return "cpu"
+            case .host, .remote: return "network"
+            case .container: return "shippingbox"
+            case .service: return "gearshape.2"
+            case .username: return "person"
+            case .port: return "number"
+            case .branch: return "arrow.triangle.branch"
+            case .number: return "number"
+            case .boolean: return "switch.2"
+            case .enumeration, .custom: return "list.bullet"
+            }
+        }
         if let remote {
             switch remote.kind {
             case .path: return "folder"
             case .process: return "cpu"
             case .host: return "network"
+            case .service: return "gearshape.2"
+            case .container: return "shippingbox"
+            case .image: return "square.stack.3d.up"
+            case .branch: return "arrow.triangle.branch"
+            case .user: return "person"
+            case .port: return "number"
+            case .command: return "terminal"
             }
         }
+        if source == .native { return "terminal" }
         return spec.category.icon
     }
 
-    /// 弹窗分类标签（远程候选按 kind 标注，避免合成占位 spec 的「基础命令」误标）
+    /// 弹窗分类标签（区分命令/子命令/短选项/长选项/参数值/远程动态）
     var displayCategoryLabel: String {
+        if let argumentValue {
+            return argumentValue.optionName == nil ? "参数值" : "选项值"
+        }
         if let remote {
             switch remote.kind {
             case .path: return "远程路径"
             case .process: return "进程"
             case .host: return "SSH 主机"
+            case .service: return "服务"
+            case .container: return "容器"
+            case .image: return "镜像"
+            case .branch: return "Git 分支"
+            case .user: return "用户"
+            case .port: return "端口"
+            case .command: return "Shell 原生"
             }
         }
+        if source == .native { return "Shell 原生" }
+        if option != nil {
+            return option?.isLongOption == true ? "长选项" : "短选项"
+        }
+        if subcommand != nil { return "子命令" }
         return spec.category.label
     }
 
@@ -258,6 +511,8 @@ struct SuggestionCandidate: Identifiable, Hashable, Sendable {
          highlightRanges: [Range<Int>], matchedAlias: String? = nil,
          subcommand: SubcommandSpec? = nil, option: OptionSpec? = nil,
          remote: RemoteCandidate? = nil, network: NetworkSuggestionInfo? = nil,
+         argumentValue: ArgumentValueSuggestion? = nil,
+         insertTextOverride: String? = nil,
          source: SuggestionCandidateSource = .knowledge) {
         self.spec = spec
         self.matchKind = matchKind
@@ -267,6 +522,8 @@ struct SuggestionCandidate: Identifiable, Hashable, Sendable {
         self.option = option
         self.remote = remote
         self.network = network
+        self.argumentValue = argumentValue
+        self.insertTextOverride = insertTextOverride
         self.source = source
     }
 
@@ -287,7 +544,8 @@ struct SuggestionCandidate: Identifiable, Hashable, Sendable {
     ///   - token: 用户当前正在输入的 token（用于前缀高亮区间计算）
     ///   - parentCommand: 父命令名（仅用于弹窗分类图标沿父命令；不在知识库时合成占位 spec）
     static func makeRemote(_ candidate: RemoteCandidate,
-                           token: String, parentCommand: String?) -> SuggestionCandidate {
+                           token: String, parentCommand: String?,
+                           source: SuggestionCandidateSource = .remote) -> SuggestionCandidate {
         let parentSpec = CommandSpec(name: parentCommand ?? "",
                                      summary: candidate.summary,
                                      summaryEN: "", category: .basic)
@@ -299,7 +557,7 @@ struct SuggestionCandidate: Identifiable, Hashable, Sendable {
                                    matchKind: common >= display.utf16.count && !display.isEmpty ? .exact : .prefix,
                                    highlightRanges: common > 0 ? [0..<common] : [],
                                    remote: candidate,
-                                   source: .remote)
+                                   source: source)
     }
 
     /// v0.32.0：网络知识库候选便捷构造（Phase 4 徽标渲染前的通用管线）。

@@ -7,8 +7,9 @@
 
 - macOS 15.0 或更高版本
 - Swift 6.2 或更高版本、SwiftPM
-- Xcode（含 Metal 编译器）：`Sources/TermFlow/Resources/Shaders.metal` 需要 `metal`
+- Xcode（含 Metal 编译器）：`Sources/TermFlowOpticalGlass/Resources/OpticalGlass.metal` 需要 `metal`
 - Rust 工具链 1.94 或更高版本（rustup）：用于构建 RDP 协议核心（见第 4 节）
+- 同时安装两个 Rust target，产物为通用二进制：`rustup target add aarch64-apple-darwin x86_64-apple-darwin`
 - 可访问 GitHub（或显式设置 `TERMFLOW_GIT_MIRROR` 指向镜像；默认不使用第三方代理）
 
 ## 2. Swift Package 源码依赖（摘自 `Package.resolved`，12 个 pin）
@@ -45,6 +46,10 @@
   `293cb4bee90baddfd7b8ea08d2f46e31947a3888`（见 `Cargo.toml` / `Cargo.lock`）。
 - `Rust/termflow-rdp/build/` 与 `Rust/termflow-rdp/target/` 不纳入版本库，
   由 `Scripts/build-ironrdp.sh release` 生成 `libtermflow_rdp.{a,dylib}`。
+- 脚本分别编译 `aarch64-apple-darwin` 与 `x86_64-apple-darwin`，再用 `lipo`
+  合成通用 dylib；`Scripts/package-app.sh` 默认按 `arm64`、`x86_64` 各出一个
+  独立安装包（第二个参数可限定单架构），每个包只携带对应架构切片，并在打包前
+  校验主程序与所有 dylib 的架构与目标一致。
 - `Package.swift` 将该 dylib 视为硬依赖：产物缺失时 manifest 直接失败，不做静默回退。
 - 该核心静态链接 vendored OpenSSL（见 `Cargo.toml`），不引入额外运行时 dylib 依赖。
 

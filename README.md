@@ -32,6 +32,7 @@ RDP、VNC 与 AI 辅助整合在同一窗口中，面向开发者、运维与网
 ## 系统要求
 
 - macOS **15.0** 或更高版本
+- Apple Silicon 与 Intel Mac：分别提供 `arm64` 与 `x86_64` 两个安装包
 - 构建：Swift **6.2** 或更高版本、SwiftPM
 - Xcode（含 Metal 编译器）：页签栏着色器需要 `metal`，仅安装 Command Line Tools 无法完成构建
 - Rust 工具链（rustup，MSRV 1.94）：仅在需要重新构建 RDP 协议核心时使用

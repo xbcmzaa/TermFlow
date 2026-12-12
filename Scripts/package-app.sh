@@ -1,7 +1,7 @@
 #!/bin/bash
 # TermFlow 打包：swift build → 组 .app（临时）→ ad-hoc 签名 → 生成 drag-to-Applications DMG
-# 用法: Scripts/package-app.sh [release|debug]
-# 默认产物: build/TermFlow-<版本>-macOS.dmg；独立 .app 不再作为交付物
+# 用法: Scripts/package-app.sh [release|debug] [all|arm64|x86_64]
+# 默认产物: build/TermFlow-<版本>-macOS-arm64.dmg 与 ...-x86_64.dmg；独立 .app 不再作为交付物
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -29,12 +29,26 @@ fi
 
 # 当前环境 SwiftPM 的 manifest 沙盒无法嵌套启动（sandbox-exec: Operation not
 # permitted），显式关闭 SwiftPM 自身沙盒；代码签名/ad-hoc 仍由下方 codesign 完成。
-swift build --disable-sandbox -c "$CONFIG" --product TermFlow
-BIN="$(swift build --disable-sandbox -c "$CONFIG" --show-bin-path)/TermFlow"
-LIBDIR="$(swift build --disable-sandbox -c "$CONFIG" --show-bin-path)"
+#
+# 交付策略：Apple Silicon 与 Intel 各出一个独立安装包（默认两个都出）。
+# 第二个参数可限定单个架构：all（默认）| arm64 | x86_64。
+ARCH_SELECTION="${2:-all}"
+ARCHES=()
+case "$ARCH_SELECTION" in
+    all) ARCHES=(arm64 x86_64) ;;
+    arm64|x86_64) ARCHES=("$ARCH_SELECTION") ;;
+    *) echo "用法: Scripts/package-app.sh [release|debug] [all|arm64|x86_64]" >&2; exit 64 ;;
+esac
+
+package_arch() {
+local arch="$1"
+echo "====> 构建架构：$arch"
+swift build --disable-sandbox -c "$CONFIG" --product TermFlow --arch "$arch"
+BIN="$(swift build --disable-sandbox -c "$CONFIG" --show-bin-path --arch "$arch")/TermFlow"
+LIBDIR="$(swift build --disable-sandbox -c "$CONFIG" --show-bin-path --arch "$arch")"
 
 # .app 只在临时目录中组装，用于生成 DMG；不再落到 build/ 作为独立交付物
-STAGE="$BUILD_DIR/.dmg-stage"
+STAGE="$BUILD_DIR/.dmg-stage-$arch"
 rm -rf "$STAGE"
 APP="$STAGE/TermFlow.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -61,8 +75,14 @@ if [ ! -f "$IRON_RDP_LIB" ]; then
 fi
 for dylib in "$LIBDIR"/libRoyalVNCKit.dylib "$IRON_RDP_LIB"; do
     [ -f "$dylib" ] || continue
-    cp "$dylib" "$APP/Contents/Frameworks/"
-    install_name_tool -id "@rpath/$(basename "$dylib")" "$APP/Contents/Frameworks/$(basename "$dylib")"
+    name="$(basename "$dylib")"
+    # 单架构包只带本架构切片：通用 dylib 用 lipo 瘦身，避免体积翻倍
+    if [[ "$(lipo -info "$dylib" 2>&1)" == Non-fat* ]]; then
+        cp "$dylib" "$APP/Contents/Frameworks/$name"
+    else
+        lipo -thin "$arch" "$dylib" -output "$APP/Contents/Frameworks/$name"
+    fi
+    install_name_tool -id "@rpath/$name" "$APP/Contents/Frameworks/$name"
 done
 if ! otool -l "$APP/Contents/MacOS/TermFlow" | grep -q "@executable_path/../Frameworks"; then
     install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP/Contents/MacOS/TermFlow"
@@ -75,6 +95,17 @@ strip -x "$APP/Contents/MacOS/TermFlow"
 for dylib in "$APP/Contents/Frameworks/"*.dylib; do
     [ -f "$dylib" ] || continue
     strip -x "$dylib"
+done
+
+# 交付前架构校验：主程序与随包 dylib 必须只包含本包对应的架构，
+# 防止把错误架构的产物发给用户。
+for binary in "$APP/Contents/MacOS/TermFlow" "$APP/Contents/Frameworks/"*.dylib; do
+    [ -f "$binary" ] || continue
+    archs="$(lipo -archs "$binary" 2>&1)"
+    if [[ "$archs" != "$arch" ]]; then
+        echo "错误：$binary 架构为「$archs」，期望「$arch」" >&2
+        exit 1
+    fi
 done
 
 cat > "$APP/Contents/Info.plist" <<'EOF'
@@ -104,9 +135,9 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleVersion</key>
-	<string>232</string>
+	<string>293</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.40.1</string>
+	<string>0.41.0</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>15.0</string>
 	<key>NSHighResolutionCapable</key>
@@ -216,9 +247,15 @@ if [ ! -f "$PKG_RESOURCES/CommandSpecs/core.json" ] && [ ! -f "$PKG_RESOURCES/co
 fi
 # 交付物统一为 DMG：根目录放 TermFlow.app + Applications 软链，打开后直接拖入即可覆盖安装
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
-DMG="$BUILD_DIR/TermFlow-${VERSION:-0.0.0}-macOS.dmg"
+DMG="$BUILD_DIR/TermFlow-${VERSION:-0.0.0}-macOS-${arch}.dmg"
 ln -s /Applications "$STAGE/Applications"
 hdiutil create -volname "TermFlow" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
 rm -rf "$STAGE"
-echo "✅ 打包完成: $DMG"
+echo "✅ 打包完成（${arch}）: $DMG"
 echo "   打开 DMG，将 TermFlow.app 拖入 Applications 即可覆盖安装"
+}
+
+for arch in "${ARCHES[@]}"; do
+    package_arch "$arch"
+done
+echo "更新日志：请在 CHANGELOG.md 增加「build ${BUILD_NUMBER}」条目，记录本包的实际改动"

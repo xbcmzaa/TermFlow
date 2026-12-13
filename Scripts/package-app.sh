@@ -109,13 +109,19 @@ assert_binary_symbols() {
     local bin="$1"
     local sym
     local missing=()
+    # 先落盘再逐项匹配：`nm | grep -q` 会让 grep 提前退出、nm 收到 SIGPIPE，
+    # 在 `set -o pipefail` 下被误判为「符号缺失」。
+    local dump
+    dump="$(mktemp)"
+    nm "$bin" > "$dump" 2>/dev/null || true
     for sym in TermFlowSlider SessionToolsPopover MonitorPanelWorkspaceView \
                ITermColorsCodec TerminalThemeLivePreview OpticalSegmentedLens \
                RDPToolbarIcon DynamicRelayHandler SSHAgentClient; do
-        if ! nm "$bin" 2>/dev/null | grep -q "$sym"; then
+        if ! grep -q "$sym" "$dump"; then
             missing+=("$sym")
         fi
     done
+    rm -f "$dump"
     if [ "${#missing[@]}" -gt 0 ]; then
         echo "错误：主程序缺少关键符号：${missing[*]}" >&2
         exit 1
@@ -420,7 +426,8 @@ ln -s /Applications "$STAGE/Applications"
 hdiutil create -volname "TermFlow" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
 # 保留本架构 .app，供下方组装 Sparkle 通用更新包（不进入交付目录）
 rm -rf "$BUILD_DIR/.app-$arch"
-ditto "$APP" "$BUILD_DIR/.app-$arch"
+mkdir -p "$BUILD_DIR/.app-$arch"
+ditto "$APP" "$BUILD_DIR/.app-$arch/TermFlow.app"
 PACKAGED_VERSION="$VERSION"
 rm -rf "$STAGE"
 echo "✅ 打包完成（${arch}）: $DMG"
@@ -441,8 +448,8 @@ build_update_zip() {
     if [ -d "$BUILD_DIR/.app-arm64" ] && [ -d "$BUILD_DIR/.app-x86_64" ]; then
         local universal_root="$BUILD_DIR/.app-universal"
         local universal_app="$universal_root/TermFlow.app"
-        local arm_app="$BUILD_DIR/.app-arm64"
-        local intel_app="$BUILD_DIR/.app-x86_64"
+        local arm_app="$BUILD_DIR/.app-arm64/TermFlow.app"
+        local intel_app="$BUILD_DIR/.app-x86_64/TermFlow.app"
         rm -rf "$universal_root"
         mkdir -p "$universal_root"
         ditto "$arm_app" "$universal_app"
@@ -474,7 +481,7 @@ build_update_zip() {
         BUILD_ARCH_LABEL="universal"
     else
         local only_arch="${ARCHES[0]}"
-        local single_app="$BUILD_DIR/.app-$only_arch"
+        local single_app="$BUILD_DIR/.app-$only_arch/TermFlow.app"
         zip_name="TermFlow-${version}-macOS-${only_arch}.zip"
         zip_path="$updates_dir/$zip_name"
         ditto -c -k --sequesterRsrc --keepParent "$single_app" "$zip_path"

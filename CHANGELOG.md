@@ -6,6 +6,18 @@
 本项目为**源码可见**发布，许可证为自定义的 TermFlow Source Available License (TSAL)，
 **不是** OSI 定义的开源软件；商业使用需另行授权，详见 `LICENSE` 与 `COMMERCIAL-LICENSING.md`。
 
+## 0.41.1（build 305）— 2026-12-13
+
+### 修复
+
+- 安装包内新增 `INSTALL.txt`：说明首次打开与覆盖安装被 Gatekeeper 拦截的原因，给出右键「打开」与 `xattr -dr com.apple.quarantine /Applications/TermFlow.app` 两种处理方式，并附 DMG 的 SHA-256 校验命令。
+- 无功能变更；本次为分发内容重打包，arm64 与 x86_64 安装包同步更新。
+
+### 发布
+
+- 版本号 0.41.1，构建号 305。
+- 安装包：`TermFlow-0.41.1-macOS-arm64.dmg`、`TermFlow-0.41.1-macOS-x86_64.dmg`。
+
 ## 0.41.0（build 293）— 2026-12-12
 
 ### 新增

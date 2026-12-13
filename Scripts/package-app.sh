@@ -135,9 +135,9 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleVersion</key>
-	<string>293</string>
+	<string>305</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.41.0</string>
+	<string>0.41.1</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>15.0</string>
 	<key>NSHighResolutionCapable</key>
@@ -175,6 +175,26 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 				</array>
 				<key>public.mime-type</key>
 				<string>application/vnd.termflow.theme+json</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.termflow.itermcolors</string>
+			<key>UTTypeDescription</key>
+			<string>iTerm2 Color Preset</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.xml</string>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>itermcolors</string>
+				</array>
+				<key>public.mime-type</key>
+				<string>application/xml</string>
 			</dict>
 		</dict>
 	</array>
@@ -248,6 +268,23 @@ fi
 # 交付物统一为 DMG：根目录放 TermFlow.app + Applications 软链，打开后直接拖入即可覆盖安装
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
 DMG="$BUILD_DIR/TermFlow-${VERSION:-0.0.0}-macOS-${arch}.dmg"
+cat > "$STAGE/INSTALL.txt" <<INSTALLTXT
+TermFlow ${VERSION}（build ${BUILD_NUMBER}，${arch}）
+
+首次打开
+1. 把 TermFlow.app 拖入 Applications，可覆盖旧版本。
+2. 本构建为 ad-hoc 签名、未通过 Apple 公证，Gatekeeper 会拦截首次启动：
+   - 在「应用程序」中右键 TermFlow →「打开」，在确认框里再点「打开」；
+   - 若提示「已损坏」或仍被拦截，在终端执行：
+     xattr -dr com.apple.quarantine /Applications/TermFlow.app
+3. 覆盖安装同样会被拦截：隔离标记来自本次下载的 DMG，与本机旧版本无关。
+
+校验下载文件
+shasum -a 256 TermFlow-${VERSION}-macOS-${arch}.dmg
+与发布页（Releases / 官网下载页）公布的 SHA-256 比对。
+
+版本 ${VERSION}（build ${BUILD_NUMBER}）
+INSTALLTXT
 ln -s /Applications "$STAGE/Applications"
 hdiutil create -volname "TermFlow" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
 rm -rf "$STAGE"

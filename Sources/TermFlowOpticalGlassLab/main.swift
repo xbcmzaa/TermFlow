@@ -67,11 +67,13 @@ private func captureJobs() -> [CaptureJob] {
 let arguments = CommandLine.arguments
 let captureIndex = arguments.firstIndex(of: "--capture")
 let tuneIndex = arguments.firstIndex(of: "--tune")
+let pickerIndex = arguments.firstIndex(of: "--picker")
 let benchIndex = arguments.firstIndex(of: "--bench")
-let isCaptureMode = captureIndex != nil || tuneIndex != nil
+let isCaptureMode = captureIndex != nil || tuneIndex != nil || pickerIndex != nil
 let outputDirectory: String? = {
     if let captureIndex, arguments.count > captureIndex + 1 { return arguments[captureIndex + 1] }
     if let tuneIndex, arguments.count > tuneIndex + 1 { return arguments[tuneIndex + 1] }
+    if let pickerIndex, arguments.count > pickerIndex + 1 { return arguments[pickerIndex + 1] }
     return nil
 }()
 
@@ -135,8 +137,71 @@ if let benchIndex {
     exit(0)
 }
 
-if isCaptureMode, let outputDirectory, tuneIndex != nil {
-    // 调参模式：同一背景、同一状态下并排比较若干参数方案，用于人工挑选
+if isCaptureMode, let outputDirectory, pickerIndex != nil {
+    // 分段控件宽度修复的前后对比：3 种面板宽度 × 暗/浅 × 修复前/后（+ Reduce Motion）
+    try? FileManager.default.createDirectory(atPath: outputDirectory,
+                                            withIntermediateDirectories: true)
+    struct PickerJob {
+        let name: String
+        let width: CGFloat
+        let scheme: ColorScheme
+        let variant: KeychainPickerScene.Variant
+        var reduceMotion = false
+        var titles: [String]? = nil
+        var showsIcons = true
+    }
+
+    var jobs: [PickerJob] = []
+    for width in [340.0, 300.0, 268.0, 232.0] as [CGFloat] {
+        for scheme in [ColorScheme.dark, .light] {
+            // 修复前：图标 + 旧指示器（固定内缩，文字溢出/被截断）
+            jobs.append(PickerJob(name: "picker_\(Int(width))_\(scheme == .dark ? "dark" : "light")_before_icons",
+                                  width: width, scheme: scheme, variant: .legacy))
+            // 修复后：纯文字 + 内容感知指示器
+            jobs.append(PickerJob(name: "picker_\(Int(width))_\(scheme == .dark ? "dark" : "light")_after_text",
+                                  width: width, scheme: scheme, variant: .fixed, showsIcons: false))
+        }
+    }
+    for scheme in [ColorScheme.dark, .light] {
+        jobs.append(PickerJob(name: "picker_300_\(scheme == .dark ? "dark" : "light")_after_text_reducemotion",
+                              width: 300, scheme: scheme, variant: .fixed,
+                              reduceMotion: true, showsIcons: false))
+    }
+    // 其他语言文案：纯文字版在 300pt 下也能完整显示
+    jobs.append(PickerJob(name: "picker_300_dark_after_text_english",
+                          width: 300, scheme: .dark, variant: .fixed,
+                          titles: ["Identity", "SSH Keys", "Certificates", "Credentials"],
+                          showsIcons: false))
+
+    var written = 0
+    for job in jobs {
+        let scene = KeychainPickerScene(width: job.width,
+                                        scheme: job.scheme,
+                                        variant: job.variant,
+                                        reduceMotion: job.reduceMotion,
+                                        customTitles: job.titles,
+                                        showsIcons: job.showsIcons)
+            .padding(14)
+        window.setContentSize(NSSize(width: job.width + 28, height: 62))
+        window.contentView = NSHostingView(rootView: scene)
+        window.appearance = NSAppearance(named: job.scheme == .dark ? .darkAqua : .aqua)
+        window.displayIfNeeded()
+        settle(0.45)
+        window.displayIfNeeded()
+        guard let image = windowImage(for: window.windowNumber) else { continue }
+        let rep = NSBitmapImageRep(cgImage: image)
+        guard let data = rep.representation(using: .png, properties: [:]) else { continue }
+        let path = (outputDirectory as NSString).appendingPathComponent("\(job.name).png")
+        if (try? data.write(to: URL(fileURLWithPath: path))) != nil {
+            written += 1
+            print("captured \(job.name)")
+        }
+    }
+    print("total \(written)/\(jobs.count) -> \(outputDirectory)")
+    exit(written == jobs.count ? 0 : 1)
+}
+
+if isCaptureMode, let outputDirectory, tuneIndex != nil {    // 调参模式：同一背景、同一状态下并排比较若干参数方案，用于人工挑选
     try? FileManager.default.createDirectory(atPath: outputDirectory,
                                              withIntermediateDirectories: true)
     struct Variant { let id: String; let background: ShowcaseBackground; let parameters: OpticalGlassParameters }

@@ -104,6 +104,65 @@ struct OpticalGlassGeometryTests {
     }
 }
 
+@Suite("分段控件选中透镜")
+struct OpticalSegmentedLensTests {
+
+    private let item = CGRect(x: 100, y: 0, width: 72, height: 30)
+
+    @Test("内容比基准窄：保持原来的内缩")
+    func narrowContentKeepsInset() {
+        let content = CGRect(x: 115, y: 6, width: 42, height: 18)
+        let bounds = OpticalSegmentedLens.horizontalBounds(itemRect: item,
+                                                          contentRect: content,
+                                                          inset: 2.5)
+        #expect(abs(bounds.left - 102.5) < 0.001)
+        #expect(abs(bounds.right - 169.5) < 0.001)
+    }
+
+    @Test("长文案溢出基准：透镜必须包住内容（修复回归）")
+    func wideContentExpandsLens() {
+        // 复现「SSH 密钥」：内容 73pt + 内边距，比 72-5 的基准宽
+        let content = CGRect(x: 99.5, y: 6, width: 73, height: 18)
+        let bounds = OpticalSegmentedLens.horizontalBounds(itemRect: item,
+                                                          contentRect: content,
+                                                          inset: 2.5)
+        #expect(bounds.left <= content.minX + 0.001)
+        #expect(bounds.right >= content.maxX - 0.001)
+        // 左右各留出 contentMargin
+        #expect(abs(bounds.left - (content.minX - OpticalSegmentedLens.contentMargin)) < 0.001
+                || bounds.left == item.minX - OpticalSegmentedLens.maximumOverhang)
+    }
+
+    @Test("越界约束：最多到相邻分段间隙，不压到邻居")
+    func overhangIsClamped() {
+        let content = CGRect(x: 60, y: 6, width: 160, height: 18)
+        let bounds = OpticalSegmentedLens.horizontalBounds(itemRect: item,
+                                                          contentRect: content,
+                                                          inset: 2.5)
+        #expect(bounds.left >= item.minX - OpticalSegmentedLens.maximumOverhang - 0.001)
+        #expect(bounds.right <= item.maxX + OpticalSegmentedLens.maximumOverhang + 0.001)
+        #expect(bounds.right > bounds.left)
+    }
+
+    @Test("没有内容测量：退回内缩基准")
+    func missingContentFallsBack() {
+        let bounds = OpticalSegmentedLens.horizontalBounds(itemRect: item,
+                                                          contentRect: nil,
+                                                          inset: 2.5)
+        #expect(abs(bounds.left - 102.5) < 0.001)
+        #expect(abs(bounds.right - 169.5) < 0.001)
+    }
+
+    @Test("退化几何：宽度不会塌成 0")
+    func degenerateKeepsMinimumWidth() {
+        let tiny = CGRect(x: 10, y: 0, width: 3, height: 30)
+        let bounds = OpticalSegmentedLens.horizontalBounds(itemRect: tiny,
+                                                          contentRect: nil,
+                                                          inset: 2.5)
+        #expect(bounds.right - bounds.left >= 4)
+    }
+}
+
 @Suite("Liquid Glass 形变")
 struct OpticalGlassDeformerTests {
 

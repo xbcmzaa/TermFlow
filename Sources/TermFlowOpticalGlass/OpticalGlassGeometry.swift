@@ -92,6 +92,48 @@ public struct OpticalGlassShape: Shape, InsettableShape {
     }
 }
 
+// MARK: - 分段控件的选中透镜几何
+
+/// 选中透镜的横向范围：以「分段矩形内缩」为基准，但**必须包住真实内容**。
+///
+/// 修复的正是"文字溢出胶囊"：分段等宽 + 无内边距时，`SSH 密钥` 这类长文案会宽于
+/// 分段矩形内缩 2.5pt 后的范围，胶囊就会比文字窄。这里改为以实测内容
+/// （图标 + 文字 + 内边距）为准：内容比基准宽就把透镜往外扩，最多越过分段边界
+/// `maximumOverhang`（默认 2pt，恰好到相邻分段的间隙，不会压到邻居文字）。
+public enum OpticalSegmentedLens {
+    /// 透镜与内容之间至少留出的横向间隙
+    public static let contentMargin: CGFloat = 3.5
+    /// 透镜最多越过分段矩形多少（不超过 HStack 的 2pt 间隙）
+    public static let maximumOverhang: CGFloat = 2
+
+    /// 返回选中透镜的左右边界（容器坐标）
+    public static func horizontalBounds(itemRect: CGRect,
+                                        contentRect: CGRect?,
+                                        inset: CGFloat,
+                                        contentMargin: CGFloat = contentMargin,
+                                        maximumOverhang: CGFloat = maximumOverhang)
+        -> (left: CGFloat, right: CGFloat) {
+        var left = itemRect.minX + inset
+        var right = itemRect.maxX - inset
+
+        if let contentRect, contentRect.width > 0.5 {
+            // 内容比基准宽 → 向外扩，保证文字完整落在玻璃内
+            left = min(left, contentRect.minX - contentMargin)
+            right = max(right, contentRect.maxX + contentMargin)
+        }
+
+        // 但不能无限越界：最多到相邻分段之间的间隙
+        left = max(left, itemRect.minX - maximumOverhang)
+        right = min(right, itemRect.maxX + maximumOverhang)
+
+        // 退化保护：宽度至少 4pt
+        if right - left < 4 {
+            right = left + 4
+        }
+        return (left, right)
+    }
+}
+
 // MARK: - 形变
 
 /// 一帧的形变量：横向拉伸 + 表面反射的横向偏移。

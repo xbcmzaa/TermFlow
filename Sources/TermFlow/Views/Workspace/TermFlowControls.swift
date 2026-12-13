@@ -376,6 +376,9 @@ private func termFlowLensCornerRadius(for rect: CGRect) -> CGFloat {
     max(min(rect.height * 0.46, rect.width / 2), 0.5)
 }
 
+/// 玻璃模式下分段内容的横向内边距：透镜内缩 2.5pt 后仍能包住文字
+private let termFlowSegmentContentPadding: CGFloat = 5
+
 /// 分段项的展示数据：保留旧调用点的数据描述，实际渲染统一走 TermFlowSegmentedPicker。
 struct TermFlowSegment<Item: Hashable> {
     let item: Item
@@ -441,6 +444,8 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
 
     /// v0.28.142：实测每个页签的真实 frame（不假设等宽）；窗口缩放后自动重算
     @State private var tabFrames: [Int: CGRect] = [:]
+    /// TF-LIQUID-GLASS-02 修复：实测每个分段的真实内容 frame（图标 + 文字 + 内边距）
+    @State private var tabContentFrames: [Int: CGRect] = [:]
     /// Phase 9：选中玻璃位置逐帧跟随（尺寸恒定，不做形态变形）
     @StateObject private var liquidSelection = LiquidSelectionAnimator()
     /// Reduce Motion 分支：不做逐帧动画，只做简化的位置过渡
@@ -465,7 +470,8 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
 
     init(items: [Item], selection: Binding<Item>,
          title: @escaping (Item) -> String,
-         icon: @escaping (Item) -> String,
+         // 可选：不传就不画图标，文字获得全部横向空间（窄侧栏下避免标签被截断）
+         icon: @escaping (Item) -> String = { _ in "" },
          selectedTint: @escaping (Item) -> Color? = { _ in nil },
          compact: Bool = false,
          glass: Bool = true,
@@ -514,6 +520,9 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
                     tint: selectedTint(item),
                     compact: compact,
                     glass: glass,
+                    // 玻璃模式：把真实内容（图标 + 文字 + 内边距）的 frame 报给选中透镜，
+                    // 避免"胶囊比文字窄"
+                    contentIndex: glass ? index : nil,
                     // 玻璃泡浮起时屏蔽 hover 底色：否则透镜旁边会多出一块灰，看起来像两个选中项
                     suppressHover: isGlassActive
                 ) {
@@ -529,8 +538,7 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
                             )
                         }
                     }
-                }
-            }
+                }            }
         }
         .animation(.spring(response: 0.3, dampingFraction: 0.86), value: selection)
     }
@@ -548,6 +556,11 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
                     tabFrames = frames
                     // 页签宽度会随选中态字重变化（semibold 更宽）：选中切换的同一轮里
                     // frame 也会变。运动中被「直接落位」会硬切成瞬移，所以运动中只重新瞄准。
+                    applySelection(animated: liquidSelection.isAnimating)
+                }
+                .onPreferenceChange(TabContentFramesPreferenceKey.self) { frames in
+                    // 内容宽度随文案/语言/字号变化：透镜按真实内容重新瞄准
+                    tabContentFrames = frames
                     applySelection(animated: liquidSelection.isAnimating)
                 }
                 .onChange(of: selection) { _, _ in applySelection(animated: true) }
@@ -783,9 +796,16 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
         guard !isDraggingLens else { return }
         guard let frame = tabFrames[selectedIndex], frame.width > 1 else { return }
         let inset = lensInset
+        // 透镜宽度以**真实内容**为准：长文案（"SSH 密钥"）在窄面板下会比
+        // 「页签矩形内缩 2.5pt」更宽，用固定内缩就会出现文字溢出胶囊。
+        let bounds = OpticalSegmentedLens.horizontalBounds(
+            itemRect: frame,
+            contentRect: tabContentFrames[selectedIndex],
+            inset: inset
+        )
         let target = LiquidSelectionTarget(
-            left: frame.minX + inset,
-            right: frame.maxX - inset,
+            left: bounds.left,
+            right: bounds.right,
             top: frame.minY + inset,
             height: max(frame.height - inset * 2, 2),
             trackLeft: 0,
@@ -900,33 +920,39 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
         let tint: Color?
         let compact: Bool
         let glass: Bool
+        /// 玻璃模式下的分段下标；非玻璃为 nil（不上报内容 frame）
+        let contentIndex: Int?
         /// 拖动透镜时屏蔽页签的 hover 底色，避免玻璃下面出现第二块灰
         let suppressHover: Bool
         let action: () -> Void
         @State private var hovering = false
+
 
         var body: some View {
             Button(action: action) {
                 Group {
                     if compact {
                         // v0.28.98：窄面板改为「图标 + 小字」上下排，保留页签名又不撑宽
-                        VStack(spacing: 1) {
-                            Image(systemName: icon)
-                                .font(.system(size: 11, weight: .medium))
+                        VStack(spacing: icon.isEmpty ? 0 : 1) {
+                            if !icon.isEmpty {
+                                Image(systemName: icon)
+                                    .font(.system(size: 11, weight: .medium))
+                            }
                             Text(title)
                                 .font(.system(size: 9, weight: isSelected ? .semibold : .regular))
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.85)
                         }
                     } else {
-                        HStack(spacing: 5) {
-                            Image(systemName: icon)
-                                .font(.system(size: 12, weight: .medium))
+                        HStack(spacing: icon.isEmpty ? 0 : 4) {
+                            if !icon.isEmpty {
+                                Image(systemName: icon)
+                                    .font(.system(size: 12, weight: .medium))
+                            }
                             Text(title)
                                 .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.75)
-                                .layoutPriority(1)
                             if let badge {
                                 Text(badge)
                                     .font(.system(size: 9, weight: .medium, design: .monospaced))
@@ -943,6 +969,19 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
                 .foregroundStyle(isSelected ? (tint ?? TermFlowPalette.textPrimary)
                                             : TermFlowPalette.textSecondary)
                 .opacity(isEnabled ? 1 : 0.4)
+                // 玻璃模式：给内容留出横向内边距，保证透镜内缩后仍然包住文字；
+                // 同时把真实内容 frame 上报给选中透镜（测量与渲染是同一份布局，字号必然一致）
+                .padding(.horizontal, contentIndex == nil ? 0 : termFlowSegmentContentPadding)
+                .background {
+                    if let contentIndex {
+                        GeometryReader { proxy in
+                            Color.clear.preference(
+                                key: TabContentFramesPreferenceKey.self,
+                                value: [contentIndex: proxy.frame(in: .named(tabBarSpaceName))]
+                            )
+                        }
+                    }
+                }
                 .frame(maxWidth: .infinity)
                 .frame(height: compact ? 34 : 30)
                 .background {
@@ -977,6 +1016,8 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
 /// 用于 Menu 的 label，替换原先的小号白底胶囊，所有下拉列表复用。
 struct TermFlowMenuLabel: View {
     let title: String
+    /// 可选的最大文本宽度。设置后取消弹性 Spacer、文字按需截断，避免用户自定义长名称撑爆窄栏。
+    var maxWidth: CGFloat? = nil
     @State private var hovering = false
 
     var body: some View {
@@ -1517,6 +1558,16 @@ private let tabBarSpaceName = "termflow.glass.tabbar"
 
 /// 逐个页签上报自己的真实 frame：不假设等宽、不写死坐标，窗口缩放后自动重算
 private struct TabFramesPreferenceKey: PreferenceKey {
+    static var defaultValue: [Int: CGRect] { [:] }
+
+    static func reduce(value: inout [Int: CGRect], nextValue: () -> [Int: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+/// TF-LIQUID-GLASS-02 修复：分段内容（图标 + 文字 + 内边距）的真实 frame。
+/// 选中透镜按它测量宽度，长文案 / 其他语言 / 窄面板都不会再出现文字溢出胶囊。
+private struct TabContentFramesPreferenceKey: PreferenceKey {
     static var defaultValue: [Int: CGRect] { [:] }
 
     static func reduce(value: inout [Int: CGRect], nextValue: () -> [Int: CGRect]) {

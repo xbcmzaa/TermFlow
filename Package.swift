@@ -91,6 +91,9 @@ let package = Package(
         // 本地 Vendor：在保留上游全部实现的前提下，增量补充 SetDesktopSize(251)、
         // 能力推断与 ExtendedDesktopSize 结果回传（上游 main 分支无这些能力）。
         .package(path: "Vendor/royalvnc"),
+        // TF-AUTO-UPDATE-01：Sparkle 2 应用内更新（EdDSA 签名 / Appcast / 安装重启）。
+        // 仅使用官方稳定版；更新包签名与 Apple Developer ID 代码签名相互独立。
+        .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.10.1"),
     ],
     targets: ironTargets + [
         // vendored OpenBSD bcrypt_pbkdf（OpenSSH 加密私钥 KDF；符号加 xt_ 前缀避免与 Citadel 内置副本冲突）
@@ -130,6 +133,8 @@ let package = Package(
                 "TermFlowIronRDPAdapter",
                 // TF-LIQUID-GLASS-02：独立 Liquid Glass 光学组件（与业务 UI 解耦）
                 "TermFlowOpticalGlass",
+                // TF-AUTO-UPDATE-01：应用内更新框架
+                .product(name: "Sparkle", package: "Sparkle"),
             ],
             path: "Sources/TermFlow",
             resources: [

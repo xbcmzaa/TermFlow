@@ -14,11 +14,55 @@ mkdir -p "$BUILD_DIR"
 BUILD_NUMBER_FILE="$BUILD_DIR/.build-number"
 PREV_BUILD="$(cat "$BUILD_NUMBER_FILE" 2>/dev/null || true)"
 case "$PREV_BUILD" in ''|*[!0-9]*) PREV_BUILD=232 ;; esac
-BUILD_NUMBER=$((PREV_BUILD + 1))
+# CI / 发布流水线可显式指定构建号（构建号是 Sparkle 判定新版本的唯一依据）
+if [ -n "${TERMFLOW_BUILD_NUMBER:-}" ]; then
+    case "$TERMFLOW_BUILD_NUMBER" in
+        ''|*[!0-9]*) echo "错误：TERMFLOW_BUILD_NUMBER 必须是正整数" >&2; exit 64 ;;
+    esac
+    BUILD_NUMBER="$TERMFLOW_BUILD_NUMBER"
+else
+    BUILD_NUMBER=$((PREV_BUILD + 1))
+fi
 printf '%s\n' "$BUILD_NUMBER" > "$BUILD_NUMBER_FILE"
 echo "构建号：${BUILD_NUMBER}（上一包：${PREV_BUILD}）"
 # 旧版独立 .app 不再交付；清理历史产物，避免被误当作安装包分发
 rm -rf "$BUILD_DIR/TermFlow.app"
+
+# TF-AUTO-UPDATE-01：Sparkle 2 更新框架（SwiftPM binaryTarget 解包后的官方产物）。
+# 必须随 .app 嵌入 Contents/Frameworks，包含内置 XPC 服务与 Updater；缺失则直接失败。
+SPARKLE_FRAMEWORK="$(find "$ROOT/.build/artifacts" -type d \
+    -path "*/Sparkle.xcframework/macos-*/Sparkle.framework" 2>/dev/null | head -1)"
+if [ -z "$SPARKLE_FRAMEWORK" ] || [ ! -d "$SPARKLE_FRAMEWORK" ]; then
+    echo "错误：缺少 Sparkle.framework（SwiftPM 尚未解析 Sparkle 2）" >&2
+    echo "修复方法：先在仓库根目录执行 swift package resolve" >&2
+    exit 1
+fi
+
+# EdDSA 更新包签名公钥（私钥只在开发者 Keychain 中，绝不入库/入包）
+SPARKLE_PUBLIC_ED_KEY="C/NjjuZzGsKYN6ROCwNSAVqVKTtp6w5HPQF1UwtginM="
+# 更新源：GitHub Releases 最新正式版的 appcast.xml（零成本、无需自建更新服务器）
+SPARKLE_FEED_URL="https://github.com/xbcmzaa/TermFlow/releases/latest/download/appcast.xml"
+
+# 按由内到外的顺序 ad-hoc 签名，确保 Sparkle 内置 XPC/Updater 与宿主签名一致。
+# 本项目的正式分发为 ad-hoc 签名（无 Developer ID）；Sparkle 更新包的可信性由
+# EdDSA 签名保证，二者不可互相替代。
+sign_app_bundle() {
+    local app="$1"
+    local framework="$app/Contents/Frameworks/Sparkle.framework"
+    if [ -d "$framework" ]; then
+        for xpc in "$framework/Versions/B/XPCServices/"*.xpc; do
+            [ -d "$xpc" ] && codesign --force --sign - "$xpc"
+        done
+        if [ -d "$framework/Versions/B/Updater.app" ]; then
+            codesign --force --sign - "$framework/Versions/B/Updater.app"
+        fi
+        if [ -f "$framework/Versions/B/Autoupdate" ]; then
+            codesign --force --sign - "$framework/Versions/B/Autoupdate"
+        fi
+        codesign --force --sign - "$framework"
+    fi
+    codesign --force --deep -s - "$app"
+}
 
 # TF-PUBLIC-SOURCE-02：默认使用官方 GitHub 直连；仅在用户显式设置
 # TERMFLOW_GIT_MIRROR 时复用 .temp/git-mirror.gitconfig，不强制第三方代理。
@@ -84,6 +128,10 @@ for dylib in "$LIBDIR"/libRoyalVNCKit.dylib "$IRON_RDP_LIB"; do
     fi
     install_name_tool -id "@rpath/$name" "$APP/Contents/Frameworks/$name"
 done
+
+# TF-AUTO-UPDATE-01：嵌入 Sparkle.framework（ditto 保留框架内的符号链接与 XPC 组件）
+rm -rf "$APP/Contents/Frameworks/Sparkle.framework"
+ditto "$SPARKLE_FRAMEWORK" "$APP/Contents/Frameworks/Sparkle.framework"
 if ! otool -l "$APP/Contents/MacOS/TermFlow" | grep -q "@executable_path/../Frameworks"; then
     install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP/Contents/MacOS/TermFlow"
 fi
@@ -200,10 +248,32 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 	</array>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.developer-tools</string>
+	<!-- TF-AUTO-UPDATE-01：Sparkle 2 应用内更新 -->
+	<key>SUFeedURL</key>
+	<string>__SPARKLE_FEED_URL__</string>
+	<key>SUPublicEDKey</key>
+	<string>__SPARKLE_PUBLIC_ED_KEY__</string>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUScheduledCheckInterval</key>
+	<integer>86400</integer>
+	<key>SUAllowsAutomaticUpdates</key>
+	<true/>
+	<key>SUAutomaticallyUpdate</key>
+	<false/>
+	<key>SUVerifyUpdateBeforeExtraction</key>
+	<true/>
 </dict>
 </plist>
 EOF
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$APP/Contents/Info.plist" >/dev/null
+# 发布流水线可用 TERMFLOW_VERSION 覆盖版本号（不传时保持 Info.plist 中的当前版本）
+if [ -n "${TERMFLOW_VERSION:-}" ]; then
+    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $TERMFLOW_VERSION" "$APP/Contents/Info.plist" >/dev/null
+fi
+# 更新源与公钥由脚本变量注入，避免多处手写漂移
+/usr/libexec/PlistBuddy -c "Set :SUFeedURL $SPARKLE_FEED_URL" "$APP/Contents/Info.plist" >/dev/null
+/usr/libexec/PlistBuddy -c "Set :SUPublicEDKey $SPARKLE_PUBLIC_ED_KEY" "$APP/Contents/Info.plist" >/dev/null
 
 # v0.28.6：应用图标（Scripts/AppIcon.png = 1024 透明角源图；用系统自带
 # sips+iconutil 生成 icns，无额外依赖）。品牌：深炭底 + ">_" 提示符 + TermFlow 字标
@@ -232,6 +302,11 @@ done
 if [ -d "$ROOT/THIRD_PARTY_LICENSES" ]; then
     cp -R "$ROOT/THIRD_PARTY_LICENSES" "$APP/Contents/Resources/THIRD_PARTY_LICENSES"
 fi
+# Sparkle 2（MIT）随包分发，保留上游许可证全文
+SPARKLE_LICENSE="$(dirname "$(dirname "$(dirname "$SPARKLE_FRAMEWORK")")")/LICENSE"
+if [ -f "$SPARKLE_LICENSE" ]; then
+    cp "$SPARKLE_LICENSE" "$APP/Contents/Resources/Sparkle-LICENSE.txt"
+fi
 
 # TF-PUBLIC-SOURCE-02：生成随包依赖清单，作为分发审计证据（不改变链接关系）
 DEPS_MANIFEST="$APP/Contents/Resources/BUILD_DEPENDENCIES.txt"
@@ -254,7 +329,7 @@ PY
     fi
 } > "$DEPS_MANIFEST"
 
-codesign --force --deep -s - "$APP" >/dev/null 2>&1
+sign_app_bundle "$APP"
 
 # v0.27.1：分发完整性校验——知识库资源随包（缺失会让 release 首次点击连接即崩）。
 # 两种构建后端的 bundle 内部结构不同：Xcode 后端扁平（Contents/Resources/core.json），
@@ -283,16 +358,115 @@ TermFlow ${VERSION}（build ${BUILD_NUMBER}，${arch}）
 shasum -a 256 TermFlow-${VERSION}-macOS-${arch}.dmg
 与发布页（Releases / 官网下载页）公布的 SHA-256 比对。
 
+应用内更新
+本版本起支持应用内检查、下载、校验与安装更新（Sparkle 2 + EdDSA）。
+自动更新不会在你未确认时强制重启；正在使用的 SSH/SFTP/RDP/VNC 会话会随应用重启而断开。
+
 版本 ${VERSION}（build ${BUILD_NUMBER}）
 INSTALLTXT
 ln -s /Applications "$STAGE/Applications"
 hdiutil create -volname "TermFlow" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
+# 保留本架构 .app，供下方组装 Sparkle 通用更新包（不进入交付目录）
+rm -rf "$BUILD_DIR/.app-$arch"
+ditto "$APP" "$BUILD_DIR/.app-$arch"
+PACKAGED_VERSION="$VERSION"
 rm -rf "$STAGE"
 echo "✅ 打包完成（${arch}）: $DMG"
 echo "   打开 DMG，将 TermFlow.app 拖入 Applications 即可覆盖安装"
 }
 
+# TF-AUTO-UPDATE-01：生成 Sparkle 更新 ZIP。
+#  - 同时构建 arm64 + x86_64 时，用 lipo 合成 universal 包，让一份 Appcast 条目
+#    同时覆盖 Apple Silicon 与 Intel（避免同一版本号出现两个相互覆盖的条目）；
+#  - 仅构建单架构时，退化为该架构的 ZIP（Appcast 会带上 arm64 硬件要求）。
+build_update_zip() {
+    local version="$1"
+    local updates_dir="$BUILD_DIR/updates"
+    mkdir -p "$updates_dir"
+    rm -f "$updates_dir"/*.zip "$updates_dir"/*.md "$updates_dir"/appcast.xml
+
+    local zip_path notes_path zip_name
+    if [ -d "$BUILD_DIR/.app-arm64" ] && [ -d "$BUILD_DIR/.app-x86_64" ]; then
+        local universal_root="$BUILD_DIR/.app-universal"
+        local universal_app="$universal_root/TermFlow.app"
+        local arm_app="$BUILD_DIR/.app-arm64"
+        local intel_app="$BUILD_DIR/.app-x86_64"
+        rm -rf "$universal_root"
+        mkdir -p "$universal_root"
+        ditto "$arm_app" "$universal_app"
+        lipo -create "$arm_app/Contents/MacOS/TermFlow" \
+            "$intel_app/Contents/MacOS/TermFlow" \
+            -output "$universal_app/Contents/MacOS/TermFlow"
+        chmod +x "$universal_app/Contents/MacOS/TermFlow"
+        for dylib in "$arm_app/Contents/Frameworks/"*.dylib; do
+            [ -f "$dylib" ] || continue
+            local name
+            name="$(basename "$dylib")"
+            lipo -create "$arm_app/Contents/Frameworks/$name" \
+                "$intel_app/Contents/Frameworks/$name" \
+                -output "$universal_app/Contents/Frameworks/$name"
+        done
+        for binary in "$universal_app/Contents/MacOS/TermFlow" \
+                      "$universal_app/Contents/Frameworks/"*.dylib; do
+            [ -f "$binary" ] || continue
+            if [[ "$(lipo -archs "$binary" 2>&1)" != *arm64* || "$(lipo -archs "$binary" 2>&1)" != *x86_64* ]]; then
+                echo "错误：通用包内 $binary 缺少双架构切片（$(lipo -archs "$binary" 2>&1)）" >&2
+                exit 1
+            fi
+        done
+        sign_app_bundle "$universal_app"
+        zip_name="TermFlow-${version}-macOS-universal.zip"
+        zip_path="$updates_dir/$zip_name"
+        ditto -c -k --sequesterRsrc --keepParent "$universal_app" "$zip_path"
+        notes_path="${zip_path%.zip}.md"
+        BUILD_ARCH_LABEL="universal"
+    else
+        local only_arch="${ARCHES[0]}"
+        local single_app="$BUILD_DIR/.app-$only_arch"
+        zip_name="TermFlow-${version}-macOS-${only_arch}.zip"
+        zip_path="$updates_dir/$zip_name"
+        ditto -c -k --sequesterRsrc --keepParent "$single_app" "$zip_path"
+        notes_path="${zip_path%.zip}.md"
+        BUILD_ARCH_LABEL="$only_arch"
+    fi
+
+    # 更新说明：取 CHANGELOG.md 中当前版本的小节（Markdown，Sparkle 2.9+ 可直接渲染）
+    python3 - "$ROOT/CHANGELOG.md" "$version" "$notes_path" <<'PY'
+import sys
+from pathlib import Path
+changelog = Path(sys.argv[1])
+version = sys.argv[2]
+out = Path(sys.argv[3])
+text = changelog.read_text(encoding="utf-8") if changelog.exists() else ""
+section = ""
+lines = text.splitlines()
+start = None
+for index, line in enumerate(lines):
+    if line.startswith("## ") and version in line:
+        start = index
+        break
+if start is not None:
+    collected = [lines[start]]
+    for line in lines[start + 1:]:
+        if line.startswith("## "):
+            break
+        collected.append(line)
+    section = "\n".join(collected).strip() + "\n"
+if not section:
+    section = f"## TermFlow {version}\n\n- 应用内更新版本。\n"
+out.write_text(section, encoding="utf-8")
+PY
+    rm -rf "$BUILD_DIR/.app-arm64" "$BUILD_DIR/.app-x86_64" "$BUILD_DIR/.app-universal"
+    echo "✅ Sparkle 更新包（${BUILD_ARCH_LABEL}）: $zip_path"
+    echo "   更新说明: $notes_path"
+}
+
 for arch in "${ARCHES[@]}"; do
     package_arch "$arch"
 done
+
+if [ -n "${PACKAGED_VERSION:-}" ]; then
+    build_update_zip "$PACKAGED_VERSION"
+    echo "下一步：Scripts/generate-appcast.sh 生成/刷新 Appcast（EdDSA 签名由 Keychain 私钥完成）"
+fi
 echo "更新日志：请在 CHANGELOG.md 增加「build ${BUILD_NUMBER}」条目，记录本包的实际改动"

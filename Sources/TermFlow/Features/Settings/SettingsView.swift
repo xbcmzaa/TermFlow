@@ -10,16 +10,6 @@ import AppKit
 //  - 全部文字说明压缩为行内副标题，不再使用 Form 的 Section footer 长段落；
 //  - 设置项与 UserDefaults 键完全保持不变，仅重排视觉层。
 
-// MARK: - 更新检查展示状态
-
-private enum UpdateCheckState: Equatable {
-    case idle
-    case checking
-    case upToDate(String)
-    case updateAvailable(String, URL?)
-    case unavailable(String)
-}
-
 // MARK: - 设置窗口位置固定
 //
 // 原生做法：为设置窗口设置 frame autosave name。
@@ -90,8 +80,8 @@ struct SettingsView: View {
     /// 关于页「查看开源许可」弹窗
     @State private var showLicenses = false
     @State private var logCleanupNotice: String?
-    /// 关于页 GitHub Releases 更新检查状态
-    @State private var updateCheckState: UpdateCheckState = .idle
+    /// 关于页应用内更新状态（Sparkle 2，TF-AUTO-UPDATE-01）
+    @ObservedObject private var updates = UpdateManager.shared
 
     /// App 菜单「关于 TermFlow」打开设置窗口时的目标分类（窗口尚未创建时先记录）
     static var pendingSection: SettingsSection?
@@ -1402,12 +1392,22 @@ struct SettingsView: View {
                     .controlSize(.regular)
                     .clickableCursor()
                 }
-                SettingsRow("更新与支持",
+                SettingsRow("自动检查更新", subtitle: "启动后在后台定期检查，不阻塞主界面") {
+                    toggle(autoCheckBinding)
+                }
+                SettingsRow("自动下载更新",
+                            subtitle: updates.allowsAutomaticUpdates
+                                ? "经你允许后后台下载；安装前仍会提示重启"
+                                : "需先开启自动检查更新") {
+                    toggle(autoDownloadBinding)
+                        .disabled(!updates.allowsAutomaticUpdates)
+                }
+                SettingsRow("应用内更新",
                             subtitle: updateStatusText,
                             subtitleColor: updateStatusColor) {
                     HStack(spacing: 8) {
                         Button {
-                            Task { await checkForUpdates() }
+                            updates.checkForUpdates()
                         } label: {
                             if isCheckingUpdate {
                                 HStack(spacing: 6) {
@@ -1421,28 +1421,16 @@ struct SettingsView: View {
                         .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
                         .controlSize(.regular)
                         .clickableCursor()
-                        .disabled(isCheckingUpdate)
+                        .disabled(isCheckingUpdate || updates.isSessionInProgress)
 
                         Button {
-                            NSWorkspace.shared.open(UpdateChecker.repositoryURL)
+                            NSWorkspace.shared.open(UpdateManager.repositoryURL)
                         } label: {
                             Label("项目仓库", systemImage: "link")
                         }
                         .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
                         .controlSize(.regular)
                         .clickableCursor()
-
-                        if case let .updateAvailable(_, releaseURL) = updateCheckState,
-                           let releaseURL {
-                            Button {
-                                NSWorkspace.shared.open(releaseURL)
-                            } label: {
-                                Label("下载新版本", systemImage: "arrow.down.circle")
-                            }
-                            .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
-                            .controlSize(.regular)
-                            .clickableCursor()
-                        }
                     }
                 }
                 SettingsRow("版权", showsDivider: false) {
@@ -1482,50 +1470,37 @@ struct SettingsView: View {
     }
 
     private var isCheckingUpdate: Bool {
-        if case .checking = updateCheckState { return true }
-        return false
+        updates.status.isChecking
+    }
+
+    private var autoCheckBinding: Binding<Bool> {
+        Binding(get: { updates.automaticallyChecksForUpdates },
+                set: { updates.setAutomaticallyChecksForUpdates($0) })
+    }
+
+    private var autoDownloadBinding: Binding<Bool> {
+        Binding(get: { updates.automaticallyDownloadsUpdates },
+                set: { updates.setAutomaticallyDownloadsUpdates($0) })
     }
 
     private var updateStatusText: String {
-        switch updateCheckState {
-        case .idle:
-            return "可检查 GitHub Releases 是否有新版本"
-        case .checking:
-            return "正在检查更新…"
-        case .upToDate(let latest):
-            return latest == appVersion ? "已是最新版本（\(latest)）" : "已是最新版本"
-        case .updateAvailable(let latest, _):
-            return "发现新版本 \(latest)（当前 \(appVersion)）"
-        case .unavailable(let message):
-            return message
+        var text = updates.status.summary
+        if let lastCheckDate = updates.lastCheckDate {
+            text += "（上次检查：\(lastCheckDate.formatted(date: .abbreviated, time: .shortened))）"
         }
+        return text
     }
 
     private var updateStatusColor: Color {
-        switch updateCheckState {
-        case .updateAvailable:
+        switch updates.status {
+        case .updateAvailable, .readyToInstall:
             return TermFlowPalette.statusOK
-        case .unavailable:
+        case .failed:
             return TermFlowPalette.statusWarn
-        case .checking:
+        case .checking, .downloading:
             return TermFlowPalette.statusInfo
         case .idle, .upToDate:
             return TermFlowPalette.textSecondary
-        }
-    }
-
-    @MainActor
-    private func checkForUpdates() async {
-        guard !isCheckingUpdate else { return }
-        updateCheckState = .checking
-        let result = await UpdateChecker().check(currentVersion: appVersion)
-        switch result {
-        case .upToDate(let latest):
-            updateCheckState = .upToDate(latest)
-        case .updateAvailable(let latest, let releaseURL):
-            updateCheckState = .updateAvailable(latest, releaseURL)
-        case .unavailable(let message):
-            updateCheckState = .unavailable(message)
         }
     }
 
@@ -1535,11 +1510,11 @@ struct SettingsView: View {
     }
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
+        updates.currentVersion
     }
 
     private var appBuild: String {
-        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "dev"
+        updates.currentBuild
     }
 
     // MARK: 绑定与辅助

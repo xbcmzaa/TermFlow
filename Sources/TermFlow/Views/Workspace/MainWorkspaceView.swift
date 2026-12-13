@@ -152,6 +152,9 @@ struct MainWorkspaceView: View {
         }
         // 启动不恢复上次标签：直接进入服务器列表（连接页），避免带出未连接的旧会话
         .onAppear {
+            // TF-AUTO-UPDATE-01：工作台出现后再启动 Sparkle 更新器（后台调度检查，
+            // 不阻塞启动；开发构建无更新配置时该方法直接返回）。
+            UpdateManager.shared.startIfNeeded()
             // TF-CODE-QUALITY Phase 1：注册本窗口的广播状态机（Shell 枚举源限定为本 Workspace 占用）
             appState.registerWorkspaceBroadcast(broadcast, for: workspaceID)
 #if DEBUG

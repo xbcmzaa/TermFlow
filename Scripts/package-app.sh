@@ -9,6 +9,20 @@ CONFIG="${1:-release}"
 BUILD_DIR="$ROOT/build"
 mkdir -p "$BUILD_DIR"
 
+# 版本号单一来源：仓库根目录 VERSION（入库），不再在脚本里硬编码。
+# 构建号仍每次自增（build/.build-number），二者组合写入 Info.plist。
+VERSION_FILE="$ROOT/VERSION"
+if [ ! -f "$VERSION_FILE" ]; then
+    echo "错误：缺少版本号文件 $VERSION_FILE" >&2
+    exit 1
+fi
+VERSION="$(tr -d '[:space:]' < "$VERSION_FILE")"
+if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "错误：VERSION 内容「$VERSION」不是 x.y.z 形式" >&2
+    exit 1
+fi
+echo "版本号：${VERSION}"
+
 # 构建号：每次出包自增（写 build/.build-number，不入库），避免新旧包无法区分。
 # 版本号（CFBundleShortVersionString）保持不变，只递增 CFBundleVersion。
 BUILD_NUMBER_FILE="$BUILD_DIR/.build-number"
@@ -84,6 +98,31 @@ case "$ARCH_SELECTION" in
     *) echo "用法: Scripts/package-app.sh [release|debug] [all|arm64|x86_64]" >&2; exit 64 ;;
 esac
 
+# TF-RDP-IRONRDP-INTEGRATION-03：IronRDP 的 Rust 产物不在 SwiftPM 构建图内。
+# 每次出包都重建，避免把旧 dylib 打进新包（0.41.x 曾出现复用历史产物）。
+echo "====> 构建 IronRDP 协议核心（release）"
+"$ROOT/Scripts/build-ironrdp.sh" release
+
+# 交付前符号校验：关键功能必须真的链接进主程序，避免「源码存在但包里没有」。
+# 必须在 `strip -x` 之前执行——剥离后内部 Swift 符号不再出现在符号表中。
+assert_binary_symbols() {
+    local bin="$1"
+    local sym
+    local missing=()
+    for sym in TermFlowSlider SessionToolsPopover MonitorPanelWorkspaceView \
+               ITermColorsCodec TerminalThemeLivePreview OpticalSegmentedLens \
+               RDPToolbarIcon DynamicRelayHandler SSHAgentClient; do
+        if ! nm "$bin" 2>/dev/null | grep -q "$sym"; then
+            missing+=("$sym")
+        fi
+    done
+    if [ "${#missing[@]}" -gt 0 ]; then
+        echo "错误：主程序缺少关键符号：${missing[*]}" >&2
+        exit 1
+    fi
+    echo "   符号校验通过"
+}
+
 package_arch() {
 local arch="$1"
 echo "====> 构建架构：$arch"
@@ -139,6 +178,7 @@ fi
 # 分发体积：release 产物默认保留完整的本地符号表（TermFlow 的 __LINKEDIT 约 40MB），
 # 这些符号仅用于源码级调试，对运行与崩溃符号化（dSYM 另行保存）无影响。
 # 统一剥离本地符号（strip -x 保留外部/动态符号），显著缩小安装包。
+assert_binary_symbols "$APP/Contents/MacOS/TermFlow"
 strip -x "$APP/Contents/MacOS/TermFlow"
 for dylib in "$APP/Contents/Frameworks/"*.dylib; do
     [ -f "$dylib" ] || continue
@@ -183,9 +223,9 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleVersion</key>
-	<string>305</string>
+	<string>__BUILD_NUMBER__</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.41.1</string>
+	<string>__VERSION__</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>15.0</string>
 	<key>NSHighResolutionCapable</key>
@@ -267,6 +307,8 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 </plist>
 EOF
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$APP/Contents/Info.plist" >/dev/null
+# 版本号同样由 VERSION 注入，避免 plist 模板与仓库版本漂移
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP/Contents/Info.plist" >/dev/null
 # 发布流水线可用 TERMFLOW_VERSION 覆盖版本号（不传时保持 Info.plist 中的当前版本）
 if [ -n "${TERMFLOW_VERSION:-}" ]; then
     /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $TERMFLOW_VERSION" "$APP/Contents/Info.plist" >/dev/null
@@ -338,6 +380,16 @@ sign_app_bundle "$APP"
 PKG_RESOURCES="$APP/Contents/Resources/TermFlow_TermFlow.bundle/Contents/Resources"
 if [ ! -f "$PKG_RESOURCES/CommandSpecs/core.json" ] && [ ! -f "$PKG_RESOURCES/core.json" ]; then
     echo "❌ 校验失败：缺少 SPM 资源 bundle（TermFlow_TermFlow.bundle），禁止分发"
+    exit 1
+fi
+# 命令补全知识库（arguments.json）与 Liquid Glass 的 Metal 着色器（default.metallib）
+# 也必须随包：缺失时功能静默退化，用户无法从界面发现。
+if ! find "$APP/Contents/Resources" -name arguments.json -print -quit | grep -q .; then
+    echo "❌ 校验失败：缺少命令补全知识库 arguments.json，禁止分发"
+    exit 1
+fi
+if ! find "$APP/Contents/Resources" -name default.metallib -print -quit | grep -q .; then
+    echo "❌ 校验失败：缺少 Liquid Glass 金属着色器 default.metallib，禁止分发"
     exit 1
 fi
 # 交付物统一为 DMG：根目录放 TermFlow.app + Applications 软链，打开后直接拖入即可覆盖安装

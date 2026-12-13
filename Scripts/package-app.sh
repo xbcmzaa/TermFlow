@@ -111,17 +111,21 @@ assert_binary_symbols() {
     local missing=()
     # 先落盘再逐项匹配：`nm | grep -q` 会让 grep 提前退出、nm 收到 SIGPIPE，
     # 在 `set -o pipefail` 下被误判为「符号缺失」。
-    local dump
+    local dump demangled
     dump="$(mktemp)"
+    demangled="$(mktemp)"
     nm "$bin" > "$dump" 2>/dev/null || true
-    for sym in TermFlowSlider SessionToolsPopover MonitorPanelWorkspaceView \
-               ITermColorsCodec TerminalThemeLivePreview OpticalSegmentedLens \
+    # Swift 符号会被 mangling 压缩（如 TermFlowSlider → 0rS6Slider），
+    # 必须 demangle 后再按可读类型名匹配。
+    xcrun swift-demangle < "$dump" > "$demangled" 2>/dev/null || cp "$dump" "$demangled"
+    for sym in TermFlowSlider OpticalSegmentedLens SessionToolsPopover \
+               MonitorPanelWorkspaceView ITermColorsCodec TerminalThemeLivePreview \
                RDPToolbarIcon DynamicRelayHandler SSHAgentClient; do
-        if ! grep -q "$sym" "$dump"; then
+        if ! grep -q "$sym" "$demangled"; then
             missing+=("$sym")
         fi
     done
-    rm -f "$dump"
+    rm -f "$dump" "$demangled"
     if [ "${#missing[@]}" -gt 0 ]; then
         echo "错误：主程序缺少关键符号：${missing[*]}" >&2
         exit 1

@@ -2,12 +2,13 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 
-// MARK: - 终端 → 外观与主题（Phase 13）
+// MARK: - 终端 → 外观与主题（TF-TERMINAL-THEME-02）
 //
 // 只负责终端内容区域：背景、前景、ANSI 16 色、光标、选区与主题选择。
 // 应用外观在「通用 → 外观」，两者完全解耦。
 //
-// 结构：外观模式 → 主题库（浅色/深色分组）→ 实时预览 → 导入导出与分享。
+// 结构：外观模式 → 真实 SwiftTerm 预览 → 主题库（搜索/筛选/收藏）→ 导入导出。
+// 预览与真实 SSH 终端共用 SwiftTerm 渲染与同一套颜色安装流程。
 
 struct TerminalAppearancePane: View {
     @ObservedObject private var settings = TerminalSettings.shared
@@ -23,11 +24,17 @@ struct TerminalAppearancePane: View {
 
     @State private var editingTheme: TerminalTheme?
     @State private var editingIsNew = false
-    @State private var importDocument: TermFlowThemeDocument?
+    @State private var importPayload: ThemeImportPayload?
     @State private var pendingDeletion: ThemeDeletionCandidate?
     @State private var alertMessage: String?
     @State private var exportKind: TermFlowThemeDocument.ExportKind = .profile
     @State private var shareAfterExport = false
+
+    // 主题库筛选状态（本页内存态，不落盘）
+    @State private var searchText = ""
+    @State private var appearanceFilter: ThemeAppearanceFilter = .all
+    @State private var sourceFilter: ThemeSourceFilter = .all
+    @State private var favoritesOnly = false
 
     var body: some View {
         let _ = colorScheme
@@ -44,9 +51,9 @@ struct TerminalAppearancePane: View {
                 saveTheme(saved)
             }
         }
-        .sheet(item: $importDocument) { document in
-            ThemeImportPreviewSheet(document: document) {
-                install(document)
+        .sheet(item: $importPayload) { payload in
+            ThemeImportPreviewSheet(payload: payload) {
+                install(payload)
             }
         }
         .alert("终端主题", isPresented: alertBinding) {
@@ -128,17 +135,23 @@ struct TerminalAppearancePane: View {
         case .followApp: return "跟随 TermFlow 应用外观"
         case .followSystem: return "跟随 macOS 系统外观"
         case .alwaysDark: return "始终使用深色主题"
-        case .alwaysLight: return "始终使用浅色主题"
+        case .alwaysLight: return "使用你选择的浅色主题"
         case .custom: return "使用你选择的主题"
         }
     }
 
-    // MARK: 预览
+    // MARK: 真实终端预览
 
     private var previewSection: some View {
-        SettingsGroup("实时预览") {
-            TerminalThemePreview(theme: settings.theme)
-                .padding(16)
+        SettingsGroup("真实终端预览") {
+            VStack(alignment: .leading, spacing: 8) {
+                TerminalPreviewCard(theme: settings.theme, height: 330)
+                Text("由 SwiftTerm 真实渲染：不建立 SSH 连接、不启动 Shell；切换主题只重装颜色并重绘。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+            }
+            .padding(16)
+
             if settings.theme.foregroundContrast < 4.5 {
                 SettingsDivider()
                 HStack(spacing: 6) {
@@ -175,8 +188,18 @@ struct TerminalAppearancePane: View {
                 .clickableCursor()
             }
 
-            themeGroup("深色主题", themes: store.themes(for: .dark))
-            themeGroup("浅色主题", themes: store.themes(for: .light))
+            filterBar
+
+            if filteredDarkThemes.isEmpty && filteredLightThemes.isEmpty {
+                emptyState
+            } else {
+                if !filteredDarkThemes.isEmpty {
+                    themeGroup("深色主题", themes: filteredDarkThemes)
+                }
+                if !filteredLightThemes.isEmpty {
+                    themeGroup("浅色主题", themes: filteredLightThemes)
+                }
+            }
 
             Text("点击主题立即应用到终端；与当前外观不同的主题会自动切换为「自定义」。")
                 .font(.system(size: 11))
@@ -184,7 +207,7 @@ struct TerminalAppearancePane: View {
                 .padding(.horizontal, 4)
 
             HStack(spacing: 8) {
-                Text("共 \(store.allThemes.count) 套主题（内置 \(TerminalTheme.builtins.count) 套，自定义 \(store.customThemes.count) 套）")
+                Text("共 \(store.allThemes.count) 套主题（内置 \(TerminalTheme.builtins.count) 套，自定义 \(store.customThemes.count) 套，收藏 \(store.favoriteIDs.count) 套）")
                     .font(.system(size: 11))
                     .foregroundStyle(TermFlowPalette.textTertiary)
                 Spacer()
@@ -203,6 +226,117 @@ struct TerminalAppearancePane: View {
         } message: { candidate in
             Text(deletionMessage(candidate))
         }
+    }
+
+    private var filterBar: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 11))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                    TextField("搜索名称、作者或说明", text: $searchText)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12))
+                    if !searchText.isEmpty {
+                        Button {
+                            searchText = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(TermFlowPalette.textTertiary)
+                        }
+                        .buttonStyle(.plain)
+                        .clickableCursor()
+                    }
+                }
+                .padding(.horizontal, 9)
+                .frame(height: 30)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(TermFlowPalette.segmentTrack)
+                )
+                .frame(maxWidth: 260)
+
+                Spacer(minLength: 8)
+
+                Button {
+                    favoritesOnly.toggle()
+                } label: {
+                    Label("只看收藏", systemImage: favoritesOnly ? "star.fill" : "star")
+                        .font(.system(size: 12))
+                }
+                .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
+                .controlSize(.regular)
+                .foregroundStyle(favoritesOnly ? TermFlowPalette.accent : TermFlowPalette.textSecondary)
+                .clickableCursor()
+                .help("只显示已收藏的主题")
+            }
+
+            HStack(spacing: 8) {
+                Picker("外观", selection: $appearanceFilter) {
+                    ForEach(ThemeAppearanceFilter.allCases) { filter in
+                        Text(filter.title).tag(filter)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 210)
+
+                SettingsPopup(items: ThemeSourceFilter.allCases,
+                              selection: $sourceFilter,
+                              width: 150) { $0.title }
+
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(.horizontal, 4)
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 18))
+                .foregroundStyle(TermFlowPalette.textTertiary)
+            Text(emptyStateMessage)
+                .font(.system(size: 12))
+                .foregroundStyle(TermFlowPalette.textSecondary)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 26)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(TermFlowPalette.panelBackground)
+        )
+    }
+
+    private var emptyStateMessage: String {
+        if favoritesOnly { return "还没有收藏符合当前筛选的主题" }
+        return searchText.isEmpty ? "没有符合筛选条件的主题" : "没有找到「\(searchText)」"
+    }
+
+    private var filteredThemes: [TerminalTheme] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return store.allThemes.filter { theme in
+            if favoritesOnly && !store.isFavorite(id: theme.id) { return false }
+            if let appearance = appearanceFilter.appearance, theme.appearance != appearance {
+                return false
+            }
+            if !sourceFilter.matches(theme) { return false }
+            guard !query.isEmpty else { return true }
+            let haystack = [theme.name, theme.author, theme.themeDescription, theme.license]
+                .joined(separator: " ")
+                .lowercased()
+            return haystack.contains(query)
+        }
+    }
+
+    private var filteredDarkThemes: [TerminalTheme] {
+        filteredThemes.filter { $0.appearance == .dark }
+    }
+
+    private var filteredLightThemes: [TerminalTheme] {
+        filteredThemes.filter { $0.appearance == .light }
     }
 
     private var deletionAlertBinding: Binding<Bool> {
@@ -228,10 +362,16 @@ struct TerminalAppearancePane: View {
 
     private func themeGroup(_ title: String, themes: [TerminalTheme]) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(title)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(TermFlowPalette.textTertiary)
-                .padding(.leading, 4)
+            HStack(spacing: 6) {
+                Text(title)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                Text("\(themes.count)")
+                    .font(.system(size: 10))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                Spacer()
+            }
+            .padding(.leading, 4)
             VStack(spacing: 0) {
                 ForEach(Array(themes.enumerated()), id: \.element.id) { index, theme in
                     themeRow(theme, showsDivider: index != themes.count - 1)
@@ -246,14 +386,16 @@ struct TerminalAppearancePane: View {
 
     private func themeRow(_ theme: TerminalTheme, showsDivider: Bool) -> some View {
         let active = settings.activeThemeID == theme.id
+        let favorite = store.isFavorite(id: theme.id)
         return VStack(spacing: 0) {
             HStack(spacing: 12) {
                 themeSwatch(theme)
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
                         Text(theme.name)
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(TermFlowPalette.textPrimary)
+                            .lineLimit(1)
                         Text(theme.appearance.title)
                             .font(.system(size: 9, weight: .medium))
                             .foregroundStyle(TermFlowPalette.textTertiary)
@@ -263,21 +405,23 @@ struct TerminalAppearancePane: View {
                                 RoundedRectangle(cornerRadius: 4, style: .continuous)
                                     .fill(TermFlowPalette.panelSubBackground)
                             )
-                        if !theme.isBuiltIn {
-                            Text("自定义")
-                                .font(.system(size: 9, weight: .medium))
-                                .foregroundStyle(TermFlowPalette.accent)
-                                .padding(.horizontal, 5)
-                                .frame(height: 16)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                        .fill(TermFlowPalette.accent.opacity(0.12))
-                                )
-                        }
+                        Text(sourceLabel(for: theme))
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundStyle(sourceColor(for: theme))
+                            .padding(.horizontal, 5)
+                            .frame(height: 16)
+                            .background(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill(sourceColor(for: theme).opacity(0.12))
+                            )
                     }
                     Text(theme.themeDescription.isEmpty ? "—" : theme.themeDescription)
                         .font(.system(size: 11))
                         .foregroundStyle(TermFlowPalette.textSecondary)
+                        .lineLimit(1)
+                    Text(metadataLine(for: theme))
+                        .font(.system(size: 10))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
                         .lineLimit(1)
                 }
                 Spacer(minLength: 8)
@@ -286,13 +430,30 @@ struct TerminalAppearancePane: View {
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(TermFlowPalette.accent)
                 }
+                Button {
+                    store.toggleFavorite(id: theme.id)
+                } label: {
+                    Image(systemName: favorite ? "star.fill" : "star")
+                        .font(.system(size: 12))
+                        .foregroundStyle(favorite ? TermFlowPalette.accent : TermFlowPalette.textTertiary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(favorite ? "取消收藏" : "收藏主题")
+                .clickableCursor()
                 Button("编辑") { edit(theme) }
                     .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
                     .controlSize(.regular)
                     .clickableCursor()
                 Menu {
+                    Button(favorite ? "取消收藏" : "收藏主题") {
+                        store.toggleFavorite(id: theme.id)
+                    }
                     Button("复制主题") { duplicate(theme) }
-                    Button("导出此主题…") { export(kind: .theme) }
+                    Divider()
+                    Button("导出为 .termflowtheme…") { export(kind: .theme, theme: theme) }
+                    Button("导出为 iTerm2 (.itermcolors)…") { exportITermColors(theme: theme) }
                     if !theme.isBuiltIn {
                         Divider()
                         Button("删除主题", role: .destructive) { requestDeletion(theme) }
@@ -308,12 +469,35 @@ struct TerminalAppearancePane: View {
                 .help("更多操作")
             }
             .padding(.horizontal, 16)
-            .frame(minHeight: 56)
+            .padding(.vertical, 8)
+            .frame(minHeight: 64)
             .contentShape(Rectangle())
             .onTapGesture { select(theme) }
 
             if showsDivider { SettingsDivider() }
         }
+    }
+
+    private func sourceLabel(for theme: TerminalTheme) -> String {
+        if theme.isBuiltIn { return "内置" }
+        switch theme.source {
+        case "itermcolors": return "iTerm2 导入"
+        case "imported", "export": return "导入"
+        default: return "自定义"
+        }
+    }
+
+    private func sourceColor(for theme: TerminalTheme) -> Color {
+        if theme.isBuiltIn { return TermFlowPalette.textTertiary }
+        return TermFlowPalette.accent
+    }
+
+    private func metadataLine(for theme: TerminalTheme) -> String {
+        var parts: [String] = []
+        if !theme.author.isEmpty { parts.append("作者 \(theme.author)") }
+        if !theme.license.isEmpty { parts.append("许可 \(theme.license)") }
+        parts.append("v\(theme.version)")
+        return parts.joined(separator: " · ")
     }
 
     private func themeSwatch(_ theme: TerminalTheme) -> some View {
@@ -354,13 +538,26 @@ struct TerminalAppearancePane: View {
                                   ), width: 220) { raw in
                         TermFlowThemeDocument.ExportKind(rawValue: raw)?.title ?? raw
                     }
-                    Button("导出…") { export(kind: exportKind) }
+                    Button("导出…") { export(kind: exportKind, theme: settings.theme) }
                         .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
                         .controlSize(.regular)
                         .clickableCursor()
                 }
             }
-            SettingsRow("导入主题", subtitle: "先预览并确认，确认后安装为新的自定义主题", showsDivider: false) {
+            SettingsRow("导出 iTerm2 主题",
+                        subtitle: "生成标准 .itermcolors，可被 iTerm2 直接导入") {
+                Button {
+                    exportITermColors(theme: settings.theme)
+                } label: {
+                    Label("导出 .itermcolors…", systemImage: "square.and.arrow.up")
+                }
+                .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
+                .controlSize(.regular)
+                .clickableCursor()
+            }
+            SettingsRow("导入主题",
+                        subtitle: "支持 .itermcolors、.termflowtheme 与 JSON 主题文件；先预览再安装",
+                        showsDivider: false) {
                 Button {
                     importTheme()
                 } label: {
@@ -501,10 +698,10 @@ struct TerminalAppearancePane: View {
 
     // MARK: 导出
 
-    private func export(kind: TermFlowThemeDocument.ExportKind) {
+    private func export(kind: TermFlowThemeDocument.ExportKind, theme: TerminalTheme) {
         let document = TermFlowThemeDocument.make(kind: kind,
-                                                  name: settings.theme.name,
-                                                  theme: settings.theme,
+                                                  name: theme.name,
+                                                  theme: theme,
                                                   rules: HighlightRulesStore.shared.rules)
         let panel = NSSavePanel()
         panel.title = "导出主题"
@@ -523,6 +720,25 @@ struct TerminalAppearancePane: View {
         }
     }
 
+    private func exportITermColors(theme: TerminalTheme) {
+        let panel = NSSavePanel()
+        panel.title = "导出 iTerm2 主题"
+        panel.prompt = "导出"
+        panel.allowedContentTypes = [itermColorsFileType]
+        panel.nameFieldStringValue = ITermColorsCodec.suggestedFileName(for: theme)
+        panel.isExtensionHidden = false
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let data = try ITermColorsCodec.encode(theme)
+            try data.write(to: url, options: .atomic)
+            shareAfterExport = true
+            offerShare(url)
+        } catch {
+            alertMessage = "导出 iTerm2 主题失败：\(error.localizedDescription)"
+        }
+    }
+
     /// 导出完成后提供 macOS 原生分享入口（不建设网页分享平台）
     private func offerShare(_ url: URL) {
         guard shareAfterExport, let view = NSApp.keyWindow?.contentView else { return }
@@ -534,50 +750,47 @@ struct TerminalAppearancePane: View {
         UTType(filenameExtension: TermFlowThemeDocument.fileExtension) ?? .json
     }
 
+    private var itermColorsFileType: UTType {
+        UTType(filenameExtension: "itermcolors") ?? .xml
+    }
+
     // MARK: 导入
 
     private func importTheme() {
         let panel = NSOpenPanel()
         panel.title = "导入主题"
         panel.prompt = "导入"
-        panel.allowedContentTypes = [themeFileType, .json]
+        panel.allowedContentTypes = [itermColorsFileType, themeFileType, .json]
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
-            importDocument = try ThemeDocumentFile.load(from: url)
+            importPayload = try ThemeImportLoader.load(url: url, store: store)
         } catch {
             alertMessage = error.localizedDescription
         }
     }
 
-    private func install(_ document: TermFlowThemeDocument) {
-        importDocument = nil
+    private func install(_ payload: ThemeImportPayload) {
+        importPayload = nil
         var summary: [String] = []
 
-        if let theme = document.theme {
-            if let existing = store.equivalentTheme(to: theme) {
+        if let theme = payload.theme {
+            let result = store.importTheme(theme)
+            if result.isDuplicate {
                 // 同名同色：视为重复导入，不新增副本
-                summary.append("主题已存在（\(existing.name)），未重复安装")
+                summary.append("主题已存在（\(result.theme.name)），未重复安装")
             } else {
-                var copy = theme
-                let trimmedID = copy.id.trimmingCharacters(in: .whitespacesAndNewlines)
-                // 空 id 或与本地冲突：重新生成本地 id，绝不覆盖已有主题
-                if trimmedID.isEmpty || store.contains(id: copy.id) {
-                    copy.id = "custom-" + UUID().uuidString
-                    copy.name += "（导入）"
+                select(result.theme)
+                if result.renamed {
+                    summary.append("名称冲突，已保存为「\(result.theme.name)」")
+                } else {
+                    summary.append("已安装主题「\(result.theme.name)」")
                 }
-                copy.isBuiltIn = false
-                copy.name = String(copy.name.prefix(80))
-                copy.createdAt = Date()
-                copy.updatedAt = Date()
-                _ = store.add(copy)
-                select(copy)
-                summary.append("已安装主题「\(copy.name)」")
             }
         }
 
-        if let rules = document.highlightRules, !rules.isEmpty {
+        if let rules = payload.highlightRules, !rules.isEmpty {
             // appendImported 会重新生成本地 id，并按内容去重，不覆盖已有规则
             let result = HighlightRulesStore.shared.appendImported(rules)
             var text = "新增 \(result.added) 条规则"
@@ -586,6 +799,54 @@ struct TerminalAppearancePane: View {
         }
 
         alertMessage = summary.isEmpty ? "文件中没有可导入的内容" : summary.joined(separator: "；")
+    }
+}
+
+// MARK: - 筛选类型
+
+private enum ThemeAppearanceFilter: String, CaseIterable, Identifiable {
+    case all, dark, light
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .all: return "全部"
+        case .dark: return "深色"
+        case .light: return "浅色"
+        }
+    }
+    var appearance: TerminalTheme.Appearance? {
+        switch self {
+        case .all: return nil
+        case .dark: return .dark
+        case .light: return .light
+        }
+    }
+}
+
+private enum ThemeSourceFilter: String, CaseIterable, Identifiable {
+    case all, builtin, custom, imported
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .all: return "全部来源"
+        case .builtin: return "内置主题"
+        case .custom: return "自定义主题"
+        case .imported: return "导入主题"
+        }
+    }
+    func matches(_ theme: TerminalTheme) -> Bool {
+        switch self {
+        case .all: return true
+        case .builtin: return theme.isBuiltIn
+        case .custom:
+            return !theme.isBuiltIn
+                && !["itermcolors", "imported", "export"].contains(theme.source)
+        case .imported:
+            return !theme.isBuiltIn
+                && ["itermcolors", "imported", "export"].contains(theme.source)
+        }
     }
 }
 
@@ -670,125 +931,126 @@ enum ThemeReferenceRewriter {
     }
 }
 
-// MARK: - 实时预览
+// MARK: - 导入载荷（.itermcolors / .termflowtheme / JSON）
 
-/// 只使用纯 SwiftUI 渲染，不连接服务器、不执行任何命令。
-struct TerminalThemePreview: View {
-    let theme: TerminalTheme
-    @ObservedObject private var settings = TerminalSettings.shared
+struct ThemeImportPayload: Identifiable {
+    let id = UUID()
+    var theme: TerminalTheme?
+    var highlightRules: [HighlightRule]?
+    var title: String
+    var author: String
+    var license: String
+    var sourceLabel: String
+    var formatLabel: String
+    var notes: [String]
+    var suggestedName: String
+    var duplicateName: String?
 
-    private var fontSize: CGFloat { settings.fontSize }
-    private var bodyFont: Font { Font(settings.font) }
-    /// SwiftUI lineSpacing 为额外行距（pt）
-    private var extraLineSpacing: CGFloat {
-        max(0, (max(0.9, min(1.8, settings.lineHeight)) - 1) * fontSize)
-    }
+    var hasTheme: Bool { theme != nil }
+    var hasRules: Bool { (highlightRules?.count ?? 0) > 0 }
+}
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            line {
-                token("user@termflow", rule: nil, fallback: theme.ansi[2])
-                plain(":~$ ")
-                plain("tail -f /var/log/app.log")
-            }
-            line {
-                plain("2026-11-15 12:00:01 ")
-                token("INFO", rule: "INFO")
-                plain("  service started on ")
-                token("10.0.0.12", rule: "IP 地址")
-            }
-            line {
-                token("ERROR", rule: "ERROR")
-                plain("  connect ")
-                token("https://api.example.com/health", rule: "URL 链接")
-                plain(" ")
-                token("timed out", rule: "Timeout")
-            }
-            line {
-                token("WARN", rule: "WARN")
-                plain("  disk usage 92% on ")
-                token("/var/lib/docker", rule: "文件路径")
-            }
-            line {
-                token("SUCCESS", rule: "SUCCESS")
-                plain("  deploy finished, exit code 0")
-            }
-            line {
-                token("DEBUG", rule: "DEBUG")
-                plain("  retry=3 pid=12500")
-            }
-            selectionLine
-            HStack(spacing: 0) {
-                token("user@termflow", rule: nil, fallback: theme.ansi[2])
-                plain(":~$ ")
-                cursorShape
-            }
-            .padding(.top, 2)
-        }
-        .lineSpacing(extraLineSpacing)
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(theme.background.color)
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(Color.black.opacity(0.12))
-        )
-    }
-
-    @ViewBuilder
-    private var cursorShape: some View {
-        switch settings.cursorStyle {
-        case "bar":
-            Rectangle().fill(theme.cursor.color).frame(width: 2, height: fontSize * 1.25)
-        case "underline":
-            Rectangle().fill(theme.cursor.color).frame(width: 7, height: 2)
+@MainActor
+enum ThemeImportLoader {
+    static func load(url: URL, store: TerminalThemeStore) throws -> ThemeImportPayload {
+        let ext = url.pathExtension.lowercased()
+        switch ext {
+        case "itermcolors":
+            return try loadITermColors(url: url, store: store)
+        case "termflowtheme":
+            return try loadTermFlowDocument(url: url, store: store)
         default:
-            Rectangle().fill(theme.cursor.color).frame(width: 7, height: fontSize * 1.25)
+            // .json：先按 .termflowtheme 解析（旧 JSON 主题文件也可能直接是 TerminalTheme）
+            if let payload = try? loadTermFlowDocument(url: url, store: store) {
+                return payload
+            }
+            return try loadPlainThemeJSON(url: url, store: store)
         }
     }
 
-    private func line<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        HStack(spacing: 0) { content() }
+    private static func loadITermColors(url: URL,
+                                        store: TerminalThemeStore) throws -> ThemeImportPayload {
+        let data = try Data(contentsOf: url)
+        let fallback = url.deletingPathExtension().lastPathComponent
+        let (theme, notes) = try ITermColorsCodec.decodeWithNotes(data: data, fallbackName: fallback)
+        return makePayload(theme: theme,
+                           rules: nil,
+                           formatLabel: "iTerm2 .itermcolors",
+                           sourceLabel: "iTerm2 文件 · \(url.lastPathComponent)",
+                           notes: notes,
+                           store: store)
     }
 
-    private func plain(_ text: String) -> some View {
-        Text(text)
-            .font(bodyFont)
-            .foregroundStyle(theme.foreground.color)
-    }
-
-    /// 使用当前规则库中同名规则的样式；规则不存在时回退到 ANSI 槽位
-    private func token(_ text: String, rule name: String?,
-                       fallback: TerminalTheme.RGB? = nil) -> some View {
-        let rule = name.flatMap { ruleName in
-            HighlightRulesStore.shared.rules.first { $0.name == ruleName }
+    private static func loadTermFlowDocument(url: URL,
+                                             store: TerminalThemeStore) throws -> ThemeImportPayload {
+        let document = try ThemeDocumentFile.load(from: url)
+        let notes: [String] = []
+        if let theme = document.theme, theme.ansi.count != 16 {
+            throw ThemeDocumentError.invalidTheme("ANSI 调色板必须包含 16 色")
         }
-        let style = rule?.style(for: theme.appearance)
-        let fg = style?.resolvedForeground(in: theme) ?? fallback ?? theme.foreground
-        let bg = style?.resolvedBackground(in: theme)
-        let bold = style?.bold ?? false
-        let italic = style?.italic ?? false
-        let underline = style?.underline ?? false
-        return Text(text)
-            .font(bold ? Font(NSFontManager.shared.convert(settings.font, toHaveTrait: .boldFontMask))
-                       : bodyFont)
-            .italic(italic)
-            .underline(underline)
-            .foregroundStyle(fg.color)
-            .padding(.horizontal, bg == nil ? 0 : 2)
-            .background(bg?.color ?? Color.clear)
+        return makePayload(theme: document.theme,
+                           rules: document.highlightRules,
+                           formatLabel: ".termflowtheme v\(document.formatVersion)",
+                           sourceLabel: "TermFlow 文件 · \(url.lastPathComponent)",
+                           notes: notes,
+                           fallbackName: document.name,
+                           store: store)
     }
 
-    private var selectionLine: some View {
-        HStack(spacing: 0) {
-            plain("selected: ")
-            Text("server-01.prod.internal")
-                .font(bodyFont)
-                .foregroundStyle(theme.resolvedSelectionForeground.color)
-                .padding(.horizontal, 3)
-                .background(theme.selection.color)
+    private static func loadPlainThemeJSON(url: URL,
+                                           store: TerminalThemeStore) throws -> ThemeImportPayload {
+        let data = try Data(contentsOf: url)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let theme: TerminalTheme
+        do {
+            theme = try decoder.decode(TerminalTheme.self, from: data)
+        } catch {
+            // 兼容旧版本导出的数值日期（默认 dateDecodingStrategy）
+            do {
+                theme = try JSONDecoder().decode(TerminalTheme.self, from: data)
+            } catch {
+                throw ThemeDocumentError.invalidJSON(error.localizedDescription)
+            }
         }
+        return makePayload(theme: theme,
+                           rules: nil,
+                           formatLabel: "JSON 主题",
+                           sourceLabel: "JSON 文件",
+                           notes: [],
+                           fallbackName: url.deletingPathExtension().lastPathComponent,
+                           store: store)
+    }
+
+    private static func makePayload(theme: TerminalTheme?,
+                                    rules: [HighlightRule]?,
+                                    formatLabel: String,
+                                    sourceLabel: String,
+                                    notes: [String],
+                                    fallbackName: String? = nil,
+                                    store: TerminalThemeStore) -> ThemeImportPayload {
+        var finalTheme = theme
+        if let theme {
+            var copy = theme
+            if copy.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                copy.name = fallbackName ?? "导入主题"
+            }
+            finalTheme = copy
+        }
+        let duplicate = finalTheme.flatMap { store.paletteDuplicate(of: $0) }
+        let suggested = finalTheme.map { store.uniqueName(basedOn: $0.name) } ?? "导入主题"
+        return ThemeImportPayload(
+            theme: finalTheme,
+            highlightRules: rules,
+            title: finalTheme?.name ?? (fallbackName ?? "导入主题"),
+            author: finalTheme?.author ?? "",
+            license: finalTheme?.license ?? "",
+            sourceLabel: sourceLabel,
+            formatLabel: formatLabel,
+            notes: notes,
+            suggestedName: suggested,
+            duplicateName: duplicate?.name
+        )
     }
 }
 
@@ -798,11 +1060,22 @@ struct TerminalThemeEditor: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var draft: TerminalTheme
+    @State private var original: TerminalTheme
+    /// 编辑器内「应用到当前终端」的目标会话 id（通过 Registry 解析，不持有强引用）
+    @State private var appliedSessionID: UUID?
+    @State private var originalOverride: String?
+    @State private var applyStatus: String = "仅预览：修改不会影响任何已打开的终端"
     let isNew: Bool
     let onSave: (TerminalTheme) -> Void
 
+    private var appliedSession: TerminalSession? {
+        guard let appliedSessionID else { return nil }
+        return TerminalSurfaceRegistry.shared.liveSessions.first { $0.id == appliedSessionID }
+    }
+
     init(theme: TerminalTheme, isNew: Bool, onSave: @escaping (TerminalTheme) -> Void) {
         _draft = State(initialValue: theme)
+        _original = State(initialValue: theme)
         self.isNew = isNew
         self.onSave = onSave
     }
@@ -814,21 +1087,24 @@ struct TerminalThemeEditor: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     basics
+                    previewSection
                     colors
                     ansiPalette
                     contrastSection
-                    TerminalThemePreview(theme: draft)
-                    Text("颜色修改会立即反映到预览；保存后应用到终端。内置主题不会被覆盖。")
+                    Text("颜色修改会立即反映到上方真实终端预览；「应用到当前终端」只影响当前会话，保存后才会写入主题库。内置主题不会被覆盖。")
                         .font(.system(size: 11))
                         .foregroundStyle(TermFlowPalette.textTertiary)
                 }
                 .padding(20)
             }
+            .scrollContentBackground(.hidden)
+            .background(TermFlowPalette.panelBackground)
             SettingsDivider()
             footer
         }
-        .frame(width: 660, height: 700)
+        .frame(width: 720, height: 780)
         .background(TermFlowPalette.panelBackground)
+        .onDisappear { revertAppliedTheme(preserveSession: false) }
     }
 
     private var header: some View {
@@ -837,22 +1113,89 @@ struct TerminalThemeEditor: View {
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(TermFlowPalette.textPrimary)
             Spacer()
+            if isNew {
+                Text("基于内置主题的副本")
+                    .font(.system(size: 11))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+            }
         }
         .padding(.horizontal, 20)
         .frame(height: 52)
     }
 
+    private var previewSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("真实终端实时预览")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(TermFlowPalette.textSecondary)
+                Spacer()
+                Button("应用到当前终端") {
+                    applyToCurrentTerminal()
+                }
+                .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
+                .controlSize(.regular)
+                .clickableCursor()
+                .disabled(appliedSession != nil)
+                if appliedSession != nil {
+                    Button("撤销应用") { revertAppliedTheme(preserveSession: true) }
+                        .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
+                        .controlSize(.regular)
+                        .clickableCursor()
+                }
+            }
+            TerminalPreviewCard(theme: draft, height: 240)
+            Text(applyStatus)
+                .font(.system(size: 11))
+                .foregroundStyle(appliedSession == nil
+                                 ? TermFlowPalette.textTertiary
+                                 : TermFlowPalette.accent)
+        }
+    }
+
     private var footer: some View {
-        HStack {
+        HStack(spacing: 8) {
+            Button("还原修改") {
+                draft = original
+                if let session = appliedSession {
+                    storeTransient(original, for: session)
+                }
+            }
+            .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
+            .controlSize(.regular)
+            .clickableCursor()
+            Button("重新载入已保存版本") {
+                let stored = TerminalThemeStore.shared.customThemes.first { $0.id == original.id }
+                let reloaded = stored ?? original
+                draft = reloaded
+                if let session = appliedSession {
+                    storeTransient(reloaded, for: session)
+                }
+            }
+            .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
+            .controlSize(.regular)
+            .clickableCursor()
+
+            Spacer()
+
             Text("自定义主题只保存在本机，可通过导出分享。")
                 .font(.system(size: 11))
                 .foregroundStyle(TermFlowPalette.textTertiary)
-            Spacer()
-            Button("取消") { dismiss() }
-                .keyboardShortcut(.cancelAction)
+            Button("取消") {
+                revertAppliedTheme(preserveSession: false)
+                dismiss()
+            }
+            .keyboardShortcut(.cancelAction)
             Button("保存") {
-                draft.updatedAt = Date()
-                onSave(draft)
+                let session = appliedSession
+                revertAppliedTheme(preserveSession: false)
+                var saved = draft
+                saved.updatedAt = Date()
+                onSave(saved)
+                if let session {
+                    // 用户显式应用过的会话继续显示保存后的主题
+                    session.themeOverrideID = saved.id
+                }
                 dismiss()
             }
             .keyboardShortcut(.defaultAction)
@@ -1021,34 +1364,120 @@ struct TerminalThemeEditor: View {
             set: { draft.ansi[index] = TerminalTheme.RGB(nsColor: NSColor($0)) }
         )
     }
+
+    // MARK: 应用到当前终端（仅该会话，不改其他 SSH 会话）
+
+    private func applyToCurrentTerminal() {
+        guard let session = TerminalSurfaceRegistry.shared.mostRecentlyActiveSession else {
+            applyStatus = "当前没有已打开的终端会话，修改只在预览中生效"
+            return
+        }
+        appliedSessionID = session.id
+        originalOverride = session.themeOverrideID
+        storeTransient(draft, for: session)
+        applyStatus = "已应用到当前终端（仅此会话）；取消或保存后会结束临时预览"
+    }
+
+    private func storeTransient(_ theme: TerminalTheme, for session: TerminalSession) {
+        let previewID = "preview-" + theme.id
+        TerminalThemeStore.shared.setTransient(theme, id: previewID)
+        session.themeOverrideID = previewID
+    }
+
+    /// 结束编辑器内的临时应用；`preserveSession` 为 true 时只恢复为“仅预览”状态
+    private func revertAppliedTheme(preserveSession: Bool) {
+        guard let session = appliedSession else {
+            appliedSessionID = nil
+            originalOverride = nil
+            return
+        }
+        if let originalOverride {
+            session.themeOverrideID = originalOverride
+        } else {
+            session.themeOverrideID = nil
+        }
+        TerminalThemeStore.shared.clearTransient(id: "preview-" + draft.id)
+        appliedSessionID = nil
+        originalOverride = nil
+        if preserveSession {
+            applyStatus = "仅预览：修改不会影响任何已打开的终端"
+        }
+    }
 }
 
 // MARK: - 导入预览
 
 struct ThemeImportPreviewSheet: View {
     @Environment(\.dismiss) private var dismiss
-    let document: TermFlowThemeDocument
+    let payload: ThemeImportPayload
     let onInstall: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("导入主题预览")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(TermFlowPalette.textPrimary)
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("导入主题预览")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(TermFlowPalette.textPrimary)
+                Spacer()
+                Text(payload.formatLabel)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(TermFlowPalette.textSecondary)
+                    .padding(.horizontal, 6)
+                    .frame(height: 18)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(TermFlowPalette.panelSubBackground)
+                    )
+            }
 
             VStack(alignment: .leading, spacing: 4) {
-                infoRow("名称", document.name)
-                infoRow("作者", document.author.isEmpty ? "未提供" : document.author)
-                infoRow("来源", document.source.isEmpty ? "未提供" : document.source)
-                infoRow("格式版本", "\(document.formatVersion)")
+                infoRow("名称", payload.title)
+                infoRow("作者", payload.author.isEmpty ? "未提供" : payload.author)
+                infoRow("许可", payload.license.isEmpty ? "未提供" : payload.license)
+                infoRow("来源", payload.sourceLabel)
                 infoRow("内容", contentsDescription)
             }
 
-            if let theme = document.theme {
-                TerminalThemePreview(theme: theme)
+            if let duplicate = payload.duplicateName {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                    Text("主题库已存在同名同色主题「\(duplicate)」，安装时会跳过，不会重复添加。")
+                        .font(.system(size: 11))
+                    Spacer()
+                }
+                .foregroundStyle(TermFlowPalette.statusWarn)
+            } else if payload.suggestedName != payload.title {
+                HStack(spacing: 6) {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 11))
+                    Text("名称与现有主题冲突，将以「\(payload.suggestedName)」安装。")
+                        .font(.system(size: 11))
+                    Spacer()
+                }
+                .foregroundStyle(TermFlowPalette.textSecondary)
             }
 
-            if let rules = document.highlightRules {
+            if let theme = payload.theme {
+                colorChips(theme)
+                ansiSwatches(theme)
+                TerminalPreviewCard(theme: theme, height: 320)
+            }
+
+            if !payload.notes.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("已自动补全")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(TermFlowPalette.textSecondary)
+                    ForEach(payload.notes, id: \.self) { note in
+                        Text("· \(note)")
+                            .font(.system(size: 11))
+                            .foregroundStyle(TermFlowPalette.textTertiary)
+                    }
+                }
+            }
+
+            if let rules = payload.highlightRules {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("将导入 \(rules.count) 条高亮规则")
                         .font(.system(size: 12, weight: .medium))
@@ -1075,19 +1504,70 @@ struct ThemeImportPreviewSheet: View {
                     dismiss()
                 }
                 .keyboardShortcut(.defaultAction)
+                .disabled(payload.theme == nil && !payload.hasRules)
             }
         }
         .padding(22)
-        .frame(width: 560)
+        .frame(width: 640)
         .background(TermFlowPalette.panelBackground)
     }
 
     private var contentsDescription: String {
-        switch (document.theme != nil, document.highlightRules != nil) {
+        switch (payload.theme != nil, payload.highlightRules != nil) {
         case (true, true): return "颜色主题 + 高亮规则"
         case (true, false): return "仅颜色主题"
         case (false, true): return "仅高亮规则"
         case (false, false): return "无"
+        }
+    }
+
+    private func colorChips(_ theme: TerminalTheme) -> some View {
+        HStack(spacing: 12) {
+            chip("背景", theme.background)
+            chip("前景", theme.foreground)
+            chip("光标", theme.cursor)
+            chip("选区", theme.selection)
+            Spacer()
+        }
+    }
+
+    private func chip(_ title: String, _ rgb: TerminalTheme.RGB) -> some View {
+        HStack(spacing: 5) {
+            RoundedRectangle(cornerRadius: 3)
+                .fill(rgb.color)
+                .frame(width: 16, height: 16)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 3)
+                        .strokeBorder(Color.black.opacity(0.18))
+                )
+            VStack(alignment: .leading, spacing: 0) {
+                Text(title)
+                    .font(.system(size: 10))
+                    .foregroundStyle(TermFlowPalette.textSecondary)
+                Text(rgb.hex)
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+            }
+        }
+    }
+
+    private func ansiSwatches(_ theme: TerminalTheme) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text("ANSI 16 色")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(TermFlowPalette.textSecondary)
+            HStack(spacing: 3) {
+                ForEach(Array(theme.ansi.enumerated()), id: \.offset) { index, rgb in
+                    VStack(spacing: 3) {
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(rgb.color)
+                            .frame(height: 16)
+                        Text("\(index)")
+                            .font(.system(size: 8))
+                            .foregroundStyle(TermFlowPalette.textTertiary)
+                    }
+                }
+            }
         }
     }
 

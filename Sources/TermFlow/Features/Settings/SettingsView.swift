@@ -102,10 +102,15 @@ struct SettingsView: View {
     /// `.onAppear` 里的环境变量分支在**离屏渲染**时不保证触发（视图未真正入窗），
     /// 因此离屏通道改用这个显式注入口，保证截到的就是目标分区。
     static var debugInitialSection: SettingsSection?
+    /// 同理：指定一级分区内的分段页（终端 → 排版与光标等）
+    static var debugInitialTerminalTab: TerminalHubTab?
 
     init() {
         if let target = SettingsView.debugInitialSection {
             _section = State(initialValue: target)
+        }
+        if let tab = SettingsView.debugInitialTerminalTab {
+            _terminalTab = State(initialValue: tab)
         }
     }
 #endif

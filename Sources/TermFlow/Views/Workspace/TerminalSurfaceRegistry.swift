@@ -78,6 +78,14 @@ final class TerminalSurfaceRegistry {
         return result
     }
 
+    /// 最近活动的已挂载会话（编辑器「应用到当前终端」只改这一个会话）
+    var mostRecentlyActiveSession: TerminalSession? {
+        records.values
+            .filter { $0.isAttached && $0.session != nil }
+            .max { $0.lastUsedAt < $1.lastUsedAt }?
+            .session
+    }
+
     // MARK: - 挂载 / 拆卸
 
     /// 取一块可复用 Surface；没有则调用 `build` 新建并登记。

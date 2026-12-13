@@ -28,6 +28,8 @@ struct RealTerminalPane: View {
     /// 终端获得键盘焦点时回调（多视图反向聚焦；标签路径不传）
     var onViewFocusGained: (() -> Void)? = nil
     @ObservedObject private var settings = TerminalSettings.shared
+    /// 自定义主题/编辑期临时主题变化时重算有效主题（远端终端不重建，仅重装颜色）
+    @ObservedObject private var themeStore = TerminalThemeStore.shared
     /// 高亮规则变化时触发 updateNSView（桥内部按 revision 重建快照）
     @ObservedObject private var highlightRules = HighlightRulesStore.shared
     /// 跟随 macOS 系统外观时，系统切换需要重算终端主题
@@ -310,16 +312,7 @@ struct RealTerminalSurface: NSViewRepresentable {
         view.font = font
 
         // ANSI 16 色 → SwiftTerm 自动生成 256 色扩展；TrueColor 由 SGR 38;2/48;2 直接处理
-        view.installColors(theme.ansi.map {
-            SwiftTerm.Color(red8: UInt16($0.r), green8: UInt16($0.g), blue8: UInt16($0.b))
-        })
-
-        view.nativeBackgroundColor = theme.nsBackgroundColor
-        view.nativeForegroundColor = theme.nsForegroundColor
-        view.caretColor = theme.nsCursorColor
-        view.caretTextColor = theme.nsCursorTextColor
-        view.selectedTextBackgroundColor = theme.nsSelectionColor
-        view.selectedTextForegroundColor = theme.nsSelectionForegroundColor
+        TerminalThemeRenderer.install(theme, into: view)
         view.lineSpacing = max(0.9, min(1.8, settings.lineHeight))
         // URL 交互：悬停即高亮、单击打开（http/https 经 SwiftTerm 安全校验后直接放行）
         view.linkHighlightMode = .hover

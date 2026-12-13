@@ -218,7 +218,8 @@ extension TerminalTheme {
     static let builtins: [TerminalTheme] = [
         termFlowDark, termFlowMocha, termFlowMidnight,
         dracula, nord, solarizedDark, oneDark, githubDark, monokai,
-        catppuccinMocha, gruvboxDark, tokyoNight, everforestDark,
+        catppuccinMocha, gruvboxDark, tokyoNight, tokyoNightStorm,
+        rosePine, kanagawa, everforestDark,
         termFlowLight, termFlowLightHighContrast, termFlowPaper, solarizedLight,
         catppuccinLatte, gruvboxLight,
     ]
@@ -304,6 +305,8 @@ extension TerminalTheme {
         name: "Dracula",
         appearance: .dark,
         themeDescription: "经典 Dracula 配色",
+        author: "Dracula Theme",
+        license: "MIT",
         background: RGB(0x28, 0x2A, 0x36),
         foreground: RGB(0xF8, 0xF8, 0xF2),
         cursor: RGB(0xBD, 0x93, 0xF9),
@@ -323,6 +326,8 @@ extension TerminalTheme {
         name: "Nord",
         appearance: .dark,
         themeDescription: "北极蓝灰配色",
+        author: "Arctic Ice Studio",
+        license: "MIT",
         background: RGB(0x2E, 0x34, 0x40),
         foreground: RGB(0xD8, 0xDE, 0xE9),
         cursor: RGB(0x88, 0xA0, 0xBE),
@@ -342,6 +347,8 @@ extension TerminalTheme {
         name: "Solarized Dark",
         appearance: .dark,
         themeDescription: "Solarized 深色配色",
+        author: "Ethan Schoonover",
+        license: "MIT",
         background: RGB(0x00, 0x2B, 0x36),
         foreground: RGB(0x83, 0x94, 0x96),
         cursor: RGB(0x93, 0xA1, 0xA1),
@@ -361,6 +368,8 @@ extension TerminalTheme {
         name: "One Dark",
         appearance: .dark,
         themeDescription: "Atom One Dark 风格配色",
+        author: "Atom / GitHub",
+        license: "MIT",
         background: RGB(0x28, 0x2C, 0x34),
         foreground: RGB(0xAB, 0xB2, 0xBF),
         cursor: RGB(0x52, 0x8B, 0xFF),
@@ -380,10 +389,12 @@ extension TerminalTheme {
         name: "GitHub Dark",
         appearance: .dark,
         themeDescription: "GitHub 深色配色",
+        author: "GitHub",
+        license: "MIT",
         background: RGB(0x0D, 0x11, 0x17),
         foreground: RGB(0xC9, 0xD1, 0xD9),
         cursor: RGB(0x58, 0xA6, 0xFF),
-        selection: RGB(0x16, 0x1B, 0x22),
+        selection: RGB(0x26, 0x4F, 0x78),
         ansi: [
             RGB(0x48, 0x4F, 0x58), RGB(0xFF, 0x7B, 0x72), RGB(0x3F, 0xB9, 0x50), RGB(0xD2, 0x99, 0x22),
             RGB(0x58, 0xA6, 0xFF), RGB(0xBC, 0x8C, 0xFF), RGB(0x39, 0xC5, 0xCF), RGB(0xB1, 0xBA, 0xC4),
@@ -399,6 +410,8 @@ extension TerminalTheme {
         name: "Monokai",
         appearance: .dark,
         themeDescription: "经典 Monokai 配色",
+        author: "Wimer Hazenberg",
+        license: "MIT",
         background: RGB(0x27, 0x28, 0x22),
         foreground: RGB(0xF8, 0xF8, 0xF2),
         cursor: RGB(0xF8, 0xF8, 0xF0),
@@ -478,6 +491,8 @@ extension TerminalTheme {
         name: "Solarized Light",
         appearance: .light,
         themeDescription: "Solarized 浅色配色",
+        author: "Ethan Schoonover",
+        license: "MIT",
         background: RGB(0xFD, 0xF6, 0xE3),
         foreground: RGB(0x65, 0x7B, 0x83),
         cursor: RGB(0x85, 0x99, 0x00),
@@ -497,6 +512,8 @@ extension TerminalTheme {
         name: "Catppuccin Mocha",
         appearance: .dark,
         themeDescription: "Catppuccin 深色，柔和紫灰底",
+        author: "Catppuccin",
+        license: "MIT",
         background: RGB(0x1E, 0x1E, 0x2E),
         foreground: RGB(0xCD, 0xD6, 0xF4),
         cursor: RGB(0xF5, 0xE0, 0xDC),
@@ -516,6 +533,8 @@ extension TerminalTheme {
         name: "Gruvbox Dark",
         appearance: .dark,
         themeDescription: "暖色复古、低饱和的经典深色",
+        author: "Pavel Pertsev",
+        license: "MIT",
         background: RGB(0x28, 0x28, 0x28),
         foreground: RGB(0xEB, 0xDB, 0xB2),
         cursor: RGB(0xEB, 0xDB, 0xB2),
@@ -535,6 +554,8 @@ extension TerminalTheme {
         name: "Tokyo Night",
         appearance: .dark,
         themeDescription: "深蓝夜色 + 霓虹高亮",
+        author: "Enkia",
+        license: "MIT",
         background: RGB(0x1A, 0x1B, 0x26),
         foreground: RGB(0xC0, 0xCA, 0xF5),
         cursor: RGB(0xC0, 0xCA, 0xF5),
@@ -547,13 +568,77 @@ extension TerminalTheme {
         ]
     )
 
-    // MARK: - Everforest Dark
+    // MARK: - Tokyo Night Storm（Tokyo Night 的 Storm 变体，底色更亮）
 
+    static let tokyoNightStorm = TerminalTheme(
+        id: "tokyo-night-storm",
+        name: "Tokyo Night Storm",
+        appearance: .dark,
+        themeDescription: "Tokyo Night Storm 变体，蓝灰底更柔和",
+        author: "Enkia",
+        license: "MIT",
+        background: RGB(0x24, 0x28, 0x3B),
+        foreground: RGB(0xC0, 0xCA, 0xF5),
+        cursor: RGB(0xC0, 0xCA, 0xF5),
+        selection: RGB(0x36, 0x4A, 0x82),
+        ansi: [
+            RGB(0x1D, 0x20, 0x2F), RGB(0xF7, 0x76, 0x8E), RGB(0x9E, 0xCE, 0x6A), RGB(0xE0, 0xAF, 0x68),
+            RGB(0x7A, 0xA2, 0xF7), RGB(0xBB, 0x9A, 0xF7), RGB(0x7D, 0xCF, 0xFF), RGB(0xA9, 0xB1, 0xD6),
+            RGB(0x41, 0x48, 0x68), RGB(0xF7, 0x76, 0x8E), RGB(0x9E, 0xCE, 0x6A), RGB(0xE0, 0xAF, 0x68),
+            RGB(0x7A, 0xA2, 0xF7), RGB(0xBB, 0x9A, 0xF7), RGB(0x7D, 0xCF, 0xFF), RGB(0xC0, 0xCA, 0xF5),
+        ]
+    )
+
+    // MARK: - Rosé Pine（官方主色板，MIT）
+
+    static let rosePine = TerminalTheme(
+        id: "rose-pine",
+        name: "Rosé Pine",
+        appearance: .dark,
+        themeDescription: "松木与玫瑰的低饱和深色配色",
+        author: "Rosé Pine",
+        license: "MIT",
+        background: RGB(0x19, 0x17, 0x24),
+        foreground: RGB(0xE0, 0xDE, 0xF4),
+        cursor: RGB(0xE0, 0xDE, 0xF4),
+        selection: RGB(0x40, 0x3D, 0x52),
+        ansi: [
+            RGB(0x26, 0x23, 0x3A), RGB(0xEB, 0x6F, 0x92), RGB(0x31, 0x74, 0x8F), RGB(0xF6, 0xC1, 0x77),
+            RGB(0x9C, 0xCF, 0xD8), RGB(0xC4, 0xA7, 0xE7), RGB(0xEB, 0xBC, 0xBA), RGB(0xE0, 0xDE, 0xF4),
+            RGB(0x6E, 0x6A, 0x86), RGB(0xEB, 0x6F, 0x92), RGB(0x31, 0x74, 0x8F), RGB(0xF6, 0xC1, 0x77),
+            RGB(0x9C, 0xCF, 0xD8), RGB(0xC4, 0xA7, 0xE7), RGB(0xEB, 0xBC, 0xBA), RGB(0xE0, 0xDE, 0xF4),
+        ]
+    )
+
+    // MARK: - Kanagawa（wave 主题，MIT）
+
+    static let kanagawa = TerminalTheme(
+        id: "kanagawa",
+        name: "Kanagawa",
+        appearance: .dark,
+        themeDescription: "浮世绘墨色，低对比护眼",
+        author: "rebelot",
+        license: "MIT",
+        background: RGB(0x1F, 0x1F, 0x28),
+        foreground: RGB(0xDC, 0xD7, 0xBA),
+        cursor: RGB(0xC8, 0xC0, 0x93),
+        selection: RGB(0x2D, 0x4F, 0x67),
+        ansi: [
+            RGB(0x16, 0x16, 0x1D), RGB(0xC3, 0x40, 0x43), RGB(0x76, 0x94, 0x6A), RGB(0xC0, 0xA3, 0x6E),
+            RGB(0x7E, 0x9C, 0xD8), RGB(0x95, 0x7F, 0xB8), RGB(0x6A, 0x95, 0x89), RGB(0xC8, 0xC0, 0x93),
+            RGB(0x72, 0x71, 0x69), RGB(0xE8, 0x24, 0x24), RGB(0x98, 0xBB, 0x6C), RGB(0xE6, 0xC3, 0x84),
+            RGB(0x7F, 0xB4, 0xCA), RGB(0x93, 0x8A, 0xA9), RGB(0x7A, 0xA8, 0x9F), RGB(0xDC, 0xD7, 0xBA),
+        ]
+    )
+
+    // MARK: - Everforest Dark
     static let everforestDark = TerminalTheme(
         id: "everforest-dark",
         name: "Everforest Dark",
         appearance: .dark,
         themeDescription: "森林绿灰底，护眼低对比",
+        author: "sainnhe",
+        license: "MIT",
         background: RGB(0x2D, 0x35, 0x3B),
         foreground: RGB(0xD3, 0xC6, 0xAA),
         cursor: RGB(0xD3, 0xC6, 0xAA),
@@ -573,6 +658,8 @@ extension TerminalTheme {
         name: "Catppuccin Latte",
         appearance: .light,
         themeDescription: "Catppuccin 浅色，柔和不刺眼",
+        author: "Catppuccin",
+        license: "MIT",
         background: RGB(0xEF, 0xF1, 0xF5),
         foreground: RGB(0x4C, 0x4F, 0x69),
         cursor: RGB(0xDC, 0x8A, 0x78),
@@ -593,6 +680,8 @@ extension TerminalTheme {
         name: "Gruvbox Light",
         appearance: .light,
         themeDescription: "暖纸色底的 Gruvbox 浅色版",
+        author: "Pavel Pertsev",
+        license: "MIT",
         background: RGB(0xFB, 0xF1, 0xC7),
         foreground: RGB(0x3C, 0x38, 0x36),
         cursor: RGB(0x3C, 0x38, 0x36),

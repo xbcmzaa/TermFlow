@@ -123,7 +123,7 @@ final class AIConversationRepositoryTests: XCTestCase {
 
     func testFreshDatabaseUsesSchemaV12AndCreatesChatTables() throws {
         let db = try openDatabase()
-        XCTAssertEqual(try db.scalarInt("PRAGMA user_version"), 25)
+        XCTAssertEqual(try db.scalarInt("PRAGMA user_version"), 28)
 
         let tables = try db.query(
             "SELECT name FROM sqlite_master WHERE type = 'table'",
@@ -155,7 +155,7 @@ final class AIConversationRepositoryTests: XCTestCase {
         try makeV9Database(at: databasePath)
 
         let db = try openDatabase()
-        XCTAssertEqual(try db.scalarInt("PRAGMA user_version"), 25)
+        XCTAssertEqual(try db.scalarInt("PRAGMA user_version"), 28)
 
         let name = try db.query(
             "SELECT name FROM session WHERE id = 'legacy-session'",
@@ -167,7 +167,7 @@ final class AIConversationRepositoryTests: XCTestCase {
 
         // 迁移前快照必须存在
         let files = try FileManager.default.contentsOfDirectory(atPath: directory.path)
-        XCTAssertTrue(files.contains { $0.hasPrefix("termflow.sqlite.pre-v25-") },
+        XCTAssertTrue(files.contains { $0.hasPrefix("termflow.sqlite.pre-v28-") },
                       "迁移前应生成带当前 schema 版本号的备份快照")
     }
 
@@ -175,18 +175,33 @@ final class AIConversationRepositoryTests: XCTestCase {
         try makeV9Database(at: databasePath)
         _ = try openDatabase()
         let firstBackups = try FileManager.default.contentsOfDirectory(atPath: directory.path)
-            .filter { $0.hasPrefix("termflow.sqlite.pre-v25-") }
+            .filter { $0.hasPrefix("termflow.sqlite.pre-v28-") }
         XCTAssertEqual(firstBackups.count, 1)
 
         _ = try openDatabase()
         let secondBackups = try FileManager.default.contentsOfDirectory(atPath: directory.path)
-            .filter { $0.hasPrefix("termflow.sqlite.pre-v25-") }
+            .filter { $0.hasPrefix("termflow.sqlite.pre-v28-") }
         XCTAssertEqual(secondBackups.count, 1, "已是当前版本时不应重复备份")
     }
 
     func testV10DatabaseAddsTargetConfigColumnWithoutLosingConversations() throws {
         let db = try SQLiteDatabase(path: databasePath)
+        // 真实 v10 库里 session 表一定存在（v1 起就有），且 v19+ 的迁移会读写
+        // `session.groupName` 等列。这里用与 v9 用例一致的最小真实结构，
+        // 否则测的是一个不可能存在的数据库形态。
         try db.exec("""
+        CREATE TABLE session (
+            id          TEXT PRIMARY KEY,
+            name        TEXT NOT NULL,
+            host        TEXT NOT NULL,
+            port        INTEGER NOT NULL,
+            username    TEXT NOT NULL,
+            auth        TEXT NOT NULL,
+            keyPath     TEXT NOT NULL DEFAULT '',
+            groupName   TEXT NOT NULL DEFAULT '',
+            lastUsed    REAL,
+            sortKey     INTEGER NOT NULL DEFAULT 0
+        );
         CREATE TABLE ai_conversation (
             id          TEXT PRIMARY KEY,
             title       TEXT NOT NULL,
@@ -216,7 +231,7 @@ final class AIConversationRepositoryTests: XCTestCase {
         try db.run("PRAGMA user_version = 10")
 
         let migrated = try openDatabase()
-        XCTAssertEqual(try migrated.scalarInt("PRAGMA user_version"), 25)
+        XCTAssertEqual(try migrated.scalarInt("PRAGMA user_version"), 28)
         let columns = try migrated.query(
             "SELECT name FROM pragma_table_info('ai_conversation')",
             map: { $0.text(0) }

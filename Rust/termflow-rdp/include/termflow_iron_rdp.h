@@ -215,6 +215,39 @@ bool tfiron_session_request_resize(TFIronSession* session, int32_t width, int32_
 bool tfiron_session_request_resize_ex(TFIronSession* session, int32_t width, int32_t height,
                                       uint32_t desktop_scale_percent, bool force);
 
+/// ---- 多显示器布局（DisplayControl，MS-RDPEDISP 2.2.2.2） ----
+/// 单台显示器描述（像素坐标）。协议约束：
+/// - 恰好一台 primary != 0，且该屏必须位于 (0,0)；
+/// - 任两屏不得重叠；多屏时每屏必须与另一屏相邻（共边或共点）；
+/// - width 为 200..8192 的偶数，height 为 200..8192。
+/// desktop_scale_percent 为 Windows UI 缩放（100..500，< 100 视为不设置）。
+typedef struct TFIronMonitor {
+    int32_t left;
+    int32_t top;
+    uint32_t width;
+    uint32_t height;
+    uint32_t primary;
+    uint32_t desktop_scale_percent;
+} TFIronMonitor;
+
+/// 登记一次完整显示器布局（count = 1 表示退回单屏）。
+/// 返回 0 = 已入队；-1 = 参数/会话无效。真正下发由会话线程在
+/// DisplayControl 能力集到达后去抖完成；服务端接受结果由 resize 回调体现
+/// （合并桌面尺寸变化），失败原因写入 log 回调。
+int32_t tfiron_session_set_monitor_layout(TFIronSession* session,
+                                         const TFIronMonitor* monitors, int32_t count);
+
+/// DisplayControl 能力快照（主线程轮询；通道就绪后 caps_received 才为 true）。
+typedef struct TFIronDisplayCaps {
+    bool channel_available;  /* 安全协商与 DRDYNVC 已建立 */
+    bool caps_received;      /* 服务端能力集已到达；false 时 max_* 无意义 */
+    uint32_t max_num_monitors;
+    uint64_t max_monitor_area; /* MaxNumMonitors × FactorA × FactorB（平方像素） */
+} TFIronDisplayCaps;
+
+/// 返回 false = 参数非法（会话未创建）。
+bool tfiron_session_display_caps(TFIronSession* session, TFIronDisplayCaps* out);
+
 /// ---- 遥测（主线程轮询） ----
 typedef struct TFIronStats {
     bool has_socket_stats;   /* rx/tx 计数可用 */

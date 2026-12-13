@@ -100,6 +100,31 @@ pub struct TFIronStats {
     pub desktop_height: u32,
 }
 
+/// 单台远端显示器（像素坐标；primary != 0 的屏必须位于 (0,0)）。
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct TFIronMonitor {
+    pub left: i32,
+    pub top: i32,
+    pub width: u32,
+    pub height: u32,
+    pub primary: u32,
+    /// Windows UI 缩放（100..500；< 100 视为不设置）。
+    pub desktop_scale_percent: u32,
+}
+
+/// DisplayControl 能力快照（主线程查询）。
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct TFIronDisplayCaps {
+    /// 通道已建立（安全协商与 DRDYNVC 完成）。
+    pub channel_available: bool,
+    /// 服务端能力集已到达；false 时 max_* 无意义。
+    pub caps_received: bool,
+    pub max_num_monitors: u32,
+    pub max_monitor_area: u64,
+}
+
 pub struct TFIronSession {
     shared: Arc<Shared>,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -676,6 +701,81 @@ pub extern "C" fn tfiron_session_request_resize_ex(
         // SAFETY: 同上。
         let session = unsafe { &*session };
         session::request_resize(&session.shared, width, height, desktop_scale_percent, force)
+    }))
+    .unwrap_or(false)
+}
+
+/// 多显示器布局（DisplayControl）：登记完整显示器布局，由会话线程在能力集到达后
+/// 去抖下发。primary 必须恰好一个且位于 (0,0)；width 须为偶数（200..8192）。
+/// 返回 0 = 已入队，-1 = 参数/会话无效。
+#[no_mangle]
+pub extern "C" fn tfiron_session_set_monitor_layout(
+    session: *mut TFIronSession,
+    monitors: *const TFIronMonitor,
+    count: i32,
+) -> i32 {
+    if session.is_null() || monitors.is_null() || count <= 0 {
+        return -1;
+    }
+    std::panic::catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: 调用方保证 monitors 指向 count 个有效 TFIronMonitor。
+        let raw = unsafe { std::slice::from_raw_parts(monitors, count as usize) };
+        let specs: Vec<session::MonitorSpec> = raw
+            .iter()
+            .map(|monitor| session::MonitorSpec {
+                left: monitor.left,
+                top: monitor.top,
+                width: monitor.width,
+                height: monitor.height,
+                primary: monitor.primary != 0,
+                desktop_scale_percent: monitor.desktop_scale_percent,
+            })
+            .collect();
+        // SAFETY: 同上。
+        let session = unsafe { &*session };
+        if session::set_monitor_layout(&session.shared, &specs) {
+            0
+        } else {
+            -1
+        }
+    }))
+    .unwrap_or(-1)
+}
+
+/// DisplayControl 能力快照；返回 false = 参数非法。
+#[no_mangle]
+pub extern "C" fn tfiron_session_display_caps(
+    session: *mut TFIronSession,
+    out: *mut TFIronDisplayCaps,
+) -> bool {
+    if session.is_null() || out.is_null() {
+        return false;
+    }
+    std::panic::catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: 同上。
+        let session = unsafe { &*session };
+        let channel_available = {
+            let rt = session
+                .shared
+                .runtime
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            rt.phase == session::STATE_CONNECTED || rt.phase == session::STATE_CHANNELS_READY
+        };
+        let mirror = *session
+            .shared
+            .display_caps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let caps = TFIronDisplayCaps {
+            channel_available,
+            caps_received: mirror.is_some(),
+            max_num_monitors: mirror.map(|value| value.max_num_monitors).unwrap_or(0),
+            max_monitor_area: mirror.map(|value| value.max_monitor_area).unwrap_or(0),
+        };
+        // SAFETY: out 非 NULL，由调用方提供可写 TFIronDisplayCaps。
+        unsafe { std::ptr::write(out, caps) };
+        true
     }))
     .unwrap_or(false)
 }

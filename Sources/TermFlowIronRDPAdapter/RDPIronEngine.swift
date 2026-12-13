@@ -71,6 +71,43 @@ public struct RDPIronRemoteFile: Sendable, Equatable {
     public var isDirectory: Bool
 }
 
+/// 单台远端显示器（像素坐标；主屏必须位于 (0,0)）。
+public struct RDPIronMonitor: Sendable, Equatable {
+    public var left: Int32
+    public var top: Int32
+    public var width: UInt32
+    public var height: UInt32
+    public var isPrimary: Bool
+    /// Windows UI 缩放（100..500）。
+    public var desktopScalePercent: UInt32
+
+    public init(left: Int32, top: Int32, width: UInt32, height: UInt32,
+                isPrimary: Bool, desktopScalePercent: UInt32) {
+        self.left = left
+        self.top = top
+        self.width = width
+        self.height = height
+        self.isPrimary = isPrimary
+        self.desktopScalePercent = desktopScalePercent
+    }
+}
+
+/// DisplayControl 能力快照。
+public struct RDPIronDisplayCaps: Sendable, Equatable {
+    public var channelAvailable: Bool
+    public var capsReceived: Bool
+    public var maxMonitors: Int
+    public var maxMonitorArea: UInt64
+
+    public init(channelAvailable: Bool, capsReceived: Bool,
+                maxMonitors: Int, maxMonitorArea: UInt64) {
+        self.channelAvailable = channelAvailable
+        self.capsReceived = capsReceived
+        self.maxMonitors = maxMonitors
+        self.maxMonitorArea = maxMonitorArea
+    }
+}
+
 private final class IronCallbackBox: @unchecked Sendable {
     weak var owner: RDPIronEngine?
 
@@ -642,6 +679,35 @@ public final class RDPIronEngine: ObservableObject {
                               force: Bool = false) -> Bool {
         guard let session else { return false }
         return tfiron_session_request_resize_ex(session, width, height, desktopScalePercent, force)
+    }
+
+    /// 多显示器布局（DisplayControl）：登记完整布局，由 Rust 会话线程在能力集到达后
+    /// 去抖下发。返回 false 仅表示参数非法/会话不存在；服务端接受结果由
+    /// `onDesktopResize` 的合并桌面尺寸体现。
+    @discardableResult
+    public func setMonitorLayout(_ monitors: [RDPIronMonitor]) -> Bool {
+        guard let session, !monitors.isEmpty else { return false }
+        let raw: [TFIronMonitor] = monitors.map { monitor in
+            TFIronMonitor(left: monitor.left, top: monitor.top,
+                          width: monitor.width, height: monitor.height,
+                          primary: monitor.isPrimary ? 1 : 0,
+                          desktop_scale_percent: monitor.desktopScalePercent)
+        }
+        return raw.withUnsafeBufferPointer { buffer in
+            tfiron_session_set_monitor_layout(session, buffer.baseAddress,
+                                              Int32(buffer.count)) == 0
+        }
+    }
+
+    /// DisplayControl 能力快照；会话未创建时返回 nil。
+    public func displayCaps() -> RDPIronDisplayCaps? {
+        guard let session else { return nil }
+        var raw = TFIronDisplayCaps()
+        guard tfiron_session_display_caps(session, &raw) else { return nil }
+        return RDPIronDisplayCaps(channelAvailable: raw.channel_available,
+                                  capsReceived: raw.caps_received,
+                                  maxMonitors: Int(raw.max_num_monitors),
+                                  maxMonitorArea: raw.max_monitor_area)
     }
 
     // MARK: - 回调（主线程）

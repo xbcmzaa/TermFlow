@@ -11,52 +11,76 @@ final class RDPMonitorLayoutTests: XCTestCase {
                             backingScale: scale, isMain: main)
     }
 
-    // MARK: - 布局计算
+    private func monitor(_ layout: RDPMonitorLayout, _ id: String) -> RDPMonitorLayout.Monitor? {
+        layout.monitors.first { $0.id == id }
+    }
 
-    func testSingleScreenDoesNotDoubleApplyBackingScale() {
+    // MARK: - 布局计算（像素域 + 协议约束）
+
+    func testSingleScreenUsesPhysicalPixelsAndKeepsScaleInFactor() {
         let layout = RDPMonitorLayoutCalculator.makeLayout(
             screens: [screen("A", x: 0, y: 0, w: 1440, h: 900, scale: 2, main: true)])
         XCTAssertEqual(layout.enabledCount, 1)
-        let monitor = layout.enabledMonitors[0]
-        XCTAssertEqual(monitor.width, 1440, "宽度用逻辑点，不乘 backingScale")
-        XCTAssertEqual(monitor.height, 900)
-        XCTAssertEqual(monitor.desktopScalePercent, 200, "缩放只写 DesktopScaleFactor")
-        XCTAssertTrue(monitor.isPrimary)
-        XCTAssertEqual(layout.boundingWidth, 1440)
-        XCTAssertEqual(layout.boundingHeight, 900)
+        let item = layout.enabledMonitors[0]
+        XCTAssertEqual(item.width, 2880, "宽高 = 逻辑点 × backingScale（物理像素）")
+        XCTAssertEqual(item.height, 1800)
+        XCTAssertEqual(item.desktopScalePercent, 200, "缩放只写 DesktopScaleFactor")
+        XCTAssertTrue(item.isPrimary)
+        XCTAssertEqual(item.left, 0)
+        XCTAssertEqual(item.top, 0)
+        XCTAssertEqual(layout.boundingWidth, 2880)
+        XCTAssertEqual(layout.boundingHeight, 1800)
     }
 
-    func testDualHorizontalLayout() {
+    func testDualHorizontalLayoutKeepsPrimaryAtOrigin() {
         let layout = RDPMonitorLayoutCalculator.makeLayout(screens: [
-            screen("A", x: 0, y: 0, w: 1440, h: 900, scale: 2, main: true),
+            screen("A", x: 0, y: 0, w: 1440, h: 900, main: true),
             screen("B", x: 1440, y: 0, w: 1920, h: 1080)
         ])
         XCTAssertEqual(layout.enabledCount, 2)
-        XCTAssertEqual(layout.monitors[0].left, 0)
-        XCTAssertEqual(layout.monitors[0].top, 180, "两屏底边对齐，900 高的屏 top=180")
-        XCTAssertEqual(layout.monitors[1].left, 1440)
-        XCTAssertEqual(layout.monitors[1].top, 0)
-        XCTAssertEqual(layout.monitors[1].width, 1920)
+        let a = monitor(layout, "A")
+        let b = monitor(layout, "B")
+        XCTAssertEqual(a?.left, 0)
+        XCTAssertEqual(a?.top, 0)
+        XCTAssertEqual(b?.left, 1440)
+        XCTAssertEqual(b?.top, -180, "两屏底边对齐：1080 高屏的 top 为负")
+        XCTAssertEqual(b?.width, 1920)
         XCTAssertEqual(layout.boundingWidth, 3360)
         XCTAssertEqual(layout.boundingHeight, 1080)
-        XCTAssertTrue(layout.monitors[0].isPrimary)
-        XCTAssertFalse(layout.monitors[1].isPrimary)
+        XCTAssertTrue(a?.isPrimary ?? false)
+        XCTAssertFalse(b?.isPrimary ?? true)
     }
 
-    func testTripleLayoutWithVerticalStackNormalizesTop() {
+    func testMixedDPIFallsBackToConnectedRowLayout() {
+        let layout = RDPMonitorLayoutCalculator.makeLayout(screens: [
+            screen("Retina", x: 0, y: 0, w: 1440, h: 900, scale: 2, main: true),
+            screen("External", x: 1440, y: 0, w: 2560, h: 1440, scale: 1)
+        ])
+        let retina = monitor(layout, "Retina")
+        let external = monitor(layout, "External")
+        XCTAssertEqual(retina?.width, 2880)
+        XCTAssertEqual(retina?.left, 0)
+        XCTAssertEqual(external?.width, 2560)
+        XCTAssertEqual(external?.left, 2880, "混合 DPI 各自缩放会重叠，退化为水平一排")
+        XCTAssertEqual(external?.top, 0)
+        XCTAssertEqual(layout.boundingWidth, 5440)
+        XCTAssertEqual(layout.boundingHeight, 1800)
+    }
+
+    func testVerticalStackKeepsAdjacency() {
         let layout = RDPMonitorLayoutCalculator.makeLayout(screens: [
             screen("A", x: 0, y: 0, w: 1440, h: 900, main: true),
-            screen("B", x: 1440, y: 0, w: 1440, h: 900),
             // C 在主屏上方（AppKit y 增大）
             screen("C", x: 0, y: 900, w: 1440, h: 900)
         ])
-        XCTAssertEqual(layout.enabledCount, 3)
-        let c = layout.monitors.first { $0.id == "C" }
+        let a = monitor(layout, "A")
+        let c = monitor(layout, "C")
+        XCTAssertEqual(a?.left, 0)
+        XCTAssertEqual(a?.top, 0)
         XCTAssertEqual(c?.left, 0)
-        XCTAssertEqual(c?.top, 0, "最上方屏幕 top=0")
-        let a = layout.monitors.first { $0.id == "A" }
-        XCTAssertEqual(a?.top, 900)
+        XCTAssertEqual(c?.top, -900, "主屏上方屏在 RDP 坐标系为负 top")
         XCTAssertEqual(layout.boundingHeight, 1800)
+        XCTAssertEqual(layout.boundingWidth, 1440)
     }
 
     func testPrimaryChangeAndPositionChange() {
@@ -66,8 +90,10 @@ final class RDPMonitorLayoutTests: XCTestCase {
         ]
         let primaryB = RDPMonitorLayoutCalculator.makeLayout(
             screens: base, primaryID: "B")
-        XCTAssertEqual(primaryB.monitors.first { $0.id == "B" }?.isPrimary, true)
-        XCTAssertEqual(primaryB.monitors.first { $0.id == "A" }?.isPrimary, false)
+        XCTAssertEqual(monitor(primaryB, "B")?.isPrimary, true)
+        XCTAssertEqual(monitor(primaryB, "B")?.left, 0, "主屏必须归零")
+        XCTAssertEqual(monitor(primaryB, "A")?.isPrimary, false)
+        XCTAssertEqual(monitor(primaryB, "A")?.left, -1440)
 
         // B 移到 A 左侧：位置变化但 ID 不变
         let moved = [
@@ -75,11 +101,12 @@ final class RDPMonitorLayoutTests: XCTestCase {
             screen("B", x: 0, y: 0, w: 1440, h: 900)
         ]
         let movedLayout = RDPMonitorLayoutCalculator.makeLayout(screens: moved)
-        XCTAssertEqual(movedLayout.monitors.first { $0.id == "B" }?.left, 0)
-        XCTAssertEqual(movedLayout.monitors.first { $0.id == "A" }?.left, 1440)
+        XCTAssertEqual(monitor(movedLayout, "B")?.left, -1440)
+        XCTAssertEqual(monitor(movedLayout, "A")?.left, 0)
+        XCTAssertEqual(movedLayout.boundingWidth, 2880)
     }
 
-    func testAddRemoveAndEnabledState() {
+    func testDisabledScreensAreExcludedFromBoundingBox() {
         let screens = [
             screen("A", x: 0, y: 0, w: 1440, h: 900, main: true),
             screen("B", x: 1440, y: 0, w: 1440, h: 900),
@@ -88,25 +115,26 @@ final class RDPMonitorLayoutTests: XCTestCase {
         let onlyAB = RDPMonitorLayoutCalculator.makeLayout(
             screens: screens, enabledIDs: ["A", "B"])
         XCTAssertEqual(onlyAB.enabledCount, 2)
-        XCTAssertEqual(onlyAB.monitors.first { $0.id == "C" }?.enabled, false)
+        XCTAssertEqual(monitor(onlyAB, "C")?.enabled, false)
         XCTAssertEqual(onlyAB.boundingWidth, 2880, "未启用屏不计入包围盒")
 
         let none = RDPMonitorLayoutCalculator.makeLayout(screens: screens, enabledIDs: [])
         XCTAssertEqual(none.enabledCount, 0)
         XCTAssertEqual(none.boundingWidth, 0)
+        XCTAssertEqual(none.boundingHeight, 0)
         XCTAssertFalse(none.hasPrimary)
     }
 
-    func testMixedRetinaKeepsLogicalPixelsAndPerScreenScale() {
-        let layout = RDPMonitorLayoutCalculator.makeLayout(screens: [
-            screen("Retina", x: 0, y: 0, w: 1440, h: 900, scale: 2, main: true),
-            screen("External", x: 1440, y: 0, w: 2560, h: 1440, scale: 1)
-        ])
-        XCTAssertEqual(layout.enabledMonitors[0].width, 1440)
-        XCTAssertEqual(layout.enabledMonitors[0].desktopScalePercent, 200)
-        XCTAssertEqual(layout.enabledMonitors[1].width, 2560)
-        XCTAssertEqual(layout.enabledMonitors[1].desktopScalePercent, 100)
-        XCTAssertEqual(layout.boundingWidth, 4000)
+    func testDisabledScreenLeftOfPrimaryDoesNotShiftOrigin() {
+        let layout = RDPMonitorLayoutCalculator.makeLayout(
+            screens: [
+                screen("A", x: 0, y: 0, w: 1440, h: 900, main: true),
+                screen("B", x: 1440, y: 0, w: 1440, h: 900)
+            ],
+            enabledIDs: ["A"])
+        XCTAssertEqual(layout.enabledCount, 1)
+        XCTAssertEqual(layout.enabledMonitors[0].left, 0)
+        XCTAssertEqual(layout.boundingWidth, 1440)
     }
 
     func testExtremeResolutionsAreClampedAndWidthEvened() {
@@ -115,13 +143,13 @@ final class RDPMonitorLayoutTests: XCTestCase {
             screen("odd", x: 100, y: 0, w: 1441, h: 901),
             screen("huge", x: 2000, y: 0, w: 10000, h: 10000)
         ])
-        XCTAssertEqual(layout.monitors[0].width, 200)
-        XCTAssertEqual(layout.monitors[0].height, 200)
-        XCTAssertEqual(layout.monitors[0].desktopScalePercent, 100)
-        XCTAssertEqual(layout.monitors[1].width, 1440, "宽向下取偶")
-        XCTAssertEqual(layout.monitors[1].height, 901)
-        XCTAssertEqual(layout.monitors[2].width, 8192)
-        XCTAssertEqual(layout.monitors[2].height, 8192)
+        XCTAssertEqual(monitor(layout, "tiny")?.width, 200)
+        XCTAssertEqual(monitor(layout, "tiny")?.height, 200)
+        XCTAssertEqual(monitor(layout, "tiny")?.desktopScalePercent, 100)
+        XCTAssertEqual(monitor(layout, "odd")?.width, 1440, "宽向下取偶")
+        XCTAssertEqual(monitor(layout, "odd")?.height, 901)
+        XCTAssertEqual(monitor(layout, "huge")?.width, 8192)
+        XCTAssertEqual(monitor(layout, "huge")?.height, 8192)
     }
 
     func testMaxMonitorLimitMarksOverflowDisabled() {
@@ -135,6 +163,42 @@ final class RDPMonitorLayoutTests: XCTestCase {
         XCTAssertEqual(layout.monitors.filter { !$0.enabled }.count, 2)
     }
 
+    /// 任意布置都必须满足协议：主屏在 (0,0)、互不重叠、多屏时彼此连通。
+    func testEveryLayoutSatisfiesProtocolConstraints() {
+        let fixtures: [[RDPScreenDescriptor]] = [
+            [screen("A", x: 0, y: 0, w: 1440, h: 900, scale: 2, main: true),
+             screen("B", x: 1440, y: 0, w: 1920, h: 1080)],
+            [screen("A", x: 0, y: 0, w: 1440, h: 900, scale: 1.5, main: true),
+             screen("B", x: 1440, y: 300, w: 1080, h: 1920)],
+            [screen("A", x: 0, y: 0, w: 1000, h: 800, main: true),
+             screen("B", x: 5000, y: 2000, w: 1000, h: 800)]
+        ]
+        for screens in fixtures {
+            let layout = RDPMonitorLayoutCalculator.makeLayout(screens: screens)
+            let enabled = layout.enabledMonitors
+            XCTAssertEqual(enabled.filter(\.isPrimary).count, 1)
+            let primary = enabled.first { $0.isPrimary }
+            XCTAssertEqual(primary?.left, 0)
+            XCTAssertEqual(primary?.top, 0)
+            for (index, item) in enabled.enumerated() {
+                for other in enabled[..<index] {
+                    let overlaps = item.left < other.right && other.left < item.right
+                        && item.top < other.bottom && other.top < item.bottom
+                    XCTAssertFalse(overlaps, "\(item.name) 与 \(other.name) 重叠")
+                }
+            }
+            guard enabled.count > 1 else { continue }
+            for item in enabled {
+                let adjacent = enabled.contains { other in
+                    other.id != item.id
+                        && item.left <= other.right && other.left <= item.right
+                        && item.top <= other.bottom && other.top <= item.bottom
+                }
+                XCTAssertTrue(adjacent, "\(item.name) 与其他屏不连通")
+            }
+        }
+    }
+
     // MARK: - 策略：通道/连接/上限
 
     func testPlannerRejectsWhenDisconnectedOrChannelUnavailable() {
@@ -143,8 +207,7 @@ final class RDPMonitorLayoutTests: XCTestCase {
             screen("B", x: 1440, y: 0, w: 1440, h: 900)
         ]
         let caps = RDPMonitorCapabilities(
-            channelAvailable: true, capsReceived: true, maxMonitors: 16,
-            maxMonitorAreaFactorA: 0, maxMonitorAreaFactorB: 0)
+            channelAvailable: true, capsReceived: true, maxMonitors: 16, maxMonitorArea: 0)
         XCTAssertEqual(RDPMonitorLayoutPlanner.plan(
             screens: screens, connected: false, capabilities: caps),
                        .failure(.notConnected))
@@ -160,27 +223,50 @@ final class RDPMonitorLayoutTests: XCTestCase {
                    main: index == 0)
         }
         let caps16 = RDPMonitorCapabilities(
-            channelAvailable: true, capsReceived: true, maxMonitors: 16,
-            maxMonitorAreaFactorA: 0, maxMonitorAreaFactorB: 0)
+            channelAvailable: true, capsReceived: true, maxMonitors: 16, maxMonitorArea: 0)
         XCTAssertEqual(RDPMonitorLayoutPlanner.plan(
             screens: one, connected: true, capabilities: caps16),
                        .failure(.insufficientScreens(1)))
 
         let caps2 = RDPMonitorCapabilities(
-            channelAvailable: true, capsReceived: true, maxMonitors: 2,
-            maxMonitorAreaFactorA: 0, maxMonitorAreaFactorB: 0)
+            channelAvailable: true, capsReceived: true, maxMonitors: 2, maxMonitorArea: 0)
         XCTAssertEqual(RDPMonitorLayoutPlanner.plan(
             screens: three, connected: true, capabilities: caps2),
                        .failure(.exceedsServerLimit(requested: 3, max: 2)))
 
         let capsUnconfirmed = RDPMonitorCapabilities(
-            channelAvailable: true, capsReceived: false, maxMonitors: 0,
-            maxMonitorAreaFactorA: 0, maxMonitorAreaFactorB: 0)
+            channelAvailable: true, capsReceived: false, maxMonitors: 0, maxMonitorArea: 0)
         guard case .success(let layout) = RDPMonitorLayoutPlanner.plan(
             screens: three, connected: true, capabilities: capsUnconfirmed) else {
             return XCTFail("能力集未确认时按默认上限 16 尝试")
         }
         XCTAssertEqual(layout.enabledCount, 3)
+    }
+
+    func testPlannerRejectsLayoutLargerThanServerArea() {
+        let screens = [
+            screen("A", x: 0, y: 0, w: 1440, h: 900, main: true),
+            screen("B", x: 1440, y: 0, w: 1440, h: 900)
+        ]
+        // 两屏 1440×900 = 2,592,000 像素；服务端上限压到 2,000,000。
+        let caps = RDPMonitorCapabilities(
+            channelAvailable: true, capsReceived: true, maxMonitors: 16,
+            maxMonitorArea: 2_000_000)
+        XCTAssertEqual(RDPMonitorLayoutPlanner.plan(
+            screens: screens, connected: true, capabilities: caps),
+                       .failure(.exceedsServerArea(requested: 2_592_000, max: 2_000_000)))
+    }
+
+    func testPlannerRejectsDesktopWiderThanLimit() {
+        let screens = (0..<3).map { index in
+            screen("S\(index)", x: CGFloat(index * 4000), y: 0, w: 4000, h: 1000,
+                   main: index == 0)
+        }
+        let caps = RDPMonitorCapabilities(
+            channelAvailable: true, capsReceived: true, maxMonitors: 16, maxMonitorArea: 0)
+        XCTAssertEqual(RDPMonitorLayoutPlanner.plan(
+            screens: screens, connected: true, capabilities: caps),
+                       .failure(.exceedsDesktopLimit(width: 12000, height: 1000)))
     }
 
     func testTwoSessionsDoNotShareLayoutState() {

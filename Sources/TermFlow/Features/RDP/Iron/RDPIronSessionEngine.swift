@@ -189,7 +189,8 @@ final class RDPIronSessionEngine: ObservableObject {
     @Published private(set) var audioMuted = false
     @Published private(set) var driveState: DriveState = .none
 
-    var displayMode: DisplayMode { .single }
+    /// 显示模式：`multi` 表示远端桌面由显示器布局决定（窗口尺寸不再下发单屏尺寸）。
+    @Published private(set) var displayMode: DisplayMode = .single
     var isAutoResolutionEnabled = true
     var isInputEnabled = true
     var isClipboardSyncEnabled = true {
@@ -375,6 +376,7 @@ final class RDPIronSessionEngine: ObservableObject {
                 self.uiScaleEffective = pending
                 self.uiScaleRequestPending = nil
             }
+            self.handleDisplayResizeReadback(size)
             self.onDesktopResize?(size)
         }
         audioOutput.onFirstPacket = { [weak self] in
@@ -502,6 +504,8 @@ final class RDPIronSessionEngine: ObservableObject {
         clipboardTimer?.invalidate()
         clipboardTimer = nil
         audioOutput.stop()
+        displayAcceptanceWork?.cancel()
+        displayAcceptanceWork = nil
         // 断线/关闭：清掉传输身份与悬空的文件承诺。
         resetClipboardTransferState()
         iron?.close()
@@ -748,6 +752,7 @@ final class RDPIronSessionEngine: ObservableObject {
         case .disconnected:
             self.phase = .disconnected
             didSyncAdditionalDrives = false
+            resetDisplayState()
             stopTelemetrySampling(clearSnapshot: true)
             resetClipboardTransferState()
             if audioState == .connected { audioState = audioEnabled ? .waiting : .disabled }
@@ -756,6 +761,7 @@ final class RDPIronSessionEngine: ObservableObject {
         case .failed(let message):
             self.phase = .failed(message)
             didSyncAdditionalDrives = false
+            resetDisplayState()
             stopTelemetrySampling(clearSnapshot: true)
             resetClipboardTransferState()
             if audioState == .connected { audioState = audioEnabled ? .waiting : .disabled }
@@ -1016,16 +1022,20 @@ final class RDPIronSessionEngine: ObservableObject {
 
     /// 最近的单屏目标（自动分辨率关闭时只记录，切回自适应时使用）。
     private var lastSingleResize: (size: CGSize, scale: Int)?
+    /// 多屏布局的接受确认（3s 内没有匹配的桌面尺寸回读则如实标记超时）。
+    private var displayAcceptanceWork: DispatchWorkItem?
 
     /// 窗口/全屏/跨屏变化时由 RDPMetalView / RDPWorkspaceView 上报；
     /// 去抖与去重由 Rust 引擎（500ms 静默窗口 + 尺寸/缩放去重）完成。
     func requestResize(_ size: CGSize, uiScalePercent: Int, force: Bool = false) {
         guard !closed else { return }
         let scale = min(max(uiScalePercent, 100), 500)
-        if !isAutoResolutionEnabled {
-            lastSingleResize = (size, scale)
-            return
-        }
+        // 始终记下窗口目标：从多屏切回单屏时按它恢复远端尺寸。
+        lastSingleResize = (size, scale)
+        // 多屏模式：远端桌面由显示器布局决定，窗口尺寸变化只影响本地呈现。
+        // 否则一次 layout / 跨屏事件就会把多屏布局覆盖回单屏。
+        guard displayMode == .single else { return }
+        guard isAutoResolutionEnabled else { return }
         sendSingleResize(size, uiScalePercent: scale, force: force)
     }
 
@@ -1033,6 +1043,8 @@ final class RDPIronSessionEngine: ObservableObject {
         guard !closed, iron != nil else { return }
         isAutoResolutionEnabled = false
         let scale = min(max(uiScalePercent, 100), 500)
+        lastSingleResize = (size, scale)
+        guard displayMode == .single else { return }
         appendLog(.info, "固定远程分辨率 \(Int(size.width))×\(Int(size.height))")
         sendSingleResize(size, uiScalePercent: scale, force: true)
     }
@@ -1056,29 +1068,219 @@ final class RDPIronSessionEngine: ObservableObject {
                                 "target=\(width)x\(height) scale=\(uiScalePercent)% force=\(force) accepted=\(accepted)")
     }
 
-    func refreshDisplayCapabilities() {}
+    /// 查询 DisplayControl 能力（通道是否建立 / 服务端能力集是否到达）。
+    /// 只反映真实状态：通道未建立时保持 `.unavailable`，不伪造“可用”。
+    func refreshDisplayCapabilities() {
+        guard !closed, let iron else {
+            if displayCapabilities != .unavailable { displayCapabilities = .unavailable }
+            return
+        }
+        guard let caps = iron.displayCaps() else { return }
+        let value = RDPMonitorCapabilities(channelAvailable: caps.channelAvailable,
+                                           capsReceived: caps.capsReceived,
+                                           maxMonitors: caps.maxMonitors,
+                                           maxMonitorArea: caps.maxMonitorArea)
+        if value != displayCapabilities { displayCapabilities = value }
+        // 多屏模式的状态由下发/回读驱动；失败态保留到下一次尝试，便于用户看到原因。
+        guard displayMode == .single, displayState != .failed else { return }
+        if !value.channelAvailable {
+            displayState = .unavailable
+        } else if !value.capsReceived {
+            displayState = .pending
+        } else if displayState == .unavailable || displayState == .pending {
+            displayState = .ready
+        }
+    }
 
-    func displayFailureText(_ reason: DisplayFailureReason) -> String { "" }
+    func displayFailureText(_ reason: DisplayFailureReason) -> String {
+        switch reason {
+        case .none: return "无"
+        case .channel: return "DisplayControl 通道不可用"
+        case .tooMany: return "显示器数量或布局面积超出服务端上限"
+        case .sendFailed: return "布局下发失败（会话未就绪）"
+        case .invalid: return "显示器布局无效（需至少两台显示器，尺寸 200..8192）"
+        }
+    }
 
     @discardableResult
     func activateMultiMonitor(enabledIDs: Set<String>? = nil,
                               primaryID: String? = nil)
         -> Result<RDPMonitorLayout, RDPMonitorPlanError> {
-        .failure(.notConnected)
+        guard !closed, iron != nil, phase == .connected else {
+            recordDisplayFailure(.notConnected)
+            return .failure(.notConnected)
+        }
+        refreshDisplayCapabilities()
+        let result = RDPMonitorLayoutPlanner.plan(
+            screens: RDPScreenCatalog.snapshot(),
+            enabledIDs: enabledIDs,
+            primaryID: primaryID,
+            connected: true,
+            capabilities: displayCapabilities)
+        guard case .success(let layout) = result else {
+            if case .failure(let error) = result { recordDisplayFailure(error) }
+            return result
+        }
+        guard sendMonitorLayout(layout) else {
+            displayState = .failed
+            displayFailureReason = .sendFailed
+            appendLog(.failure, "多屏布局下发失败：会话未就绪")
+            return .failure(.notConnected)
+        }
+        return .success(layout)
     }
 
     @discardableResult
     func refreshMultiMonitorLayout(primaryID: String? = nil)
         -> Result<RDPMonitorLayout, RDPMonitorPlanError> {
-        .failure(.notConnected)
+        guard displayMode == .multi, let active = activeMonitorLayout else {
+            return activateMultiMonitor(primaryID: primaryID)
+        }
+        // 保持已启用的屏幕集合与主屏；显示器增减由 makeLayout 重新计算。
+        return activateMultiMonitor(enabledIDs: Set(active.enabledMonitors.map(\.id)),
+                                    primaryID: active.enabledMonitors.first(where: \.isPrimary)?.id
+                                        ?? primaryID)
     }
 
-    func switchToSingleDisplay() {}
+    func switchToSingleDisplay() {
+        guard !closed else { return }
+        displayAcceptanceWork?.cancel()
+        displayAcceptanceWork = nil
+        displayTimedOut = false
+        displayFailureReason = .none
+        let previous = activeMonitorLayout
+        displayMode = .single
+        activeMonitorLayout = nil
+        displayMonitorCount = 0
+        displayState = displayCapabilities.channelAvailable ? .ready : .unavailable
+        guard iron != nil else { return }
+        // 回到单屏必须走 DisplayControl 的布局请求（单显示器即单屏布局）：
+        // 多屏布局生效期间 Rust 会拒绝单屏 resize，只有布局请求能解除该状态。
+        if let target = lastSingleResize {
+            sendSingleLayout(size: target.size, scalePercent: target.scale)
+        } else if let primary = previous?.enabledMonitors.first(where: \.isPrimary) {
+            sendSingleLayout(size: CGSize(width: Int(primary.width), height: Int(primary.height)),
+                             scalePercent: primary.desktopScalePercent)
+        }
+        appendLog(.info, "已切回单屏")
+    }
+
+    /// 下发单显示器布局（= 单屏桌面）；返回 false = 会话未就绪。
+    @discardableResult
+    private func sendSingleLayout(size: CGSize, scalePercent: Int) -> Bool {
+        guard let iron else { return false }
+        let width = UInt32(Self.evenDimension(size.width, minimum: 200, maximum: 8192))
+        let height = UInt32(Self.evenDimension(size.height, minimum: 200, maximum: 8192))
+        let scale = UInt32(min(max(scalePercent, 100), 500))
+        lastSingleResize = (CGSize(width: Int(width), height: Int(height)), Int(scale))
+        return iron.setMonitorLayout([RDPIronMonitor(left: 0, top: 0, width: width, height: height,
+                                                     isPrimary: true, desktopScalePercent: scale)])
+    }
 
     @discardableResult
     func activateDualMonitor(primaryID: String? = nil)
         -> Result<RDPMonitorLayout, RDPMonitorPlanError> {
-        .failure(.notConnected)
+        let screens = RDPScreenCatalog.snapshot()
+        guard screens.count >= 2 else {
+            recordDisplayFailure(.insufficientScreens(screens.count))
+            return .failure(.insufficientScreens(screens.count))
+        }
+        let primary = screens.first { $0.id == primaryID }
+            ?? screens.first(where: \.isMain)
+            ?? screens[0]
+        let others = screens
+            .filter { $0.id != primary.id }
+            .sorted {
+                if $0.frame.minX != $1.frame.minX { return $0.frame.minX < $1.frame.minX }
+                return $0.id < $1.id
+            }
+        guard let secondary = others.first else {
+            recordDisplayFailure(.insufficientScreens(1))
+            return .failure(.insufficientScreens(1))
+        }
+        return activateMultiMonitor(enabledIDs: [primary.id, secondary.id],
+                                    primaryID: primary.id)
+    }
+
+    /// 下发多屏布局并进入「等待回读」状态；返回 false = 会话侧拒绝入队。
+    private func sendMonitorLayout(_ layout: RDPMonitorLayout) -> Bool {
+        guard let iron else { return false }
+        let monitors = layout.enabledMonitors.map { monitor in
+            RDPIronMonitor(left: monitor.left, top: monitor.top,
+                          width: UInt32(max(0, monitor.width)),
+                          height: UInt32(max(0, monitor.height)),
+                          isPrimary: monitor.isPrimary,
+                          desktopScalePercent: UInt32(monitor.desktopScalePercent))
+        }
+        guard monitors.count > 1, iron.setMonitorLayout(monitors) else { return false }
+        displayMode = .multi
+        activeMonitorLayout = layout
+        displayMonitorCount = monitors.count
+        displayRequestedSize = CGSize(width: Int(layout.boundingWidth),
+                                      height: Int(layout.boundingHeight))
+        displayActualSize = desktopSize
+        displayState = .sent
+        displayTimedOut = false
+        displayFailureReason = .none
+        appendLog(.info, "多屏布局已下发：\(monitors.count) 屏，合并桌面 "
+            + "\(Int(layout.boundingWidth))×\(Int(layout.boundingHeight))")
+        scheduleDisplayAcceptance()
+        return true
+    }
+
+    private func recordDisplayFailure(_ error: RDPMonitorPlanError) {
+        displayState = .failed
+        switch error {
+        case .notConnected, .channelUnavailable:
+            displayFailureReason = .channel
+        case .insufficientScreens:
+            displayFailureReason = .invalid
+        case .exceedsServerLimit, .exceedsServerArea, .exceedsDesktopLimit:
+            displayFailureReason = .tooMany
+        }
+        appendLog(.failure, "多屏不可用：\(error.message)")
+    }
+
+    /// 断线/失败：多屏状态全部回到初始（不残留上一会话的布局与确认中状态）。
+    private func resetDisplayState() {
+        displayAcceptanceWork?.cancel()
+        displayAcceptanceWork = nil
+        displayMode = .single
+        activeMonitorLayout = nil
+        displayMonitorCount = 0
+        displayRequestedSize = .zero
+        displayActualSize = .zero
+        displayTimedOut = false
+        displayState = .unavailable
+        displayFailureReason = .none
+        displayCapabilities = .unavailable
+    }
+
+    private func scheduleDisplayAcceptance() {
+        displayAcceptanceWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                guard let self, !self.closed, self.displayState == .sent else { return }
+                self.displayTimedOut = true
+                self.appendLog(.failure, "多屏布局 3s 内未收到桌面尺寸回读（可能被服务端拒绝或忽略）")
+            }
+        }
+        displayAcceptanceWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
+    }
+
+    /// 远端桌面尺寸变化：多屏模式且已下发时，以尺寸回读作为服务端接受的依据。
+    private func handleDisplayResizeReadback(_ size: CGSize) {
+        guard displayMode == .multi, displayState == .sent else { return }
+        displayActualSize = size
+        let requested = displayRequestedSize
+        guard abs(size.width - requested.width) <= 1,
+              abs(size.height - requested.height) <= 1 else { return }
+        displayState = .accepted
+        displayTimedOut = false
+        displayAcceptanceWork?.cancel()
+        displayAcceptanceWork = nil
+        appendLog(.success, "远端已接受多屏布局：\(Int(size.width))×\(Int(size.height))")
     }
 
     // MARK: - 遥测
@@ -1102,6 +1304,8 @@ final class RDPIronSessionEngine: ObservableObject {
 
     private func refreshTelemetry() {
         guard let iron, !closed else { return }
+        // 能力集随通道建立异步到达；随遥测一起轮询，UI 不需要额外定时器。
+        refreshDisplayCapabilities()
         iron.refreshTelemetry()
         guard let stats = iron.telemetry else { return }
         let now = Date()

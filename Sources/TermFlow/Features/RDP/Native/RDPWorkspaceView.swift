@@ -539,6 +539,11 @@ struct RDPWorkspaceView: View {
         RDPToolbarLayout.density(for: toolbarWidth) == .narrow
     }
 
+    /// 宽屏：全部入口平铺；紧凑：收起文字型入口并显示「更多」；窄屏：再收起设备/截图类图标。
+    private var isWide: Bool {
+        RDPToolbarLayout.density(for: toolbarWidth) == .wide
+    }
+
     // MARK: AI 读屏动作
 
     private func captureVisionImage() {
@@ -598,17 +603,17 @@ struct RDPWorkspaceView: View {
     }
 
     private var sessionToolbar: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 6) {
             sessionIdentity
 
-            if session.phase == .connected, !isNarrow {
-                Rectangle().fill(TermFlowPalette.divider).frame(width: 1, height: 15)
+            if session.phase == .connected, isWide {
+                toolbarDivider
                 keyboardModeLabel
                 sendKeysButton
                 displaySelectorButton
             }
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 6)
 
             transferNotices
 
@@ -627,13 +632,13 @@ struct RDPWorkspaceView: View {
                 recordingButton
             }
 
-            if isNarrow,
+            if !isWide,
                session.phase == .connected || session.phase == .connecting {
                 overflowMenu
             }
 
             if session.phase == .connected {
-                Rectangle().fill(TermFlowPalette.divider).frame(width: 1, height: 15)
+                toolbarDivider
                 fullscreenButton
                 reconnectButton
             }
@@ -641,13 +646,24 @@ struct RDPWorkspaceView: View {
                 disconnectButton
             }
         }
-        .padding(.horizontal, 12)
-        .frame(height: 34)
-        .background(TermFlowPalette.bottomBarBackground)
+        .padding(.horizontal, 8)
+        // 关键：把行宽约束到可用宽度，否则溢出时 onGeometryChange 读到的是
+        // 内容的理想宽度（永远「宽屏」），密度分档永远不会生效。
+        .frame(maxWidth: .infinity)
+        .frame(height: 30)
+        .background(TermFlowPalette.panelBackground)
         .overlay(alignment: .bottom) {
             Rectangle().fill(TermFlowPalette.divider).frame(height: 1)
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { toolbarWidth = $0 }
+    }
+
+    /// 工具栏分组竖线：与 SSH 会话工具行同高（14pt），不参与文字基线。
+    private var toolbarDivider: some View {
+        Rectangle()
+            .fill(TermFlowPalette.divider)
+            .frame(width: 1, height: 14)
+            .padding(.horizontal, 2)
     }
 
     /// 左端真实会话身份：状态点 + 显示器 + 主机 + 加密锁 + 分辨率/阶段。
@@ -670,26 +686,40 @@ struct RDPWorkspaceView: View {
 
             if session.phase == .connected {
                 if let remoteIPAddress {
-                    Text(remoteIPAddress)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(TermFlowPalette.textSecondary)
-                        .fixedSize()
-                        .help("当前连接的实际 IP 地址")
+                    // 自适应：IPv4 按内容自然宽度，IP 与分辨率固定 8pt 小组间距；
+                    // 只有地址过长（IPv6）时才优先压缩 IP 并中间省略，分辨率保持完整。
+                    HStack(spacing: 8) {
+                        Text(remoteIPAddress)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(TermFlowPalette.textSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .layoutPriority(0)
+                            .help("当前连接的实际 IP 地址：\(remoteIPAddress)")
+                        remoteSizeText
+                    }
+                } else {
+                    remoteSizeText
                 }
-                Text(currentRemoteSizeText)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(TermFlowPalette.textSecondary)
-                    .fixedSize()
-                    .help("远端桌面实际尺寸（以 DesktopResize 回读为准）")
             } else {
                 Text(statusText)
                     .font(.system(size: 11))
                     .foregroundStyle(TermFlowPalette.textSecondary)
                     .lineLimit(1)
-                    .fixedSize()
             }
         }
         .fixedSize(horizontal: false, vertical: true)
+    }
+
+    /// 分辨率：固定尺寸、不参与压缩；窄窗口下优先挤压 IP 而不是挤走它。
+    private var remoteSizeText: some View {
+        Text(currentRemoteSizeText)
+            .font(.system(size: 11, design: .monospaced))
+            .foregroundStyle(TermFlowPalette.textSecondary)
+            .lineLimit(1)
+            .fixedSize()
+            .layoutPriority(1)
+            .help("远端桌面实际尺寸（以 DesktopResize 回读为准）")
     }
 
     private var currentRemoteSizeText: String {
@@ -753,7 +783,7 @@ struct RDPWorkspaceView: View {
               systemImage: "keyboard")
             .font(.system(size: 11))
             .fixedSize()
-            .foregroundStyle(TermFlowPalette.textSecondary)
+            .foregroundStyle(TermFlowPalette.textTertiary)
             .help("当前键盘映射：本地=⌘→Ctrl；Windows=⌘→Win。"
                   + "可在「会话设置」中切换；系统保留组合键请用「发送按键」。")
     }
@@ -764,10 +794,13 @@ struct RDPWorkspaceView: View {
         Button { showSendKeysPanel = true } label: {
             Label("发送按键", systemImage: "command")
                 .font(.system(size: 11))
+                .padding(.horizontal, 5)
+                .frame(height: 22)
+                .termFlowIconHover(isActive: showSendKeysPanel, cornerRadius: 6)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.borderless).clickableCursor()
         .fixedSize()
-        .foregroundStyle(TermFlowPalette.textSecondary)
         .help("向远端发送真实组合键（scancode 直发）；系统保留组合键不会被本机拦截")
         .popover(isPresented: $showSendKeysPanel, arrowEdge: .bottom) {
             sendKeysPanel
@@ -1399,11 +1432,15 @@ struct RDPWorkspaceView: View {
             Button("框选区域") { startVisionRegionSelection() }
         } label: {
             RDPToolbarIcon(systemName: "sparkles")
+                .frame(minWidth: 26, minHeight: 26)
+                .termFlowIconHover(cornerRadius: 6)
+                .contentShape(Rectangle())
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
         .help("截取远程画面送入右侧 AI 面板（截图只在内存中，发送时才离开本机）")
+        .accessibilityLabel("截取画面并询问 AI")
     }
 
     private var screenshotButton: some View {
@@ -1412,11 +1449,15 @@ struct RDPWorkspaceView: View {
             Button("保存 PNG 截图…") { session.saveScreenshot() }
         } label: {
             RDPToolbarIcon(systemName: "camera.viewfinder")
+                .frame(minWidth: 26, minHeight: 26)
+                .termFlowIconHover(cornerRadius: 6)
+                .contentShape(Rectangle())
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
         .help("截取当前远程画面（PNG）")
+        .accessibilityLabel("截图")
     }
 
     private var recordingButton: some View {
@@ -1579,10 +1620,13 @@ struct RDPWorkspaceView: View {
         Button { openDisplayPanel() } label: {
             Label(displayChoice.title, systemImage: displayChoice.icon)
                 .font(.system(size: 11))
+                .padding(.horizontal, 5)
+                .frame(height: 22)
+                .termFlowIconHover(isActive: showDisplayPanel, cornerRadius: 6)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.borderless).clickableCursor()
         .fixedSize()
-        .foregroundStyle(TermFlowPalette.textSecondary)
         .help("显示：\(displayChoice.title)。动态自适应跟随窗口与显示器；"
               + "固定分辨率/本地画面模式下窗口变化只影响本地呈现。")
         .popover(isPresented: $showDisplayPanel, arrowEdge: .bottom) {
@@ -2058,6 +2102,8 @@ struct RDPWorkspaceView: View {
                     .font(.system(size: 10))
                     .foregroundStyle(Color.orange)
                     .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: 150, alignment: .leading)
                 if fileTransferActive, let direction = fileTransferDirection {
                     Button {
                         RDPTransferAdapter.shared.cancelActiveTransfer(direction: direction)
@@ -2078,6 +2124,9 @@ struct RDPWorkspaceView: View {
             Label(fileClipNotice, systemImage: "doc.on.clipboard")
                 .font(.system(size: 10))
                 .foregroundStyle(Color.orange)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: 180, alignment: .leading)
                 .transition(.opacity)
                 .help("远端文件列表已到达，正在按需下载；大文件请等待进度完成或点取消。")
         }
@@ -2127,13 +2176,15 @@ struct RDPWorkspaceView: View {
             Button(isFullscreen ? "退出全屏" : "全屏") { toggleFullscreen() }
                 .help("全屏（隐藏全部界面，仅留远端画面；Esc 退出）")
         } label: {
-            Label("更多", systemImage: "ellipsis.circle")
-                .font(.system(size: 11))
+            RDPToolbarIcon(systemName: "ellipsis.circle")
+                .frame(minWidth: 26, minHeight: 26)
+                .termFlowIconHover(cornerRadius: 6)
+                .contentShape(Rectangle())
         }
         .menuIndicator(.hidden).clickableCursor()
         .fixedSize()
-        .foregroundStyle(TermFlowPalette.textSecondary)
-        .help("窄窗口：低频操作收在二级菜单（显示/输入/设备/窗口）")
+        .help("更多：低频操作收在二级菜单（显示/输入/设备/窗口）")
+        .accessibilityLabel("更多")
     }
 
     private var statusColor: Color {
@@ -2208,39 +2259,59 @@ struct RDPMetalRepresentable: NSViewRepresentable {
 
 // MARK: - RDP 工具栏 / 浮层统一视觉
 
-/// 工具栏图标按钮：统一 26×26 命中区、圆角 hover/选中底色、系统符号 13pt。
+/// 工具栏图标按钮：与 SSH 会话工具行共用同一套语义（`termFlowIconHover`）：
+/// 26×26 命中区、圆角 8；悬停提亮前景，激活用强调色，禁用降透明度。
 private struct RDPToolbarIconButtonStyle: ButtonStyle {
     var isActive: Bool = false
     @State private var hovering = false
+    @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
+            .foregroundStyle(foreground)
             .frame(minWidth: 26, minHeight: 26)
             .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                RoundedRectangle(cornerRadius: TermFlowControlTokens.radiusMD, style: .continuous)
                     .fill(fill(pressed: configuration.isPressed))
             )
-            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: TermFlowControlTokens.radiusMD,
+                                          style: .continuous))
+            .opacity(isEnabled ? 1 : 0.45)
             .onHover { hovering = $0 }
             .animation(.easeOut(duration: 0.12), value: hovering)
             .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
     }
 
+    private var foreground: Color {
+        if isActive { return TermFlowPalette.accent }
+        return hovering ? TermFlowPalette.textPrimary : TermFlowPalette.textSecondary
+    }
+
     private func fill(pressed: Bool) -> Color {
-        if isActive || pressed { return Color.primary.opacity(0.12) }
-        return hovering ? Color.primary.opacity(0.07) : .clear
+        if pressed { return TermFlowPalette.textPrimary.opacity(0.14) }
+        if isActive { return TermFlowPalette.accent.opacity(0.14) }
+        return hovering ? TermFlowPalette.textPrimary.opacity(0.06) : .clear
     }
 }
 
 private struct RDPToolbarIcon: View {
     let systemName: String
-    var color: Color = TermFlowPalette.textSecondary
+    /// 传 nil 时继承按钮样式的前景（悬停/激活自动变色）；
+    /// 状态色（音频 / 共享 / 录制）仍显式传入。
+    var color: Color? = nil
 
     var body: some View {
+        if let color {
+            image.foregroundStyle(color)
+        } else {
+            image
+        }
+    }
+
+    private var image: some View {
         Image(systemName: systemName)
             .font(.system(size: 13, weight: .regular))
             .symbolRenderingMode(.monochrome)
-            .foregroundStyle(color)
     }
 }
 

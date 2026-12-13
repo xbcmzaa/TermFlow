@@ -18,6 +18,9 @@ use ironrdp::connector::connection_activation::{ConnectionActivationFactory, Con
 use ironrdp::connector::{self, ClientConnector, ConnectionResult, Sequence as _};
 use ironrdp::core::WriteBuf;
 use ironrdp::displaycontrol::client::DisplayControlClient;
+use ironrdp::displaycontrol::pdu::{
+    DisplayControlMonitorLayout, MonitorLayoutEntry, MonitorOrientation,
+};
 use ironrdp::dvc::DrdynvcClient;
 use ironrdp::graphics::image_processing::PixelFormat;
 use ironrdp::pdu::gcc::KeyboardType;
@@ -195,6 +198,32 @@ pub struct PendingResize {
     pub force: bool,
 }
 
+/// 单台远端显示器（像素坐标；主屏必须位于 (0,0)）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorSpec {
+    pub left: i32,
+    pub top: i32,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+    /// Windows UI 缩放（100..500）；< 100 视为不设置。
+    pub desktop_scale_percent: u32,
+}
+
+/// 待发送的多显示器布局（主线程写入，会话线程去抖后下发）。
+#[derive(Debug, Clone)]
+pub struct PendingMonitorLayout {
+    pub monitors: Vec<MonitorSpec>,
+    pub since: Instant,
+}
+
+/// 服务端 DisplayControl 能力集镜像（主线程查询）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DisplayCapsSnapshot {
+    pub max_num_monitors: u32,
+    pub max_monitor_area: u64,
+}
+
 #[derive(Debug)]
 pub struct Runtime {
     pub phase: i32,
@@ -311,8 +340,14 @@ pub struct Shared {
     pub input_tx: Mutex<Option<Sender<(InputEvent, Instant)>>>,
     /// 动态分辨率待发请求（低频；主线程写、会话线程消费）。
     pub pending_resize: Mutex<Option<PendingResize>>,
+    /// 多显示器布局待发请求（低频；主线程写、会话线程消费）。
+    pub pending_monitor_layout: Mutex<Option<PendingMonitorLayout>>,
+    /// 多屏布局已生效：此期间拒绝单屏 resize，避免窗口测量把布局覆盖回单屏。
+    pub monitor_layout_active: AtomicBool,
     /// DisplayControl 服务端能力集已到达（通道真正可下发）。
     pub display_control_ready: AtomicBool,
+    /// 服务端能力集镜像（未到达为 None）。
+    pub display_caps: Mutex<Option<DisplayCapsSnapshot>>,
     /// 当前 TCP socket fd；-1 = 无（用于 TCP_CONNECTION_INFO 读取真实 RTT）。
     pub socket_fd: AtomicI32,
     pub counters: ByteCounters,
@@ -361,7 +396,10 @@ impl Shared {
             }),
             input_tx: Mutex::new(None),
             pending_resize: Mutex::new(None),
+            pending_monitor_layout: Mutex::new(None),
+            monitor_layout_active: AtomicBool::new(false),
             display_control_ready: AtomicBool::new(false),
+            display_caps: Mutex::new(None),
             socket_fd: AtomicI32::new(-1),
             counters: ByteCounters::default(),
             security: Mutex::new(None),
@@ -1114,6 +1152,12 @@ pub fn request_resize(
         shared.log(&format!("resize ignored: invalid size {width}x{height}"));
         return false;
     }
+    // 多屏布局生效期间不接受单屏尺寸：远端桌面由显示器布局决定，
+    // 否则窗口测量会立刻把多屏覆盖回单屏。切回单屏走 set_monitor_layout（单屏布局）。
+    if shared.monitor_layout_active.load(Ordering::Acquire) {
+        shared.log("resize ignored: multi-monitor layout is active");
+        return false;
+    }
     // MS-RDPEDISP：宽 200..8192 且必须为偶数；高 200..8192；scale 100..500。
     let mut w = (width as u32).clamp(200, 8192);
     if w % 2 == 1 {
@@ -1158,6 +1202,158 @@ fn clear_pending_resize(shared: &Shared, width: u32, height: u32, scale: u32) {
         .unwrap_or_else(|e| e.into_inner());
     if matches!(*guard, Some(p) if p.width == width && p.height == height && p.scale == scale) {
         *guard = None;
+    }
+}
+
+/// 单次布局允许的最大显示器数（MS-RDPEDISP 上限远大于此；与 Swift 侧一致）。
+const MAX_MONITORS_PER_LAYOUT: usize = 16;
+/// 多显示器布局静默去抖窗口：比单屏 resize 短（用户是显式操作，不是拖动）。
+const MONITOR_LAYOUT_DEBOUNCE: Duration = Duration::from_millis(300);
+
+/// 主线程调用：登记一次多显示器布局。返回 false 仅表示参数非法。
+///
+/// 真正下发由会话线程完成（`process_pending_monitor_layout`）：布局必须在
+/// DisplayControl 能力集到达之后才能编码，且服务端会走 Deactivation-Reactivation，
+/// 新桌面尺寸通过 resize 回调回报。
+pub fn set_monitor_layout(shared: &Shared, monitors: &[MonitorSpec]) -> bool {
+    if monitors.is_empty() || monitors.len() > MAX_MONITORS_PER_LAYOUT {
+        shared.log(&format!(
+            "monitor layout ignored: {} monitors (allowed 1..={MAX_MONITORS_PER_LAYOUT})",
+            monitors.len()
+        ));
+        return false;
+    }
+    if monitors.iter().filter(|m| m.primary).count() != 1 {
+        shared.log("monitor layout ignored: exactly one primary monitor is required");
+        return false;
+    }
+    let mut guard = shared
+        .pending_monitor_layout
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // 单屏布局 = 退回单屏：立刻解除"多屏生效"闸门，让后续 resize 可用。
+    if monitors.len() == 1 {
+        shared.monitor_layout_active.store(false, Ordering::Release);
+    }
+    *guard = Some(PendingMonitorLayout {
+        monitors: monitors.to_vec(),
+        since: Instant::now(),
+    });
+    true
+}
+
+fn clear_pending_monitor_layout(shared: &Shared, monitors: &[MonitorSpec]) {
+    let mut guard = shared
+        .pending_monitor_layout
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if matches!(guard.as_ref(), Some(p) if p.monitors.as_slice() == monitors) {
+        *guard = None;
+    }
+}
+
+/// 由纯值描述构造协议布局（主屏 (0,0)、尺寸取偶并钳位、方向按宽高推断）。
+fn build_monitor_layout(
+    monitors: &[MonitorSpec],
+) -> std::result::Result<DisplayControlMonitorLayout, String> {
+    let mut entries = Vec::with_capacity(monitors.len());
+    for spec in monitors {
+        let (width, height) = MonitorLayoutEntry::adjust_display_size(spec.width, spec.height);
+        let orientation = if height > width {
+            MonitorOrientation::Portrait
+        } else {
+            MonitorOrientation::Landscape
+        };
+        let created = if spec.primary {
+            MonitorLayoutEntry::new_primary(width, height)
+        } else {
+            MonitorLayoutEntry::new_secondary(width, height)
+        };
+        let mut entry = created
+            .map_err(|error| format!("monitor entry {width}x{height}: {error:?}"))?
+            .with_orientation(orientation);
+        entry = entry
+            .with_position(spec.left, spec.top)
+            .map_err(|error| format!("monitor position ({}, {}): {error:?}", spec.left, spec.top))?;
+        if spec.desktop_scale_percent >= 100 {
+            let scale = MonitorLayoutEntry::adjust_desktop_scale_factor(spec.desktop_scale_percent);
+            entry = entry
+                .with_desktop_scale_factor(scale)
+                .map_err(|error| format!("monitor scale {scale}%: {error:?}"))?;
+        }
+        entries.push(entry);
+    }
+    DisplayControlMonitorLayout::new(&entries).map_err(|error| format!("monitor layout: {error:?}"))
+}
+
+/// 会话线程：去抖后把待发多屏布局经 DisplayControl 通道下发。
+fn process_pending_monitor_layout(
+    shared: &Shared,
+    stage: &mut ActiveStage,
+    framed: &mut RdpFramed,
+) {
+    let (monitors, debounce_elapsed) = {
+        let guard = shared
+            .pending_monitor_layout
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(pending) => (
+                pending.monitors.clone(),
+                Instant::now().duration_since(pending.since) >= MONITOR_LAYOUT_DEBOUNCE,
+            ),
+            None => return,
+        }
+    };
+    if !debounce_elapsed {
+        return;
+    }
+    // 能力集到达代表通道可下发；未到达前保留待发请求（不做任何伪造）。
+    if !shared.display_control_ready.load(Ordering::Acquire) {
+        return;
+    }
+    let layout = match build_monitor_layout(&monitors) {
+        Ok(layout) => layout,
+        Err(error) => {
+            shared.log(&format!("monitor layout rejected: {error}"));
+            clear_pending_monitor_layout(shared, &monitors);
+            return;
+        }
+    };
+    let (desktop_width, desktop_height) = layout.desktop_size();
+    match stage.encode_monitor_layout(&layout) {
+        None => {
+            // 通道已就绪但 DVC 尚未 attach：保留待发，下一轮再试。
+        }
+        Some(Err(error)) => {
+            shared.log(&format!("monitor layout encode failed: {error}"));
+            clear_pending_monitor_layout(shared, &monitors);
+        }
+        Some(Ok(frame)) => match framed.write_all(&frame) {
+            Ok(()) => {
+                shared
+                    .monitor_layout_active
+                    .store(monitors.len() > 1, Ordering::Release);
+                if monitors.len() > 1 {
+                    // 多屏布局生效后，之前排队的单屏 resize 不能再发出。
+                    let mut pending = shared
+                        .pending_resize
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    *pending = None;
+                }
+                shared.log(&format!(
+                    "monitor layout sent: {} monitors desktop={}x{}",
+                    monitors.len(),
+                    desktop_width,
+                    desktop_height
+                ));
+                clear_pending_monitor_layout(shared, &monitors);
+            }
+            Err(error) => {
+                shared.log(&format!("monitor layout write failed: {error}"));
+            }
+        },
     }
 }
 
@@ -1305,6 +1501,10 @@ fn process_pending_resize(
         }
     };
     if Instant::now().duration_since(request.since) < RESIZE_DEBOUNCE {
+        return;
+    }
+    // 多屏布局生效时不发单屏尺寸（防御性：Swift 侧已在多屏模式屏蔽）。
+    if shared.monitor_layout_active.load(Ordering::Acquire) {
         return;
     }
     // 能力集到达代表 DVC 已 Create 且可下发；未到达前保留待发请求。
@@ -1648,6 +1848,9 @@ pub fn run(shared: Arc<Shared>, rx: Receiver<(InputEvent, Instant)>) {    shared
 
         // 3) 动态分辨率：500ms 静默窗口 + 尺寸/缩放去重后经 DisplayControl 下发。
         process_pending_resize(&shared, &mut stage, &mut framed);
+
+        // 4) 多显示器布局：300ms 静默窗口后经 DisplayControl 下发。
+        process_pending_monitor_layout(&shared, &mut stage, &mut framed);
 
         // 3) 读一个 PDU（短超时；超时回到循环顶部检查 abort/输入）。
         match framed.read_pdu() {
@@ -2299,8 +2502,19 @@ fn connect(
     let caps_shared = Arc::clone(shared);
     let display_control = DisplayControlClient::new(move |caps| {
         caps_shared.display_control_ready.store(true, Ordering::Release);
+        {
+            let mut mirror = caps_shared
+                .display_caps
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *mirror = Some(DisplayCapsSnapshot {
+                max_num_monitors: caps.max_num_monitors(),
+                max_monitor_area: caps.max_monitor_area(),
+            });
+        }
         caps_shared.log(&format!(
-            "display control caps: max_monitor_area={}",
+            "display control caps: max_monitors={} max_monitor_area={}",
+            caps.max_num_monitors(),
             caps.max_monitor_area()
         ));
         Ok(Vec::new())

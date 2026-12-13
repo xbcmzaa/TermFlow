@@ -843,27 +843,19 @@ struct SettingsView: View {
                                   selection: $settings.fontSize) { "\(Int($0)) pt" }
                 }
                 SettingsRow("行距") {
-                    HStack(spacing: 10) {
-                        Slider(value: $settings.lineHeight, in: 0.9...1.8, step: 0.05)
-                            .frame(width: 150)
-                        Text(String(format: "%.2f×", settings.lineHeight))
-                            .font(.system(size: 12, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(TermFlowPalette.textSecondary)
-                            .frame(width: 44, alignment: .leading)
-                    }
+                    TermFlowSlider(value: $settings.lineHeight,
+                                   in: 0.9...1.8,
+                                   step: 0.05,
+                                   label: "行距",
+                                   valueText: { String(format: "%.2f×", Double($0)) })
                 }
                 SettingsRow("内边距", subtitle: "终端内容左右留白，立即作用于所有终端",
                             showsDivider: false) {
-                    HStack(spacing: 10) {
-                        Slider(value: $settings.terminalPadding, in: 0...40, step: 1)
-                            .frame(width: 150)
-                        Text("\(Int(settings.terminalPadding)) pt")
-                            .font(.system(size: 12, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(TermFlowPalette.textSecondary)
-                            .frame(width: 44, alignment: .leading)
-                    }
+                    TermFlowSlider(value: $settings.terminalPadding,
+                                   in: 0...40,
+                                   step: 1,
+                                   label: "内边距",
+                                   valueText: { "\(Int(Double($0).rounded())) pt" })
                 }
             }
 
@@ -1179,15 +1171,11 @@ struct SettingsView: View {
                 }
                 if settings.screenshotFormat == "jpeg" {
                     SettingsRow("画质", subtitle: "仅 JPEG 生效；越高越清晰、文件越大", showsDivider: false) {
-                        HStack(spacing: 10) {
-                            Slider(value: $settings.screenshotQuality, in: 0.5...1.0, step: 0.05)
-                                .frame(width: 150)
-                            Text("\(Int(settings.screenshotQuality * 100))%")
-                                .font(.system(size: 12, design: .monospaced))
-                                .monospacedDigit()
-                                .foregroundStyle(TermFlowPalette.textSecondary)
-                                .frame(width: 44, alignment: .leading)
-                        }
+                        TermFlowSlider(value: $settings.screenshotQuality,
+                                       in: 0.5...1.0,
+                                       step: 0.05,
+                                       label: "画质",
+                                       valueText: { "\(Int((Double($0) * 100).rounded()))%" })
                     }
                 }
             }

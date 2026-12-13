@@ -1616,3 +1616,169 @@ final class DragHandleNSView: NSView, NSDraggingSource {
         return image
     }
 }
+
+// MARK: - 设置页连续滑轨（系统 Slider 的 step 会绘制密集刻度线）
+//
+// 统一的 macOS 原生风格：细胶囊轨道 + 克制的强调色进度 + 玻璃/白色圆钮。
+// 保留原有取值范围、步进、实时绑定、方向键与辅助功能（可调节）语义；
+// 不使用系统 Slider 的刻度渲染，因此不会再出现一长串竖向刻度。
+
+struct TermFlowSlider<Value: BinaryFloatingPoint>: View {
+    @Binding var value: Value
+    let range: ClosedRange<Value>
+    let step: Value
+    let label: String
+    var trackWidth: CGFloat = 180
+    let valueText: (Value) -> String
+
+    /// 与系统 Slider 一致的 `in:` 参数名，调用点语义不变
+    init(value: Binding<Value>,
+         in range: ClosedRange<Value>,
+         step: Value,
+         label: String,
+         trackWidth: CGFloat = 180,
+         valueText: @escaping (Value) -> String) {
+        _value = value
+        self.range = range
+        self.step = step
+        self.label = label
+        self.trackWidth = trackWidth
+        self.valueText = valueText
+    }
+
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.colorScheme) private var colorScheme
+    @FocusState private var isFocused: Bool
+    @State private var isHovering = false
+
+    private let thumbSize: CGFloat = 18
+
+    private var lower: Double { Double(range.lowerBound) }
+    private var upper: Double { Double(range.upperBound) }
+    private var spacing: Double { max(Double(step), .ulpOfOne) }
+    private var current: Double { Double(value) }
+
+    private var fraction: CGFloat {
+        let span = upper - lower
+        guard span > 0 else { return 0 }
+        return CGFloat(min(max((current - lower) / span, 0), 1))
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            GeometryReader { proxy in
+                track(width: max(1, proxy.size.width))
+            }
+            .frame(width: trackWidth, height: 22)
+
+            Text(valueText(value))
+                .font(.system(size: 12, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(TermFlowPalette.textSecondary)
+                .frame(width: 52, alignment: .trailing)
+        }
+        .opacity(isEnabled ? 1 : 0.45)
+        .focusable(isEnabled)
+        .focused($isFocused)
+        .focusEffectDisabled()
+        .onKeyPress(.leftArrow) { adjust(-1); return .handled }
+        .onKeyPress(.downArrow) { adjust(-1); return .handled }
+        .onKeyPress(.rightArrow) { adjust(1); return .handled }
+        .onKeyPress(.upArrow) { adjust(1); return .handled }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(label))
+        .accessibilityValue(Text(valueText(value)))
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment: adjust(1)
+            case .decrement: adjust(-1)
+            @unknown default: break
+            }
+        }
+    }
+
+    private func track(width: CGFloat) -> some View {
+        let usable = max(1, width - thumbSize)
+        let offset = usable * fraction
+        return ZStack(alignment: .leading) {
+            Capsule()
+                .fill(TermFlowPalette.gaugeTrack.opacity(colorScheme == .dark ? 0.7 : 0.65))
+                .frame(height: 4)
+                .overlay(
+                    Capsule()
+                        .strokeBorder(TermFlowPalette.divider.opacity(0.35), lineWidth: 0.5)
+                )
+
+            Capsule()
+                .fill(TermFlowPalette.accent.opacity(0.9))
+                .frame(width: thumbSize / 2 + offset, height: 4)
+
+            thumb
+                .offset(x: offset)
+        }
+        .frame(width: width, height: 22)
+        .contentShape(Rectangle())
+        .onHover { isHovering = $0 }
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { gesture in
+                    guard isEnabled else { return }
+                    isFocused = true
+                    setValue(at: gesture.location.x, width: width)
+                }
+        )
+    }
+
+    @ViewBuilder
+    private var thumb: some View {
+        let borderColor: Color = isFocused
+            ? TermFlowPalette.accent.opacity(0.9)
+            : Color.black.opacity(colorSchemeContrast == .increased ? 0.28 : 0.12)
+        let borderWidth: CGFloat = isFocused ? 2 : 0.8
+
+        if #available(macOS 26.0, *), !reduceTransparency {
+            Circle()
+                .fill(.white.opacity(0.62))
+                .glassEffect(.regular.interactive(), in: Circle())
+                .overlay(Circle().strokeBorder(borderColor, lineWidth: borderWidth))
+                .overlay(
+                    Circle()
+                        .strokeBorder(Color.white.opacity(0.55), lineWidth: 0.5)
+                        .padding(1)
+                )
+                .shadow(color: .black.opacity(0.18), radius: 2.5, y: 0.8)
+                .frame(width: thumbSize, height: thumbSize)
+                .scaleEffect(isHovering ? 1.06 : 1)
+                .animation(.easeOut(duration: 0.12), value: isHovering)
+        } else {
+            Circle()
+                .fill(TermFlowPalette.controlBackground)
+                .overlay(Circle().strokeBorder(borderColor, lineWidth: borderWidth))
+                .shadow(color: .black.opacity(0.16), radius: 2, y: 0.7)
+                .frame(width: thumbSize, height: thumbSize)
+                .scaleEffect(isHovering ? 1.06 : 1)
+                .animation(.easeOut(duration: 0.12), value: isHovering)
+        }
+    }
+
+    private func setValue(at x: CGFloat, width: CGFloat) {
+        let usable = max(1, width - thumbSize)
+        let position = min(max((x - thumbSize / 2) / usable, 0), 1)
+        setValue(lower + Double(position) * (upper - lower))
+    }
+
+    private func adjust(_ direction: Int) {
+        guard isEnabled else { return }
+        setValue(current + Double(direction) * spacing)
+    }
+
+    /// 按原有 step 吸附并夹在范围内，保持设置语义不变
+    private func setValue(_ raw: Double) {
+        let snapped = (raw / spacing).rounded() * spacing
+        let clamped = min(max(snapped, lower), upper)
+        guard abs(clamped - current) > 1e-9 else { return }
+        value = Value(clamped)
+    }
+}

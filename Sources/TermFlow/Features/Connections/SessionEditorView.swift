@@ -26,6 +26,8 @@ struct SessionEditorView: View {
     @State private var selectedProtocol: SessionProtocol
     @State private var testing = false
     @State private var testResult: TCPProbe.Result?
+    @State private var showForwardEditor = false
+    @State private var forwardError: String?
     @FocusState private var focusedField: Field?
 
     private enum Field: Hashable {
@@ -186,6 +188,8 @@ struct SessionEditorView: View {
                 sshIdentityPicker
                 if let identity = selectedIdentity {
                     identitySummary(identity)
+                    // 用户名优先级：握手只读会话用户名，身份用户名仅做预填
+                    hintText("登录用户名以上方「用户名」为准；身份里的用户名只用于新建会话时预填。")
                 } else {
                     hintText("不使用身份时，认证信息保存在本会话；推荐在「钥匙串」中创建可复用身份。")
                 }
@@ -961,6 +965,11 @@ struct SessionEditorView: View {
             }
         }
 
+        // 端口转发（仅已有会话可编辑：新会话尚未落库，规则无处归属）
+        if !model.isNew {
+            sshForwardSection
+        }
+
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 fieldTitle("登录后执行命令", icon: "terminal")
@@ -1025,6 +1034,86 @@ struct SessionEditorView: View {
         Toggle("收藏（会话列表中置顶）", isOn: $model.config.isFavorite)
             .font(.system(size: 11))
             .toggleStyle(.checkbox)
+    }
+
+    /// 会话配置内的端口转发（TF-OPS-WORKBENCH-02 §8.1）：
+    /// 只做规则的创建 / 查看 / 删除，运行状态与 SOCKS5 认证仍在「端口转发」工作台管理。
+    private var sshForwardSection: some View {
+        let rules = appState.tunnels.rules(for: model.config.id)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                fieldTitle("端口转发", icon: "arrow.left.and.right.circle")
+                Spacer(minLength: 4)
+                Button("添加规则") { showForwardEditor = true }
+                    .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
+                    .controlSize(.small)
+                    .clickableCursor()
+            }
+            if rules.isEmpty {
+                hintText("暂无规则。可在此创建本地 -L / 远程 -R / 动态 -D 转发；运行与 SOCKS5 认证在「端口转发」工作台管理。")
+            } else {
+                ForEach(rules) { rule in
+                    HStack(spacing: 6) {
+                        Image(systemName: rule.kind == .dynamic ? "network"
+                              : (rule.kind == .remote ? "arrow.up.forward" : "arrow.down.forward"))
+                            .font(.system(size: 9))
+                            .foregroundStyle(TermFlowPalette.textSecondary)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(rule.name.isEmpty ? rule.kind.label : rule.name)
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(TermFlowPalette.textPrimary)
+                                .lineLimit(1)
+                            Text(forwardEndpointText(rule))
+                                .font(.system(size: 8.5, design: .monospaced))
+                                .foregroundStyle(TermFlowPalette.textTertiary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                        if appState.tunnels.isRunning(rule) {
+                            Text("运行中")
+                                .font(.system(size: 8))
+                                .foregroundStyle(TermFlowPalette.statusOK)
+                        }
+                        Button {
+                            do {
+                                try appState.tunnels.delete(rule)
+                            } catch {
+                                forwardError = "删除转发规则失败：\(error.localizedDescription)"
+                            }
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.system(size: 9))
+                        }
+                        .buttonStyle(.plain)
+                        .clickableCursor()
+                        .help("删除该转发规则")
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(TermFlowPalette.panelSubBackground.opacity(0.5))
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                }
+                hintText("运行中的规则不会因编辑会话而自动启动；请到「端口转发」工作台启动 / 停止。")
+            }
+            if let forwardError {
+                warningText(forwardError)
+            }
+        }
+        .sheet(isPresented: $showForwardEditor) {
+            CompactForwardRuleEditor(sessionID: model.config.id,
+                                     sessionName: model.config.displayName,
+                                     onDone: { showForwardEditor = false },
+                                     onError: { forwardError = $0 })
+        }
+    }
+
+    private func forwardEndpointText(_ rule: OpsForwardRule) -> String {
+        let listen = "\(rule.localHost):\(String(rule.localPort))"
+        switch rule.kind {
+        case .dynamic: return "\(listen) → SOCKS5"
+        case .local: return "\(listen) → \(rule.remoteHost):\(String(rule.remotePort))"
+        case .remote: return "远端 \(rule.remoteHost):\(String(rule.remotePort)) → \(listen)"
+        }
     }
 
     @ViewBuilder
@@ -1519,6 +1608,8 @@ struct SessionEditorView: View {
 
     private func applyIdentity(_ identity: OpsIdentity) {
         model.config.identityID = identity.id
+        // 用户名优先级：握手始终用 SessionConfig.username；
+        // 身份用户名只在会话用户名为空时预填，避免覆盖用户已填的登录账号。
         if model.config.username.trimmingCharacters(in: .whitespaces).isEmpty {
             model.config.username = identity.username
         }
@@ -1545,9 +1636,10 @@ struct SessionEditorView: View {
                 .foregroundStyle(TermFlowPalette.textSecondary)
             Spacer(minLength: 0)
             if identity.authType == .agent {
-                Text("当前 SSH 引擎不支持 Agent 签名")
+                // 签名经 SSH_AUTH_SOCK 转发给本机 ssh-agent（私钥不出 agent 进程）
+                Text("签名由本机 ssh-agent 完成")
                     .font(.system(size: 10))
-                    .foregroundStyle(TermFlowPalette.statusWarn)
+                    .foregroundStyle(TermFlowPalette.textTertiary)
             }
         }
         .padding(.horizontal, 10)
@@ -1797,6 +1889,179 @@ struct SessionEditorView: View {
         case "actual": return "原始大小"
         case "sharp": return "清晰优先"
         default: return "适应窗口"
+        }
+    }
+}
+// MARK: - 会话编辑器内的精简转发规则编辑
+
+/// 只覆盖 -L / -R / -D 的基础字段；SOCKS5 认证与非回环监听策略
+/// 属于安全敏感配置，统一在「端口转发」工作台完成，避免两套编辑入口口径不一致。
+private struct CompactForwardRuleEditor: View {
+    @EnvironmentObject var appState: AppState
+    let sessionID: UUID
+    let sessionName: String
+    let onDone: () -> Void
+    let onError: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var kind: OpsForwardKind = .local
+    @State private var name = ""
+    @State private var localHost = "127.0.0.1"
+    @State private var localPort = ""
+    @State private var remoteHost = ""
+    @State private var remotePort = ""
+    @State private var autoStart = false
+    @State private var validationMessage: String?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.left.and.right.circle")
+                    .font(.system(size: 14))
+                    .foregroundStyle(TermFlowPalette.accent)
+                Text("添加转发规则")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(TermFlowPalette.textPrimary)
+                Spacer()
+                Text(sessionName)
+                    .font(.system(size: 9))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 14)
+            .padding(.bottom, 10)
+
+            Rectangle().fill(TermFlowPalette.divider).frame(height: 1)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    TermFlowSegmentedPicker(
+                        items: OpsForwardKind.allCases,
+                        selection: $kind,
+                        title: { $0.label },
+                        icon: { item in
+                            switch item {
+                            case .local: return "arrow.right.to.line"
+                            case .remote: return "arrow.left.to.line"
+                            case .dynamic: return "network"
+                            }
+                        }
+                    )
+
+                    labeled("规则名称") {
+                        TextField("例如：本地 8080 → Web", text: $name)
+                            .textFieldStyle(.roundedBorder)
+                    }
+
+                    HStack(alignment: .top, spacing: 12) {
+                        labeled("本地监听地址") {
+                            TextField("127.0.0.1", text: $localHost)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        labeled("本地端口") {
+                            TextField("8080", text: $localPort)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 110)
+                        }
+                    }
+
+                    if kind.requiresRemoteEndpoint {
+                        HStack(alignment: .top, spacing: 12) {
+                            labeled("远端主机") {
+                                TextField("10.0.0.8", text: $remoteHost)
+                                    .textFieldStyle(.roundedBorder)
+                            }
+                            labeled("远端端口") {
+                                TextField("80", text: $remotePort)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 110)
+                            }
+                        }
+                    } else {
+                        Text("动态转发在本地提供 SOCKS5 服务；启用认证与非回环监听请到「端口转发」工作台配置。")
+                            .font(.system(size: 9))
+                            .foregroundStyle(TermFlowPalette.textTertiary)
+                    }
+
+                    Toggle("应用启动时自动启动", isOn: $autoStart)
+                        .font(.system(size: 11))
+                        .toggleStyle(.checkbox)
+
+                    if let validationMessage {
+                        Text(validationMessage)
+                            .font(.system(size: 10))
+                            .foregroundStyle(TermFlowPalette.statusError)
+                    }
+                }
+                .padding(18)
+            }
+
+            Rectangle().fill(TermFlowPalette.divider).frame(height: 1)
+
+            HStack(spacing: 10) {
+                Spacer()
+                Button("取消") {
+                    onDone()
+                    dismiss()
+                }
+                .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
+                .clickableCursor()
+                Button("添加") { save() }
+                    .buttonStyle(TermFlowPageButtonStyle(kind: .primary))
+                    .clickableCursor()
+                    .keyboardShortcut(.defaultAction)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+        }
+        .frame(width: 520, height: 430)
+        .background(TermFlowPalette.windowBackground)
+    }
+
+    private func labeled<Content: View>(_ title: String,
+                                        @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(TermFlowPalette.textSecondary)
+            content()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var draft: OpsForwardRule {
+        var rule = OpsForwardRule(sessionID: sessionID)
+        rule.name = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "\(kind.label) \(localPort)" : name
+        rule.kind = kind
+        rule.localHost = localHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "127.0.0.1" : localHost
+        rule.localPort = Int(localPort.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        rule.remoteHost = remoteHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        rule.remotePort = Int(remotePort.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        rule.autoStart = autoStart
+        rule.enabled = true
+        return rule
+    }
+
+    private func save() {
+        var rule = draft
+        var issues = rule.validationIssues()
+        if rule.kind == .dynamic,
+           !["127.0.0.1", "localhost", "::1"].contains(rule.localHost.lowercased()) {
+            issues.append("动态转发非回环监听必须启用 SOCKS5 认证；请到「端口转发」工作台配置")
+        }
+        guard issues.isEmpty else {
+            validationMessage = issues.joined(separator: "；")
+            return
+        }
+        do {
+            _ = try appState.tunnels.save(rule)
+            onDone()
+            dismiss()
+        } catch {
+            onError("保存转发规则失败：\(error.localizedDescription)")
         }
     }
 }

@@ -18,6 +18,8 @@ struct RightSidebarView: View {
     var onOpenPalette: () -> Void = {}
 
     @ObservedObject private var settings = TerminalSettings.shared
+    /// 与 MonitorWorkspaceView 共享的监控表面（面板模式不依赖当前活动标签）
+    @AppStorage("termflow.monitor.surface.v1") private var monitorSurface: MonitorPanelSurface = .live
     /// 不支持实时监控时的提示文案（点击监控入口直接说明，不打开空页面）
     @State private var monitorUnsupportedMessage: String?
     /// 右侧终端首次打开后保持挂载：切回 AI/监控再回来时不丢滚动历史。
@@ -41,6 +43,11 @@ struct RightSidebarView: View {
         return false
     }
 
+    /// 监控页面是否可用：自定义面板与活动会话无关，任何标签下都可打开。
+    private var monitorPageAvailable: Bool {
+        monitorSurface == .panels || monitorSupported
+    }
+
     private var monitorUnsupportedText: String {
         switch monitorMode {
         case .ssh:
@@ -56,7 +63,7 @@ struct RightSidebarView: View {
 
     /// 切到不支持监控的会话时，自动收起已展开的监控面板
     private func collapseMonitorIfUnsupported() {
-        guard !monitorSupported, sidebar.renderedPage == .monitor else { return }
+        guard !monitorPageAvailable, sidebar.renderedPage == .monitor else { return }
         sidebar.userCollapse()
     }
 
@@ -64,7 +71,8 @@ struct RightSidebarView: View {
         HStack(spacing: 10) {
             ZStack {
                 // 监控页：现有视图原样复用，保持常驻以保留内部 Tab / 滚动状态
-                MonitorWorkspaceView(context: context, appState: appState, monitor: monitor)
+                MonitorWorkspaceView(context: context, appState: appState, monitor: monitor,
+                                     isVisible: page == .monitor)
                     .opacity(page == .monitor ? 1 : 0)
                     .allowsHitTesting(page == .monitor)
                     .accessibilityHidden(page != .monitor)
@@ -105,7 +113,7 @@ struct RightSidebarView: View {
                              contentVisible: sidebar.contentVisible,
                              onSelect: { target in
                                  // 不支持实时监控的会话：直接提示，不打开无意义的空页面
-                                 if target == .monitor, !monitorSupported {
+                                 if target == .monitor, !monitorPageAvailable {
                                      monitorUnsupportedMessage = monitorUnsupportedText
                                      return
                                  }
@@ -129,6 +137,9 @@ struct RightSidebarView: View {
             if newPage == .terminal { terminalPageOpened = true }
         }
         .onChange(of: monitorMode) { _, _ in
+            collapseMonitorIfUnsupported()
+        }
+        .onChange(of: monitorSurface) { _, _ in
             collapseMonitorIfUnsupported()
         }
         .alert("无法打开实时监控", isPresented: Binding(

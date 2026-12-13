@@ -18,26 +18,27 @@ final class WorkbenchRepository {
 
     func identities() throws -> [OpsIdentity] {
         try db.query("""
-            SELECT id, name, username, authType, keyID, credentialID, certificateID, agentMode, createdAt, updatedAt
+            SELECT id, name, username, authType, keyID, credentialID, certificateID, agentMode, agentIdentity, createdAt, updatedAt
             FROM ops_identity ORDER BY name COLLATE NOCASE
             """, map: Self.identity)
     }
 
     func identity(id: UUID) throws -> OpsIdentity? {
         try db.query("""
-            SELECT id, name, username, authType, keyID, credentialID, certificateID, agentMode, createdAt, updatedAt
+            SELECT id, name, username, authType, keyID, credentialID, certificateID, agentMode, agentIdentity, createdAt, updatedAt
             FROM ops_identity WHERE id = ?
             """, [.text(id.uuidString)], map: Self.identity).first
     }
 
     func upsert(_ identity: OpsIdentity) throws {
         try db.run("""
-            INSERT INTO ops_identity (id, name, username, authType, keyID, credentialID, certificateID, agentMode, createdAt, updatedAt)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO ops_identity (id, name, username, authType, keyID, credentialID, certificateID, agentMode, agentIdentity, createdAt, updatedAt)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name, username = excluded.username, authType = excluded.authType,
                 keyID = excluded.keyID, credentialID = excluded.credentialID,
                 certificateID = excluded.certificateID, agentMode = excluded.agentMode,
+                agentIdentity = excluded.agentIdentity,
                 updatedAt = excluded.updatedAt
             """, [
                 .text(identity.id.uuidString), .text(identity.name), .text(identity.username),
@@ -46,6 +47,7 @@ final class WorkbenchRepository {
                 identity.credentialID.map { .text($0.uuidString) } ?? .null,
                 identity.certificateID.map { .text($0.uuidString) } ?? .null,
                 .text(identity.agentMode),
+                .text(identity.agentIdentity),
                 .real(identity.createdAt.timeIntervalSince1970),
                 .real(identity.updatedAt.timeIntervalSince1970),
             ])
@@ -140,20 +142,51 @@ final class WorkbenchRepository {
 
     func certificates() throws -> [OpsSSHCertificate] {
         try db.query("""
-            SELECT id, name, publicCertPath, createdAt, updatedAt
+            SELECT id, name, certificateText, publicCertPath, keyType, baseAlgorithm, keyID,
+                   principalsJSON, validAfter, validBefore, caFingerprintSHA256,
+                   publicKeyFingerprintSHA256, createdAt, updatedAt
             FROM ops_ssh_certificate ORDER BY name COLLATE NOCASE
             """, map: Self.certificate)
     }
 
+    func certificate(id: UUID) throws -> OpsSSHCertificate? {
+        try db.query("""
+            SELECT id, name, certificateText, publicCertPath, keyType, baseAlgorithm, keyID,
+                   principalsJSON, validAfter, validBefore, caFingerprintSHA256,
+                   publicKeyFingerprintSHA256, createdAt, updatedAt
+            FROM ops_ssh_certificate WHERE id = ?
+            """, [.text(id.uuidString)], map: Self.certificate).first
+    }
+
     func upsert(_ certificate: OpsSSHCertificate) throws {
+        let principalsJSON = (try? JSONEncoder().encode(certificate.principals))
+            .flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
         try db.run("""
-            INSERT INTO ops_ssh_certificate (id, name, publicCertPath, createdAt, updatedAt)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO ops_ssh_certificate (id, name, certificateText, publicCertPath, keyType,
+                                             baseAlgorithm, keyID, principalsJSON, validAfter, validBefore,
+                                             caFingerprintSHA256, publicKeyFingerprintSHA256, createdAt, updatedAt)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name, publicCertPath = excluded.publicCertPath, updatedAt = excluded.updatedAt
+                name = excluded.name, certificateText = excluded.certificateText,
+                publicCertPath = excluded.publicCertPath, keyType = excluded.keyType,
+                baseAlgorithm = excluded.baseAlgorithm, keyID = excluded.keyID,
+                principalsJSON = excluded.principalsJSON, validAfter = excluded.validAfter,
+                validBefore = excluded.validBefore, caFingerprintSHA256 = excluded.caFingerprintSHA256,
+                publicKeyFingerprintSHA256 = excluded.publicKeyFingerprintSHA256,
+                updatedAt = excluded.updatedAt
             """, [
-                .text(certificate.id.uuidString), .text(certificate.name),
+                .text(certificate.id.uuidString),
+                .text(certificate.name),
+                .text(certificate.certificateText),
                 .text(certificate.publicCertPath),
+                .text(certificate.keyType),
+                .text(certificate.baseAlgorithm),
+                .text(certificate.keyID),
+                .text(principalsJSON),
+                certificate.validAfter.map { .real($0.timeIntervalSince1970) } ?? .null,
+                certificate.validBefore.map { .real($0.timeIntervalSince1970) } ?? .null,
+                .text(certificate.caFingerprintSHA256),
+                .text(certificate.publicKeyFingerprintSHA256),
                 .real(certificate.createdAt.timeIntervalSince1970),
                 .real(certificate.updatedAt.timeIntervalSince1970),
             ])
@@ -161,6 +194,11 @@ final class WorkbenchRepository {
 
     func deleteCertificate(id: UUID) throws {
         try db.run("DELETE FROM ops_ssh_certificate WHERE id = ?", [.text(id.uuidString)])
+    }
+
+    /// 引用该证书的身份（删除保护）
+    func identitiesReferencing(certificateID: UUID) throws -> [UUID] {
+        try idList("SELECT id FROM ops_identity WHERE certificateID = ?", certificateID)
     }
 
     // MARK: - Proxy Profile
@@ -206,7 +244,8 @@ final class WorkbenchRepository {
     func forwardRules(sessionID: UUID) throws -> [OpsForwardRule] {
         try db.query("""
             SELECT id, name, kind, sessionID, localHost, localPort, remoteHost, remotePort,
-                   autoStart, autoResume, enabled, createdAt, updatedAt
+                   autoStart, autoResume, enabled, socksAuth, socksUsername, socksCredentialID,
+                   createdAt, updatedAt
             FROM ops_forward_rule WHERE sessionID = ? ORDER BY createdAt, id
             """, [.text(sessionID.uuidString)], map: Self.forwardRule)
     }
@@ -214,7 +253,8 @@ final class WorkbenchRepository {
     func allForwardRules() throws -> [OpsForwardRule] {
         try db.query("""
             SELECT id, name, kind, sessionID, localHost, localPort, remoteHost, remotePort,
-                   autoStart, autoResume, enabled, createdAt, updatedAt
+                   autoStart, autoResume, enabled, socksAuth, socksUsername, socksCredentialID,
+                   createdAt, updatedAt
             FROM ops_forward_rule ORDER BY createdAt, id
             """, map: Self.forwardRule)
     }
@@ -222,20 +262,26 @@ final class WorkbenchRepository {
     func upsert(_ rule: OpsForwardRule) throws {
         try db.run("""
             INSERT INTO ops_forward_rule (id, name, kind, sessionID, localHost, localPort, remoteHost, remotePort,
-                                          autoStart, autoResume, enabled, createdAt, updatedAt)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                          autoStart, autoResume, enabled, socksAuth, socksUsername, socksCredentialID,
+                                          createdAt, updatedAt)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name, kind = excluded.kind, sessionID = excluded.sessionID,
                 localHost = excluded.localHost, localPort = excluded.localPort,
                 remoteHost = excluded.remoteHost, remotePort = excluded.remotePort,
                 autoStart = excluded.autoStart, autoResume = excluded.autoResume,
-                enabled = excluded.enabled, updatedAt = excluded.updatedAt
+                enabled = excluded.enabled, socksAuth = excluded.socksAuth,
+                socksUsername = excluded.socksUsername,
+                socksCredentialID = excluded.socksCredentialID,
+                updatedAt = excluded.updatedAt
             """, [
                 .text(rule.id.uuidString), .text(rule.name), .text(rule.kind.rawValue),
                 .text(rule.sessionID.uuidString), .text(rule.localHost),
                 .int(Int64(rule.localPort)), .text(rule.remoteHost), .int(Int64(rule.remotePort)),
                 .int(rule.autoStart ? 1 : 0), .int(rule.autoResume ? 1 : 0),
                 .int(rule.enabled ? 1 : 0),
+                .int(rule.socksAuthEnabled ? 1 : 0), .text(rule.socksUsername),
+                rule.socksCredentialID.map { .text($0.uuidString) } ?? .null,
                 .real(rule.createdAt.timeIntervalSince1970),
                 .real(rule.updatedAt.timeIntervalSince1970),
             ])
@@ -400,6 +446,38 @@ final class WorkbenchRepository {
                      [.text(noteID.uuidString)], map: { $0.text(0) })
     }
 
+    /// 全部标签（去重、按名称排序）：标签筛选栏与标签补全用。
+    func allNoteTags() throws -> [String] {
+        try db.query("SELECT DISTINCT tag FROM ops_note_tag ORDER BY tag COLLATE NOCASE",
+                     map: { $0.text(0) })
+    }
+
+    /// 一次取回全部「笔记 → 标签」关系，避免列表逐行查询。
+    func noteTagMap() throws -> [UUID: [String]] {
+        let rows = try db.query("""
+            SELECT noteID, tag FROM ops_note_tag ORDER BY tag COLLATE NOCASE
+            """, map: { ($0.text(0), $0.text(1)) })
+        var map: [UUID: [String]] = [:]
+        for (noteID, tag) in rows {
+            guard let id = UUID(uuidString: noteID) else { continue }
+            map[id, default: []].append(tag)
+        }
+        return map
+    }
+
+    /// 按标签筛选笔记（任一标签命中即返回，与 UI 多选筛选语义一致）。
+    func notes(taggedAnyOf tags: [String]) throws -> [OpsNote] {
+        let normalized = tags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard !normalized.isEmpty else { return try notes() }
+        let placeholders = Array(repeating: "?", count: normalized.count).joined(separator: ",")
+        return try db.query("""
+            SELECT id, title, bodyMarkdown, groupName, createdAt, updatedAt
+            FROM ops_note
+            WHERE id IN (SELECT noteID FROM ops_note_tag WHERE tag IN (\(placeholders)))
+            ORDER BY updatedAt DESC, id
+            """, normalized.map { .text($0) }, map: Self.note)
+    }
+
     func setTags(noteID: UUID, tags: [String]) throws {
         let normalized = Array(Set(tags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty })).sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
@@ -469,8 +547,9 @@ final class WorkbenchRepository {
             credentialID: UUID(uuidString: row.text(5)),
             certificateID: UUID(uuidString: row.text(6)),
             agentMode: row.text(7),
-            createdAt: Date(timeIntervalSince1970: row.double(8)),
-            updatedAt: Date(timeIntervalSince1970: row.double(9))
+            agentIdentity: row.text(8),
+            createdAt: Date(timeIntervalSince1970: row.double(9)),
+            updatedAt: Date(timeIntervalSince1970: row.double(10))
         )
     }
 
@@ -504,12 +583,25 @@ final class WorkbenchRepository {
     }
 
     private static func certificate(_ row: SQLRow) -> OpsSSHCertificate {
-        OpsSSHCertificate(
+        let principals = (try? JSONDecoder().decode([String].self,
+                                                    from: Data(row.text(7).utf8))) ?? []
+        let validAfter = row.double(8)
+        let validBefore = row.double(9)
+        return OpsSSHCertificate(
             id: UUID(uuidString: row.text(0)) ?? UUID(),
             name: row.text(1),
-            publicCertPath: row.text(2),
-            createdAt: Date(timeIntervalSince1970: row.double(3)),
-            updatedAt: Date(timeIntervalSince1970: row.double(4))
+            certificateText: row.text(2),
+            publicCertPath: row.text(3),
+            keyType: row.text(4),
+            baseAlgorithm: row.text(5),
+            keyID: row.text(6),
+            principals: principals,
+            validAfter: validAfter > 0 ? Date(timeIntervalSince1970: validAfter) : nil,
+            validBefore: validBefore > 0 ? Date(timeIntervalSince1970: validBefore) : nil,
+            caFingerprintSHA256: row.text(10),
+            publicKeyFingerprintSHA256: row.text(11),
+            createdAt: Date(timeIntervalSince1970: row.double(12)),
+            updatedAt: Date(timeIntervalSince1970: row.double(13))
         )
     }
 
@@ -542,8 +634,11 @@ final class WorkbenchRepository {
             autoStart: row.int(8) != 0,
             autoResume: row.int(9) != 0,
             enabled: row.int(10) != 0,
-            createdAt: Date(timeIntervalSince1970: row.double(11)),
-            updatedAt: Date(timeIntervalSince1970: row.double(12))
+            socksAuthEnabled: row.int(11) != 0,
+            socksUsername: row.text(12),
+            socksCredentialID: row.text(13).isEmpty ? nil : UUID(uuidString: row.text(13)),
+            createdAt: Date(timeIntervalSince1970: row.double(14)),
+            updatedAt: Date(timeIntervalSince1970: row.double(15))
         )
     }
 

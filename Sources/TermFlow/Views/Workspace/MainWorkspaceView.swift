@@ -265,6 +265,11 @@ struct MainWorkspaceView: View {
             showQuickCommandPanel = false
             openCommandCenter()
         }
+        // 会话工具弹窗里的一级导航入口（监控 / 转发 / 代理 / 钥匙串 / 笔记）
+        .onReceive(NotificationCenter.default.publisher(for: .termFlowOpenWorkspaceRail)) { note in
+            guard let raw = note.object as? String, let item = RailItem(rawValue: raw) else { return }
+            railSelection = item
+        }
         // v0.11.2：面板控制桥接菜单栏「视图」菜单（工具栏已撤常驻折叠按钮）
         .focusedSceneValue(\.workspacePanels, WorkspacePanelController(
             leftVisible: context.layout.leftPanelVisible,
@@ -400,7 +405,8 @@ struct MainWorkspaceView: View {
         switch page {
         case .keychain: KeychainWorkspaceView(store: appState.keychain)
         case .proxy: ProxyWorkspaceView(store: appState.keychain)
-        case .forward: ForwardWorkspaceView(manager: appState.tunnels, store: appState.store)
+        case .forward: ForwardWorkspaceView(manager: appState.tunnels, store: appState.store,
+                                           keyStore: appState.keychain)
         case .logs: LogsWorkspaceView()
         case .notes: NotesWorkspaceView(store: appState.notes, sessions: appState.store)
         case .connections, .files: EmptyView()

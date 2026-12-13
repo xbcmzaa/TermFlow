@@ -240,8 +240,9 @@ private struct ConnectProgressCard: View {
             Spacer()
             if failureMessage != nil {
                 // v0.28.92：凭据被拒时主操作是「重新输入密码」（改密码 → 原位重连），
-                // 单纯重试只会拿同一条错误密码再撞一次
-                if session.failureNeedsCredentials {
+                // 单纯重试只会拿同一条错误密码再撞一次。
+                // Identity 会话的凭据在「钥匙串」，会话内输入不参与认证 → 不提供该入口。
+                if session.failureNeedsCredentials, session.config.identityID == nil {
                     Button("重新输入密码", action: onReenterCredentials)
                         .buttonStyle(TermFlowPageButtonStyle(kind: .primary))
                         .keyboardShortcut(.defaultAction)

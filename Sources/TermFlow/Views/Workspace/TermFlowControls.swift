@@ -984,7 +984,11 @@ struct TermFlowMenuLabel: View {
             Text(title)
                 .font(.system(size: 13))
                 .lineLimit(1)
-            Spacer(minLength: 8)
+                .truncationMode(.tail)
+                .frame(maxWidth: maxWidth, alignment: .leading)
+            if maxWidth == nil {
+                Spacer(minLength: 8)
+            }
             Image(systemName: "chevron.down")
                 .font(.system(size: 9, weight: .semibold))
                 .foregroundStyle(TermFlowPalette.textSecondary)

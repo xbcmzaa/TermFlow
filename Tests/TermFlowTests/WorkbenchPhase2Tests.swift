@@ -143,9 +143,8 @@ struct WorkbenchPhase2Tests {
         passwordIdentity.credentialID = credential.id
         _ = try store.saveIdentity(passwordIdentity)
 
-        let passwordCredentials = try #require(
-            await store.resolveIdentityCredentials(identityID: passwordIdentity.id))
-        if case .password(let password) = passwordCredentials {
+        let passwordCredentials = await store.resolveIdentity(identityID: passwordIdentity.id)
+        if case .resolved(.password(let password)) = passwordCredentials {
             #expect(password == "pw-abc")
         } else {
             Issue.record("密码身份应解析为 .password")
@@ -155,13 +154,102 @@ struct WorkbenchPhase2Tests {
         var keyIdentity = OpsIdentity(name: "密钥身份", username: "root", authType: .key)
         keyIdentity.keyID = key.id
         _ = try store.saveIdentity(keyIdentity)
-        let keyCredentials = try #require(await store.resolveIdentityCredentials(identityID: keyIdentity.id))
-        if case .keyFile(let path, let passphrase) = keyCredentials {
+        let keyCredentials = await store.resolveIdentity(identityID: keyIdentity.id)
+        if case .resolved(.keyFile(let path, let passphrase)) = keyCredentials {
             #expect(path == key.managedFilePath)
             #expect(passphrase == "kp")
         } else {
             Issue.record("密钥身份应解析为 .keyFile")
         }
+    }
+
+    @Test func 身份内联密码自动创建并复用专属凭据() async throws {
+        let f = try makeFixture()
+        defer { teardown(f) }
+        let (store, _, _) = try makeStore(f)
+
+        // 新建：不向用户索取凭据名，凭据名默认跟随身份
+        let firstID = try #require(try store.upsertIdentityPasswordCredential(
+            identityName: "生产 Root", username: "root", existingCredentialID: nil,
+            password: "pw-1"))
+        let credential = try #require(try store.repository.credential(id: firstID))
+        #expect(credential.kind == .sshPassword)
+        #expect(credential.name == "生产 Root")
+        #expect(store.credentialHasSecret(id: firstID))
+
+        var identity = OpsIdentity(name: "生产 Root", username: "root", authType: .password)
+        identity.credentialID = firstID
+        _ = try store.saveIdentity(identity)
+
+        // 再次编辑：同一条凭据原地更新，不产生第二条
+        let secondID = try #require(try store.upsertIdentityPasswordCredential(
+            identityName: "生产 Root", username: "root",
+            existingCredentialID: firstID, previousIdentityName: "生产 Root",
+            password: "pw-2"))
+        #expect(secondID == firstID)
+        #expect(store.credentials.count == 1)
+
+        // 留空 = 保持不变
+        _ = try store.upsertIdentityPasswordCredential(
+            identityName: "生产 Root", username: "root",
+            existingCredentialID: firstID, previousIdentityName: "生产 Root",
+            password: "")
+        let resolved = await store.resolveIdentity(identityID: identity.id)
+        if case .resolved(.password(let password)) = resolved {
+            #expect(password == "pw-2")
+        } else {
+            Issue.record("内联密码应直接解析成可用凭据")
+        }
+    }
+
+    @Test func 身份内联密码不覆盖共享凭据() async throws {
+        let f = try makeFixture()
+        defer { teardown(f) }
+        let (store, _, _) = try makeStore(f)
+
+        let shared = try store.saveCredential(name: "共享密码", kind: .sshPassword, secret: "shared-pw")
+        var first = OpsIdentity(name: "A", username: "u", authType: .password)
+        first.credentialID = shared.id
+        _ = try store.saveIdentity(first)
+        var second = OpsIdentity(name: "B", username: "u", authType: .password)
+        second.credentialID = shared.id
+        _ = try store.saveIdentity(second)
+        #expect(store.credentialReferenceCount(id: shared.id) == 2)
+
+        // 身份 B 内联输入新密码：另建专属凭据，不动共享凭据
+        let dedicatedID = try #require(try store.upsertIdentityPasswordCredential(
+            identityName: "B", username: "u", existingCredentialID: shared.id,
+            previousIdentityName: "B", password: "b-pw"))
+        #expect(dedicatedID != shared.id)
+        #expect(store.credentials.count == 2)
+
+        let sharedStill = await store.resolveIdentity(identityID: first.id)
+        if case .resolved(.password(let password)) = sharedStill {
+            #expect(password == "shared-pw")
+        } else {
+            Issue.record("共享凭据不应被身份内联密码改动")
+        }
+    }
+
+    @Test func 凭据引用数包含RDP会话() throws {
+        let f = try makeFixture()
+        defer { teardown(f) }
+        let (store, _, sessions) = try makeStore(f)
+
+        let credential = try store.saveCredential(name: "RDP", kind: .rdpPassword, secret: "rdp-pw")
+        var config = SessionConfig()
+        config.proto = .rdp
+        config.host = "192.0.2.51"
+        config.rdpCredentialID = credential.id
+        sessions.upsert(config)
+
+        #expect(store.credentialReferenceCount(id: credential.id) == 1)
+    }
+
+    @Test func 身份内联密码校验不要求预先引用凭据() {
+        let identity = OpsIdentity(name: "身份", username: "root", authType: .password)
+        #expect(identity.validationIssues().contains("密码认证缺少凭据引用"))
+        #expect(identity.validationIssues(requiringCredentialReference: false).isEmpty)
     }
 
     @Test func RDP凭据独立于SSH会话账号() throws {

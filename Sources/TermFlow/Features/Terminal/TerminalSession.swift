@@ -38,6 +38,31 @@ final class TerminalSession: ObservableObject, Identifiable {
         ///   - path: 私钥文件路径
         ///   - passphrase: 加密私钥的口令（未加密私钥忽略；nil = 未提供）
         case keyFile(String, passphrase: String?)
+        /// TF-OPS-WORKBENCH-02 §5.3：OpenSSH 证书认证。
+        /// 私钥仍然来自文件；证书提供公钥侧（由 CA 签名）。
+        /// - Parameters:
+        ///   - keyPath: 私钥文件路径
+        ///   - passphrase: 加密私钥口令
+        ///   - certificateText: `*-cert-v01@openssh.com AAAA... [comment]`
+        case certificate(keyPath: String, passphrase: String?, certificateText: String)
+        /// TF-OPS-WORKBENCH-02 §5.2：由 ssh-agent 完成签名（进程内不落私钥）。
+        /// - Parameter identityBlob: agent 身份的 base64 wire blob
+        case agent(identityBlob: String)
+        /// 会话引用了身份，但身份凭据无法解析（缺密码 / 私钥缺失 / 未选 agent 身份）。
+        /// 保留原因让握手前就明确失败：绝不静默改走会话密码，否则用户以为在用身份，
+        /// 实际仍在用旧密码（还会反复弹密码框）。
+        case unresolvedIdentity(reason: String)
+
+        /// 展示用名称（连接日志 / 错误提示）。
+        var displayName: String {
+            switch self {
+            case .password: return "密码"
+            case .keyFile: return "SSH Key"
+            case .certificate: return "SSH Certificate"
+            case .agent: return "SSH Agent"
+            case .unresolvedIdentity: return "身份凭据不可用"
+            }
+        }
     }
 
     enum Phase: Equatable {
@@ -633,6 +658,12 @@ final class TerminalSession: ObservableObject, Identifiable {
     nonisolated func shouldRetry(_ error: Error) -> Bool {
         if error is CancellationError { return false }
         if error is HostKeyRejected { return false }
+        // 凭据/身份不可用是配置问题（私钥缺失、口令错误、证书无效、agent 不可用）：
+        // 重试只会拿同一份坏配置再撞一次，直接在弹窗里给出原因
+        if error is SSHCredentialError { return false }
+        if error is OpenSSHKeyError { return false }
+        if error is OpenSSHCertificateError { return false }
+        if error is SSHAgentError { return false }
         if let jumpVerdict = shouldRetryJumpError(error) { return jumpVerdict }
         if let proxyError = error as? SSHProxyError {
             switch proxyError {

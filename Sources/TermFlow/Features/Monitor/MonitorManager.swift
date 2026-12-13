@@ -37,6 +37,10 @@ final class MonitorEntry: ObservableObject, Identifiable {
         isUserPaused = paused
     }
 
+    func setRuntimeSessionID(_ id: UUID) {
+        runtimeSessionID = id
+    }
+
     func markStale(reason: String) {
         guard stale == nil else { return }
         stale = StaleInfo(reason: reason, since: Date(), lastUpdated: session.lastUpdated)
@@ -81,6 +85,8 @@ final class MonitorManager: ObservableObject {
 
     /// 构造监控会话（由 AppState 注入，异步解析凭据；测试可替换）
     var makeSession: (@MainActor (SessionConfig, TerminalSession.Credentials) async -> MonitorSession?)?
+    /// 构造监控会话（无线程凭据时自行解析；自定义监控面板的主机使用）。
+    var makeSessionForConfig: (@MainActor (SessionConfig) async -> MonitorSession?)?
     /// 启动采集（测试可替换为不发起真实 SSH）
     var startSession: @MainActor (MonitorSession) -> Void = { $0.start() }
     /// 主机规格回写（CPU 核数 / 内存 / OS 名 → 会话库缓存）
@@ -90,6 +96,10 @@ final class MonitorManager: ObservableObject {
     private var bindTokens: [UUID: UUID] = [:]
     /// 正在异步构造中的配置（防并发重复创建）
     private var inFlight: Set<UUID> = []
+    /// 终端会话占用（configID → 最近一次运行时会话 id）。
+    private var terminalAttachments: [UUID: UUID] = [:]
+    /// 自定义监控面板的占用计数（同一主机可被多个面板引用）。
+    private var panelHolds: [UUID: Int] = [:]
     private let defaults: UserDefaults
 
     /// 当前进程内共享实例（设置页调整采集间隔时立即作用于运行中的监控）
@@ -112,29 +122,96 @@ final class MonitorManager: ObservableObject {
     func attach(config: SessionConfig, credentials: TerminalSession.Credentials,
                 runtimeSessionID: UUID) async {
         let key = config.id
+        terminalAttachments[key] = runtimeSessionID
         if let existing = entries[key] {
             let ended: Bool
             switch existing.session.phase {
             case .closed, .failed: ended = true
             case .idle, .connecting, .connected: ended = false
             }
-            let reusable = existing.runtimeSessionID == runtimeSessionID
-                && !existing.isUserPaused
-                && !ended
-            if reusable { return }
+            // 已有可用采集连接（可能由自定义面板先建立）时复用，只更新运行时会话 id。
+            if !ended && !existing.isUserPaused {
+                existing.setRuntimeSessionID(runtimeSessionID)
+                return
+            }
         }
         await rebuild(config: config, credentials: credentials, runtimeSessionID: runtimeSessionID)
     }
 
     /// SSH 连接中断 / 失败：停止采集并标记 Stale，保留最后一次成功数据供短暂展示。
+    /// 若该主机仍被自定义监控面板占用，则采集连接独立于终端，不随终端断开停止。
     func connectionLost(configID: UUID, reason: String) {
         guard let entry = entries[configID] else { return }
+        guard panelHolds[configID] == nil else { return }
         entry.markStale(reason: reason)
         entry.session.stop()
     }
 
-    /// SSH 标签关闭：释放该连接的全部监控资源。
+    /// SSH 标签关闭：释放该连接的终端占用；仍被面板引用时保留采集。
     func detach(configID: UUID) {
+        terminalAttachments[configID] = nil
+        guard panelHolds[configID] == nil else { return }
+        bindTokens[configID] = nil
+        if let entry = entries.removeValue(forKey: configID) {
+            entry.session.stop()
+        }
+    }
+
+    /// 配置被删除：无论是否有面板引用都强制释放（避免孤儿采集连接）。
+    func purge(configID: UUID) {
+        terminalAttachments[configID] = nil
+        panelHolds[configID] = nil
+        bindTokens[configID] = nil
+        if let entry = entries.removeValue(forKey: configID) {
+            entry.session.stop()
+        }
+    }
+
+    // MARK: - 自定义监控面板
+
+    func isHeldByPanel(_ configID: UUID) -> Bool {
+        panelHolds[configID] != nil
+    }
+
+    /// 面板引用一台主机：第一次引用时建立独立 SSH 监控连接（与终端共享同一 Provider，天然去重）。
+    func pinHost(config: SessionConfig) async {
+        let key = config.id
+        panelHolds[key, default: 0] += 1
+        guard panelHolds[key] == 1, entries[key] == nil else { return }
+        guard let makeSessionForConfig, !inFlight.contains(key) else { return }
+
+        inFlight.insert(key)
+        defer { inFlight.remove(key) }
+        let token = UUID()
+        bindTokens[key] = token
+
+        let session = await makeSessionForConfig(config)
+        guard panelHolds[key] != nil, bindTokens[key] == token, entries[key] == nil else {
+            session?.stop()
+            return
+        }
+        guard let session else { return }
+        configure(session, configID: key)
+        let entry = MonitorEntry(configID: key,
+                                 runtimeSessionID: terminalAttachments[key] ?? UUID(),
+                                 session: session)
+        entries[key] = entry
+        startSession(session)
+    }
+
+    /// 面板释放一台主机：只有在没有终端占用、也没有其他面板引用时才停止采集。
+    func unpinHost(configID: UUID) {
+        guard let count = panelHolds[configID] else { return }
+        if count > 1 {
+            panelHolds[configID] = count - 1
+            return
+        }
+        panelHolds[configID] = nil
+        guard terminalAttachments[configID] == nil else {
+            // 终端仍在监控：恢复全局采集周期
+            entries[configID]?.session.interval = interval
+            return
+        }
         bindTokens[configID] = nil
         if let entry = entries.removeValue(forKey: configID) {
             entry.session.stop()
@@ -170,6 +247,12 @@ final class MonitorManager: ObservableObject {
         }
     }
 
+    /// 自定义面板的刷新周期：只作用于仍被面板引用的主机。
+    func applyPanelInterval(_ value: TimeInterval, configID: UUID) {
+        guard panelHolds[configID] != nil else { return }
+        entries[configID]?.session.interval = max(1, value)
+    }
+
     /// 应用退出：停止并释放全部监控连接。
     func shutdown() {
         for entry in entries.values {
@@ -178,9 +261,19 @@ final class MonitorManager: ObservableObject {
         entries.removeAll()
         bindTokens.removeAll()
         inFlight.removeAll()
+        terminalAttachments.removeAll()
+        panelHolds.removeAll()
     }
 
     // MARK: - 内部
+
+    /// 统一注入采集间隔与主机规格回调（终端与面板两条路径共用）。
+    private func configure(_ session: MonitorSession, configID: UUID) {
+        session.interval = interval
+        session.onHostSpecCaptured = { [weak self] cores, mem, osName, initSystem, loginShell in
+            self?.onHostSpecCaptured?(configID, cores, mem, osName, initSystem, loginShell)
+        }
+    }
 
     private func rebuild(config: SessionConfig, credentials: TerminalSession.Credentials,
                          runtimeSessionID: UUID) async {
@@ -202,10 +295,7 @@ final class MonitorManager: ObservableObject {
             session.stop()
             return
         }
-        session.interval = interval
-        session.onHostSpecCaptured = { [weak self] cores, mem, osName, initSystem, loginShell in
-            self?.onHostSpecCaptured?(key, cores, mem, osName, initSystem, loginShell)
-        }
+        configure(session, configID: key)
         let entry = MonitorEntry(configID: key, runtimeSessionID: runtimeSessionID, session: session)
         entry.setPaused(wasPaused)
         entries[key] = entry

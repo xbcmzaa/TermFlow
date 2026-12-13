@@ -63,6 +63,8 @@ final class TunnelSession: ObservableObject, Identifiable {
     private let startingRulesBox = LockedBox<Set<UUID>>([])
     /// 规则与运行实例分离：规则来自仓储，本对象只承载运行状态
     private let rulesBox: LockedBox<[OpsForwardRule]>
+    /// TF-OPS-WORKBENCH-02 §7.4：`-D` SOCKS5 密码（按规则 ID；由 UI 域从 SecretStore 解析后注入，不落库）
+    private let socksSecrets = LockedBox<[UUID: String]>([:])
     /// 用户显式启动过的规则
     private var startRequested: Set<UUID> = []
     /// 用户显式停止的规则（自动重启时不恢复）
@@ -167,9 +169,14 @@ final class TunnelSession: ObservableObject, Identifiable {
         }
     }
 
+    /// TF-OPS-WORKBENCH-02 §7.4：注入 `-D` 规则的 SOCKS5 密码。
+    /// 由 UI/Session 层从 SecretStore 解析后传入；本对象不持久化口令。
+    func setSocksSecrets(_ secrets: [UUID: String]) {
+        socksSecrets.withLockedValue { $0 = secrets }
+    }
+
     /// 新增/更新规则（规则持久化由管理器负责）
-    func addForward(_ rule: OpsForwardRule) {
-        var current = rulesBox.withLockedValue { $0 }
+    func addForward(_ rule: OpsForwardRule) {        var current = rulesBox.withLockedValue { $0 }
         if let index = current.firstIndex(where: { $0.id == rule.id }) {
             current[index] = rule
         } else {
@@ -323,6 +330,30 @@ final class TunnelSession: ObservableObject, Identifiable {
         case .local, .dynamic:
             let listenHost = rule.localHost.trimmingCharacters(in: .whitespacesAndNewlines)
             let bindHost = listenHost.isEmpty ? "127.0.0.1" : listenHost
+
+            // TF-OPS-WORKBENCH-02 §7.4：`-D` 对外监听必须携带 SOCKS5 认证，
+            // 否则等于把「可被局域网任意人使用的无认证 HTTP/SOCKS 出口」开放出去。
+            var socksAuth: DynamicRelayHandler.Auth?
+            if rule.kind == .dynamic {
+                if rule.socksAuthEnabled {
+                    let password = socksSecrets.withLockedValue { $0[rule.id] }
+                    guard let password, !password.isEmpty else {
+                        await updateForward(ruleID) { state in
+                            state.listening = false
+                            state.message = "SOCKS5 认证密码不可用：请重新选择密码凭据"
+                        }
+                        return
+                    }
+                    socksAuth = DynamicRelayHandler.Auth(username: rule.socksUsername, password: password)
+                } else if !rule.isLoopbackBind {
+                    await updateForward(ruleID) { state in
+                        state.listening = false
+                        state.message = "对外监听必须启用 SOCKS5 认证（\(bindHost) 可被其他主机访问）"
+                    }
+                    return
+                }
+            }
+
             let bootstrap = ServerBootstrap(group: ioGroup)
                 .serverChannelOption(ChannelOptions.socket(SocketOptionLevel(SOL_SOCKET), SO_REUSEADDR), value: 1)
                 .childChannelInitializer { channel in
@@ -337,6 +368,7 @@ final class TunnelSession: ObservableObject, Identifiable {
                     }
                     return channel.pipeline.addHandler(DynamicRelayHandler(
                         client: clientRef,
+                        auth: socksAuth,
                         onOpen: countCallbacks.onOpen,
                         onClose: countCallbacks.onClose
                     ))
@@ -547,6 +579,19 @@ final class TunnelSession: ObservableObject, Identifiable {
             try? await group.shutdownGracefully()
         }
     }
+
+    /// 定长比较：不因前缀匹配长度提前返回（避免按字节时序探测 SOCKS5 口令）。
+    /// 由 `DynamicRelayHandler`（nonisolated 网络域）与单元测试共用。
+    nonisolated static func constantTimeEquals(_ lhs: String, _ rhs: String) -> Bool {
+        let left = Array(lhs.utf8)
+        let right = Array(rhs.utf8)
+        guard left.count == right.count else { return false }
+        var difference: UInt8 = 0
+        for index in 0..<left.count {
+            difference |= left[index] ^ right[index]
+        }
+        return difference == 0
+    }
 }
 
 // MARK: - NIO 转发泵
@@ -713,12 +758,24 @@ private final class SSHToTargetPump: ChannelInboundHandler, @unchecked Sendable 
 // MARK: - -D 动态转发（本地 SOCKS5）
 
 /// 本地 SOCKS5 服务器：握手完成后为每个 CONNECT 建立 SSH direct-tcpip 通道，
-/// 之后双向泵数据。只接受 127.0.0.1 上的无认证连接（动态转发默认仅本机使用）。
+/// 之后双向泵数据。
+///
+/// TF-OPS-WORKBENCH-02 §7.4：
+/// - 未配置认证时只接受 127.0.0.1 上的无认证连接（默认仅本机使用）；
+/// - 配置了用户名密码时按 RFC 1929 做子协商，认证失败直接断开，不会建道；
+/// - 对外监听（非回环地址）必须携带认证，由 `TunnelSession.startListener` 强制校验。
 private final class DynamicRelayHandler: ChannelInboundHandler, @unchecked Sendable {
     typealias InboundIn = ByteBuffer
 
+    /// RFC 1929 用户名密码认证。
+    struct Auth: Sendable {
+        let username: String
+        let password: String
+    }
+
     private enum State {
         case greeting
+        case auth
         case command
         case connecting
         case relaying
@@ -730,6 +787,7 @@ private final class DynamicRelayHandler: ChannelInboundHandler, @unchecked Senda
     }
 
     private let client: SSHClient
+    private let auth: Auth?
     private let onOpen: @Sendable () -> Void
     private let onClose: @Sendable () -> Void
 
@@ -738,9 +796,11 @@ private final class DynamicRelayHandler: ChannelInboundHandler, @unchecked Senda
     private let relay = LockedBox(Relay())
 
     init(client: SSHClient,
+         auth: Auth?,
          onOpen: @escaping @Sendable () -> Void,
          onClose: @escaping @Sendable () -> Void) {
         self.client = client
+        self.auth = auth
         self.onOpen = onOpen
         self.onClose = onClose
     }
@@ -795,12 +855,53 @@ private final class DynamicRelayHandler: ChannelInboundHandler, @unchecked Senda
                 }
             }
             buffer.moveReaderIndex(forwardBy: 2 + Int(count))
-            guard methods.contains(0x00) else {
-                writeReply([0x05, 0xFF], context: context)
+            if let auth {
+                // 配置了认证：只接受用户名密码（0x02），不降级为无认证。
+                guard !auth.username.isEmpty, methods.contains(0x02) else {
+                    writeReply([0x05, 0xFF], context: context)
+                    context.close(promise: nil)
+                    return
+                }
+                writeReply([0x05, 0x02], context: context)
+                state = .auth
+                process(context: context)
+            } else {
+                guard methods.contains(0x00) else {
+                    writeReply([0x05, 0xFF], context: context)
+                    context.close(promise: nil)
+                    return
+                }
+                writeReply([0x05, 0x00], context: context)
+                state = .command
+                process(context: context)
+            }
+
+        case .auth:
+            // RFC 1929：version(1) | ulen(1) | uname | plen(1) | passwd
+            guard buffer.readableBytes >= 2,
+                  let subVersion = buffer.getInteger(at: buffer.readerIndex, as: UInt8.self),
+                  let ulen = buffer.getInteger(at: buffer.readerIndex + 1, as: UInt8.self),
+                  buffer.readableBytes >= 3 + Int(ulen),
+                  let plen = buffer.getInteger(at: buffer.readerIndex + 2 + Int(ulen), as: UInt8.self),
+                  buffer.readableBytes >= 3 + Int(ulen) + Int(plen) else { return }
+            let start = buffer.readerIndex + 2
+            let username = buffer.getBytes(at: start, length: Int(ulen))
+                .map { String(decoding: $0, as: UTF8.self) } ?? ""
+            let password = buffer.getBytes(at: start + Int(ulen) + 1, length: Int(plen))
+                .map { String(decoding: $0, as: UTF8.self) } ?? ""
+            buffer.moveReaderIndex(forwardBy: 3 + Int(ulen) + Int(plen))
+
+            let expected = auth
+            let valid = subVersion == 0x01
+                && expected != nil
+                && TunnelSession.constantTimeEquals(expected!.username, username)
+                && TunnelSession.constantTimeEquals(expected!.password, password)
+            guard valid else {
+                writeReply([0x01, 0x01], context: context)
                 context.close(promise: nil)
                 return
             }
-            writeReply([0x05, 0x00], context: context)
+            writeReply([0x01, 0x00], context: context)
             state = .command
             process(context: context)
 
@@ -954,6 +1055,19 @@ private final class DynamicRelayHandler: ChannelInboundHandler, @unchecked Senda
         guard let high = buffer.getInteger(at: index, as: UInt8.self),
               let low = buffer.getInteger(at: index + 1, as: UInt8.self) else { return nil }
         return Int(high) << 8 | Int(low)
+    }
+
+    /// 定长比较：不因前缀匹配长度提前返回（避免按字节时序探测口令）。
+    /// 放在 `TunnelSession` 上是为了让 SOCKS5 握手处理器与单元测试共用同一份实现。
+    nonisolated static func constantTimeEquals(_ lhs: String, _ rhs: String) -> Bool {
+        let left = Array(lhs.utf8)
+        let right = Array(rhs.utf8)
+        guard left.count == right.count else { return false }
+        var difference: UInt8 = 0
+        for index in 0..<left.count {
+            difference |= left[index] ^ right[index]
+        }
+        return difference == 0
     }
 }
 

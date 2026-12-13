@@ -374,6 +374,76 @@ struct WorkspaceTests {
         appState.close(appState.openTabs[0])
     }
 
+    @Test("连接流：选择身份后不再要求输入会话密码")
+    func connectFlowSkipsPasswordPromptForIdentitySession() async throws {
+        let fixture = try makeFixture()
+        defer { teardown(fixture) }
+        let vault = makeIsolatedSecretVault()
+        defer { vault.deleteMasterKeyForTesting() }
+        let appState = AppState(store: fixture.store, secretVault: vault)
+
+        // 身份指向凭据：密码只存在「凭据」账号下，会话账号（session:<id>）本来就没有秘密
+        let credential = try appState.keychain.saveCredential(name: "生产密码", kind: .sshPassword,
+                                                              secret: "pw")
+        var identity = OpsIdentity(name: "生产身份", username: "u", authType: .password)
+        identity.credentialID = credential.id
+        _ = try appState.keychain.saveIdentity(identity)
+
+        var config = passwordConfig(name: "身份机")
+        config.identityID = identity.id
+        fixture.store.upsert(config)
+
+        await appState.connectFlow(config, intent: .terminal, overridePassword: nil)
+
+        if case .credentials? = appState.activeSheet {
+            Issue.record("已选择身份时不应再弹凭据框（密码在钥匙串的凭据里）")
+        }
+        #expect(appState.openTabs.count == 1)
+        guard case .terminal(let session)? = appState.openTabs.first else { return }
+        if case .password(let password) = session.credentials {
+            #expect(password == "pw")   // 用的是身份引用的凭据，不是会话账号
+        } else {
+            Issue.record("身份会话应解析为 .password 凭据")
+        }
+        appState.close(appState.openTabs[0])
+    }
+
+    @Test("连接流：身份不可用时不静默回退到会话密码")
+    func connectFlowDoesNotFallBackToSessionPasswordWhenIdentityUnusable() async throws {
+        let fixture = try makeFixture()
+        defer { teardown(fixture) }
+        let vault = makeIsolatedSecretVault()
+        defer { vault.deleteMasterKeyForTesting() }
+        let appState = AppState(store: fixture.store, secretVault: vault)
+
+        // 凭据没有保存密码（用户只建了凭据壳）：身份不可用
+        let credential = try appState.keychain.saveCredential(name: "空凭据", kind: .sshPassword,
+                                                              secret: nil)
+        var identity = OpsIdentity(name: "坏身份", username: "u", authType: .password)
+        identity.credentialID = credential.id
+        _ = try appState.keychain.saveIdentity(identity)
+
+        var config = passwordConfig(name: "回退机")
+        config.identityID = identity.id
+        fixture.store.upsert(config)
+        // 会话账号下留着旧密码：修复前会静默回退到它
+        try vault.save("old-pw", account: SecretStore.sessionAccount(config.id))
+
+        await appState.connectFlow(config, intent: .terminal, overridePassword: nil)
+
+        if case .credentials? = appState.activeSheet {
+            Issue.record("身份已配置时不应弹会话密码框")
+        }
+        #expect(appState.openTabs.count == 1)
+        guard case .terminal(let session)? = appState.openTabs.first else { return }
+        guard case .unresolvedIdentity(let reason) = session.credentials else {
+            Issue.record("身份不可用应保留明确错误，而不是回退到会话密码")
+            return
+        }
+        #expect(reason.contains("凭据"))
+        appState.close(appState.openTabs[0])
+    }
+
     @Test("连接流：恢复标签原位替换占位会话")
     func connectFlowReplacesRestoredTabInPlace() async throws {
         let fixture = try makeFixture()

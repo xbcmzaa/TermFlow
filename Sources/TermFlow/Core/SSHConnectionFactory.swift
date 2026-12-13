@@ -261,9 +261,15 @@ enum SSHConnectionFactory {
             host: config.host,
             port: config.port,
             authenticationMethod: {
-                // 跳板握手在网络线程回调：AuthFactory 解析失败按无凭据处理（连接层报认证失败）
-                (try? AuthFactory.make(config: config, credentials: credentials))
-                    ?? .passwordBased(username: config.username, password: "")
+                // 跳板/子通道握手在 NIO 网络线程回调，闭包不能抛错。
+                // 构造失败时用 Delegate 携带真实原因失败——绝不降级成
+                // `.passwordBased(password: "")`（服务器只会回「认证失败」，把用户引向密码）。
+                do {
+                    return try AuthFactory.make(config: config, credentials: credentials)
+                } catch {
+                    return .custom(SSHUnavailableAuthDelegate(
+                        error: .authenticationUnavailable(error.localizedDescription)))
+                }
             },
             hostKeyValidator: .custom(TOFUHostKeyValidator(decide: hop.hostKeyDecider))
         )

@@ -169,7 +169,10 @@ struct OpsIdentity: Codable, Identifiable, Hashable, Sendable {
     var keyID: UUID?
     var credentialID: UUID?
     var certificateID: UUID?
+    /// `none` = 未启用；`agent` = 使用 ssh-agent 签名（TF-OPS-WORKBENCH-02 §5.2）。
     var agentMode: String = "none"
+    /// 选中的 ssh-agent 身份（公钥 wire blob 的 base64；不含私钥）。
+    var agentIdentity: String = ""
     var createdAt: Date = Date()
     var updatedAt: Date = Date()
 
@@ -184,7 +187,9 @@ struct OpsIdentity: Codable, Identifiable, Hashable, Sendable {
     }
 
     /// 配置完整性检查：返回面向用户的缺失项（空数组 = 完整）。
-    func validationIssues() -> [String] {
+    /// - Parameter requiringCredentialReference: 密码认证是否必须已引用凭据。
+    ///   身份编辑器里「直接输入密码」时凭据在保存瞬间才创建，传 `false` 跳过该项。
+    func validationIssues(requiringCredentialReference: Bool = true) -> [String] {
         var issues: [String] = []
         if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             issues.append("缺少身份名称")
@@ -194,13 +199,19 @@ struct OpsIdentity: Codable, Identifiable, Hashable, Sendable {
         }
         switch authType {
         case .password:
-            if credentialID == nil { issues.append("密码认证缺少凭据引用") }
+            if requiringCredentialReference && credentialID == nil {
+                issues.append("密码认证缺少凭据引用")
+            }
         case .key:
             if keyID == nil { issues.append("SSH Key 认证缺少密钥引用") }
         case .agent:
             if agentMode == "none" { issues.append("SSH Agent 未启用") }
+            if agentIdentity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                issues.append("SSH Agent 未选择身份")
+            }
         case .certificate:
             if certificateID == nil { issues.append("证书认证缺少证书引用") }
+            if keyID == nil { issues.append("证书认证缺少私钥引用") }
         }
         return issues
     }
@@ -254,14 +265,58 @@ struct OpsCredential: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
-// MARK: - SSH Certificate（元数据）
+// MARK: - SSH Certificate（元数据；证书本身可公开）
 
+/// TF-OPS-WORKBENCH-02 §5.3：OpenSSH 用户证书。
+///
+/// 证书是**公开**信息（由 CA 对用户公钥签名得到），因此原文与元数据都存 SQLite；
+/// 私钥仍然走 `OpsSSHKey`（受管文件 + Vault 口令）。
 struct OpsSSHCertificate: Codable, Identifiable, Hashable, Sendable {
     var id: UUID = UUID()
     var name: String = ""
+    /// 证书原文：`ssh-ed25519-cert-v01@openssh.com AAAA... [comment]`。
+    var certificateText: String = ""
+    /// 导入来源路径（仅展示，不参与认证）。
     var publicCertPath: String = ""
+    /// 证书类型，如 `ssh-ed25519-cert-v01@openssh.com`。
+    var keyType: String = ""
+    /// 证书内层公钥算法，如 `ssh-ed25519`。
+    var baseAlgorithm: String = ""
+    /// CA 写入的 Key ID。
+    var keyID: String = ""
+    /// 允许的主体（空 = 不限）。
+    var principals: [String] = []
+    /// 生效时间；nil 表示解析时缺失。
+    var validAfter: Date?
+    /// 失效时间；nil 表示解析时缺失。
+    var validBefore: Date?
+    /// CA 公钥指纹（用户可据此核对签发方）。
+    var caFingerprintSHA256: String = ""
+    /// 证书内公钥指纹（与所选私钥的公钥指纹一致才算匹配）。
+    var publicKeyFingerprintSHA256: String = ""
     var createdAt: Date = Date()
     var updatedAt: Date = Date()
+
+    func isExpired(now: Date = Date()) -> Bool {
+        guard let validBefore else { return false }
+        return validBefore <= now
+    }
+
+    func isNotYetValid(now: Date = Date()) -> Bool {
+        guard let validAfter else { return false }
+        return validAfter > now
+    }
+
+    /// 面向用户的可用性问题（空数组 = 可用）。
+    func issues(now: Date = Date()) -> [String] {
+        var issues: [String] = []
+        if certificateText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            issues.append("缺少证书内容")
+        }
+        if isNotYetValid(now: now) { issues.append("证书尚未生效") }
+        if isExpired(now: now) { issues.append("证书已过期") }
+        return issues
+    }
 }
 
 // MARK: - Proxy Profile
@@ -320,8 +375,20 @@ struct OpsForwardRule: Codable, Identifiable, Hashable, Sendable {
     var autoStart: Bool = false
     var autoResume: Bool = false
     var enabled: Bool = true
+    /// TF-OPS-WORKBENCH-02 §7.4：`-D` 的 SOCKS5 用户名密码认证（仅动态转发生效）。
+    var socksAuthEnabled: Bool = false
+    /// SOCKS5 用户名（明文无害；密码只存 Credential）。
+    var socksUsername: String = ""
+    /// 密码所在的 `OpsCredential`（SecretStore 存储，数据库只存引用）。
+    var socksCredentialID: UUID?
     var createdAt: Date = Date()
     var updatedAt: Date = Date()
+
+    /// 监听地址是否只在本机回环（安全默认）。
+    var isLoopbackBind: Bool {
+        let value = localHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return value.isEmpty || value == "127.0.0.1" || value == "localhost" || value == "::1"
+    }
 
     func validationIssues() -> [String] {
         var issues: [String] = []
@@ -332,7 +399,15 @@ struct OpsForwardRule: Codable, Identifiable, Hashable, Sendable {
             issues.append("本地端口非法（1-65535）")
         }
         if kind == .dynamic {
-            // -D 只需要本地监听地址/端口。
+            // -D 只需要本地监听地址/端口；认证信息在启用时必须完整。
+            if socksAuthEnabled {
+                if socksUsername.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    issues.append("SOCKS5 认证缺少用户名")
+                }
+                if socksCredentialID == nil {
+                    issues.append("SOCKS5 认证缺少密码凭据")
+                }
+            }
             return issues
         }
         if remoteHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

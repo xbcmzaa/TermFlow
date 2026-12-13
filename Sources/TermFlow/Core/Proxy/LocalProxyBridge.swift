@@ -276,7 +276,7 @@ enum SSHProxyTunnel {
                                      onData: onData,
                                      onClose: onClose)
         case .command(let command):
-            return try ProcessProxyPeer.start(command: command,
+            return try ProcessProxyPeer.start(template: command,
                                               targetHost: targetHost,
                                               targetPort: targetPort,
                                               onData: onData,
@@ -345,19 +345,29 @@ private final class ChannelProxyPeer: LocalProxyPeer, @unchecked Sendable {
 // MARK: - ProxyCommand 上游 peer
 
 /// ProxyCommand 的 stdin/stdout 双向转发。
-/// 命令经 `/bin/sh -c` 执行，`%h` / `%p` 替换为目标主机与端口（主机做 shell 引号）。
-private final class ProcessProxyPeer: LocalProxyPeer, @unchecked Sendable {
+///
+/// TF-OPS-WORKBENCH-02 §6.3：
+/// - 无 Shell 语法的模板走 argv 直启（`ProxyCommandSpec.argv`），不存在命令拼接；
+/// - 仅有真正需要 Shell 的模板才回退 `/bin/sh -c`，且 `%h` 单引号转义、环境被裁剪；
+/// - 子进程登记在 `ProxyCommandProcessRegistry`，会话关闭与 App 退出时统一回收（含 SIGKILL 兜底）。
+final class ProcessProxyPeer: LocalProxyPeer, @unchecked Sendable {
 
     private let process: Process
     private let input: FileHandle
     private let output: FileHandle
+    private let stderrHandle: FileHandle
     private let lock = NSLock()
     private var closed = false
+    private var stderrTail = Data()
 
-    private init(process: Process, input: FileHandle, output: FileHandle) {
+    /// stderr 只保留尾部，够定位失败原因即可，不无界增长。
+    private static let stderrLimit = 4 * 1024
+
+    private init(process: Process, input: FileHandle, output: FileHandle, stderr: FileHandle) {
         self.process = process
         self.input = input
         self.output = output
+        self.stderrHandle = stderr
     }
 
     deinit {
@@ -365,24 +375,38 @@ private final class ProcessProxyPeer: LocalProxyPeer, @unchecked Sendable {
         close()
     }
 
-    static func start(command: String,
+    static func start(template: String,
                       targetHost: String,
                       targetPort: Int,
                       onData: @escaping @Sendable (ByteBuffer) -> Void,
                       onClose: @escaping @Sendable () -> Void) throws -> ProcessProxyPeer {
-        let expanded = expand(command, host: targetHost, port: targetPort)
+        let spec = try ProxyCommandSpec.parse(template: template,
+                                               host: targetHost,
+                                               port: targetPort)
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = ["-c", expanded]
+        switch spec {
+        case .argv(let argv):
+            // `/usr/bin/env` 负责按受限 PATH 查找程序；argv 原样传递，不经任何 Shell。
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            process.arguments = argv
+        case .shell(let command):
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = ["-c", command]
+        }
+        process.environment = ProxyCommandSpec.restrictedEnvironment()
+        process.currentDirectoryURL = URL(fileURLWithPath: NSHomeDirectory())
+
         let stdinPipe = Pipe()
         let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
         process.standardInput = stdinPipe
         process.standardOutput = stdoutPipe
-        process.standardError = FileHandle.nullDevice
+        process.standardError = stderrPipe
 
         let peer = ProcessProxyPeer(process: process,
                                     input: stdinPipe.fileHandleForWriting,
-                                    output: stdoutPipe.fileHandleForReading)
+                                    output: stdoutPipe.fileHandleForReading,
+                                    stderr: stderrPipe.fileHandleForReading)
         stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
             if data.isEmpty {
@@ -392,14 +416,33 @@ private final class ProcessProxyPeer: LocalProxyPeer, @unchecked Sendable {
                 onData(ByteBuffer(bytes: data))
             }
         }
-        process.terminationHandler = { _ in onClose() }
+        stderrPipe.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                peer.logStderrTail()
+                return
+            }
+            peer.appendStderr(data)
+        }
+        process.terminationHandler = { [weak peer] finished in
+            peer?.logStderrTail()
+            if finished.terminationStatus != 0 {
+                TunnelSession.log.error(
+                    "ProxyCommand 退出码 \(finished.terminationStatus, privacy: .public) stderr=\(peer?.stderrText ?? "", privacy: .public)"
+                )
+            }
+            onClose()
+        }
 
         do {
             try process.run()
         } catch {
             stdoutPipe.fileHandleForReading.readabilityHandler = nil
+            stderrPipe.fileHandleForReading.readabilityHandler = nil
             throw SSHProxyError.commandFailed(error.localizedDescription)
         }
+        ProxyCommandProcessRegistry.register(peer)
         return peer
     }
 
@@ -424,47 +467,93 @@ private final class ProcessProxyPeer: LocalProxyPeer, @unchecked Sendable {
         closed = true
         lock.unlock()
         output.readabilityHandler = nil
+        stderrHandle.readabilityHandler = nil
+        logStderrTail()
         try? input.close()
-        if process.isRunning {
-            process.terminate()
+        ProxyCommandProcessRegistry.unregister(self)
+        guard process.isRunning else { return }
+        process.terminate()
+        // terminate() 只发 SIGTERM：不响应时补 SIGKILL，确保不残留代理进程。
+        let pid = process.processIdentifier
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self, self.isRunning else { return }
+            kill(pid, SIGKILL)
         }
     }
 
-    // MARK: 命令展开
-
-    private static func expand(_ template: String, host: String, port: Int) -> String {
-        // 单次扫描：只替换模板中原本存在的 %h / %p。
-        // 不能连续 replacingOccurrences：主机名里若含 "%p"，会被二次替换成端口。
-        var result = ""
-        result.reserveCapacity(template.count + host.count)
-        var index = template.startIndex
-        while index < template.endIndex {
-            let character = template[index]
-            if character == "%" {
-                let next = template.index(after: index)
-                if next < template.endIndex {
-                    switch template[next] {
-                    case "h":
-                        result += shellQuote(host)
-                        index = template.index(after: next)
-                        continue
-                    case "p":
-                        result += String(port)
-                        index = template.index(after: next)
-                        continue
-                    default:
-                        break
-                    }
-                }
-            }
-            result.append(character)
-            index = template.index(after: index)
-        }
-        return result
+    /// 由 App 退出路径统一调用：立即结束子进程（不等待 SIGTERM 宽限）。
+    func terminateNow() {
+        let pid = process.processIdentifier
+        if process.isRunning { kill(pid, SIGTERM) }
+        close()
     }
 
-    private static func shellQuote(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    var isRunning: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return process.isRunning
+    }
+
+    var stderrText: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return String(decoding: stderrTail, as: UTF8.self)
+    }
+
+    private func appendStderr(_ data: Data) {
+        lock.lock()
+        stderrTail.append(data)
+        if stderrTail.count > Self.stderrLimit {
+            stderrTail = stderrTail.suffix(Self.stderrLimit)
+        }
+        lock.unlock()
+    }
+
+    private func logStderrTail() {
+        let text = stderrText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        TunnelSession.log.error("ProxyCommand stderr: \(text, privacy: .public)")
+    }
+}
+
+/// ProxyCommand 子进程登记表：App 退出与异常路径的兜底回收。
+enum ProxyCommandProcessRegistry {
+
+    /// 共享可变状态放在 @unchecked Sendable 的容器里，由锁保护
+    /// （Swift 6 不允许 nonisolated 的 static var）。
+    private final class Storage: @unchecked Sendable {
+        let lock = NSLock()
+        var peers: [ObjectIdentifier: ProcessProxyPeer] = [:]
+    }
+
+    private static let storage = Storage()
+
+    static func register(_ peer: ProcessProxyPeer) {
+        storage.lock.lock()
+        storage.peers[ObjectIdentifier(peer)] = peer
+        storage.lock.unlock()
+    }
+
+    static func unregister(_ peer: ProcessProxyPeer) {
+        storage.lock.lock()
+        storage.peers.removeValue(forKey: ObjectIdentifier(peer))
+        storage.lock.unlock()
+    }
+
+    /// 应用退出前结束全部 ProxyCommand 子进程。
+    static func terminateAll() {
+        storage.lock.lock()
+        let all = Array(storage.peers.values)
+        storage.peers.removeAll()
+        storage.lock.unlock()
+        for peer in all { peer.terminateNow() }
+    }
+
+    /// 当前存活的代理子进程数（测试与诊断用）。
+    static var liveCount: Int {
+        storage.lock.lock()
+        defer { storage.lock.unlock() }
+        return storage.peers.count
     }
 }
 

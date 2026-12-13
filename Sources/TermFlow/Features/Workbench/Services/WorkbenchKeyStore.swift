@@ -7,6 +7,8 @@ enum WorkbenchKeychainError: LocalizedError {
     case credentialInUse(count: Int)
     case identityInUse(count: Int)
     case proxyInUse(count: Int)
+    case certificateInUse(count: Int)
+    case invalidCertificate(String)
     case keyFileMissing
     case generationFailed(String)
 
@@ -22,12 +24,27 @@ enum WorkbenchKeychainError: LocalizedError {
             return "该身份仍被 \(count) 个会话引用，请先解除引用"
         case .proxyInUse(let count):
             return "该代理仍被 \(count) 个会话引用，请先解除引用"
+        case .certificateInUse(let count):
+            return "该证书仍被 \(count) 个身份引用，请先解除引用"
+        case .invalidCertificate(let reason):
+            return "证书不可用：\(reason)"
         case .keyFileMissing:
             return "受管私钥文件不存在，请重新导入"
         case .generationFailed(let reason):
             return "密钥生成失败：\(reason)"
         }
     }
+}
+
+/// Identity 凭据解析结果。
+/// 连接流必须区分「没有身份引用」和「引用了身份但用不了」——
+/// 后者只能明确报错，不能静默回退到会话密码。
+enum IdentityCredentialResolution: Sendable {
+    case resolved(TerminalSession.Credentials)
+    /// 身份记录不存在（强制删除后残留的引用）。
+    case identityMissing
+    /// 身份存在但无法用于认证（原因可直接展示给用户）。
+    case unavailable(String)
 }
 
 /// 钥匙串读写服务：Identity / SSH Key / Credential 的本地持久化与安全存储。
@@ -39,6 +56,8 @@ final class WorkbenchKeyStore: ObservableObject {
     @Published private(set) var identities: [OpsIdentity] = []
     @Published private(set) var sshKeys: [OpsSSHKey] = []
     @Published private(set) var credentials: [OpsCredential] = []
+    /// TF-OPS-WORKBENCH-02 §5.3：OpenSSH 用户证书（公开信息）
+    @Published private(set) var certificates: [OpsSSHCertificate] = []
     /// TF-OPS-01 Phase 3：代理配置
     @Published private(set) var proxyProfiles: [OpsProxyProfile] = []
 
@@ -62,6 +81,7 @@ final class WorkbenchKeyStore: ObservableObject {
             sshKeys = try repository.sshKeys()
             credentials = try repository.credentials()
             proxyProfiles = try repository.proxyProfiles()
+            certificates = try repository.certificates()
         } catch {
             NSLog("TermFlow 钥匙串：加载失败 %@", String(describing: error))
         }
@@ -258,7 +278,59 @@ final class WorkbenchKeyStore: ObservableObject {
     func credentialReferenceCount(id: UUID) -> Int {
         let identities = (try? repository.identitiesReferencing(credentialID: id).count) ?? 0
         let proxies = (try? repository.proxyProfilesReferencing(credentialID: id).count) ?? 0
-        return identities + proxies
+        let rdpSessions = (try? repository.sessionsReferencing(rdpCredentialID: id).count) ?? 0
+        return identities + proxies + rdpSessions
+    }
+
+    /// 身份编辑器「直接输入密码」的落库逻辑：为身份维护一条**专属**密码凭据。
+    ///
+    /// - 专属凭据（仅此身份引用、`kind == .sshPassword`）→ 原地更新秘密，
+    ///   不产生重复凭据，也让「一对一场合不显示凭据名」成立；
+    /// - 凭据被身份/代理/RDP 会话共享（引用数 > 1）→ 不覆盖共享秘密，另建一条专属凭据；
+    /// - `password` 为空 → 不动秘密（编辑时表示「保持不变」）。
+    /// - Parameter previousIdentityName: 编辑前的身份名；仅当凭据名仍跟随旧身份名
+    ///   （即自动维护、未被用户改过）时才同步改名。
+    /// - Returns: 赋给 `OpsIdentity.credentialID` 的凭据 ID；无密码且无既有凭据时为 nil。
+    @discardableResult
+    func upsertIdentityPasswordCredential(identityName: String,
+                                          username: String,
+                                          existingCredentialID: UUID?,
+                                          previousIdentityName: String? = nil,
+                                          password: String) throws -> UUID? {
+        let trimmedName = identityName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let credentialName = trimmedName.isEmpty ? "身份密码" : trimmedName
+        let mirroredUsername = username.isEmpty ? nil : username
+
+        if let existingCredentialID,
+           let existing = try? repository.credential(id: existingCredentialID),
+           existing.kind == .sshPassword,
+           credentialReferenceCount(id: existingCredentialID) <= 1 {
+            // 专属凭据：秘密留空则不改；名称仅在仍跟随旧身份名时同步
+            let previousName = (previousIdentityName ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let followsIdentityName = existing.name.isEmpty || existing.name == previousName
+            if followsIdentityName || existing.username != mirroredUsername {
+                try saveCredential(id: existingCredentialID,
+                                   name: followsIdentityName ? credentialName : existing.name,
+                                   kind: .sshPassword,
+                                   username: mirroredUsername,
+                                   secret: nil)
+            }
+            if !password.isEmpty {
+                try setCredentialSecret(id: existingCredentialID, secret: password)
+            }
+            return existingCredentialID
+        }
+
+        if !password.isEmpty {
+            let created = try saveCredential(name: credentialName,
+                                             kind: .sshPassword,
+                                             username: mirroredUsername,
+                                             secret: password)
+            return created.id
+        }
+        // 复用共享凭据且本次不输密码：保持原引用不变
+        return existingCredentialID
     }
 
     @discardableResult
@@ -339,6 +411,86 @@ final class WorkbenchKeyStore: ObservableObject {
         }
     }
 
+    // MARK: - SSH Certificate（TF-OPS-WORKBENCH-02 §5.3）
+
+    func certificateReferenceCount(id: UUID) -> Int {
+        (try? repository.identitiesReferencing(certificateID: id).count) ?? 0
+    }
+
+    /// 保存（新建或更新）一张证书；证书文本必须能解析，否则拒绝入库。
+    /// 证书是公开信息，因此直接存 SQLite 原文，不进 Vault。
+    @discardableResult
+    func saveCertificate(id: UUID?, name: String, certificateText: String,
+                         sourcePath: String? = nil) throws -> OpsSSHCertificate {
+        let info: OpenSSHCertificateInfo
+        do {
+            info = try OpenSSHCertificate.parse(text: certificateText)
+        } catch {
+            throw WorkbenchKeychainError.invalidCertificate(error.localizedDescription)
+        }
+        let existing = id.flatMap { try? repository.certificate(id: $0) }
+        let value = OpsSSHCertificate(
+            id: id ?? UUID(),
+            name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+            certificateText: certificateText.trimmingCharacters(in: .whitespacesAndNewlines),
+            publicCertPath: sourcePath ?? existing?.publicCertPath ?? "",
+            keyType: info.algorithm,
+            baseAlgorithm: info.baseAlgorithm,
+            keyID: info.keyID,
+            principals: info.principals,
+            validAfter: info.validAfter,
+            validBefore: info.validBefore,
+            caFingerprintSHA256: info.caFingerprintSHA256,
+            publicKeyFingerprintSHA256: info.publicKeyFingerprintSHA256,
+            createdAt: existing?.createdAt ?? Date(),
+            updatedAt: Date()
+        )
+        try repository.upsert(value)
+        reload()
+        return value
+    }
+
+    /// 从 `.pub` 证书文件导入。
+    @discardableResult
+    func importCertificate(from url: URL, name: String) throws -> OpsSSHCertificate {
+        let text: String
+        do {
+            text = try String(contentsOf: url, encoding: .utf8)
+        } catch {
+            throw WorkbenchKeychainError.invalidCertificate("无法读取文件：\(error.localizedDescription)")
+        }
+        return try saveCertificate(id: nil,
+                                   name: name,
+                                   certificateText: text,
+                                   sourcePath: url.path)
+    }
+
+    /// 重新解析已存证书（有效期会随时间变化，导入时算出的过期状态需要刷新）。
+    @discardableResult
+    func refreshCertificate(id: UUID) throws -> OpsSSHCertificate {
+        guard let existing = try repository.certificate(id: id) else {
+            throw WorkbenchKeychainError.invalidCertificate("证书不存在")
+        }
+        return try saveCertificate(id: existing.id,
+                                   name: existing.name,
+                                   certificateText: existing.certificateText,
+                                   sourcePath: existing.publicCertPath.isEmpty ? nil : existing.publicCertPath)
+    }
+
+    func deleteCertificate(id: UUID, force: Bool = false) throws {
+        let refs = certificateReferenceCount(id: id)
+        if refs > 0 && !force {
+            throw WorkbenchKeychainError.certificateInUse(count: refs)
+        }
+        try repository.deleteCertificate(id: id)
+        reload()
+    }
+
+    /// 当前 ssh-agent 中可见的身份（同步，本地 unix socket，开销极低）。
+    func agentIdentities() throws -> [SSHAgentIdentity] {
+        try SSHAgentClient.identities()
+    }
+
     // MARK: - Proxy Profile（TF-OPS-01 Phase 3）
 
     func proxyReferenceCount(id: UUID) -> Int {
@@ -377,25 +529,65 @@ final class WorkbenchKeyStore: ObservableObject {
 
     // MARK: - 解析（供连接流程）
 
-    /// 按 Identity 解析 SSH 凭据；身份缺失或类型不支持时返回 nil（调用方回退旧逻辑）
-    func resolveIdentityCredentials(identityID: UUID) async -> TerminalSession.Credentials? {
-        guard let identity = try? repository.identity(id: identityID) else { return nil }
+    /// 按 Identity 解析 SSH 凭据，并区分「引用失效」与「身份存在但不可用」。
+    /// - Note: 每种失败都给出可操作原因（去哪补什么），由连接流直接展示；
+    ///   调用方不得把失败当作「无凭据」去退回会话密码。
+    func resolveIdentity(identityID: UUID) async -> IdentityCredentialResolution {
+        guard let identity = try? repository.identity(id: identityID) else {
+            return .identityMissing
+        }
         switch identity.authType {
         case .password:
             guard let credentialID = identity.credentialID,
-                  let credential = try? repository.credential(id: credentialID) else { return nil }
-            let secret = await vault.readSecretAsync(account: credential.secretAccount)
-            return .password(secret ?? "")
-        case .key, .certificate:
+                  let credential = try? repository.credential(id: credentialID) else {
+                return .unavailable("身份「\(identity.name)」未引用凭据，请在「钥匙串 → 身份」中补全")
+            }
+            guard let secret = await vault.readSecretAsync(account: credential.secretAccount),
+                  !secret.isEmpty else {
+                return .unavailable("凭据「\(credential.name)」读取不到密码（未保存或本地加密库不可用），请在「钥匙串 → 凭据」中补充")
+            }
+            return .resolved(.password(secret))
+        case .key:
             guard let keyID = identity.keyID,
                   let key = try? repository.sshKey(id: keyID),
                   let path = key.managedFilePath,
-                  FileManager.default.fileExists(atPath: path) else { return nil }
+                  FileManager.default.fileExists(atPath: path) else {
+                return .unavailable("身份「\(identity.name)」的受管私钥文件不存在，请在「钥匙串 → SSH Key」中重新导入")
+            }
             let passphrase = await vault.readSecretAsync(account: key.secretAccount)
-            return .keyFile(path, passphrase: passphrase)
+            // 加密私钥没有口令时握手必然失败；在建连前给出精确原因，
+            // 而不是让服务器回「认证失败」把用户引到密码上。
+            if OpenSSHKeyParser.isEncryptedFile(at: path) == true, (passphrase ?? "").isEmpty {
+                return .unavailable("私钥「\(key.name)」有口令保护，但本地没有保存口令，请在「钥匙串 → SSH Key」中设置")
+            }
+            return .resolved(.keyFile(path, passphrase: passphrase))
+        case .certificate:
+            // 证书认证 = 文件私钥（签名）+ 证书（公钥侧）
+            guard let certificateID = identity.certificateID,
+                  let certificate = try? repository.certificate(id: certificateID),
+                  !certificate.certificateText.isEmpty else {
+                return .unavailable("身份「\(identity.name)」未引用有效证书，请在「钥匙串 → 身份」中补全")
+            }
+            guard let keyID = identity.keyID,
+                  let key = try? repository.sshKey(id: keyID),
+                  let path = key.managedFilePath,
+                  FileManager.default.fileExists(atPath: path) else {
+                return .unavailable("身份「\(identity.name)」的证书私钥文件不存在，请在「钥匙串 → SSH Key」中重新导入")
+            }
+            let passphrase = await vault.readSecretAsync(account: key.secretAccount)
+            if OpenSSHKeyParser.isEncryptedFile(at: path) == true, (passphrase ?? "").isEmpty {
+                return .unavailable("私钥「\(key.name)」有口令保护，但本地没有保存口令，请在「钥匙串 → SSH Key」中设置")
+            }
+            return .resolved(.certificate(keyPath: path,
+                                          passphrase: passphrase,
+                                          certificateText: certificate.certificateText))
         case .agent:
-            // Citadel 0.12 无 ssh-agent 签名通道：不伪造支持
-            return nil
+            // TF-OPS-WORKBENCH-02 §5.2：签名转发到 ssh-agent，进程内不落私钥。
+            let blob = identity.agentIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard identity.agentMode == "agent", !blob.isEmpty else {
+                return .unavailable("身份「\(identity.name)」未选择 ssh-agent 身份，请在「钥匙串 → 身份」中重新选择")
+            }
+            return .resolved(.agent(identityBlob: blob))
         }
     }
 

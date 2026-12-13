@@ -7,6 +7,8 @@ struct ForwardWorkspaceView: View {
 
     @ObservedObject var manager: TunnelManager
     @ObservedObject var store: SessionStore
+    /// 凭据库：`-D` 的 SOCKS5 密码凭据从这里选取（TF-OPS-WORKBENCH-02 §7.4）。
+    @ObservedObject var keyStore: WorkbenchKeyStore
 
     @State private var isBatchMode = false
     @State private var batchSelection: Set<UUID> = []
@@ -37,7 +39,7 @@ struct ForwardWorkspaceView: View {
             footer
         }
         .sheet(item: $editor) { target in
-            ForwardEditorSheet(manager: manager, store: store, rule: target.rule,
+            ForwardEditorSheet(manager: manager, store: store, keyStore: keyStore, rule: target.rule,
                                onClose: { editor = nil })
         }
         .confirmationDialog(pendingDelete?.title ?? "删除",
@@ -480,6 +482,7 @@ private extension OpsForwardKind {
 private struct ForwardEditorSheet: View {
     @ObservedObject var manager: TunnelManager
     @ObservedObject var store: SessionStore
+    @ObservedObject var keyStore: WorkbenchKeyStore
     let rule: OpsForwardRule?
     let onClose: () -> Void
 
@@ -494,6 +497,9 @@ private struct ForwardEditorSheet: View {
     @State private var autoResume = false
     @State private var enabled = true
     @State private var confirmExposure = false
+    @State private var socksAuthEnabled = false
+    @State private var socksUsername = ""
+    @State private var socksCredentialID: UUID?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -540,7 +546,29 @@ private struct ForwardEditorSheet: View {
                 endpointRow(title: "本地目标", host: $localHost, port: $localPort)
             case .dynamic:
                 endpointRow(title: "SOCKS5 监听", host: $localHost, port: $localPort)
-                Text("动态转发在本地提供无认证 SOCKS5；仅建议绑定 127.0.0.1。")
+                Toggle("启用 SOCKS5 用户名密码认证", isOn: $socksAuthEnabled)
+                if socksAuthEnabled {
+                    field("用户名") {
+                        TermFlowTextField("SOCKS5 用户名", text: $socksUsername)
+                    }
+                    field("密码凭据") {
+                        Picker("", selection: $socksCredentialID) {
+                            Text("选择凭据").tag(UUID?.none)
+                            ForEach(keyStore.credentials.filter { $0.kind == .proxyPassword }) { credential in
+                                Text(credential.name).tag(UUID?.some(credential.id))
+                            }
+                        }
+                        .labelsHidden()
+                    }
+                    if keyStore.credentials.filter({ $0.kind == .proxyPassword }).isEmpty {
+                        Text("还没有「代理认证」类凭据，请先在钥匙串中新建。")
+                            .font(.system(size: 10))
+                            .foregroundStyle(TermFlowPalette.statusWarn)
+                    }
+                }
+                Text(socksAuthEnabled
+                     ? "客户端必须提供正确的用户名与密码才能使用该 SOCKS5 代理。"
+                     : "未启用认证时只允许绑定 127.0.0.1；对局域网开放必须启用认证。")
                     .font(.system(size: 10))
                     .foregroundStyle(TermFlowPalette.textTertiary)
             }
@@ -572,7 +600,9 @@ private struct ForwardEditorSheet: View {
             Button("取消", role: .cancel) {}
             Button("仍然保存", role: .destructive) { save() }
         } message: {
-            Text("动态转发当前不启用认证。绑定 \(localHost) 后，同一网络内的其他设备可能无需认证使用你的 SSH 连接。")
+            Text(socksAuthEnabled
+                 ? "绑定 \(localHost) 后，同一网络内持有账号密码的客户端都可以通过这条 SSH 连接访问内网资源。"
+                 : "当前未启用 SOCKS5 认证。绑定 \(localHost) 后，同一网络内的任何设备都可以无认证使用你的 SSH 连接。")
         }
     }
 
@@ -588,6 +618,17 @@ private struct ForwardEditorSheet: View {
         value.autoStart = autoStart
         value.autoResume = autoResume
         value.enabled = enabled
+        if kind == .dynamic {
+            value.socksAuthEnabled = socksAuthEnabled
+            value.socksUsername = socksAuthEnabled
+                ? socksUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+                : ""
+            value.socksCredentialID = socksAuthEnabled ? socksCredentialID : nil
+        } else {
+            value.socksAuthEnabled = false
+            value.socksUsername = ""
+            value.socksCredentialID = nil
+        }
         return value
     }
 
@@ -614,10 +655,13 @@ private struct ForwardEditorSheet: View {
         autoStart = rule.autoStart
         autoResume = rule.autoResume
         enabled = rule.enabled
+        socksAuthEnabled = rule.socksAuthEnabled
+        socksUsername = rule.socksUsername
+        socksCredentialID = rule.socksCredentialID
     }
 
     private func attemptSave() {
-        // -D 且监听地址不是本机回环：必须二次确认，避免用户在不知情时把无认证 SOCKS5 暴露到局域网。
+        // -D 且监听地址不是本机回环：必须二次确认，明确告知暴露后果（有认证 / 无认证话术不同）。
         if kind == .dynamic, exposesNonLoopback {
             confirmExposure = true
         } else {

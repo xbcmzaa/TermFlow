@@ -21,6 +21,8 @@ final class TunnelManager: ObservableObject {
     var makeSession: ((SessionConfig, [OpsForwardRule]) async -> TunnelSession?)?
     /// 规则所属会话配置。
     var configProvider: ((UUID) -> SessionConfig?)?
+    /// TF-OPS-WORKBENCH-02 §7.4：按凭据 ID 从 SecretStore 读取 `-D` SOCKS5 密码（只在内存中流转）。
+    var socksSecretProvider: ((UUID) -> String?)?
 
     private var cancellables: [UUID: AnyCancellable] = [:]
     /// 正在创建的运行实例：防止自动启动与用户点击并发时同一会话创建两条 SSH 连接。
@@ -66,7 +68,10 @@ final class TunnelManager: ObservableObject {
         try repository.upsert(value)
         reload()
         // 运行中的会话同步规则内容（不自动启动，避免编辑即触发连接）
-        sessions[value.sessionID]?.addForward(value)
+        if let session = sessions[value.sessionID] {
+            session.addForward(value)
+            applySocksSecrets(to: session, rules: rules(for: value.sessionID))
+        }
         return value
     }
 
@@ -91,6 +96,7 @@ final class TunnelManager: ObservableObject {
             lastError = "无法创建隧道会话"
             return
         }
+        applySocksSecrets(to: session, rules: [rule])
         session.addForward(rule)
         session.startRule(rule.id)
     }
@@ -145,6 +151,19 @@ final class TunnelManager: ObservableObject {
         cancellables[config.id] = created.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
+        applySocksSecrets(to: created, rules: enabledRules)
         return created
+    }
+
+    /// 只解析启用 SOCKS5 认证的 `-D` 规则；其余规则不触碰 SecretStore。
+    private func applySocksSecrets(to session: TunnelSession, rules: [OpsForwardRule]) {
+        guard let provider = socksSecretProvider else { return }
+        var secrets: [UUID: String] = [:]
+        for rule in rules where rule.kind == .dynamic && rule.socksAuthEnabled {
+            guard let credentialID = rule.socksCredentialID,
+                  let value = provider(credentialID) else { continue }
+            secrets[rule.id] = value
+        }
+        session.setSocksSecrets(secrets)
     }
 }

@@ -14,6 +14,9 @@ struct NotesWorkspaceView: View {
     @ObservedObject var sessions: SessionStore
 
     @State private var search = ""
+    @State private var selectedTags: Set<String> = []
+    @State private var tagInput = ""
+    @State private var tagError: String?
     @State private var openIDs: [UUID] = []
     @State private var activeID: UUID?
     @State private var drafts: [UUID: OpsNote] = [:]
@@ -75,12 +78,24 @@ struct NotesWorkspaceView: View {
         Set(emptyGroupsRaw.split(separator: "\n").map(String.init).filter { !$0.isEmpty })
     }
 
-    private var searchResults: [OpsNote] {
-        store.search(search)
+    /// 搜索结果再与标签筛选取交集（搜索 AND 标签）。
+    private var filteredNotes: [OpsNote] {
+        let searched = store.search(search)
+        let allowed = Set(store.notes(taggedAnyOf: Array(selectedTags)).map(\.id))
+        return searched.filter { allowed.contains($0.id) }
     }
 
     private var isSearching: Bool {
         !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var isTagFiltering: Bool {
+        !selectedTags.isEmpty
+    }
+
+    /// 任一筛选生效时左栏改为扁平结果列表。
+    private var isFiltering: Bool {
+        isSearching || isTagFiltering
     }
 
     private var groupCount: Int {
@@ -166,6 +181,8 @@ struct NotesWorkspaceView: View {
         .onAppear(perform: expandAllOnFirstAppear)
         .onChange(of: activeID) { oldID, _ in
             if let oldID { commit(id: oldID) }
+            tagInput = ""
+            tagError = nil
         }
         .onDisappear(perform: commitAll)
     }
@@ -189,6 +206,8 @@ struct NotesWorkspaceView: View {
                     .padding(.bottom, 6)
             }
 
+            tagFilterSection
+
             if isBatchMode {
                 WorkbenchSelectionBar(
                     selectedCount: batchSelection.count,
@@ -207,9 +226,10 @@ struct NotesWorkspaceView: View {
 
             ScrollView {
                 LazyVStack(spacing: 2) {
-                    if isSearching {
-                        ForEach(searchResults) { note in
+                    if isFiltering {
+                        ForEach(filteredNotes) { note in
                             NoteTreeNoteRow(note: note,
+                                            tags: store.tags(noteID: note.id),
                                             isActive: activeID == note.id,
                                             isOpen: openIDs.contains(note.id),
                                             isBatchMode: isBatchMode,
@@ -231,6 +251,7 @@ struct NotesWorkspaceView: View {
                                             isBatchMode: isBatchMode,
                                             batchSelection: batchSelection,
                                             moveTargets: groupTargets,
+                                            tagsByNote: store.tagsByNote,
                                             onCreateNote: { createNote(group: $0) },
                                             onCreateSubgroup: beginCreateGroup,
                                             onRenameGroup: beginRenameGroup,
@@ -247,9 +268,9 @@ struct NotesWorkspaceView: View {
                 .padding(.top, 2)
             }
 
-            if !isSearching && tree.totalCount == 0 && flattenGroupPaths(tree).isEmpty {
+            if !isFiltering && tree.totalCount == 0 && flattenGroupPaths(tree).isEmpty {
                 emptySidebarHint
-            } else if isSearching && searchResults.isEmpty {
+            } else if isFiltering && filteredNotes.isEmpty {
                 Text("没有匹配的笔记")
                     .font(.system(size: 10))
                     .foregroundStyle(TermFlowPalette.textTertiary)
@@ -258,6 +279,87 @@ struct NotesWorkspaceView: View {
                 Spacer()
             }
         }
+    }
+
+    // MARK: - 标签筛选
+
+    @ViewBuilder
+    private var tagFilterSection: some View {
+        if !store.allTags.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 5) {
+                    Image(systemName: "tag")
+                        .font(.system(size: 9))
+                    Text("标签筛选")
+                        .font(.system(size: 10, weight: .medium))
+                    if isTagFiltering {
+                        Text("\(selectedTags.count)")
+                            .font(.system(size: 8))
+                            .foregroundStyle(TermFlowPalette.accent)
+                    }
+                    Spacer(minLength: 4)
+                    if isTagFiltering {
+                        Button("清除") { selectedTags.removeAll() }
+                            .font(.system(size: 9))
+                            .buttonStyle(.plain)
+                            .foregroundStyle(TermFlowPalette.accent)
+                            .help("清除标签筛选")
+                    }
+                }
+                .foregroundStyle(TermFlowPalette.textSecondary)
+                .padding(.horizontal, 12)
+
+                ScrollView {
+                    VStack(spacing: 1) {
+                        ForEach(store.allTags, id: \.self) { tag in
+                            tagFilterRow(tag)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                }
+                .frame(maxHeight: 128)
+
+                Rectangle()
+                    .fill(TermFlowPalette.divider)
+                    .frame(height: 1)
+                    .padding(.top, 4)
+            }
+            .padding(.bottom, 8)
+        }
+    }
+
+    private func tagFilterRow(_ tag: String) -> some View {
+        let isOn = selectedTags.contains(tag)
+        let count = store.notes(taggedAnyOf: [tag]).count
+        return Button {
+            if isOn {
+                selectedTags.remove(tag)
+            } else {
+                selectedTags.insert(tag)
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: isOn ? "checkmark.square.fill" : "square")
+                    .font(.system(size: 9))
+                    .foregroundStyle(isOn ? TermFlowPalette.accent : TermFlowPalette.textTertiary)
+                Text(tag)
+                    .font(.system(size: 10))
+                    .foregroundStyle(isOn ? TermFlowPalette.accent : TermFlowPalette.textPrimary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text("\(count)")
+                    .font(.system(size: 8))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+            }
+            .padding(.horizontal, 7)
+            .frame(height: 22)
+            .background(RoundedRectangle(cornerRadius: 6)
+                .fill(isOn ? TermFlowPalette.rowSelected.opacity(0.5) : Color.clear))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .clickableCursor()
+        .help(isOn ? "取消标签筛选：\(tag)" : "按标签筛选：\(tag)")
     }
 
     private var sidebarHeader: some View {
@@ -326,6 +428,7 @@ struct NotesWorkspaceView: View {
 
                 ForEach(tree.notes) { note in
                     NoteTreeNoteRow(note: note,
+                                    tags: store.tags(noteID: note.id),
                                     isActive: activeID == note.id,
                                     isOpen: openIDs.contains(note.id),
                                     isBatchMode: isBatchMode,
@@ -387,6 +490,8 @@ struct NotesWorkspaceView: View {
         let note = binding.wrappedValue
         return VStack(spacing: 0) {
             editorHeader(id: id, note: note, binding: binding)
+
+            tagBar(noteID: id)
 
             Rectangle().fill(TermFlowPalette.divider).frame(height: 1)
 
@@ -526,6 +631,97 @@ struct NotesWorkspaceView: View {
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .help("关联主机")
+    }
+
+    // MARK: - 标签编辑
+
+    private func tagBar(noteID: UUID) -> some View {
+        let tags = store.tags(noteID: noteID)
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: "tag")
+                    .font(.system(size: 9))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        if tags.isEmpty {
+                            Text("暂无标签")
+                                .font(.system(size: 9))
+                                .foregroundStyle(TermFlowPalette.textTertiary)
+                        }
+                        ForEach(tags, id: \.self) { tag in
+                            NoteTagChip(text: tag,
+                                        isSelected: true,
+                                        isRemovable: true) {
+                                removeTag(noteID: noteID, tag: tag)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 1)
+                }
+
+                Spacer(minLength: 8)
+
+                tagInputField(noteID: noteID)
+            }
+
+            if let tagError {
+                Text(tagError)
+                    .font(.system(size: 9))
+                    .foregroundStyle(TermFlowPalette.statusError)
+                    .lineLimit(2)
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.bottom, 10)
+    }
+
+    private func tagInputField(noteID: UUID) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: "plus")
+                .font(.system(size: 8, weight: .semibold))
+                .foregroundStyle(TermFlowPalette.textTertiary)
+            TextField("添加标签", text: $tagInput)
+                .textFieldStyle(.plain)
+                .font(.system(size: 9))
+                .frame(width: 108)
+                .onSubmit { addTag(noteID: noteID) }
+        }
+        .padding(.horizontal, 7)
+        .frame(height: 20)
+        .background(RoundedRectangle(cornerRadius: 5, style: .continuous)
+            .fill(TermFlowPalette.panelSubBackground))
+        .help("输入标签后按回车添加")
+    }
+
+    private func addTag(noteID: UUID) {
+        let trimmed = tagInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var tags = store.tags(noteID: noteID)
+        guard !tags.contains(trimmed) else {
+            tagInput = ""
+            return
+        }
+        tags.append(trimmed)
+        persistTags(noteID: noteID, tags: tags)
+        tagInput = ""
+    }
+
+    private func removeTag(noteID: UUID, tag: String) {
+        var tags = store.tags(noteID: noteID)
+        tags.removeAll { $0 == tag }
+        persistTags(noteID: noteID, tags: tags)
+    }
+
+    /// 标签与正文编辑互不影响：只写标签表，不触碰 drafts / 脏标记。
+    private func persistTags(noteID: UUID, tags: [String]) {
+        do {
+            try store.setTags(noteID: noteID, tags: tags)
+            tagError = nil
+        } catch {
+            tagError = "保存标签失败：\(error.localizedDescription)"
+        }
     }
 
     private var outlineItems: [NoteMarkdownParser.OutlineItem] {
@@ -687,9 +883,9 @@ struct NotesWorkspaceView: View {
 
     // MARK: - 多选（与会话 / 日志列表同一套交互）
 
-    /// 当前左栏真实可见的笔记顺序：搜索结果为扁平列表，否则按树展开顺序。
+    /// 当前左栏真实可见的笔记顺序：筛选结果为扁平列表，否则按树展开顺序。
     private var visibleNoteIDs: [UUID] {
-        if isSearching { return searchResults.map(\.id) }
+        if isFiltering { return filteredNotes.map(\.id) }
         var ids = tree.notes.map(\.id)
         func walk(_ node: NoteGroupNode) {
             guard expandedGroups.contains(node.id) else { return }
@@ -1157,6 +1353,7 @@ private struct NoteTreeSection: View {
     let isBatchMode: Bool
     let batchSelection: Set<UUID>
     let moveTargets: [(path: String, label: String)]
+    let tagsByNote: [UUID: [String]]
     let onCreateNote: (String) -> Void
     let onCreateSubgroup: (String) -> Void
     let onRenameGroup: (NoteGroupNode) -> Void
@@ -1177,6 +1374,7 @@ private struct NoteTreeSection: View {
             if isExpanded {
                 ForEach(node.notes) { note in
                     NoteTreeNoteRow(note: note,
+                                    tags: tagsByNote[note.id] ?? [],
                                     isActive: activeID == note.id,
                                     isOpen: openIDs.contains(note.id),
                                     isBatchMode: isBatchMode,
@@ -1196,6 +1394,7 @@ private struct NoteTreeSection: View {
                                     isBatchMode: isBatchMode,
                                     batchSelection: batchSelection,
                                     moveTargets: moveTargets,
+                                    tagsByNote: tagsByNote,
                                     onCreateNote: onCreateNote,
                                     onCreateSubgroup: onCreateSubgroup,
                                     onRenameGroup: onRenameGroup,
@@ -1288,6 +1487,7 @@ private struct NoteTreeSection: View {
 
 private struct NoteTreeNoteRow: View {
     let note: OpsNote
+    let tags: [String]
     let isActive: Bool
     let isOpen: Bool
     let isBatchMode: Bool
@@ -1319,6 +1519,18 @@ private struct NoteTreeNoteRow: View {
                 Text(note.updatedAt.formatted(date: .numeric, time: .shortened))
                     .font(.system(size: 8))
                     .foregroundStyle(TermFlowPalette.textTertiary)
+                if !tags.isEmpty {
+                    HStack(spacing: 3) {
+                        ForEach(tags.prefix(2), id: \.self) { tag in
+                            NoteTagChip(text: tag)
+                        }
+                        if tags.count > 2 {
+                            Text("+\(tags.count - 2)")
+                                .font(.system(size: 8))
+                                .foregroundStyle(TermFlowPalette.textTertiary)
+                        }
+                    }
+                }
             }
             Spacer(minLength: 4)
             if isOpen && !isBatchMode {
@@ -1368,6 +1580,41 @@ private struct NoteTreeNoteRow: View {
                 Button("删除", role: .destructive) { onDelete(note) }
             }
         }
+    }
+}
+
+// MARK: - 标签胶囊
+
+private struct NoteTagChip: View {
+    let text: String
+    var isSelected: Bool = false
+    var isRemovable: Bool = false
+    var onRemove: (() -> Void)?
+
+    var body: some View {
+        HStack(spacing: 3) {
+            Text(text)
+                .font(.system(size: 8.5))
+                .lineLimit(1)
+            if isRemovable, let onRemove {
+                Button(action: onRemove) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 7, weight: .semibold))
+                        .frame(width: 10, height: 10)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("移除标签")
+            }
+        }
+        .foregroundStyle(isSelected ? TermFlowPalette.accent : TermFlowPalette.textSecondary)
+        .padding(.horizontal, 6)
+        .frame(height: 16)
+        .background(RoundedRectangle(cornerRadius: 4, style: .continuous)
+            .fill(isSelected ? TermFlowPalette.accent.opacity(0.12)
+                  : TermFlowPalette.panelSubBackground))
+        .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous)
+            .strokeBorder(TermFlowPalette.textTertiary.opacity(0.14)))
     }
 }
 

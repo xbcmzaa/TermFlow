@@ -8,7 +8,11 @@ struct MonitorWorkspaceView: View {
     @ObservedObject var context: WorkspaceContextModel
     @ObservedObject var appState: AppState
     @ObservedObject var monitor: MonitorManager
+    /// 右栏内容是否真实可见：自定义面板据此决定是否占用采集连接
+    var isVisible: Bool = true
     @State private var monitorTab: MonitorTab = .performance
+    /// 监控表面：跟随当前 SSH 会话 / 用户自定义的多主机面板
+    @AppStorage("termflow.monitor.surface.v1") private var surface: MonitorPanelSurface = .live
 
     enum MonitorTab: String, CaseIterable, Identifiable {
         case performance = "性能"
@@ -39,23 +43,46 @@ struct MonitorWorkspaceView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            switch mode {
-            case .ssh(let runtimeSessionID, _):
-                if let session = terminalSession(id: runtimeSessionID) {
-                    // 不同 SSH 连接彻底重建视图，避免上一个连接的瞬时状态残留
-                    RealMonitorContent(session: session, monitor: monitor,
-                                       monitorTab: $monitorTab)
-                        .id(session.id)
-                } else {
-                    emptyState
-                }
-            case .remoteDesktop(let proto):
-                unsupportedProtocolState(proto)
-            case .files:
-                filesState
-            case .none:
+            surfacePicker
+            if surface == .live {
+                liveContent
+            } else {
+                MonitorPanelWorkspaceView(appState: appState, monitor: monitor, isVisible: isVisible)
+            }
+        }
+    }
+
+    private var surfacePicker: some View {
+        TermFlowSegmentedPicker(
+            items: MonitorPanelSurface.allCases,
+            selection: $surface,
+            title: { $0.rawValue },
+            icon: { $0.icon },
+            glass: true
+        )
+        .padding(.horizontal, 10)
+        .padding(.top, 8)
+        .padding(.bottom, 4)
+    }
+
+    @ViewBuilder
+    private var liveContent: some View {
+        switch mode {
+        case .ssh(let runtimeSessionID, _):
+            if let session = terminalSession(id: runtimeSessionID) {
+                // 不同 SSH 连接彻底重建视图，避免上一个连接的瞬时状态残留
+                RealMonitorContent(session: session, monitor: monitor,
+                                   monitorTab: $monitorTab)
+                    .id(session.id)
+            } else {
                 emptyState
             }
+        case .remoteDesktop(let proto):
+            unsupportedProtocolState(proto)
+        case .files:
+            filesState
+        case .none:
+            emptyState
         }
     }
 

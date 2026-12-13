@@ -169,6 +169,51 @@ struct Phase3ConnectFlowTests {
         try? await unsafeServer.close()
     }
 
+    @Test("连接流端到端：身份（钥匙串凭据）直接完成密码认证，不再二次索要密码")
+    func connectFlowAuthenticatesWithIdentityCredential() async throws {
+        let fixture = try makeFixture()
+        defer { teardown(fixture) }
+        let (server, port) = try await startServer(username: "u", password: "identity-pw")
+        let vault = makeIsolatedSecretVault()
+        defer { vault.deleteMasterKeyForTesting() }
+
+        let appState = AppState(store: fixture.store, knownHosts: fixture.knownHosts,
+                                secretVault: vault)
+        // 走身份编辑器的「直接输入密码」路径：后台自动建专属凭据
+        let credentialID = try #require(try appState.keychain.upsertIdentityPasswordCredential(
+            identityName: "阶段三身份", username: "u", existingCredentialID: nil,
+            password: "identity-pw"))
+        var identity = OpsIdentity(name: "阶段三身份", username: "u", authType: .password)
+        identity.credentialID = credentialID
+        _ = try appState.keychain.saveIdentity(identity)
+
+        var config = SessionConfig()
+        config.name = "身份直连机"
+        config.host = "127.0.0.1"
+        config.port = port
+        config.username = "u"
+        config.identityID = identity.id
+        fixture.store.upsert(config)
+
+        await appState.connectFlow(config, intent: .terminal, overridePassword: nil)
+
+        if case .credentials? = appState.activeSheet {
+            Issue.record("已选身份时不应再弹会话密码框")
+        }
+        guard case .terminal(let session)? = appState.openTabs.first else {
+            Issue.record("身份会话应安装终端标签")
+            nonisolated(unsafe) let s = server
+            try? await s.close()
+            return
+        }
+        let connected = await awaitConnected(appState, session: session)
+        #expect(connected, "身份凭据应完成认证并连上 mock 服务器，实际: \(session.phase)")
+
+        appState.close(appState.openTabs[0])
+        nonisolated(unsafe) let unsafeServer = server
+        try? await unsafeServer.close()
+    }
+
     @Test("统一填入调度：真实终端填入不带换行（回显不含独立回车行）")
     func fillSendsWithoutNewline() async throws {
         let fixture = try makeFixture()

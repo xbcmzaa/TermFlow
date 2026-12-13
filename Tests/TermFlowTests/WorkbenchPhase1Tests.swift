@@ -125,7 +125,7 @@ struct WorkbenchRepositoryTests {
         let f = try makeFixture()
         defer { teardown(f) }
         let db = try AppDatabase.openDatabase(at: f.dbPath)
-        #expect(try db.scalarInt("PRAGMA user_version") == 26)
+        #expect(try db.scalarInt("PRAGMA user_version") == 28)
         let tables = try db.query(
             "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name",
             map: { $0.text(0) }

@@ -818,6 +818,9 @@ private struct RealPaneTabs: View {
                       : "显示每行输出时间戳（仅本地显示，不写入远端）")
             }
 
+            // 会话工具（监控 / 转发 / 代理 / 身份 / 关联笔记），绑定当前 SSH 会话
+            SessionToolsButton(appState: appState, config: session.config)
+
             // 广播输入入口（TF-BROADCAST-MULTISHELL）：开关 + Shell 级目标选择
             BroadcastTargetButton(broadcast: broadcast, focusedShellID: activePaneID)
 

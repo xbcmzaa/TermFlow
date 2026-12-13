@@ -218,6 +218,11 @@ final class AppState: ObservableObject {
             guard let self else { return nil }
             return await self.makeMonitorSession(config, credentials: credentials)
         }
+        // 自定义监控面板：没有终端凭据时由 AppState 自行解析
+        monitor.makeSessionForConfig = { [weak self] config in
+            guard let self else { return nil }
+            return await self.makeMonitorSession(config, credentials: nil)
+        }
         monitor.onHostSpecCaptured = { [weak self] configID, cores, mem, osName, initSystem, loginShell in
             self?.updateSessionHostSpec(configID: configID, cpuCores: cores,
                                         memTotalBytes: mem, osName: osName,
@@ -1058,7 +1063,10 @@ final class AppState: ObservableObject {
         }
         if intent == .terminal, replaceID == nil, activateExistingTerminal(of: config) { return }
 
-        if overridePassword == nil {
+        // 旧会话凭据缺失预检：只在「本会话直接配置凭据」时适用。
+        // 选择 Identity 的会话，凭据来自钥匙串（按 credential/key 的账号存放），
+        // 会话账号下本来就没有秘密——这里若照旧预检会无条件弹「需要密码」。
+        if overridePassword == nil, config.identityID == nil {
             // 一次性旧钥匙串迁移（全静默，后台线程；幂等）
             await secretVault.ensureMigrated(sessionIDs: store.sessions.map(\.id))
             let missing = config.auth == .password
@@ -1072,7 +1080,7 @@ final class AppState: ObservableObject {
 
         let credentials = await resolveCredentials(config, overridePassword: overridePassword)
         if intent == .terminal, replaceID == nil, activateExistingTerminal(of: config) { return }
-        if isEmptyRequiredCredential(config, credentials) {
+        if config.identityID == nil, isEmptyRequiredCredential(config, credentials) {
             // 加密库读取失败 → 转手动输入而不是拿空密码硬连
             activeSheet = .credentials(CredentialPromptModel(config: config, intent: intent, kind: credentialKind(for: config)))
             return
@@ -1136,9 +1144,10 @@ final class AppState: ObservableObject {
             rdpCertWindows[id]?.close()
             rdpCertWindows[id] = nil
             // TF-OPS-01 Phase 8：会话整合——停止并清理其监控 / 转发 / 笔记关联
-            monitor.detach(configID: id)
+            monitor.purge(configID: id)
             tunnels.stopSession(id)
             try? workbenchRepository.deleteForwardRules(sessionID: id)
+            // 同时清理笔记关联与监控面板关联（removeHostLinks 覆盖两张关联表）
             try? workbenchRepository.removeHostLinks(sessionID: id)
             store.delete(id: id)
         }
@@ -1202,6 +1211,9 @@ final class AppState: ObservableObject {
     func reenterCredentialsForFailedConnect() {
         guard let flow = activeConnect else { return }
         let config = flow.session.config
+        // Identity 会话的密码/口令在「钥匙串」里，会话账号下的输入不会参与认证：
+        // 不提供「重新输入密码」（否则录完仍用身份凭据，等于空操作）。
+        guard config.identityID == nil else { return }
         let failedID = flow.session.id
         activeConnect = nil
         flow.session.disconnect()
@@ -1892,6 +1904,8 @@ final class AppState: ObservableObject {
         monitor.shutdown()
         // TF-OPS-01 Phase 4：退出前统一停止端口转发（监听器、自动恢复任务与代理桥）。
         tunnels.stopAllSessions()
+        // TF-OPS-WORKBENCH-02 §6.3：ProxyCommand 子进程兜底回收，保证退出后无代理进程残留。
+        ProxyCommandProcessRegistry.terminateAll()
         // TF-OPS-PARK：未初始化过运维中心时不做任何收尾（也不触发其惰性构造）
         if didInitializeOps {
             ops.stop()
@@ -1958,10 +1972,18 @@ final class AppState: ObservableObject {
             case .key: return .keyFile(config.keyPath, passphrase: overridePassword)
             }
         }
-        // TF-OPS-01 Phase 2：Identity 引用优先；解析失败回退旧会话凭据（不丢既有配置）
-        if let identityID = config.identityID,
-           let resolved = await keychain.resolveIdentityCredentials(identityID: identityID) {
-            return resolved
+        // TF-OPS-01 Phase 2：Identity 引用即认证来源。解析失败必须明确报错——
+        // 不能回退到会话密码：那会让用户以为在用身份，实际仍在用旧密码/空密码，
+        // 还会反复弹密码框（弹窗写入的会话密码永远敌不过 Identity 优先级）。
+        if let identityID = config.identityID {
+            switch await keychain.resolveIdentity(identityID: identityID) {
+            case .resolved(let credentials):
+                return credentials
+            case .identityMissing:
+                return .unresolvedIdentity(reason: "会话引用的身份不存在（可能已被删除），请重新选择身份")
+            case .unavailable(let reason):
+                return .unresolvedIdentity(reason: reason)
+            }
         }
         let secret = await secretVault.readSecretAsync(account: sessionAccount(config.id))
         switch config.auth {
@@ -2096,6 +2118,14 @@ final class AppState: ObservableObject {
         let manager = TunnelManager(repository: workbenchRepository)
         manager.configProvider = { [weak self] id in
             self?.store.sessions.first { $0.id == id }
+        }
+        // TF-OPS-WORKBENCH-02 §7.4：`-D` SOCKS5 密码按凭据引用从 SecretStore 读取（不落库、不进日志）。
+        manager.socksSecretProvider = { [weak self] credentialID in
+            guard let self,
+                  let credential = try? self.workbenchRepository.credential(id: credentialID) else {
+                return nil
+            }
+            return self.secretVault.read(account: credential.secretAccount)
         }
         manager.makeSession = { [weak self] config, rules in
             guard let self else { return nil }

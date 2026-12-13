@@ -64,7 +64,7 @@ struct WorkbenchMigrationAuditTests {
         }
 
         let upgraded = try AppDatabase.openDatabase(at: fixture.path)
-        #expect(try upgraded.scalarInt("PRAGMA user_version") == 26)
+        #expect(try upgraded.scalarInt("PRAGMA user_version") == 28)
         let store = SessionStore(database: upgraded)
         let restored = try #require(store.sessions.first { $0.id == sessionID })
         #expect(restored.host == "198.51.100.7")
@@ -92,7 +92,7 @@ struct WorkbenchMigrationAuditTests {
         }
         for _ in 0..<2 {
             let db = try AppDatabase.openDatabase(at: fixture.path)
-            #expect(try db.scalarInt("PRAGMA user_version") == 26)
+            #expect(try db.scalarInt("PRAGMA user_version") == 28)
             #expect(SessionStore(database: db).sessions.count == 1)
         }
     }

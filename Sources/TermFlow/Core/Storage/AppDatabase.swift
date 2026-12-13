@@ -8,7 +8,7 @@ import Foundation
 /// - 测试路径 `openDatabase(at:legacyJSONDir:)` 显式注入，绝不触碰真实用户数据
 enum AppDatabase {
 
-    private static let schemaVersion: Int64 = 26
+    private static let schemaVersion: Int64 = 28
 
     /// 惰性单例（生产路径）
     nonisolated(unsafe) private static var cached: SQLiteDatabase?
@@ -1020,6 +1020,51 @@ enum AppDatabase {
                 try? db.exec("ROLLBACK")
                 throw error
             }
+        }
+
+        // v27：TF-OPS-WORKBENCH-02 §7.4 —— 动态转发（-D）SOCKS5 认证
+        //
+        // 只做 additive：为端口转发规则补三列。旧规则 socksAuth = 0，行为与升级前一致
+        // （仅本机无认证），不会因为升级突然要求密码。
+        if current < 27 {
+            try addColumnIfMissing(db, table: "ops_forward_rule",
+                                   column: "socksAuth",
+                                   definition: "INTEGER NOT NULL DEFAULT 0")
+            try addColumnIfMissing(db, table: "ops_forward_rule",
+                                   column: "socksUsername",
+                                   definition: "TEXT NOT NULL DEFAULT ''")
+            try addColumnIfMissing(db, table: "ops_forward_rule",
+                                   column: "socksCredentialID", definition: "TEXT")
+        }
+
+        // v28：TF-OPS-WORKBENCH-02 §5.2 / §5.3 —— SSH Agent 与 SSH Certificate
+        //
+        // 只做 additive：
+        // - 新表 ops_certificate（证书是可公开信息，原文与元数据都落库）；
+        // - ops_identity 补 agentIdentity（选中的 agent 身份公钥 blob，base64）。
+        // 旧身份 agentIdentity 为空 → 与升级前一致（Agent 不可用），不会突然改变行为。
+        if current < 28 {
+            try db.run("""
+                CREATE TABLE IF NOT EXISTS ops_ssh_certificate (
+                    id                          TEXT PRIMARY KEY,
+                    name                        TEXT NOT NULL DEFAULT '',
+                    certificateText             TEXT NOT NULL DEFAULT '',
+                    publicCertPath              TEXT NOT NULL DEFAULT '',
+                    keyType                     TEXT NOT NULL DEFAULT '',
+                    baseAlgorithm               TEXT NOT NULL DEFAULT '',
+                    keyID                       TEXT NOT NULL DEFAULT '',
+                    principalsJSON              TEXT NOT NULL DEFAULT '[]',
+                    validAfter                  REAL,
+                    validBefore                 REAL,
+                    caFingerprintSHA256         TEXT NOT NULL DEFAULT '',
+                    publicKeyFingerprintSHA256  TEXT NOT NULL DEFAULT '',
+                    createdAt                   REAL NOT NULL,
+                    updatedAt                   REAL NOT NULL
+                );
+                """)
+            try addColumnIfMissing(db, table: "ops_identity",
+                                   column: "agentIdentity",
+                                   definition: "TEXT NOT NULL DEFAULT ''")
         }
 
         // v22 表结构补齐：针对「transfer_job 已建但缺 temp_path」的半迁移库

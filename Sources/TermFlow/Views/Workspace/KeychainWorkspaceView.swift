@@ -11,34 +11,30 @@ struct KeychainWorkspaceView: View {
     private enum Section: String, CaseIterable, Identifiable {
         case identities = "身份"
         case keys = "SSH 密钥"
+        case certificates = "证书"
         case credentials = "凭据"
 
         var id: String { rawValue }
-
-        var icon: String {
-            switch self {
-            case .identities: return "person.crop.circle"
-            case .keys: return "key.fill"
-            case .credentials: return "lock.shield"
-            }
-        }
     }
 
     private enum KeychainTab: Hashable {
         case identity(UUID)
         case key(UUID)
+        case certificate(UUID)
         case credential(UUID)
     }
 
     private enum Editor: Identifiable {
         case identity(OpsIdentity?)
         case key
+        case certificate(OpsSSHCertificate?)
         case credential(OpsCredential?)
 
         var id: String {
             switch self {
             case .identity(let value): return "identity-\(value?.id.uuidString ?? "new")"
             case .key: return "key-new"
+            case .certificate(let value): return "certificate-\(value?.id.uuidString ?? "new")"
             case .credential(let value): return "credential-\(value?.id.uuidString ?? "new")"
             }
         }
@@ -80,6 +76,10 @@ struct KeychainWorkspaceView: View {
                 SSHKeyEditorSheet(store: store,
                                   onClose: { editor = nil },
                                   onError: { errorMessage = $0 })
+            case .certificate(let certificate):
+                CertificateEditorSheet(store: store, certificate: certificate,
+                                       onClose: { editor = nil },
+                                       onError: { errorMessage = $0 })
             case .credential(let credential):
                 CredentialEditorSheet(store: store, credential: credential,
                                       onClose: { editor = nil },
@@ -128,8 +128,7 @@ struct KeychainWorkspaceView: View {
             TermFlowSegmentedPicker(
                 items: Section.allCases,
                 selection: $section,
-                title: { $0.rawValue },
-                icon: { $0.icon }
+                title: { $0.rawValue }
             )
             .padding(.horizontal, 12)
             .padding(.bottom, 10)
@@ -160,6 +159,7 @@ struct KeychainWorkspaceView: View {
                     switch section {
                     case .identities: identityList
                     case .keys: keyList
+                    case .certificates: certificateList
                     case .credentials: credentialList
                     }
                 }
@@ -330,6 +330,61 @@ struct KeychainWorkspaceView: View {
         }
     }
 
+    @ViewBuilder
+    private var certificateList: some View {
+        let items = store.certificates.filter { matches($0.name, $0.keyID, $0.keyType) }
+        if items.isEmpty {
+            listEmpty("还没有 SSH 证书", icon: "checkmark.seal")
+        } else {
+            ForEach(items) { certificate in
+                certificateRow(certificate)
+            }
+        }
+    }
+
+    private func certificateRow(_ certificate: OpsSSHCertificate) -> some View {
+        let refs = store.certificateReferenceCount(id: certificate.id)
+        let tab = KeychainTab.certificate(certificate.id)
+        let checked = batchSelection.contains(certificate.id)
+        let isSelected = isBatchMode ? checked : activeTab == tab
+        let issues = certificate.issues()
+        return WorkbenchListRow(isSelected: isSelected, action: {
+            if isBatchMode { toggleSelection(certificate.id) } else { activate(tab) }
+        }) {
+            HStack(spacing: 7) {
+                if isBatchMode { WorkbenchRowCheckbox(isChecked: checked) }
+                Image(systemName: "checkmark.seal.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(TermFlowPalette.accent)
+                    .frame(width: 24, height: 24)
+                    .background(RoundedRectangle(cornerRadius: 6)
+                        .fill(TermFlowPalette.accent.opacity(0.12)))
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text(displayName(certificate.name, fallback: "未命名证书"))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(TermFlowPalette.textPrimary)
+                            .lineLimit(1)
+                        if !issues.isEmpty {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 8))
+                                .foregroundStyle(TermFlowPalette.statusWarn)
+                        }
+                    }
+                    Text("\(SSHAgentKeyTags.label(for: certificate.keyType)) · \(refs) 个身份")
+                        .font(.system(size: 9))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 2)
+            }
+        }
+        .contextMenu {
+            Button("编辑") { editor = .certificate(certificate) }
+            Button("删除", role: .destructive) { requestDelete(certificate) }
+        }
+    }
+
     // MARK: - 右侧多视图主工作区
 
     private var workspace: some View {
@@ -350,6 +405,12 @@ struct KeychainWorkspaceView: View {
                 case .key(let id):
                     if let key = store.sshKeys.first(where: { $0.id == id }) {
                         keyDetail(key)
+                    } else {
+                        missingPlaceholder
+                    }
+                case .certificate(let id):
+                    if let certificate = store.certificates.first(where: { $0.id == id }) {
+                        certificateDetail(certificate)
                     } else {
                         missingPlaceholder
                     }
@@ -386,6 +447,11 @@ struct KeychainWorkspaceView: View {
             return WorkbenchTabItem(id: tab,
                                     title: displayName(name, fallback: "未命名密钥"),
                                     icon: "key.fill")
+        case .certificate(let id):
+            let name = store.certificates.first { $0.id == id }?.name ?? ""
+            return WorkbenchTabItem(id: tab,
+                                    title: displayName(name, fallback: "未命名证书"),
+                                    icon: "checkmark.seal.fill")
         case .credential(let id):
             let name = store.credentials.first { $0.id == id }?.name ?? ""
             return WorkbenchTabItem(id: tab,
@@ -487,6 +553,55 @@ struct KeychainWorkspaceView: View {
         }
     }
 
+    private func certificateDetail(_ certificate: OpsSSHCertificate) -> some View {
+        let refs = store.certificateReferenceCount(id: certificate.id)
+        let issues = certificate.issues()
+        return VStack(spacing: 0) {
+            WorkbenchDetailHeader(icon: "checkmark.seal.fill",
+                                  title: displayName(certificate.name, fallback: "未命名证书"),
+                                  subtitle: "\(SSHAgentKeyTags.label(for: certificate.keyType)) · \(certificate.keyID.isEmpty ? "无 Key ID" : certificate.keyID)") {
+                Button("编辑") { editor = .certificate(certificate) }
+                    .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
+                TermFlowIconButton(systemImage: "trash", size: .compact, role: .destructive,
+                                   help: "删除证书") {
+                    requestDelete(certificate)
+                }
+            }
+            Rectangle().fill(TermFlowPalette.divider).frame(height: 1)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if !issues.isEmpty {
+                        detailWarning(issues)
+                    }
+                    detailGroup("证书信息") {
+                        WorkbenchDetailRow(label: "类型", value: certificate.keyType)
+                        WorkbenchDetailRow(label: "公钥算法", value: certificate.baseAlgorithm)
+                        WorkbenchDetailRow(label: "Key ID",
+                                           value: certificate.keyID.isEmpty ? "—" : certificate.keyID)
+                        WorkbenchDetailRow(label: "主体", value: certificate.principals.isEmpty
+                                           ? "（不限主体）"
+                                           : certificate.principals.joined(separator: ", "))
+                        WorkbenchDetailRow(label: "有效期", value: (certificate.validAfter != nil && certificate.validBefore != nil)
+                                           ? "\(certificate.validAfter!.formatted(date: .numeric, time: .shortened)) → \(certificate.validBefore!.formatted(date: .numeric, time: .shortened))"
+                                           : "—")
+                    }
+                    detailGroup("指纹") {
+                        WorkbenchDetailRow(label: "CA", value: certificate.caFingerprintSHA256, isMonospaced: true)
+                        WorkbenchDetailRow(label: "公钥", value: certificate.publicKeyFingerprintSHA256, isMonospaced: true)
+                        WorkbenchDetailRow(label: "身份引用", value: "\(refs) 个")
+                    }
+                    detailGroup("时间") {
+                        WorkbenchDetailRow(label: "创建于",
+                                           value: certificate.createdAt.formatted(date: .numeric, time: .shortened))
+                        WorkbenchDetailRow(label: "更新于",
+                                           value: certificate.updatedAt.formatted(date: .numeric, time: .shortened))
+                    }
+                }
+                .padding(18)
+            }
+        }
+    }
+
     private func credentialDetail(_ credential: OpsCredential) -> some View {
         let refs = store.credentialReferenceCount(id: credential.id)
         let hasSecret = store.credentialHasSecret(id: credential.id)
@@ -536,6 +651,7 @@ struct KeychainWorkspaceView: View {
         switch section {
         case .identities: return store.identities.filter { matches($0.name, $0.username) }.map(\.id)
         case .keys: return store.sshKeys.filter { matches($0.name, $0.fingerprintSHA256) }.map(\.id)
+        case .certificates: return store.certificates.filter { matches($0.name, $0.keyID, $0.keyType) }.map(\.id)
         case .credentials: return store.credentials.filter { matches($0.name, $0.username ?? "") }.map(\.id)
         }
     }
@@ -582,6 +698,7 @@ struct KeychainWorkspaceView: View {
         switch section {
         case .identities: return .identity(id)
         case .keys: return .key(id)
+        case .certificates: return .certificate(id)
         case .credentials: return .credential(id)
         }
     }
@@ -675,6 +792,7 @@ struct KeychainWorkspaceView: View {
         switch section {
         case .identities: editor = .identity(nil)
         case .keys: editor = .key
+        case .certificates: editor = .certificate(nil)
         case .credentials: editor = .credential(nil)
         }
     }
@@ -709,6 +827,21 @@ struct KeychainWorkspaceView: View {
         )
     }
 
+    private func requestDelete(_ certificate: OpsSSHCertificate) {
+        let refs = store.certificateReferenceCount(id: certificate.id)
+        let tab = KeychainTab.certificate(certificate.id)
+        pendingDelete = PendingDelete(
+            title: "删除证书「\(certificate.name)」？",
+            message: refs > 0
+                ? "仍有 \(refs) 个身份引用该证书，删除会被阻止。"
+                : "证书内容会从本地库删除；私钥与受管文件不受影响。",
+            action: {
+                try store.deleteCertificate(id: certificate.id)
+                closeTab(tab)
+            }
+        )
+    }
+
     private func requestDelete(_ credential: OpsCredential) {
         let refs = store.credentialReferenceCount(id: credential.id)
         let tab = KeychainTab.credential(credential.id)
@@ -738,6 +871,7 @@ struct KeychainWorkspaceView: View {
                         switch sectionAtRequest {
                         case .identities: try store.deleteIdentity(id: id)
                         case .keys: try store.deleteSSHKey(id: id)
+                        case .certificates: try store.deleteCertificate(id: id)
                         case .credentials: try store.deleteCredential(id: id)
                         }
                         closeTab(tabID(for: id, section: sectionAtRequest))
@@ -778,6 +912,16 @@ private struct IdentityEditorSheet: View {
     @State private var authType: OpsIdentityAuthType = .password
     @State private var keyID: UUID?
     @State private var credentialID: UUID?
+    @State private var certificateID: UUID?
+    @State private var agentIdentity: String = ""
+    @State private var agentIdentities: [SSHAgentIdentity] = []
+    @State private var agentError: String?
+    /// 密码认证：默认直接输入密码（保存时自动维护一条专属凭据）；
+    /// 复用已有凭据降为高级选项（共享给代理/RDP 时才需要）。
+    @State private var reusesExistingCredential = false
+    @State private var password = ""
+    /// 编辑既有身份时，专属凭据里是否已保存密码（留空则保持不变）。
+    @State private var storedPasswordAvailable = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -789,7 +933,12 @@ private struct IdentityEditorSheet: View {
                 TermFlowTextField("例如：生产 Root", text: $name)
             }
             field("用户名") {
-                TermFlowTextField("root", text: $username)
+                VStack(alignment: .leading, spacing: 4) {
+                    TermFlowTextField("root", text: $username)
+                    Text("仅用于在会话里预填登录用户名；实际握手以会话的「用户名」为准。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                }
             }
             field("认证方式") {
                 TermFlowStandardSegmentedPicker(
@@ -810,28 +959,25 @@ private struct IdentityEditorSheet: View {
 
             switch authType {
             case .password:
-                field("凭据") {
-                    credentialPicker(kind: .sshPassword)
-                }
-            case .key, .certificate:
-                field("SSH Key") {
-                    Picker("", selection: $keyID) {
-                        Text("未选择").tag(UUID?.none)
-                        ForEach(store.sshKeys) { key in
-                            Text("\(key.name) · \(key.algorithm.label)").tag(UUID?.some(key.id))
-                        }
-                    }
-                    .labelsHidden()
-                }
-                if authType == .certificate {
-                    Text("SSH Certificate 当前仅保存引用元数据；Citadel 0.12 尚未接入证书认证，连接会回退失败而不是伪造成功。")
+                passwordSection
+            case .key:
+                field("SSH Key") { keyPicker }
+            case .certificate:
+                field("私钥（签名用）") { keyPicker }
+                field("证书") { certificatePicker }
+                Text("证书提供公钥侧（由 CA 签名），私钥负责签名；两者必须是同一对密钥。过期或不匹配的证书会在连接前报错，不会静默失败。")
+                    .font(.system(size: 10))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+            case .agent:
+                field("Agent 身份") { agentPicker }
+                Text("签名请求通过 SSH_AUTH_SOCK 转发给本机 ssh-agent，TermFlow 不读取私钥内容。仅支持 Ed25519 / ECDSA（含证书身份）。")
+                    .font(.system(size: 10))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                if let agentError {
+                    Text(agentError)
                         .font(.system(size: 10))
                         .foregroundStyle(TermFlowPalette.statusWarn)
                 }
-            case .agent:
-                Text("当前 SSH 引擎（Citadel 0.12）没有 ssh-agent 签名通道，Agent 身份不可用于连接。")
-                    .font(.system(size: 10))
-                    .foregroundStyle(TermFlowPalette.statusWarn)
             }
 
             if let issues = currentValidationIssues, !issues.isEmpty {
@@ -862,18 +1008,122 @@ private struct IdentityEditorSheet: View {
         value.authType = authType
         value.keyID = keyID
         value.credentialID = credentialID
-        return value.validationIssues()
+        value.certificateID = certificateID
+        value.agentMode = authType == .agent ? "agent" : "none"
+        value.agentIdentity = authType == .agent ? agentIdentity : ""
+        var issues = value.validationIssues(requiringCredentialReference: reusesExistingCredential)
+        if authType == .password {
+            if reusesExistingCredential {
+                if credentialID == nil { issues.append("请选择要复用的凭据") }
+            } else if password.isEmpty && !storedPasswordAvailable {
+                issues.append("请输入登录密码")
+            }
+        }
+        return issues
     }
 
     private var isValid: Bool { currentValidationIssues?.isEmpty == true }
 
+    /// 密码认证：默认直接输入（后台自动维护专属凭据），共享凭据走高级选项。
+    private var passwordSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if reusesExistingCredential {
+                field("凭据") { credentialPicker(kind: .sshPassword) }
+                Text("复用钥匙串里已有的密码凭据；改动该凭据会影响所有引用它的身份/代理/RDP 会话。")
+                    .font(.system(size: 10))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+            } else {
+                field("密码") {
+                    TermFlowTextField(storedPasswordAvailable ? "已保存密码，留空表示不修改" : "输入登录密码",
+                                      text: $password,
+                                      isSecure: true)
+                }
+                Text("密码保存在本机加密库，不写入会话配置；使用该身份的会话直接取用，不会再弹密码框。")
+                    .font(.system(size: 10))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+            }
+            Toggle("高级：复用钥匙串中已有的凭据", isOn: $reusesExistingCredential)
+                .toggleStyle(.checkbox)
+                .font(.system(size: 10))
+                .foregroundStyle(TermFlowPalette.textSecondary)
+        }
+        .onChange(of: reusesExistingCredential) { _, reuses in
+            // 切到复用模式后，已输入的明文密码不再参与保存
+            if reuses { password = "" }
+        }
+    }
+
+    private var keyPicker: some View {
+        Picker("", selection: $keyID) {
+            Text("未选择").tag(UUID?.none)
+            ForEach(store.sshKeys) { key in
+                Text("\(key.name) · \(key.algorithm.label)").tag(UUID?.some(key.id))
+            }
+        }
+        .labelsHidden()
+    }
+
+    private var certificatePicker: some View {
+        Picker("", selection: $certificateID) {
+            Text("未选择").tag(UUID?.none)
+            ForEach(store.certificates) { certificate in
+                Text("\(certificate.name) · \(SSHAgentKeyTags.label(for: certificate.keyType))")
+                    .tag(UUID?.some(certificate.id))
+            }
+        }
+        .labelsHidden()
+    }
+
+    private var agentPicker: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Picker("", selection: $agentIdentity) {
+                Text("未选择").tag("")
+                ForEach(agentIdentities.filter(\.isSupported), id: \.base64Blob) { identity in
+                    Text("\(identity.displayName) · \(SSHAgentKeyTags.label(for: identity.algorithm))")
+                        .tag(identity.base64Blob)
+                }
+            }
+            .labelsHidden()
+            HStack(spacing: 8) {
+                Button("刷新身份列表") { loadAgentIdentities() }
+                    .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
+                Text("共 \(agentIdentities.count) 个身份")
+                    .font(.system(size: 9))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+            }
+        }
+    }
+
+    private func loadAgentIdentities() {
+        do {
+            agentIdentities = try store.agentIdentities()
+            agentError = agentIdentities.isEmpty ? "ssh-agent 中没有可用身份（先执行 ssh-add）" : nil
+            // 已选身份可能已被 ssh-add -d 移除：保留选择但提示重新选择。
+            if !agentIdentity.isEmpty,
+               !agentIdentities.contains(where: { $0.base64Blob == agentIdentity }) {
+                agentError = "已选身份已不在 ssh-agent 中，请重新选择"
+            }
+        } catch {
+            agentIdentities = []
+            agentError = error.localizedDescription
+        }
+    }
+
     private func load() {
+        loadAgentIdentities()
         guard let identity else { return }
         name = identity.name
         username = identity.username
         authType = identity.authType
         keyID = identity.keyID
         credentialID = identity.credentialID
+        certificateID = identity.certificateID
+        agentIdentity = identity.agentIdentity
+        if identity.authType == .password, let credentialID = identity.credentialID {
+            storedPasswordAvailable = store.credentialHasSecret(id: credentialID)
+            // 被多个资源共享的凭据默认保持「复用」，避免编辑身份时悄悄分叉出第二份密码
+            reusesExistingCredential = store.credentialReferenceCount(id: credentialID) > 1
+        }
     }
 
     private func save() {
@@ -882,8 +1132,29 @@ private struct IdentityEditorSheet: View {
         value.username = username
         value.authType = authType
         value.keyID = (authType == .key || authType == .certificate) ? keyID : nil
-        value.credentialID = authType == .password ? credentialID : nil
+        value.certificateID = authType == .certificate ? certificateID : nil
+        value.agentMode = authType == .agent ? "agent" : "none"
+        value.agentIdentity = authType == .agent ? agentIdentity : ""
         do {
+            if authType == .password {
+                if reusesExistingCredential {
+                    guard credentialID != nil else {
+                        onError("请选择要复用的凭据")
+                        return
+                    }
+                    value.credentialID = credentialID
+                } else {
+                    // 直接输入密码：后台维护专属凭据（新建或原地更新），不向用户索取凭据名
+                    value.credentialID = try store.upsertIdentityPasswordCredential(
+                        identityName: name,
+                        username: username,
+                        existingCredentialID: credentialID,
+                        previousIdentityName: identity?.name,
+                        password: password)
+                }
+            } else {
+                value.credentialID = nil
+            }
             try store.saveIdentity(value)
             onClose()
         } catch {
@@ -953,15 +1224,20 @@ private struct SSHKeyEditorSheet: View {
             TermFlowTextField("名称", text: $name)
 
             if mode == .generate {
-                Picker("算法", selection: $algorithm) {
-                    ForEach(OpsSSHKeyAlgorithm.allCases, id: \.self) { algorithm in
-                        Text(algorithm.label).tag(algorithm)
-                    }
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("算法")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(TermFlowPalette.textSecondary)
+                    TermFlowMenuPicker(items: OpsSSHKeyAlgorithm.allCases,
+                                       selection: $algorithm,
+                                       title: { $0.label })
                 }
                 TermFlowTextField("注释（可选）", text: $comment)
             } else {
                 HStack(spacing: 8) {
                     Button("选择私钥文件…") { showsImporter = true }
+                        .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
+                        .clickableCursor()
                     Text(importURL?.lastPathComponent ?? "未选择")
                         .font(.system(size: 10))
                         .foregroundStyle(TermFlowPalette.textTertiary)
@@ -1017,6 +1293,123 @@ private struct SSHKeyEditorSheet: View {
                                            passphrase: passphrase.isEmpty ? nil : passphrase,
                                            comment: comment.isEmpty ? nil : comment)
             }
+            onClose()
+        } catch {
+            onError(error.localizedDescription)
+        }
+    }
+}
+
+// MARK: - SSH Certificate 编辑（导入 / 粘贴）
+
+private struct CertificateEditorSheet: View {
+    @ObservedObject var store: WorkbenchKeyStore
+    let certificate: OpsSSHCertificate?
+    let onClose: () -> Void
+    let onError: (String) -> Void
+
+    @State private var name = ""
+    @State private var text = ""
+    @State private var sourcePath: String?
+    @State private var showsImporter = false
+    @State private var preview: OpenSSHCertificateInfo?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(certificate == nil ? "导入 SSH 证书" : "编辑 SSH 证书")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(TermFlowPalette.textPrimary)
+
+            TermFlowTextField("名称", text: $name)
+
+            HStack(spacing: 8) {
+                Button("选择证书文件…") { showsImporter = true }
+                Text(sourcePath.map { ($0 as NSString).lastPathComponent } ?? "未选择")
+                    .font(.system(size: 10))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                    .lineLimit(1)
+                Spacer()
+            }
+
+            Text("或直接粘贴 `*-cert-v01@openssh.com AAAA…` 证书内容：")
+                .font(.system(size: 10))
+                .foregroundStyle(TermFlowPalette.textSecondary)
+
+            TextEditor(text: $text)
+                .font(.system(size: 10, design: .monospaced))
+                .frame(height: 90)
+                .overlay(RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(TermFlowPalette.textTertiary.opacity(0.18)))
+                .onChange(of: text) { _, _ in refreshPreview() }
+
+            if let preview {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("类型：\(preview.algorithm)")
+                    Text("Key ID：\(preview.keyID.isEmpty ? "—" : preview.keyID)")
+                    Text("主体：\(preview.principalsLabel)")
+                    Text("有效期：\(preview.validityLabel)")
+                    Text("CA：\(preview.caFingerprintSHA256)")
+                    if preview.isExpired() {
+                        Text("该证书已过期，连接前会被阻止")
+                            .foregroundStyle(TermFlowPalette.statusWarn)
+                    }
+                }
+                .font(.system(size: 9, design: .monospaced))
+                .foregroundStyle(TermFlowPalette.textTertiary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            Text("证书是公开信息，保存在本地数据库；私钥仍然只走受管文件与加密库。")
+                .font(.system(size: 10))
+                .foregroundStyle(TermFlowPalette.textTertiary)
+
+            HStack {
+                Spacer()
+                Button("取消", action: onClose)
+                    .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
+                Button("保存") { save() }
+                    .buttonStyle(TermFlowPageButtonStyle(kind: .primary))
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty
+                              || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 520)
+        .fileImporter(isPresented: $showsImporter,
+                      allowedContentTypes: [.data, .text],
+                      allowsMultipleSelection: false) { result in
+            guard case .success(let urls) = result, let url = urls.first else { return }
+            do {
+                text = try String(contentsOf: url, encoding: .utf8)
+                sourcePath = url.path
+                if name.trimmingCharacters(in: .whitespaces).isEmpty {
+                    name = url.lastPathComponent.replacingOccurrences(of: "-cert.pub", with: "")
+                }
+                refreshPreview()
+            } catch {
+                onError("无法读取证书文件：\(error.localizedDescription)")
+            }
+        }
+        .onAppear {
+            guard let certificate else { return }
+            name = certificate.name
+            text = certificate.certificateText
+            sourcePath = certificate.publicCertPath.isEmpty ? nil : certificate.publicCertPath
+            refreshPreview()
+        }
+    }
+
+    private func refreshPreview() {
+        preview = try? OpenSSHCertificate.parse(text: text)
+    }
+
+    private func save() {
+        do {
+            _ = try store.saveCertificate(id: certificate?.id,
+                                          name: name,
+                                          certificateText: text,
+                                          sourcePath: sourcePath)
             onClose()
         } catch {
             onError(error.localizedDescription)

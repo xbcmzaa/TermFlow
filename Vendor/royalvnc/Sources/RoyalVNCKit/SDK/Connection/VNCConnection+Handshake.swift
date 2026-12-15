@@ -304,6 +304,7 @@ private extension VNCConnection {
                                                 allocator: framebufferAllocator)
 
 		newFramebuffer.delegate = self
+		newFramebuffer.diagnostics = diagnostics
 
 		self.framebuffer = newFramebuffer
 

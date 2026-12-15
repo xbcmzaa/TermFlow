@@ -9,6 +9,25 @@ import Foundation
 final class ZlibStream {
 	private let stream: ZlibInflateStream
 
+	/// 解压输出用的复用缓冲（TF-VNC-PERF-13）。
+	///
+	/// 旧实现每个 ZRLE 矩形都 `allocate(1 MB)` / `deallocate()` 一次，
+	/// 60 FPS 下每秒几十次大块分配。`ZlibStream` 实例按连接持有，
+	/// 解码只在单条接收循环内串行发生，因此可以安全复用同一块内存。
+	private var scratchBuffer: UnsafeMutablePointer<UInt8>?
+	private static let scratchBufferSize: UInt = 1024 * 1024
+
+	private func reusableScratchBuffer() -> UnsafeMutablePointer<UInt8> {
+		if let scratchBuffer {
+			return scratchBuffer
+		}
+
+		let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: Int(Self.scratchBufferSize))
+		scratchBuffer = buffer
+
+		return buffer
+	}
+
 	enum ZlibStreamError: Error {
 		case decompressedDataOverflow
 		case decompressedDataLengthMismatch
@@ -23,6 +42,9 @@ final class ZlibStream {
 	}
 
 	deinit {
+		scratchBuffer?.deallocate()
+		scratchBuffer = nil
+
 		do {
 			try self.stream.inflateEnd()
 		} catch {
@@ -52,12 +74,8 @@ extension ZlibStream {
 		}
 
 		// 分块大小 100 KB → 1 MB，减少 append 次数
-		let bufferSize: UInt = 1024 * 1024
-		let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: .init(bufferSize))
-
-		defer {
-			buffer.deallocate()
-		}
+		let bufferSize = Self.scratchBufferSize
+		let buffer = reusableScratchBuffer()
 
 		try mutableCompressedData.withUnsafeMutableBytes { compressedDataPtr in
 			guard let compressedDataBytes = compressedDataPtr.baseAddress?.assumingMemoryBound(to: Bytef.self) else {

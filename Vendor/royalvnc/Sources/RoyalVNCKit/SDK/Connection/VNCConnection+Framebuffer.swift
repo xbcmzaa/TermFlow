@@ -68,6 +68,7 @@ extension VNCConnection {
         self.framebuffer?.delegate = nil
 
 		newFramebuffer.delegate = self
+		newFramebuffer.diagnostics = diagnostics
 
 		self.framebuffer = newFramebuffer
 

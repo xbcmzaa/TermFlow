@@ -108,6 +108,8 @@ public final class VNCFramebuffer: NSObjectOrAnyObject {
 	// MARK: - Internal Properties
 	let sourcePixelFormat: VNCProtocol.PixelFormat
 	weak var delegate: VNCFramebufferDelegate?
+	/// 接收/解码链路遥测（TF-VNC-PERF-13 · Phase 1）；由 `VNCConnection` 注入。
+	var diagnostics: VNCPipelineDiagnostics?
 	let logger: VNCLogger
 
 	let sourceProperties: Properties
@@ -322,8 +324,14 @@ extension VNCFramebuffer {
 			return
 		}
 
+		let waitStart = VNCClock.nowNanos()
 		lockSurfaceReadWrite()
+		diagnostics?.noteSurfaceLockWait(millis: VNCClock.millis(since: waitStart))
+
+		let writeStart = VNCClock.nowNanos()
 		updatePixelBufferWithData(&data, forRegion: region)
+		diagnostics?.noteSurfaceWrite(millis: VNCClock.millis(since: writeStart))
+
 		unlockSurfaceReadWrite()
 	}
 
@@ -343,8 +351,14 @@ extension VNCFramebuffer {
 			return
 		}
 
+		let waitStart = VNCClock.nowNanos()
 		lockSurfaceReadWrite()
+		diagnostics?.noteSurfaceLockWait(millis: VNCClock.millis(since: waitStart))
+
+		let writeStart = VNCClock.nowNanos()
 		copyPixelBufferRegion(sourceRegion, to: destinationRegion)
+		diagnostics?.noteSurfaceWrite(millis: VNCClock.millis(since: writeStart))
+
 		unlockSurfaceReadWrite()
 	}
 
@@ -358,8 +372,14 @@ extension VNCFramebuffer {
 			return
 		}
 
+		let waitStart = VNCClock.nowNanos()
 		lockSurfaceReadWrite()
+		diagnostics?.noteSurfaceLockWait(millis: VNCClock.millis(since: waitStart))
+
+		let writeStart = VNCClock.nowNanos()
 		fillPixelBufferWithPixel(&pixelData, forRegion: region)
+		diagnostics?.noteSurfaceWrite(millis: VNCClock.millis(since: writeStart))
+
 		unlockSurfaceReadWrite()
 	}
 
@@ -368,8 +388,15 @@ extension VNCFramebuffer {
 	/// ZRLE 按 64×64 tile 逐个写 Framebuffer，旧实现每个 tile 都要 lock/unlock
 	/// 一次 IOSurface；5K 画面单帧可达 3600+ 次，固定开销明显。
 	func withWritableSurface<T>(_ body: () throws -> T) rethrows -> T {
+		let waitStart = VNCClock.nowNanos()
 		lockSurfaceReadWrite()
-		defer { unlockSurfaceReadWrite() }
+		diagnostics?.noteSurfaceLockWait(millis: VNCClock.millis(since: waitStart))
+
+		let writeStart = VNCClock.nowNanos()
+		defer {
+			diagnostics?.noteSurfaceWrite(millis: VNCClock.millis(since: writeStart))
+			unlockSurfaceReadWrite()
+		}
 
 		return try body()
 	}
@@ -532,13 +559,39 @@ extension VNCFramebuffer {
         }
         
         isBatchingUpdates = false
-        
-        // NOTE: Only for debugging!
-//        logger.logInfo("regionsUpdatedInBatch: \(regionsUpdatedInBatch.count)")
-        
+
+        guard !regionsUpdatedInBatch.isEmpty else { return }
+
+        // TF-VNC-PERF-13：一个 FramebufferUpdate 常含多个矩形（Tight/Hextile 可数十个），
+        // 旧实现逐区域回调 delegate，渲染调度、首帧判定等逻辑因此被调用 N 次。
+        // 渲染只需要「有新内容」这一事实，这里合并为区域并集，一次更新只通知一次。
+        var minX = Int.max
+        var minY = Int.max
+        var maxX = Int.min
+        var maxY = Int.min
+
         for region in regionsUpdatedInBatch {
-            notifyDelegateFramebufferDidUpdate(region: region)
+            let x0 = Int(region.x)
+            let y0 = Int(region.y)
+            let x1 = x0 + Int(region.width)
+            let y1 = y0 + Int(region.height)
+
+            if x0 < minX { minX = x0 }
+            if y0 < minY { minY = y0 }
+            if x1 > maxX { maxX = x1 }
+            if y1 > maxY { maxY = y1 }
         }
+
+        regionsUpdatedInBatch.removeAll(keepingCapacity: true)
+
+        guard minX <= maxX, minY <= maxY else { return }
+
+        let union = VNCRegion(x: UInt16(clamping: minX),
+                              y: UInt16(clamping: minY),
+                              width: UInt16(clamping: maxX - minX),
+                              height: UInt16(clamping: maxY - minY))
+
+        notifyDelegateFramebufferDidUpdate(region: union)
     }
 }
 

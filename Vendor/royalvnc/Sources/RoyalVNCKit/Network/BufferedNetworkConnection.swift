@@ -35,6 +35,9 @@ final class BufferedNetworkConnection: NetworkConnection {
 	/// 累计「等待数据到达」时间（含服务端编码延迟与传输时间），用于诊断拆分
 	private var readWaitTotal: TimeInterval = 0
 
+	/// 接收链路遥测（TF-VNC-PERF-13 · Phase 1）；由 `VNCConnection` 注入。
+	var diagnostics: VNCPipelineDiagnostics?
+
 	var totalReadWaitDuration: TimeInterval {
 		bufferLock.lock()
 		defer { bufferLock.unlock() }
@@ -105,13 +108,18 @@ final class BufferedNetworkConnection: NetworkConnection {
 		}
 
 		if let chunk = takeBuffered(minimumLength: minimumLength, maximumLength: maximumLength) {
+			// 命中内存缓冲：这次读取没有等待 socket，归类为「缓冲命中」，
+			// 避免把纯本地切片时间算进网络等待（TF-VNC-PERF-13）。
+			diagnostics?.noteBufferedRead()
 			startSpeculativeReadIfNeeded()
 			return chunk
 		}
 
 		// 缓冲区不足：向底层要一大块，再按请求语义切片。
 		while true {
+			let fetchStart = VNCClock.nowNanos()
 			let fetched = try await takeFetchedChunk()
+			diagnostics?.noteSocketRead(waitMillis: VNCClock.millis(since: fetchStart))
 			appendToBuffer(fetched)
 
 			if let chunk = takeBuffered(minimumLength: minimumLength, maximumLength: maximumLength) {
@@ -182,6 +190,8 @@ final class BufferedNetworkConnection: NetworkConnection {
 		let start = storage.index(storage.startIndex, offsetBy: storageOffset)
 		let end = storage.index(start, offsetBy: take)
 		let chunk = Data(storage[start..<end])
+
+		diagnostics?.noteBufferDepth(available - take)
 
 		storageOffset += take
 		if storageOffset >= Self.compactionThreshold || storageOffset >= storage.count {

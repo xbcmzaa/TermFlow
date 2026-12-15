@@ -98,6 +98,16 @@ public final class VNCConnection: NSObjectOrAnyObject {
 		(connection as? BufferedNetworkConnection)?.totalBytesRead ?? 0
 	}
 
+	/// 接收/解码链路遥测（TF-VNC-PERF-13 · Phase 1）。
+	///
+	/// 关键路径只做时间戳取值与定长环形缓冲写入；读取快照时才排序求分位。
+	public let diagnostics = VNCPipelineDiagnostics()
+
+	/// 接收/解码链路的实时快照（供性能面板与 5 秒日志使用）。
+	public var pipelineDiagnosticsSnapshot: VNCPipelineDiagnosticsSnapshot {
+		diagnostics.snapshot()
+	}
+
 	func noteFramebufferDecodeDuration(_ duration: TimeInterval,
 									   waitDuration: TimeInterval) {
 		let cpuDuration = max(0, duration - waitDuration)
@@ -170,6 +180,7 @@ public final class VNCConnection: NSObjectOrAnyObject {
         // 读缓冲包装：把「每个协议字段一次 NWConnection.receive 回调」收敛为按块读取，
         // 明显降低大分辨率画面（5K）下接收循环的调度开销（TF-VNC-PERF-02）。
         let connection = BufferedNetworkConnection(settings: connectionSettings)
+        connection.diagnostics = diagnostics
 #else
 		let connection = SocketNetworkConnection(settings: connectionSettings)
 #endif

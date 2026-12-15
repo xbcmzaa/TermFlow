@@ -161,6 +161,18 @@ public final class VNCCAFramebufferView: NSView, VNCFramebufferView {
     private var averageUpdateToRender: Double = 0
     private var coalescedUpdateCount: UInt64 = 0
     private var renderedFrameCount: UInt64 = 0
+
+    /// 渲染/呈现链路遥测（TF-VNC-PERF-13 · Phase 1）。
+    ///
+    /// 记录入队/出队、Drawable 等待、提交、GPU 完成与真正上屏的时间戳；
+    /// 全部通过非阻塞回调采集，不在渲染队列上等待 GPU。
+    public let diagnostics = VNCRenderDiagnostics()
+
+    /// 渲染/呈现链路的实时快照（含 P50/P95/P99 与队列深度）。
+    public var renderDiagnosticsSnapshot: VNCRenderDiagnosticsSnapshot {
+        diagnostics.snapshot()
+    }
+
     /// 两帧之间最多提交一次的最小间隔（秒）：按 120 Hz 上限做合并，避免无意义的重复提交。
     private static let minimumRenderInterval: CFAbsoluteTime = 1.0 / 120.0
 
@@ -988,6 +1000,8 @@ private extension VNCCAFramebufferView {
         isRenderQueued = true
         renderStateLock.unlock()
 
+        diagnostics.noteEnqueued()
+
         self.renderQueue.async { [weak self] in
             guard let self else { return }
 
@@ -997,6 +1011,8 @@ private extension VNCCAFramebufferView {
                 self.renderStateLock.lock()
                 self.isRenderQueued = false
                 self.renderStateLock.unlock()
+
+                self.diagnostics.noteDequeued()
 
                 // 合并节流：两次提交至少间隔 minimumRenderInterval，
                 // 期间到达的更新只会让 isRenderQueued 重新置位，最终渲染的一定是最新画面。
@@ -1038,6 +1054,8 @@ private extension VNCCAFramebufferView {
 
     func renderIOSurface(framebuffer: VNCFramebuffer?,
                          framebufferSize: CGSize) {
+        let renderStart = VNCClock.nowNanos()
+
         guard let metalLayer,
               let commandQueue,
               let framebuffer else {
@@ -1087,10 +1105,14 @@ private extension VNCCAFramebufferView {
             return
         }
 
+        // Drawable 获取可能阻塞（allowsNextDrawableTimeout = false），单独计量，
+        // 以便区分「GPU/合成器排队」与「提交 CPU 耗时」。
+        let drawableWaitStart = VNCClock.nowNanos()
         guard let drawable = metalLayer.nextDrawable(),
               let commandBuffer = commandQueue.makeCommandBuffer() else {
             return
         }
+        diagnostics.noteDrawableWait(millis: VNCClock.millis(since: drawableWaitStart))
 
         if let scaledRenderPipeline,
            let boundsSampler {
@@ -1138,8 +1160,23 @@ private extension VNCCAFramebufferView {
             blitEncoder.endEncoding()
         }
 
+        // 非阻塞采集：GPU 完成时间与真正上屏时间都在 Metal/CA 的回调线程上取，
+        // 不使用 waitUntilCompleted，避免把渲染队列卡在 GPU 上（TF-VNC-PERF-13）。
+        commandBuffer.addCompletedHandler { [weak self] buffer in
+            self?.diagnostics.noteGPUComplete(startTime: buffer.gpuStartTime,
+                                              endTime: buffer.gpuEndTime)
+        }
+        let commitHostTime = CACurrentMediaTime()
+        drawable.addPresentedHandler { [weak self] presented in
+            self?.diagnostics.notePresented(presentedTime: presented.presentedTime,
+                                            commitHostTime: commitHostTime)
+        }
+
         commandBuffer.present(drawable)
         commandBuffer.commit()
+
+        diagnostics.noteCommit()
+        diagnostics.noteRenderCPU(millis: VNCClock.millis(since: renderStart))
     }
 
     /// 全屏三角形 + 纹理采样：把远端 Framebuffer 的可见区域缩放到与窗口等大的 drawable。

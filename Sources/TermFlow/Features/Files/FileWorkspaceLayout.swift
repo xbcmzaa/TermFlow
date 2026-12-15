@@ -92,17 +92,19 @@ enum WorkspacePaneLayout: String, CaseIterable, Hashable, Sendable {
     }
 }
 
-/// 单栏文件视图模式（P8-B）：列表 / 图标 / 详细信息
+/// 单栏文件视图模式（P8-B；Phase 2 增加树形）
 enum PaneViewMode: String, CaseIterable, Codable, Hashable, Sendable {
     case list
     case icon
     case detail
+    case tree
 
     var label: String {
         switch self {
         case .list: return "列表"
         case .icon: return "图标"
         case .detail: return "详细信息"
+        case .tree: return "树形"
         }
     }
 
@@ -111,6 +113,7 @@ enum PaneViewMode: String, CaseIterable, Codable, Hashable, Sendable {
         case .list: return "list.bullet"
         case .icon: return "square.grid.2x2"
         case .detail: return "list.bullet.rectangle"
+        case .tree: return "list.bullet.indent"
         }
     }
 }
@@ -188,24 +191,84 @@ enum FileListDensity: String, CaseIterable, Codable, Hashable, Sendable {
     }
 }
 
+/// 单栏列宽（TF-SFTP-REDESIGN-01 Phase 2）：可拖动调整，随栏位偏好一起持久化。
+///
+/// 名称列恒为「剩余宽度」，因此只保存右侧固定列宽；越界值在 `clamp()` 内收敛，
+/// 避免历史记录里出现把名称列挤成 0 的宽度。
+struct FilePaneColumnWidths: Codable, Equatable, Sendable {
+    var kind: CGFloat = 72
+    var modified: CGFloat = 96
+    var size: CGFloat = 60
+    var permissions: CGFloat = 68
+    var owner: CGFloat = 92
+
+    static let minWidth: CGFloat = 44
+    static let maxWidth: CGFloat = 260
+
+    init() {}
+
+    static func clamp(_ value: CGFloat, min minimum: CGFloat = minWidth) -> CGFloat {
+        Swift.min(Swift.max(value, minimum), maxWidth)
+    }
+
+    /// 把任意宽度限制在合法区间（持久化数据可能来自旧版本或被手工改动）
+    func clamped() -> FilePaneColumnWidths {
+        var copy = self
+        copy.kind = Self.clamp(kind)
+        copy.modified = Self.clamp(modified)
+        copy.size = Self.clamp(size, min: 52)
+        copy.permissions = Self.clamp(permissions, min: 60)
+        copy.owner = Self.clamp(owner)
+        return copy
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case kind, modified, size, permissions, owner
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        kind = Self.clamp(try container.decodeIfPresent(CGFloat.self, forKey: .kind) ?? 72)
+        modified = Self.clamp(try container.decodeIfPresent(CGFloat.self, forKey: .modified) ?? 96)
+        size = Self.clamp(try container.decodeIfPresent(CGFloat.self, forKey: .size) ?? 60, min: 52)
+        permissions = Self.clamp(try container.decodeIfPresent(CGFloat.self, forKey: .permissions) ?? 68, min: 60)
+        owner = Self.clamp(try container.decodeIfPresent(CGFloat.self, forKey: .owner) ?? 92)
+    }
+}
+
 /// 单栏列可见性：名称常驻，其余列可关闭（详细模式生效）。
 struct FilePaneColumns: Codable, Equatable, Sendable {
     var showsSize = true
     var showsModified = true
     var showsPermissions = true
+    /// 类型列（Phase 2）：按扩展名/语言显示「种类」，与列表排序键一致。
+    /// 表格化改造后默认展示（与截图一致：名称 | 修改日期 | 类型 | 大小）。
+    var showsKind = true
+    /// 所有者列（Phase 2）：远程 SFTP longname 不含结构化 owner 时不展示
+    var showsOwner = false
+    var widths = FilePaneColumnWidths()
 
     init(showsSize: Bool = true,
          showsModified: Bool = true,
-         showsPermissions: Bool = true) {
+         showsPermissions: Bool = true,
+         showsKind: Bool = true,
+         showsOwner: Bool = false,
+         widths: FilePaneColumnWidths = FilePaneColumnWidths()) {
         self.showsSize = showsSize
         self.showsModified = showsModified
         self.showsPermissions = showsPermissions
+        self.showsKind = showsKind
+        self.showsOwner = showsOwner
+        self.widths = widths
     }
 
     private enum CodingKeys: String, CodingKey {
         case showsSize
         case showsModified
         case showsPermissions
+        case showsKind
+        case showsOwner
+        case widths
     }
 
     init(from decoder: Decoder) throws {
@@ -213,6 +276,10 @@ struct FilePaneColumns: Codable, Equatable, Sendable {
         showsSize = try container.decodeIfPresent(Bool.self, forKey: .showsSize) ?? true
         showsModified = try container.decodeIfPresent(Bool.self, forKey: .showsModified) ?? true
         showsPermissions = try container.decodeIfPresent(Bool.self, forKey: .showsPermissions) ?? true
+        showsKind = try container.decodeIfPresent(Bool.self, forKey: .showsKind) ?? true
+        showsOwner = try container.decodeIfPresent(Bool.self, forKey: .showsOwner) ?? false
+        widths = (try container.decodeIfPresent(FilePaneColumnWidths.self, forKey: .widths))?.clamped()
+            ?? FilePaneColumnWidths()
     }
 }
 

@@ -1,0 +1,130 @@
+name: TermFlow Release (Sparkle EdDSA)
+
+# TF-AUTO-UPDATE-01
+# 目标：复用现有「本地打包 + GitHub Releases」流程，只在 CI 中补齐构建产物、
+# Sparkle 更新 ZIP、EdDSA 签名与 Appcast，不改变发布渠道，也不自动发布正式 Release。
+#
+# 安全约束：
+#  - 私钥只来自 GitHub Actions Secrets（SPARKLE_EDDSA_PRIVATE_KEY），仅注入临时 Keychain，
+#    构建结束后删除；日志里绝不打印私钥内容。
+#  - 默认只上传 workflow artifact；publish_draft=true 时也只创建 draft Release，
+#    正式发布必须由维护者在 GitHub 页面手动点击 Publish。
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本号（CFBundleShortVersionString，例如 0.42.0）"
+        required: true
+        type: string
+      build_number:
+        description: "构建号（CFBundleVersion，必须大于线上版本，例如 306）"
+        required: true
+        type: string
+      publish_draft:
+        description: "是否创建 draft Release（不会自动公开）"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: termflow-release-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # 本项目要求 Swift 6.2 / Xcode 27；若组织内使用自托管 Runner，可改为 self-hosted。
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust targets (IronRDP universal)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Build IronRDP core
+        run: Scripts/build-ironrdp.sh release
+
+      - name: Resolve Swift packages (Sparkle 2)
+        run: swift package resolve
+
+      - name: Prepare EdDSA key file (never printed)
+        env:
+          SPARKLE_EDDSA_PRIVATE_KEY: ${{ secrets.SPARKLE_EDDSA_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SPARKLE_EDDSA_PRIVATE_KEY:-}" ]; then
+            echo "::error::缺少 Secrets.SPARKLE_EDDSA_PRIVATE_KEY（generate_keys -x 导出的私钥内容）"
+            exit 1
+          fi
+          KEYFILE="$RUNNER_TEMP/termflow-ed25519.key"
+          printf '%s' "$SPARKLE_EDDSA_PRIVATE_KEY" > "$KEYFILE"
+          chmod 600 "$KEYFILE"
+          echo "SPARKLE_ED_KEY_FILE=$KEYFILE" >> "$GITHUB_ENV"
+          # 公钥不是秘密：用于生成前校验 App 包内 SUPublicEDKey 是否匹配
+          echo "SPARKLE_EXPECTED_PUBLIC_KEY=C/NjjuZzGsKYN6ROCwNSAVqVKTtp6w5HPQF1UwtginM=" >> "$GITHUB_ENV"
+          echo "✅ EdDSA 私钥已写入 RUNNER_TEMP 临时文件（600，不进入仓库与日志）"
+
+      - name: Package (arm64 + x86_64 DMG / universal update ZIP)
+        env:
+          TERMFLOW_VERSION: ${{ inputs.version }}
+          TERMFLOW_BUILD_NUMBER: ${{ inputs.build_number }}
+        run: Scripts/package-app.sh release all
+
+      - name: Generate Appcast (EdDSA signatures via --ed-key-file)
+        run: Scripts/generate-appcast.sh
+
+      - name: Verify packaged signatures and update metadata
+        run: |
+          set -euo pipefail
+          APP="build/.app-arm64/TermFlow.app"
+          codesign --verify --deep --strict "$APP"
+          echo "▸ 包内更新配置"
+          /usr/libexec/PlistBuddy -c 'Print :SUFeedURL' "$APP/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' "$APP/Contents/Info.plist"
+          echo "▸ Appcast"
+          cat build/updates/appcast.xml
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: TermFlow-${{ inputs.version }}-${{ inputs.build_number }}
+          if-no-files-found: error
+          path: |
+            build/TermFlow-*.dmg
+            build/updates/*.zip
+            build/updates/appcast.xml
+            build/updates/*.md
+
+      - name: Create draft release (manual publish required)
+        if: ${{ inputs.publish_draft }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="v${{ inputs.version }}"
+          NOTES="$(ls build/updates/*.md | head -1)"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" build/TermFlow-*.dmg build/updates/*.zip build/updates/appcast.xml --clobber
+            echo "已向既有 Release $TAG 追加资产（未改变发布状态）"
+          else
+            gh release create "$TAG" \
+              build/TermFlow-*.dmg \
+              build/updates/*.zip \
+              build/updates/appcast.xml \
+              --draft \
+              --title "TermFlow ${{ inputs.version }}" \
+              --notes-file "$NOTES"
+            echo "已创建 draft Release $TAG；确认无误后需在 GitHub 页面手动 Publish"
+          fi
+
+      - name: Cleanup temporary EdDSA key file
+        if: ${{ always() }}
+        run: |
+          rm -f "$RUNNER_TEMP/termflow-ed25519.key"
+          echo "临时私钥文件已删除"

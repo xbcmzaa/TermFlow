@@ -108,10 +108,17 @@ final class UpdateManager: NSObject, ObservableObject {
     /// 应用启动后调用一次。Sparkle 会在后台按 SUScheduledCheckInterval 调度检查，
     /// 不在启动路径上阻塞主界面，也不会在用户未确认时强制安装。
     func startIfNeeded() {
-        guard !started, isConfigured else { return }
+        guard !started else { return }
+        guard isConfigured else {
+            DiagnosticLog.debug(.app, event: "update.skipped",
+                                message: "未配置 SUFeedURL / SUPublicEDKey，跳过更新器启动")
+            return
+        }
         started = true
         makeController().startUpdater()
         refreshSettings()
+        DiagnosticLog.info(.app, event: "update.start",
+                           message: "启动 Sparkle 更新器（自动检查：\(automaticallyChecksForUpdates)）")
     }
 
     // MARK: - 用户操作
@@ -124,6 +131,7 @@ final class UpdateManager: NSObject, ObservableObject {
         }
         startIfNeeded()
         status = .checking
+        DiagnosticLog.info(.app, event: "update.manual_check", message: "用户手动检查更新")
         makeController().checkForUpdates(nil)
     }
 
@@ -176,6 +184,7 @@ extension UpdateManager: SPUUpdaterDelegate {
         let title = item.title
         Task { @MainActor [weak self] in
             self?.status = .updateAvailable(version: version, title: title)
+            DiagnosticLog.info(.app, event: "update.found", message: "发现新版本 \(version)")
         }
     }
 
@@ -184,6 +193,7 @@ extension UpdateManager: SPUUpdaterDelegate {
             guard let self else { return }
             self.status = .upToDate(checkedAt: self.lastCheckDate ?? Date())
             self.refreshSettings()
+            DiagnosticLog.info(.app, event: "update.up_to_date", message: "当前已是最新版本")
         }
     }
 

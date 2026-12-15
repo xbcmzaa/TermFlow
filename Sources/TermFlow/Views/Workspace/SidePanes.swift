@@ -704,13 +704,8 @@ struct SessionConfigRow: View {
     }
 
     private var protocolIcon: String {
-        switch config.proto {
-        case .ssh: return "terminal"
-        case .rdp: return "display"
-        case .vnc: return "rectangle.on.rectangle"
-        case .telnet: return "network"
-        case .serial: return "cable.connector"
-        }
+        // 显式指定目标系统时改用系统图标（TF-NETCATTY-02）
+        config.sessionIconSymbol
     }
 
     private var lastUsedText: String {

@@ -143,7 +143,9 @@ struct FileInspectorInfoTests {
 
         let info = try #require(FileInspectorInfo.local(url: fileURL))
         #expect(info.name == "readme.txt")
-        #expect(info.kindLabel == "TXT")
+        // TF-SFTP-REDESIGN-01 Phase 4：类型描述与列表「类型」列统一走 FileGlyphSpec
+        // （纯文本不再回显大写扩展名 "TXT"，而是「文本」）
+        #expect(info.kindLabel == "文本")
         #expect(info.size == 5)
         #expect(info.permissions == "rw-r-----")
         #expect(!info.isDirectory)
@@ -176,7 +178,8 @@ struct FileInspectorInfoTests {
                                 modificationDate: Date(timeIntervalSince1970: 1_700_000_000),
                                 absolutePath: "/srv/deploy.sh")
         let info = try #require(FileInspectorInfo.remote(entry, host: "root@192.0.2.252"))
-        #expect(info.kindLabel == "SH")
+        // 同为统一类型口径：.sh 解析为 Shell 语言
+        #expect(info.kindLabel == "Shell")
         #expect(info.permissions == "rw-r--r--")
         #expect(info.owner == nil, "SFTP v3 不提供结构化 owner，必须显示不可用")
         #expect(info.group == nil)

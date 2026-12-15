@@ -36,7 +36,8 @@ extension ZlibStream {
 		try stream.inflateReset()
 	}
 
-    func decompressedData(compressedData: Data) throws -> Data {
+    func decompressedData(compressedData: Data,
+						  reserveCapacity: Int = 0) throws -> Data {
 		let stream = self.stream
 		let flush = ZlibFlush.noFlush
 
@@ -45,8 +46,13 @@ extension ZlibStream {
 
 		var decompressedData = Data()
 
-		// TODO: What's the "perfect" buffer size?
-		let bufferSize: UInt = 1024 * 10 * 10
+		// 预分配：ZRLE 的 4K 全屏矩形约 33 MB，不预留容量会反复扩容拷贝。
+		if reserveCapacity > 0 {
+			decompressedData.reserveCapacity(reserveCapacity)
+		}
+
+		// 分块大小 100 KB → 1 MB，减少 append 次数
+		let bufferSize: UInt = 1024 * 1024
 		let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: .init(bufferSize))
 
 		defer {

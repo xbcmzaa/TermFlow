@@ -63,7 +63,10 @@ private extension VNCConnection {
 		guard !state.disconnectRequested,
               connection.isReady,
 			  let message = dequeueClientToServerMessage() else {
-			try await Task.sleep(seconds: 0.01)
+			// TF-VNC-PERF-08：空队列轮询间隔从 10ms 降到 2ms。
+			// 该循环同时承载鼠标/键盘事件与「下一帧请求」，10ms 会给每个往返
+			// 额外叠加最多 10ms 的固定延迟；2ms 对 CPU 的影响可以忽略。
+			try await Task.sleep(seconds: 0.002)
 
 			return
 		}

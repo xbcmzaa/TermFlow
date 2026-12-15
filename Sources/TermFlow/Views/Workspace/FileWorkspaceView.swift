@@ -70,29 +70,20 @@ struct FileWorkspaceView: View {
 
     // MARK: 头部
 
+    /// 头部（截图版）：主机名 + 远端徽标 + 两个紧凑刷新/打开按钮
     private var header: some View {
-        HStack(spacing: 4) {
-            VStack(alignment: .leading, spacing: 1) {
+        HStack(spacing: 8) {
+            if activeFilesSession != nil || activeTerminal != nil {
+                FilePaneTitleLabel(title: paneTitle, badge: "远端", badgeLeading: true)
+            } else {
                 Text("文件")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(TermFlowPalette.textPrimary)
-                if let files = activeFilesSession {
-                    Text("\(files.config.username)@\(files.config.host) · SFTP")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(TermFlowPalette.textSecondary)
-                } else if let term = activeTerminal {
-                    Text("\(term.config.username)@\(term.config.host) · OSC 7")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(TermFlowPalette.textSecondary)
-                } else {
-                    Text("未连接")
-                        .font(.system(size: 10))
-                        .foregroundStyle(TermFlowPalette.textTertiary)
-                }
             }
+
             Spacer(minLength: 4)
 
-            TermFlowIconButton(systemImage: "arrow.clockwise", size: .toolbar, help: "刷新当前目录") {
+            TermFlowIconButton(systemImage: "arrow.clockwise", size: .compact, help: "刷新当前目录") {
                 if let files = activeFilesSession {
                     files.refresh()
                     hint = "已刷新 \(files.currentPath)"
@@ -104,19 +95,25 @@ struct FileWorkspaceView: View {
 
             TermFlowIconButton(
                 systemImage: "arrow.left.arrow.right.square",
-                size: .toolbar,
-                help: "打开 SFTP 浏览器窗口（左本地 / 右远程）"
+                size: .compact,
+                help: "打开文件传输窗口（左本地 / 右远程）"
             ) {
                 if !onOpenSFTP() {
-                    hint = "先连接一台服务器，才能打开 SFTP 浏览器"
+                    hint = "先连接一台服务器，才能打开文件传输窗口"
                     dismissHintSoon()
                 }
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.top, 6)
-        .frame(height: 50)
+        .padding(.horizontal, 12)
+        .frame(height: 46)
         .overlay(alignment: .bottom) { Rectangle().fill(TermFlowPalette.divider).frame(height: 1) }
+    }
+
+    /// 标题文案：当前文件会话的服务器展示名（未连接时为「未连接」）
+    private var paneTitle: String {
+        if let files = activeFilesSession { return files.config.displayName }
+        if let term = activeTerminal { return term.config.displayName }
+        return "未连接"
     }
 
     // MARK: 无会话空态
@@ -196,6 +193,15 @@ struct FileWorkspaceView: View {
 // 关键：观察 session 自身的 @Published（entries/currentPath/listing/phase），
 // 目录加载与进入目录后无需刷新按钮即可更新。
 
+/// 文件面板宽度偏好：只用于决定次要列可见性
+private struct FilePaneWidthPreferenceKey: PreferenceKey {
+    static let defaultValue: CGFloat = .infinity
+
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = min(value, nextValue())
+    }
+}
+
 private struct FileSessionContent: View {
     @ObservedObject var session: SFTPSession
     let terminalPath: String?
@@ -209,7 +215,10 @@ private struct FileSessionContent: View {
     @ObservedObject private var settings = TerminalSettings.shared
 
     @State private var selection = Set<String>()
-    @State private var isMultiSelect = false
+    /// 药丸路径是否处于输入态
+    @State private var pathEditing = false
+    /// 本面板的导航历史（返回/前进；只在成功列举后推进）
+    @State private var history = FileNavigationHistory()
     @State private var showsHiddenFiles = true
     @State private var newFolderText = ""
     @State private var newFolderPresented = false
@@ -218,6 +227,13 @@ private struct FileSessionContent: View {
     @State private var newItemParent: String?
     @State private var renameText = ""
     @State private var propertiesEntry: RemoteEntry?
+
+    /// 面板实测宽度：决定次要列是否显示（统一走 FilePaneMetrics 断点）
+    @State private var paneWidth: CGFloat = .infinity
+
+    private var showsDateColumn: Bool { paneWidth >= FilePaneMetrics.dateColumnMinWidth }
+    private var showsKindColumn: Bool { paneWidth >= FilePaneMetrics.kindColumnMinWidth }
+    private var showsSizeColumn: Bool { paneWidth >= FilePaneMetrics.sizeColumnMinWidth }
 
     private var displayPath: String? {
         if session.phase == .connected { return session.currentPath }
@@ -246,9 +262,11 @@ private struct FileSessionContent: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            pathBar
-            actionBar
+            toolbar
             if let hint { hintBar(hint) }
+            if session.phase == .connected {
+                columnHeader
+            }
             tree
         }
         .alert("新建文件夹", isPresented: $newFolderPresented) {
@@ -283,167 +301,188 @@ private struct FileSessionContent: View {
                                 currentPath: session.currentPath,
                                 onClose: { propertiesEntry = nil })
         }
-    }
-
-    // MARK: 路径栏（面包屑：层级可点，右侧复制）
-
-    private var pathBar: some View {
-        HStack(spacing: 4) {
-            HStack(spacing: 2) {
-                if session.phase == .connected {
-                    Button {
-                        selection.removeAll()
-                        session.list(".")
-                    } label: {
-                        Image(systemName: "house")
-                            .font(.system(size: 10))
-                            .foregroundStyle(TermFlowPalette.accent)
-                            .frame(width: 16, height: 16)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .clickableCursor()
-                    .help("回到主目录")
-
-                    if breadcrumbSegments.count > 3 {
-                        Text("…")
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(TermFlowPalette.textTertiary)
-                    }
-                    ForEach(Array(breadcrumbSegments.suffix(3).enumerated()), id: \.offset) { _, segment in
-                        Text("/")
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(TermFlowPalette.textTertiary.opacity(0.7))
-                        Button {
-                            selection.removeAll()
-                            session.list(segment.path)
-                        } label: {
-                            Text(segment.label)
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundStyle(TermFlowPalette.textPrimary)
-                                .lineLimit(1)
-                                .padding(.horizontal, 2)
-                                .frame(height: 16)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .clickableCursor()
-                        .help(segment.path)
-                    }
-                } else {
-                    Text(displayPath ?? "—")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(TermFlowPalette.textTertiary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-
-                Spacer(minLength: 2)
-
-                if session.listing { ProgressView().controlSize(.mini) }
-
-                if let path = displayPath {
-                    Button {
-                        copyToPasteboard(path, what: "路径")
-                    } label: {
-                        Image(systemName: "doc.on.doc")
-                            .font(.system(size: 10))
-                            .frame(width: 16, height: 16)
-                            .termFlowIconHover(cornerRadius: 3)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .clickableCursor()
-                    .help("复制当前路径")
-                }
-            }
-            .padding(.horizontal, 6)
-            .frame(height: 24)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .fill(TermFlowPalette.accent.opacity(0.06))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .strokeBorder(TermFlowPalette.divider, lineWidth: 0.5)
-            )
+        .onAppear { history.visit(session.currentPath) }
+        // 历史只在「成功列举后路径变化」时推进（SFTPSession.list 失败不改 currentPath）
+        .onChange(of: session.currentPath) { _, new in
+            history.visit(new)
+            selection.removeAll()
         }
-        .padding(.horizontal, 8)
-        .frame(height: 32)
-        .background(TermFlowPalette.panelSubBackground)
-        .overlay(alignment: .bottom) { Rectangle().fill(TermFlowPalette.divider).frame(height: 1) }
-        .contextMenu {
-            if let path = displayPath {
-                Button {
-                    copyToPasteboard(path, what: "路径")
-                } label: {
-                    Label("复制路径", systemImage: "arrow.triangle.2.circlepath")
-                }
+        // 只测宽、不参与布局：用于窄面板自动收起次要列
+        .background(
+            GeometryReader { proxy in
+                Color.clear
+                    .preference(key: FilePaneWidthPreferenceKey.self, value: proxy.size.width)
             }
-            Button {
-                if !onOpenSFTP() { showHint("先连接一台服务器") }
-            } label: {
-                Label("在 SFTP 浏览器中打开", systemImage: "arrow.left.arrow.right.square")
-            }
+        )
+        .onPreferenceChange(FilePaneWidthPreferenceKey.self) { width in
+            if abs(width - paneWidth) > 0.5 { paneWidth = width }
         }
     }
 
-    // MARK: 功能栏（新建文件夹 / 上传 / 多选 / 下载 / 重命名 / 隐藏点文件）
+    // MARK: 工具栏（截图版：圆形导航 + 药丸路径 + 蓝色跳转）
 
-    private var actionBar: some View {
-        HStack(spacing: 2) {
-            FileToolbarIcon(systemImage: "folder.badge.plus", help: "新建文件夹") {
+    private var toolbar: some View {
+        FilePaneToolbar(
+            path: displayPath ?? session.currentPath,
+            pathEditing: $pathEditing,
+            validate: { input in input.hasPrefix("/") ? nil : "远程路径须以 / 开头" },
+            onSubmit: { input in
+                selection.removeAll()
+                session.list(input)
+            },
+            ancestors: parentPaths,
+            quickLocations: FileQuickLocations.remote(),
+            canGoBack: history.canGoBack,
+            canGoForward: history.canGoForward,
+            isBusy: session.listing,
+            onBack: {
+                if let target = history.backTarget() {
+                    selection.removeAll()
+                    session.list(target)
+                }
+            },
+            onForward: {
+                if let target = history.forwardTarget() {
+                    selection.removeAll()
+                    session.list(target)
+                }
+            },
+            onRefresh: { session.refresh() },
+            onNewFolder: {
                 newItemParent = nil
                 newFolderText = ""
                 newFolderPresented = true
             }
-            FileToolbarIcon(systemImage: "square.and.arrow.up", help: "上传文件（目录递归）") {
-                pickAndUpload()
-            }
-
-            toolbarDivider
-
-            FileToolbarIcon(systemImage: "checklist",
-                            isActive: isMultiSelect,
-                            help: isMultiSelect ? "退出多选" : "多选（勾选后可批量下载）") {
-                isMultiSelect.toggle()
-                if !isMultiSelect { selection.removeAll() }
-            }
-            FileToolbarIcon(systemImage: "square.and.arrow.down",
-                            help: selection.isEmpty ? "先勾选要下载的条目" : "下载选中条目（目录递归）") {
-                pickAndDownload()
-            }
-            .disabled(selection.isEmpty)
-            FileToolbarIcon(systemImage: "pencil",
-                            help: selection.count == 1 ? "重命名选中条目" : "选中 1 个条目后可重命名") {
-                renameSelected()
-            }
-            .disabled(selection.count != 1)
-
-            Spacer(minLength: 2)
-
-            Text("\(visibleEntries.count)")
-                .font(.system(size: 9, weight: .medium, design: .monospaced))
-                .foregroundStyle(TermFlowPalette.textTertiary)
-                .padding(.trailing, 2)
-
-            FileToolbarIcon(systemImage: showsHiddenFiles ? "eye" : "eye.slash",
-                            help: showsHiddenFiles ? "隐藏点文件" : "显示点文件（. 开头）") {
-                showsHiddenFiles.toggle()
-            }
+        ) {
+            overflowMenu
         }
-        .padding(.horizontal, 6)
-        .frame(height: 28)
-        .background(TermFlowPalette.panelBackground)
-        .overlay(alignment: .bottom) { Rectangle().fill(TermFlowPalette.divider).frame(height: 1) }
+        .overlay(alignment: .bottom) { Rectangle().fill(TermFlowPalette.divider).frame(height: 0.5) }
     }
 
-    private var toolbarDivider: some View {
-        Rectangle()
-            .fill(TermFlowPalette.divider)
-            .frame(width: 1, height: 13)
-            .padding(.horizontal, 3)
+    /// 截图之外的入口收在这里（上传 / 下载选中 / 重命名 / 显示点文件 / 打开文件传输窗口）
+    private var overflowMenu: some View {
+        Menu {
+            // 窄面板下导航圆钮会收起，这里始终保留同等能力
+            Section("导航") {
+                Button("上一级") {
+                    selection.removeAll()
+                    session.list((session.currentPath as NSString).deletingLastPathComponent)
+                }
+                .disabled(session.currentPath == "/" || session.currentPath.isEmpty)
+                Button("前进") {
+                    if let target = history.forwardTarget() {
+                        selection.removeAll()
+                        session.list(target)
+                    }
+                }
+                .disabled(!history.canGoForward)
+                Button("刷新") { session.refresh() }
+                Button("新建文件夹…") {
+                    newItemParent = nil
+                    newFolderText = ""
+                    newFolderPresented = true
+                }
+            }
+            Section("操作") {
+                Button("上传文件/目录…") { pickAndUpload() }
+                Button("下载选中条目…") { pickAndDownload() }
+                    .disabled(selection.isEmpty)
+                Button("重命名选中条目…") { renameSelected() }
+                    .disabled(selection.count != 1)
+            }
+            Section("显示") {
+                Text("\(visibleEntries.count) 个条目")
+                Button(showsHiddenFiles ? "隐藏点文件" : "显示点文件") { showsHiddenFiles.toggle() }
+            }
+            Section {
+                if let path = displayPath {
+                    Button("复制当前路径") { copyToPasteboard(path, what: "路径") }
+                }
+                Button("在文件传输窗口中打开") {
+                    if !onOpenSFTP() { showHint("先连接一台服务器") }
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: TermFlowControlTokens.iconInline))
+                .frame(width: TermFlowControlTokens.hitCompact, height: TermFlowControlTokens.hitCompact)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .menuIndicator(.hidden)
+        .clickableCursor()
+        .help("更多操作")
+    }
+
+    /// 药丸路径右键可直达的上级路径（由浅到深，含根目录）
+    private var parentPaths: [String] {
+        FileBreadcrumb
+            .components(of: session.currentPath)
+            .dropLast()
+            .map(\.path)
+    }
+
+    /// 表头全选框状态：当前可见条目是否都已选中
+    private var allSelected: Bool {
+        !visibleEntries.isEmpty && visibleEntries.allSatisfy { selection.contains($0.id) }
+    }
+
+    private func toggleSelectAll() {
+        if allSelected {
+            selection.removeAll()
+        } else {
+            selection = Set(visibleEntries.map(\.id))
+        }
+    }
+
+    // MARK: 列头（截图版：名称 | 修改日期 | 类型 | 大小）
+
+    private static let modifiedWidth: CGFloat = 96
+    private static let kindWidth: CGFloat = 72
+    private static let sizeWidth: CGFloat = 60
+    private static let selectionWidth: CGFloat = 16
+
+    private var columnHeader: some View {
+        HStack(spacing: 6) {
+            Button {
+                toggleSelectAll()
+            } label: {
+                Image(systemName: allSelected ? "checkmark.square.fill" : "square")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(allSelected ? TermFlowPalette.accent : TermFlowPalette.textTertiary)
+                    .frame(width: Self.selectionWidth)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .clickableCursor()
+            .help(allSelected ? "取消全选" : "全选当前列表")
+            // 与文件行图标同宽的空位：保证表头与行的「名称」列起点一致
+            Color.clear.frame(width: 16, height: 1)
+            // 名称
+            Text("名称")
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if showsDateColumn {
+                Text("修改日期")
+                    .frame(width: Self.modifiedWidth, alignment: .leading)
+            }
+            if showsKindColumn {
+                Text("类型")
+                    .frame(width: Self.kindWidth, alignment: .leading)
+            }
+            if showsSizeColumn {
+                Text("大小")
+                    .frame(width: Self.sizeWidth, alignment: .trailing)
+            }
+        }
+        .font(.system(size: 10.5))
+        .foregroundStyle(TermFlowPalette.textSecondary)
+        .padding(.horizontal, 10)
+        .frame(height: 26)
+        .background(TermFlowPalette.panelSubBackground)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(TermFlowPalette.divider).frame(height: 0.5)
+        }
     }
 
 
@@ -480,42 +519,54 @@ private struct FileSessionContent: View {
 
     private func entryRow(_ entry: RemoteEntry) -> some View {
         let isSelected = selection.contains(entry.id)
-        return HStack(spacing: 5) {
-            if isMultiSelect {
+        return HStack(spacing: 6) {
+            // 选择框（截图版）：与列头方框对齐，点击只切换这一条
+            Button {
+                toggleSelection(entry.id)
+            } label: {
                 Image(systemName: isSelected ? "checkmark.square.fill" : "square")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(isSelected ? TermFlowPalette.accent : TermFlowPalette.textTertiary)
-                    .frame(width: 13)
-            }
-            // 层级箭头：单击即展开进入该文件夹（文件行留空对齐）
-            Button {
-                guard entry.isDirectory else { return }
-                selection.removeAll()
-                session.enter(entry)
-            } label: {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 8, weight: .semibold))
-                    .foregroundStyle(TermFlowPalette.textTertiary.opacity(0.65))
-                    .frame(width: 12, height: 16)
+                    .frame(width: Self.selectionWidth)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .clickableCursor()
-            .opacity(entry.isDirectory ? 1 : 0)
-            .disabled(!entry.isDirectory)
-            Image(systemName: entry.isDirectory ? "folder.fill" : (entry.isSymlink ? "arrow.turn.up.right" : "doc"))
-                .font(.system(size: 11))
-                .foregroundStyle(entry.isDirectory ? TermFlowPalette.accent : TermFlowPalette.textSecondary)
+
+            FileGlyph(name: entry.name,
+                      isDirectory: entry.isDirectory,
+                      isSymlink: entry.isSymlink,
+                      size: 11)
                 .frame(width: 16)
             Text(entry.name)
                 .font(.system(size: 11))
                 .foregroundStyle(TermFlowPalette.textPrimary)
                 .lineLimit(1)
-            Spacer(minLength: 0)
-            if !entry.isDirectory {
-                Text(entry.sizeLabel)
-                    .font(.system(size: 9, design: .monospaced))
+                .truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if showsDateColumn {
+                Text(FilePaneFormatting.modifiedDateLabel(entry.modificationDate))
+                    .font(.system(size: 9.5))
                     .foregroundStyle(TermFlowPalette.textTertiary)
+                    .lineLimit(1)
+                    .frame(width: Self.modifiedWidth, alignment: .leading)
+            }
+            if showsKindColumn {
+                Text(FilePaneFormatting.kindLabel(name: entry.name,
+                                                  isDirectory: entry.isDirectory,
+                                                  isSymlink: entry.isSymlink))
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(width: Self.kindWidth, alignment: .leading)
+            }
+            if showsSizeColumn {
+                Text(entry.sizeLabel)
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                    .lineLimit(1)
+                    .frame(width: Self.sizeWidth, alignment: .trailing)
             }
         }
         .padding(.horizontal, 10)
@@ -525,16 +576,12 @@ private struct FileSessionContent: View {
         .contentShape(Rectangle())
         // 双击在前、单击在后：单击只选中，双击才进入目录
         .onTapGesture(count: 2) {
-            guard !isMultiSelect, entry.isDirectory else { return }
+            guard entry.isDirectory else { return }
             selection.removeAll()
             session.enter(entry)
         }
         .onTapGesture {
-            if isMultiSelect {
-                toggleSelection(entry.id)
-            } else {
-                selection = [entry.id]
-            }
+            selection = [entry.id]
         }
         .clickableCursor()
         .contextMenu { entryMenu(entry) }
@@ -718,7 +765,6 @@ private struct FileSessionContent: View {
             if retry {
                 Button("重试", action: onRetry)
                     .buttonStyle(TermFlowPageButtonStyle(kind: .standard)).clickableCursor()
-                    .controlSize(.regular)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -741,35 +787,4 @@ private struct FileSessionContent: View {
     }
 }
 
-// MARK: - 文件功能栏图标按钮（窄面板精致版：统一 24×22 点击区 + 悬停/激活底）
-
-private struct FileToolbarIcon: View {
-    let systemImage: String
-    var isActive = false
-    var help: String
-    var action: () -> Void
-
-    @State private var hovering = false
-    @Environment(\.isEnabled) private var isEnabled
-
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: systemImage)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(isActive ? TermFlowPalette.accent : TermFlowPalette.textSecondary)
-                .frame(width: 24, height: 22)
-                .background(
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .fill(isActive
-                              ? TermFlowPalette.accent.opacity(0.12)
-                              : (hovering && isEnabled ? TermFlowPalette.rowHover : Color.clear))
-                )
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .clickableCursor()
-        .onHover { hovering = $0 }
-        .opacity(isEnabled ? 1 : 0.35)
-        .help(help)
-    }
-}
+// MARK: - 功能栏入口已并入截图版工具栏（见 FileSessionContent.toolbar / overflowMenu）

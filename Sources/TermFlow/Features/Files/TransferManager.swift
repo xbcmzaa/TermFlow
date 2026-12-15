@@ -678,6 +678,38 @@ final class TransferManager: ObservableObject {
         refreshHistory()
     }
 
+    /// 清除某作用域内的终态任务（底栏「清除完成任务」按工作区处理，不影响其他工作区）
+    /// - Returns: 删除条数
+    @discardableResult
+    func clearFinished(scope: TransferScope, workspaceID: String?) -> Int {
+        let targets = allJobs.filter { $0.isTerminal && $0.matches(scope: scope, workspaceID: workspaceID) }
+        guard !targets.isEmpty else { return 0 }
+        let ids = Set(targets.map(\.id))
+        for job in targets where job.tempPath != nil {
+            discardTemp(of: job.id)
+        }
+        allJobs.removeAll { ids.contains($0.id) }
+        for id in ids { repository?.delete(id: id) }
+        publish(force: true)
+        refreshHistory()
+        return ids.count
+    }
+
+    /// 移除单条终态任务（底栏垃圾桶）。进行中的任务不在这里处理——必须先取消。
+    /// - Returns: 是否真的移除
+    @discardableResult
+    func removeJob(_ id: UUID) -> Bool {
+        guard let index = index(of: id), allJobs[index].isTerminal else { return false }
+        if allJobs[index].tempPath != nil {
+            discardTemp(of: id)
+        }
+        allJobs.remove(at: index)
+        repository?.delete(id: id)
+        publish(force: true)
+        refreshHistory()
+        return true
+    }
+
     func jobs(for sessionID: UUID) -> [TransferJob] {
         allJobs.filter { $0.sessionID == sessionID }
     }

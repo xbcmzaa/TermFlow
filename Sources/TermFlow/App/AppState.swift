@@ -62,14 +62,21 @@ enum OpenTab: Identifiable {
         }
     }
 
-    /// 一级标签行图标（终端/文件用默认图）
+    /// 一级标签行图标（终端/文件用默认图；显式指定目标系统后改用系统图标）
     var systemImage: String? {
         switch self {
-        case .rdp: return "display"
-        case .vnc: return "rectangle.on.rectangle"
-        case .telnet: return "network"
-        case .serial: return "cable.connector"
-        case .terminal, .files: return nil
+        case .rdp(let s):
+            return s.config.sessionIconSymbol
+        case .vnc(let s):
+            return s.config.sessionIconSymbol
+        case .terminal(let s):
+            return s.config.targetPlatform == .auto ? nil : s.config.sessionIconSymbol
+        case .files(let s):
+            return s.config.targetPlatform == .auto ? nil : s.config.sessionIconSymbol
+        case .telnet:
+            return "network"
+        case .serial:
+            return "cable.connector"
         }
     }
 }
@@ -181,6 +188,9 @@ final class AppState: ObservableObject {
          aiAssistant: AIAssistantStore? = nil,
          aiOps: AIOpsCoordinator? = nil) {
         DiagnosticLog.appLaunch()
+        // TF-AUTO-UPDATE-01：应用一启动就交给 Sparkle 在后台调度检查，不依赖任何窗口出现，
+        // 也不阻塞主界面；开发构建（无 SUFeedURL/SUPublicEDKey）会直接跳过。
+        UpdateManager.shared.startIfNeeded()
         self.store = store
         self.knownHosts = knownHosts
         self.secretVault = secretVault
@@ -488,7 +498,7 @@ final class AppState: ObservableObject {
         if password.isEmpty {
             guard let typed = SessionPasswordPrompt.ask(
                 title: "VNC 认证",
-                message: "请输入 \(config.host) 的 VNC 密码",
+                message: "请输入 \(config.host) 的密码（macOS 屏幕共享通常要该账户的登录密码，用户名取自会话配置）",
                 confirmTitle: "连接"
             ) else { return }
             password = typed
@@ -522,6 +532,12 @@ final class AppState: ObservableObject {
         model.onResolutionPolicyChange = { [weak self] policy in
             self?.persistSession(id: model.config.id) { config in
                 config.protoSettings.vncResolutionPolicy = policy
+            }
+        }
+        // 画质运行时切换（工具栏）：写回协议配置，下次建连沿用
+        model.onQualityChange = { [weak self] quality in
+            self?.persistSession(id: model.config.id) { config in
+                config.protoSettings.quality = quality
             }
         }
         // D5：文件传输（SFTP）关联回写；与 SSH 配置同一存储，不复制凭证

@@ -35,6 +35,8 @@ struct RDPWorkspaceView: View {
     @State private var showDisplayPanel = false
     @State private var customWidthText = ""
     @State private var customHeightText = ""
+    /// 分辨率滑轨当前停留的预设档位（拖动时只回显，松手/键盘调节后下发）
+    @State private var resolutionSliderIndex: Double = 0
     // 顶部工具栏弹出面板（遥测 / 共享文件夹 / 剪贴板 / 设置 / 发送按键）
     @State private var showTelemetryPanel = false
     @State private var showDrivePanel = false
@@ -956,15 +958,10 @@ struct RDPWorkspaceView: View {
         let shares = configuredDriveShares
         return VStack(alignment: .leading, spacing: 12) {
             RDPPopoverHeader("共享文件夹 (RDPDR)", systemImage: "laptopcomputer") {
-                Button {
+                // 页面按钮基准（29pt / 13pt / 11pt 内边距 / 7.5 圆角 / 图标间距 5.5）
+                TermFlowSecondaryButton("添加文件夹", systemImage: "folder.badge.plus") {
                     addDriveShare()
-                } label: {
-                    Label("添加文件夹", systemImage: "folder.badge.plus")
-                        .font(.system(size: 11))
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .clickableCursor()
             }
 
             RDPPopoverSectionTitle("已挂载文件夹")
@@ -1026,10 +1023,7 @@ struct RDPWorkspaceView: View {
                         .font(.system(size: 10))
                         .foregroundStyle(TermFlowPalette.statusWarn)
                     Spacer(minLength: 8)
-                    Button("重新连接") { reconnectToApplyDriveChanges() }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .clickableCursor()
+                    TermFlowPrimaryButton("重新连接") { reconnectToApplyDriveChanges() }
                 }
             } else if let driveActionNotice {
                 RDPPopoverFooter(text: driveActionNotice)
@@ -1202,12 +1196,9 @@ struct RDPWorkspaceView: View {
             RDPPopoverSectionTitle("RDP 文件剪贴板")
             RDPPopoverGroup {
                 RDPPopoverControlRow("选择本地文件发送", systemImage: "doc.badge.plus") {
-                    Button("选择…") {
+                    TermFlowSecondaryButton("选择…") {
                         pickLocalFilesToSend()
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .clickableCursor()
                 }
             }
 
@@ -1657,42 +1648,35 @@ struct RDPWorkspaceView: View {
                                     systemImage: $0.icon)
                 },
                 selection: displayChoiceBinding)
-            RDPPopoverFooter(text: "动态自适应跟随窗口与 Retina；其余模式只改变本地呈现，"
-                             + "不重设远端分辨率。")
 
             Divider()
 
             RDPPopoverSectionTitle("分辨率")
             RDPPopoverGroup {
-                LazyVGrid(columns: [
-                    GridItem(.flexible(), spacing: 6),
-                    GridItem(.flexible(), spacing: 6)
-                ], spacing: 6) {
-                    ForEach(Self.resolutionPresets, id: \.width) { preset in
-                        Button("\(preset.width)×\(preset.height)") {
-                            applyResolutionPreset(width: preset.width, height: preset.height)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(engine.displayMode == .multi)
-                    }
-                }
+                TermFlowSlider(value: resolutionSliderIndexBinding,
+                               in: 0...Double(Self.resolutionPresets.count - 1),
+                               step: 1,
+                               label: "分辨率",
+                               showsStepMarkers: true,
+                               onEditingChanged: { editing in
+                                   guard !editing else { return }
+                                   applyResolutionPreset(at: Int(resolutionSliderIndex.rounded()))
+                               },
+                               valueText: { value in
+                                   let preset = Self.resolutionPreset(at: Int(value.rounded()))
+                                   return "\(preset.width) × \(preset.height)"
+                               })
+                    .disabled(engine.displayMode == .multi)
                 HStack(spacing: 6) {
-                    TextField("宽", text: $customWidthText)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 72)
+                    TermFlowTextField("宽", text: $customWidthText, width: 72, monospaced: true)
                     Text("×").foregroundStyle(TermFlowPalette.textSecondary)
-                    TextField("高", text: $customHeightText)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 72)
+                    TermFlowTextField("高", text: $customHeightText, width: 72, monospaced: true)
                     Spacer(minLength: 4)
-                    Button("应用") {
+                    TermFlowSecondaryButton("应用") {
                         if let width = Int(customWidthText), let height = Int(customHeightText) {
                             applyResolutionPreset(width: width, height: height)
                         }
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
                     .disabled(!customResolutionValid || engine.displayMode == .multi)
                 }
             }
@@ -1722,10 +1706,6 @@ struct RDPWorkspaceView: View {
                 selection: dynamicQualityBinding)
             .disabled(displayChoice != .dynamic)
             .help("仅动态自适应生效：限制远端长边后本地等比放大，降低带宽与 GPU 负载")
-            RDPPopoverFooter(text: "自动 = 当前显示器 Retina 倍率（当前 \(Int(displayScale * 100))%）；"
-                             + (displayChoice == .dynamic
-                                ? "原生跟随窗口与 Retina；平衡/流畅限制远端长边，清晰度下降但更省带宽。"
-                                : "固定模式下窗口尺寸与缩放只影响本地呈现。"))
 
             Divider()
 
@@ -1738,31 +1718,70 @@ struct RDPWorkspaceView: View {
                 segments: monitorSegments(screenCount: screenCount,
                                           multiAvailable: multiAvailable),
                 selection: monitorChoiceBinding)
+            .help("多屏需要至少 2 台 Mac 显示器且 DisplayControl 通道可用。")
             if engine.displayMode == .multi {
-                Button("刷新布局") {
+                TermFlowSecondaryButton("刷新布局") {
                     _ = engine.refreshMultiMonitorLayout(primaryID: windowScreenID)
                 }
-                .buttonStyle(.borderless)
-                .controlSize(.small)
             }
             Text(displayStatusText)
                 .font(.system(size: 10))
                 .foregroundStyle(displayStatusColor)
-                .fixedSize(horizontal: false, vertical: true)
-                .help(displayPreviewText)
-            if !multiAvailable {
-                RDPPopoverFooter(text: "多屏需要至少 2 台 Mac 显示器且 DisplayControl 通道可用。")
-            }
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .help(displayStatusText + "\n" + displayPreviewText)
         }
         .modifier(RDPPopoverSurface(width: 340))
     }
 
+    /// 分辨率滑轨档位：按宽高升序排列原有预设，最高档补 4K。
     private static let resolutionPresets: [(width: Int, height: Int)] = [
-        (2560, 1440), (1920, 1080),
-        (1600, 900), (1440, 900),
-        (1366, 768), (1280, 800),
-        (1280, 720)
+        (1280, 800), (1366, 768), (1440, 900),
+        (1600, 900), (1920, 1080), (2560, 1440),
+        (3840, 2160)
     ]
+
+    private static func resolutionPreset(at index: Int) -> (width: Int, height: Int) {
+        let clamped = min(max(index, 0), resolutionPresets.count - 1)
+        return resolutionPresets[clamped]
+    }
+
+    /// 当前远端尺寸命中的档位；未命中时取最接近的一档（拖动前先对齐滑轨位置）。
+    private static func closestResolutionPresetIndex(to size: CGSize) -> Int {
+        let width = Int(size.width)
+        let height = Int(size.height)
+        // 尚未拿到远端尺寸时按常见的 1920 × 1080 起步，避免滑轨随机停在最小档
+        guard width > 0, height > 0 else {
+            return resolutionPresets.firstIndex { $0.width == 1920 && $0.height == 1080 } ?? 0
+        }
+        if let exact = resolutionPresets.firstIndex(where: {
+            $0.width == width && $0.height == height
+        }) {
+            return exact
+        }
+        let nearest = resolutionPresets.enumerated().min { lhs, rhs in
+            let lhsDistance = abs(lhs.element.width - width) + abs(lhs.element.height - height)
+            let rhsDistance = abs(rhs.element.width - width) + abs(rhs.element.height - height)
+            return lhsDistance < rhsDistance
+        }
+        return nearest?.offset ?? 0
+    }
+
+    private var resolutionSliderIndexBinding: Binding<Double> {
+        Binding(
+            get: { resolutionSliderIndex },
+            set: { newValue in
+                let clamped = min(max(newValue.rounded(), 0),
+                                  Double(Self.resolutionPresets.count - 1))
+                resolutionSliderIndex = clamped
+            }
+        )
+    }
+
+    private func applyResolutionPreset(at index: Int) {
+        let preset = Self.resolutionPreset(at: index)
+        applyResolutionPreset(width: preset.width, height: preset.height)
+    }
 
     private var customResolutionValid: Bool {
         guard let width = Int(customWidthText), let height = Int(customHeightText) else {
@@ -1805,6 +1824,8 @@ struct RDPWorkspaceView: View {
             ? (session.engine.initialRemoteSize ?? .zero) : session.engine.desktopSize
         customWidthText = "\(Int(current.width))"
         customHeightText = "\(Int(current.height))"
+        resolutionSliderIndex = Double(
+            Self.closestResolutionPresetIndex(to: clampedFixedSize ?? current))
         showDisplayPanel = true
     }
 

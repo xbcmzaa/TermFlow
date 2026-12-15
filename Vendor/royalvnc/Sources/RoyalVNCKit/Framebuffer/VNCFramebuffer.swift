@@ -75,6 +75,36 @@ public final class VNCFramebuffer: NSObjectOrAnyObject {
 		return depth
 	}
 
+	/// 最近一次解码成功矩形的编码名称（TF-VNC-ENGINE-02 · Phase 3 遥测）。
+	/// RFB 允许同一帧混用多种编码，这里只暴露最近一个矩形，足够用于面板显示。
+	public var lastFrameEncodingName: String {
+		encodingLock.lock()
+		defer { encodingLock.unlock() }
+		return _lastFrameEncodingName
+	}
+
+	private let encodingLock = NSLock()
+	private var _lastFrameEncodingName = "—"
+
+	func noteFrameEncoding(_ encodingType: Int32) {
+		let name: String
+		switch encodingType {
+		case 0: name = "Raw"
+		case 1: name = "CopyRect"
+		case 2: name = "RRE"
+		case 4: name = "CoRRE"
+		case 5: name = "Hextile"
+		case 6: name = "Zlib"
+		case 7: name = "Tight"
+		case 16: name = "ZRLE"
+		default: name = "Encoding \(encodingType)"
+		}
+
+		encodingLock.lock()
+		_lastFrameEncodingName = name
+		encodingLock.unlock()
+	}
+
 	// MARK: - Internal Properties
 	let sourcePixelFormat: VNCProtocol.PixelFormat
 	weak var delegate: VNCFramebufferDelegate?
@@ -331,6 +361,31 @@ extension VNCFramebuffer {
 		lockSurfaceReadWrite()
 		fillPixelBufferWithPixel(&pixelData, forRegion: region)
 		unlockSurfaceReadWrite()
+	}
+
+	/// 在一次写锁内执行多次区域写入（TF-VNC-PERF-07）。
+	///
+	/// ZRLE 按 64×64 tile 逐个写 Framebuffer，旧实现每个 tile 都要 lock/unlock
+	/// 一次 IOSurface；5K 画面单帧可达 3600+ 次，固定开销明显。
+	func withWritableSurface<T>(_ body: () throws -> T) rethrows -> T {
+		lockSurfaceReadWrite()
+		defer { unlockSurfaceReadWrite() }
+
+		return try body()
+	}
+
+	/// 调用方必须已在 `withWritableSurface` 内。
+	func applyDecodedPixels(_ data: inout Data, region: VNCRegion) {
+		guard isValidRegion(region) else { return }
+
+		updatePixelBufferWithData(&data, forRegion: region)
+	}
+
+	/// 调用方必须已在 `withWritableSurface` 内。
+	func fillDecodedPixel(_ pixelData: inout Data, region: VNCRegion) {
+		guard isValidRegion(region) else { return }
+
+		fillPixelBufferWithPixel(&pixelData, forRegion: region)
 	}
 
 	func updateColorMap(_ entries: VNCProtocol.SetColourMapEntries) {

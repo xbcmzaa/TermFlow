@@ -32,6 +32,9 @@ extension VNCConnection: VNCClipboardMonitorDelegate {
 
 		guard settings.isClipboardRedirectionEnabled else { return }
 
+		// 与刚收到的服务端文本相同 → 这不是用户在本地的新复制，不回发（避免回声）。
+		guard text != lastRemoteClipboardText else { return }
+
 		enqueueClientCutTextMessage(text)
 	}
 }

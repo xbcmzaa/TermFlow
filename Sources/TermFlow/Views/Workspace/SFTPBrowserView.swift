@@ -321,9 +321,6 @@ struct SFTPBrowserView: View {
 
     private func entryRow(_ entry: RemoteEntry) -> some View {
         let isSelected = selection.contains(entry.id)
-        let icon = FileIconResolver.resolve(name: entry.name,
-                                           isDirectory: entry.isDirectory,
-                                           isSymlink: entry.isSymlink)
         return HStack(spacing: 6) {
             if isMultiSelect {
                 Image(systemName: isSelected ? "checkmark.square.fill" : "square")
@@ -347,19 +344,15 @@ struct SFTPBrowserView: View {
             .clickableCursor()
             .opacity(entry.isDirectory ? 1 : 0)
             .disabled(!entry.isDirectory)
-            Image(systemName: icon.symbol)
-                .font(.system(size: 11))
-                .foregroundStyle(icon.tint.color)
+            FileGlyph(name: entry.name,
+                      isDirectory: entry.isDirectory,
+                      isSymlink: entry.isSymlink,
+                      size: 11)
                 .frame(width: 16)
             Text(entry.name)
                 .font(.system(size: 11))
                 .foregroundStyle(TermFlowPalette.textPrimary)
                 .lineLimit(1)
-            if entry.isSymlink {
-                Image(systemName: "arrow.turn.up.right")
-                    .font(.system(size: 8))
-                    .foregroundStyle(TermFlowPalette.textTertiary)
-            }
             Spacer(minLength: 8)
             Text(entry.permissionLabel)
                 .font(.system(size: 9, design: .monospaced))
@@ -765,9 +758,10 @@ struct FilePropertiesSheet: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Image(systemName: entry.isDirectory ? "folder.fill" : "doc.fill")
-                    .font(.system(size: 13))
-                    .foregroundStyle(entry.isDirectory ? TermFlowPalette.accent : TermFlowPalette.textSecondary)
+                FileGlyph(name: entry.name,
+                          isDirectory: entry.isDirectory,
+                          isSymlink: entry.isSymlink,
+                          size: 13)
                 Text("属性")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(TermFlowPalette.textPrimary)

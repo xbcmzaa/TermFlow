@@ -184,6 +184,84 @@ final class VNCWorkspacePresentationTests: XCTestCase {
         model.setDisplayScaleMode("bogus")
         XCTAssertEqual(model.displayScaleMode, "fit", "非法模式不得生效")
     }
+
+    // 画质运行时切换（Netcatty 工具栏）：持久化新档位；未建连的会话不得自行发起连接
+    func testQualitySwitchingPersistsWithoutStartingConnection() {
+        var config = SessionConfig(host: "vnc-host")
+        config.proto = .vnc
+        config.protoSettings.quality = "bogus"
+        let model = VNCWindowModel(config: config, password: "")
+        XCTAssertEqual(model.quality, "balanced", "未知画质归一化为均衡")
+
+        var persisted: String?
+        model.onQualityChange = { persisted = $0 }
+        model.setQuality("low")
+
+        XCTAssertEqual(model.quality, "low")
+        XCTAssertEqual(model.qualityLabel, "低带宽")
+        XCTAssertEqual(persisted, "low")
+        XCTAssertEqual(model.phase, .connecting, "未建连的会话切画质不应自动连接")
+    }
+
+    func testClipboardSyncDefaultsOnAndHonorsExplicitOff() {
+        var config = SessionConfig(host: "vnc-host")
+        config.proto = .vnc
+        XCTAssertTrue(VNCWindowModel(config: config, password: "").isClipboardSyncEnabled,
+                      "旧配置无该字段时默认开启剪贴板同步（与 Netcatty 默认一致）")
+        config.protoSettings.vncClipboardSync = false
+        XCTAssertFalse(VNCWindowModel(config: config, password: "").isClipboardSyncEnabled)
+    }
+
+    // TF-VNC-PERF-01：持续更新推送默认开启（服务端声明才生效，不支持时自动回退）
+    func testContinuousUpdatesDefaultsOnAndHonorsExplicitOff() {
+        var config = SessionConfig(host: "vnc-host")
+        config.proto = .vnc
+        XCTAssertTrue(VNCWindowModel(config: config, password: "").isContinuousUpdatesPreferred,
+                      "默认优先服务端推送，减少逐帧请求的往返延迟；服务端未声明时自动回退")
+        config.protoSettings.vncContinuousUpdates = false
+        XCTAssertFalse(VNCWindowModel(config: config, password: "").isContinuousUpdatesPreferred)
+    }
+
+    // 库新增的画质参数可被 app 传入并原样保存在 Settings 上
+    func testSettingsCarriesTightQualityKnobs() {
+        let settings = VNCConnection.Settings(
+            isDebugLoggingEnabled: false,
+            hostname: "vnc-host",
+            port: 5900,
+            isShared: true,
+            isScalingEnabled: true,
+            useDisplayLink: false,
+            inputMode: .forwardKeyboardShortcutsIfNotInUseLocally,
+            isClipboardRedirectionEnabled: true,
+            colorDepth: .depth24Bit,
+            frameEncodings: [.tight],
+            jpegQuality: 9,
+            compressionLevel: 2,
+            isContinuousUpdatesEnabled: false
+        )
+        XCTAssertEqual(settings.jpegQuality, 9)
+        XCTAssertEqual(settings.compressionLevel, 2)
+        XCTAssertFalse(settings.isContinuousUpdatesEnabled)
+    }
+
+    // 自动重连只针对网络类中断；认证/协议错误重试只会重复失败
+    func testTransientNetworkFailureClassification() {
+        XCTAssertTrue(VNCWindowModel.isTransientNetworkFailure("Connection refused"))
+        XCTAssertTrue(VNCWindowModel.isTransientNetworkFailure("Connection timed out"))
+        XCTAssertTrue(VNCWindowModel.isTransientNetworkFailure("Network connection was lost"))
+        XCTAssertFalse(VNCWindowModel.isTransientNetworkFailure("Authentication failed"))
+        XCTAssertFalse(VNCWindowModel.isTransientNetworkFailure("Unsupported security type"))
+        XCTAssertFalse(VNCWindowModel.isTransientNetworkFailure("Invalid password"))
+    }
+
+    func testAutoReconnectCancelClearsNotice() {
+        var config = SessionConfig(host: "vnc-host")
+        config.proto = .vnc
+        let model = VNCWindowModel(config: config, password: "")
+        model.cancelAutoReconnect()
+        XCTAssertNil(model.autoReconnectNotice)
+        XCTAssertFalse(model.canTakeScreenshot, "未连接时不可截图")
+    }
 }
 
 // MARK: VNC 桌面动作库：按环境过滤
@@ -198,22 +276,27 @@ final class VNCDesktopActionLibraryTests: XCTestCase {
 
     func testWindowsDesktopAddsCtrlAltDelOnly() {
         let ids = Set(VNCDesktopActionLibrary.visible(in: .windowsDesktop).map(\.id))
-        XCTAssertEqual(ids, ["vnc.fullscreen", "vnc.ctrl-alt-del", "vnc.alt-tab", "vnc.escape"])
+        XCTAssertEqual(ids, ["vnc.fullscreen", "vnc.ctrl-alt-del", "vnc.alt-tab", "vnc.escape",
+                              "vnc.super", "vnc.alt-f4", "vnc.print-screen"])
         XCTAssertFalse(ids.contains("vnc.ctrl-alt-f1"), "VT 切换不在 Windows 语境展示")
+        XCTAssertFalse(ids.contains("vnc.cmd-space"), "Cmd+Space 是远端 macOS 的语义")
     }
 
     func testLinuxDesktopAddsVirtualTerminalSwitches() {
         let ids = Set(VNCDesktopActionLibrary.visible(in: .linuxDesktop).map(\.id))
         XCTAssertEqual(ids, ["vnc.fullscreen", "vnc.alt-tab", "vnc.escape",
-                              "vnc.ctrl-alt-f1", "vnc.ctrl-alt-f2"])
+                              "vnc.super", "vnc.alt-f4", "vnc.print-screen",
+                              "vnc.ctrl-alt-f1", "vnc.ctrl-alt-f2", "vnc.ctrl-alt-f3",
+                              "vnc.ctrl-alt-f4", "vnc.ctrl-alt-f5", "vnc.ctrl-alt-f6",
+                              "vnc.ctrl-alt-f7"])
         XCTAssertFalse(ids.contains("vnc.ctrl-alt-del"),
                        "Ctrl+Alt+Del 在 Linux 桌面无一致语义，不在 Linux 环境展示")
     }
 
-    func testMacOSDesktopShowsOnlyUniversalActions() {
+    func testMacOSDesktopShowsUniversalAndSpotlight() {
         let ids = Set(VNCDesktopActionLibrary.visible(in: .macosDesktop).map(\.id))
-        XCTAssertEqual(ids, ["vnc.fullscreen", "vnc.alt-tab", "vnc.escape"],
-                       "Ctrl+Alt+Del 与 VT 切换在 macOS 无对应语义，不展示")
+        XCTAssertEqual(ids, ["vnc.fullscreen", "vnc.alt-tab", "vnc.escape", "vnc.cmd-space"],
+                       "Ctrl+Alt+Del 与 VT 切换在 macOS 无对应语义，只补远端 Spotlight")
     }
 
     func testNonDesktopEnvironmentShowsNoActions() {
@@ -283,10 +366,13 @@ final class VNCActionExecutorTests: XCTestCase {
 
     // VNCActionKey → VNCKeyCode 映射完备（执行层映射，不遗漏动作键）
     func testKeyCodeMappingCoversAllActionKeys() {
-        for key in [VNCActionKey.control, .option, .command, .delete, .tab, .escape, .f1, .f2] {
+        for key in VNCActionKey.allCases {
             let code = VNCWindowModel.vncKeyCode(for: key)
             XCTAssertFalse(code.rawValue == 0, "键 \(key.rawValue) 必须映射到有效 VNCKeyCode")
         }
+        // PrintScreen 走 X11 XK_Print(0xff61)：RoyalVNCKit 未导出该具名常量
+        XCTAssertEqual(VNCWindowModel.vncKeyCode(for: .printScreen).rawValue, 0xFF61)
+        XCTAssertEqual(VNCWindowModel.vncKeyCode(for: .space).rawValue, 0x0020)
     }
 }
 

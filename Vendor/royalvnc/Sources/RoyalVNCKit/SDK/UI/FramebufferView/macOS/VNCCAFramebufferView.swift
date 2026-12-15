@@ -11,6 +11,29 @@ import QuartzCore
 import IOSurface
 import Metal
 
+/// 本地渲染侧的性能快照（TF-VNC-ENGINE-02 · Phase 3）。
+///
+/// 只统计「收到更新 → 渲染提交」这一段，网络 RTT / 服务端编码耗时不在客户端可测范围。
+/// 所有数值来自真实的回调时间戳，无法测量的项由上层明确标记为不可用。
+public struct VNCFramebufferMetrics: Sendable {
+	/// 近 1 秒内服务端帧更新速率（按更新间隔倒数估算）
+	public var updatesPerSecond: Double
+	/// 平均更新间隔（毫秒）
+	public var averageUpdateIntervalMs: Double
+	/// 最近窗口内最差更新间隔（毫秒），用于识别卡顿尖峰
+	public var peakUpdateIntervalMs: Double
+	/// 平均渲染提交耗时（毫秒，CPU 侧：编码命令 + commit）
+	public var averageRenderSubmitMs: Double
+	/// 平均「收到更新 → 开始渲染」等待（毫秒）
+	public var averageUpdateToRenderMs: Double
+	/// 因已有渲染在途而被合并掉的更新次数（未丢数据，只少画一次）
+	public var coalescedUpdates: UInt64
+	/// 实际提交到屏幕的帧数
+	public var renderedFrames: UInt64
+	/// 是否有一次渲染正在排队
+	public var hasPendingRender: Bool
+}
+
 @objc(VNCCAFramebufferView)
 public final class VNCCAFramebufferView: NSView, VNCFramebufferView {
     @objc
@@ -128,6 +151,93 @@ public final class VNCCAFramebufferView: NSView, VNCFramebufferView {
     private let renderStateLock = NSLock()
     private var isRenderQueued = false
 
+    // MARK: - 渲染/帧率统计（TF-VNC-ENGINE-02 · Phase 3）
+
+    private let metricsLock = NSLock()
+    private var lastFramebufferUpdateTime: CFAbsoluteTime = 0
+    private var averageUpdateInterval: Double = 0
+    private var peakUpdateInterval: Double = 0
+    private var averageRenderSubmit: Double = 0
+    private var averageUpdateToRender: Double = 0
+    private var coalescedUpdateCount: UInt64 = 0
+    private var renderedFrameCount: UInt64 = 0
+    /// 两帧之间最多提交一次的最小间隔（秒）：按 120 Hz 上限做合并，避免无意义的重复提交。
+    private static let minimumRenderInterval: CFAbsoluteTime = 1.0 / 120.0
+
+    /// 渲染侧性能快照；供上层性能面板按需读取，不产生额外渲染开销。
+    public var performanceMetrics: VNCFramebufferMetrics {
+        metricsLock.lock()
+        defer { metricsLock.unlock() }
+
+        renderStateLock.lock()
+        let pending = isRenderQueued
+        renderStateLock.unlock()
+
+        let interval = averageUpdateInterval
+        return VNCFramebufferMetrics(
+            updatesPerSecond: interval > 0 ? 1.0 / interval : 0,
+            averageUpdateIntervalMs: interval * 1000,
+            peakUpdateIntervalMs: peakUpdateInterval * 1000,
+            averageRenderSubmitMs: averageRenderSubmit * 1000,
+            averageUpdateToRenderMs: averageUpdateToRender * 1000,
+            coalescedUpdates: coalescedUpdateCount,
+            renderedFrames: renderedFrameCount,
+            hasPendingRender: pending
+        )
+    }
+
+    private func recordFramebufferUpdate() {
+        let now = CFAbsoluteTimeGetCurrent()
+
+        metricsLock.lock()
+        if lastFramebufferUpdateTime > 0 {
+            let delta = now - lastFramebufferUpdateTime
+            // 指数滑动平均，避免面板数字跳动过大
+            averageUpdateInterval = averageUpdateInterval == 0
+                ? delta
+                : averageUpdateInterval * 0.8 + delta * 0.2
+            peakUpdateInterval = max(peakUpdateInterval, delta)
+        }
+        lastFramebufferUpdateTime = now
+        metricsLock.unlock()
+    }
+
+    /// 滚动统计窗口：上层每 5 秒调用一次，保证峰值只代表最近窗口。
+    public func resetPeaks() {
+        metricsLock.lock()
+        peakUpdateInterval = 0
+        metricsLock.unlock()
+    }
+
+    private func recordRenderSubmit(startedAt start: CFAbsoluteTime,
+                                    updateTimestamp: CFAbsoluteTime) {
+        let now = CFAbsoluteTimeGetCurrent()
+        let submit = now - start
+        let updateToRender = updateTimestamp > 0 ? max(0, start - updateTimestamp) : 0
+
+        metricsLock.lock()
+        averageRenderSubmit = averageRenderSubmit == 0
+            ? submit
+            : averageRenderSubmit * 0.8 + submit * 0.2
+
+        if updateToRender > 0 {
+            averageUpdateToRender = averageUpdateToRender == 0
+                ? updateToRender
+                : averageUpdateToRender * 0.8 + updateToRender * 0.2
+        }
+        renderedFrameCount += 1
+        metricsLock.unlock()
+    }
+
+    /// 实时缩放（拖动窗口边缘）期间暂停整帧拷贝（TF-VNC-PERF-03）：
+    /// 5K 画面的 blit 会与 AppKit 的缩放动画抢 GPU，表现为窗口缩放卡顿。
+    /// 窗口最小化/恢复、隐藏、关闭期间同样暂停（TF-VNC-PERF-05）：
+    /// 动画期间持续 present 新 drawable 会让窗口快照反复失效，表现成“逐层刷新”。
+    private let renderSuspendLock = NSLock()
+    private var isLiveResizing = false
+    private var isWindowAnimating = false
+    private var needsRenderAfterSuspension = false
+
     private var isMetalEnabled = false
     private var isMetalActive = false
     private let pixelFormat = MTLPixelFormat.bgra8Unorm
@@ -135,6 +245,11 @@ public final class VNCCAFramebufferView: NSView, VNCFramebufferView {
     private var metalDevice: MTLDevice?
     private var commandQueue: MTLCommandQueue?
     private var metalLayer: CAMetalLayer?
+
+    /// 缩放渲染管线（TF-VNC-PERF-04）：drawable 与窗口等大，用采样着色器缩放，
+    /// 避免每帧把整块 5K 画面拷进 5K drawable（窗口动画/合成器都会因此变卡）。
+    private var scaledRenderPipeline: MTLRenderPipelineState?
+    private var boundsSampler: MTLSamplerState?
 
     private var ioSurfaceTexture: MTLTexture?
     private var currentIOSurface: IOSurface?
@@ -163,7 +278,9 @@ public final class VNCCAFramebufferView: NSView, VNCFramebufferView {
 		}
 
         // Set some properties that might(!) boost performance a bit
-        layer.drawsAsynchronously = true
+        // drawsAsynchronously 关闭：内容由 Metal 子层绘制，本层没有 drawRect 内容；
+        // 开启后 Core Animation 会异步提交本层，窗口动画期间会出现逐层刷新的观感。
+        layer.drawsAsynchronously = false
         layer.isOpaque = true
         layer.masksToBounds = false
         layer.allowsEdgeAntialiasing = false
@@ -189,6 +306,8 @@ public final class VNCCAFramebufferView: NSView, VNCFramebufferView {
             layer.addSublayer(metalLayer)
             
             self.metalLayer = metalLayer
+
+            configureScaledRenderer(device: device)
 
             let shouldUseMetal = canUseMetal(for: framebuffer)
             setMetalLayerActive(shouldUseMetal)
@@ -224,6 +343,8 @@ public final class VNCCAFramebufferView: NSView, VNCFramebufferView {
 	public override func viewDidMoveToWindow() {
 		addDisplayLink()
 		observeWindowBackingChanges()
+		observeLiveResize()
+		observeWindowAnimationState()
 		frameSizeDidChange(bounds.size)
 	}
 
@@ -258,6 +379,120 @@ public final class VNCCAFramebufferView: NSView, VNCFramebufferView {
 
 	@objc
 	private func handleWindowBackingChange(_ notification: Notification) {
+		frameSizeDidChange(bounds.size)
+		requestRender()
+	}
+
+	/// 跟踪窗口实时缩放：只在此期间跳过整帧拷贝，结束后补一帧。
+	private func observeLiveResize() {
+		NotificationCenter.default.removeObserver(
+			self,
+			name: NSWindow.willStartLiveResizeNotification,
+			object: nil
+		)
+		NotificationCenter.default.removeObserver(
+			self,
+			name: NSWindow.didEndLiveResizeNotification,
+			object: nil
+		)
+
+		guard let window else { return }
+
+		NotificationCenter.default.addObserver(
+			self,
+			selector: #selector(handleLiveResizeWillStart(_:)),
+			name: NSWindow.willStartLiveResizeNotification,
+			object: window
+		)
+		NotificationCenter.default.addObserver(
+			self,
+			selector: #selector(handleLiveResizeDidEnd(_:)),
+			name: NSWindow.didEndLiveResizeNotification,
+			object: window
+		)
+	}
+
+	@objc
+	private func handleLiveResizeWillStart(_ notification: Notification) {
+		renderSuspendLock.lock()
+		isLiveResizing = true
+		renderSuspendLock.unlock()
+	}
+
+	@objc
+	private func handleLiveResizeDidEnd(_ notification: Notification) {
+		renderSuspendLock.lock()
+		isLiveResizing = false
+		let shouldRender = needsRenderAfterSuspension && !isWindowAnimating
+		needsRenderAfterSuspension = false
+		renderSuspendLock.unlock()
+
+		guard shouldRender else { return }
+		// 缩放期间刻意没改 drawableSize：结束后按新尺寸补齐再重绘一帧。
+		frameSizeDidChange(bounds.size)
+		requestRender()
+	}
+
+	/// 跟踪窗口最小化/恢复、隐藏/显示、关闭与退出：
+	/// 这些系统动画期间持续 present 会让窗口快照反复失效（表现为逐层刷新），
+	/// 统一暂停渲染，动画结束后补一帧。
+	private func observeWindowAnimationState() {
+		let center = NotificationCenter.default
+		for name in [NSWindow.willMiniaturizeNotification,
+					 NSWindow.didDeminiaturizeNotification,
+					 NSWindow.willCloseNotification,
+					 NSApplication.willHideNotification,
+					 NSApplication.didUnhideNotification,
+					 NSApplication.willTerminateNotification] {
+			center.removeObserver(self, name: name, object: nil)
+		}
+
+		guard let window else { return }
+
+		center.addObserver(self,
+						   selector: #selector(handleWindowAnimationWillStart(_:)),
+						   name: NSWindow.willMiniaturizeNotification,
+						   object: window)
+		center.addObserver(self,
+						   selector: #selector(handleWindowAnimationWillStart(_:)),
+						   name: NSWindow.willCloseNotification,
+						   object: window)
+
+		center.addObserver(self,
+						   selector: #selector(handleWindowAnimationDidEnd(_:)),
+						   name: NSWindow.didDeminiaturizeNotification,
+						   object: window)
+
+		center.addObserver(self,
+						   selector: #selector(handleWindowAnimationWillStart(_:)),
+						   name: NSApplication.willHideNotification,
+						   object: nil)
+		center.addObserver(self,
+						   selector: #selector(handleWindowAnimationDidEnd(_:)),
+						   name: NSApplication.didUnhideNotification,
+						   object: nil)
+		center.addObserver(self,
+						   selector: #selector(handleWindowAnimationWillStart(_:)),
+						   name: NSApplication.willTerminateNotification,
+						   object: nil)
+	}
+
+	@objc
+	private func handleWindowAnimationWillStart(_ notification: Notification) {
+		renderSuspendLock.lock()
+		isWindowAnimating = true
+		renderSuspendLock.unlock()
+	}
+
+	@objc
+	private func handleWindowAnimationDidEnd(_ notification: Notification) {
+		renderSuspendLock.lock()
+		isWindowAnimating = false
+		let shouldRender = needsRenderAfterSuspension
+		needsRenderAfterSuspension = false
+		renderSuspendLock.unlock()
+
+		guard shouldRender else { return }
 		frameSizeDidChange(bounds.size)
 		requestRender()
 	}
@@ -539,6 +774,10 @@ extension VNCCAFramebufferView {
 
 // MARK: - Keyboard Input
 extension VNCCAFramebufferView {
+	/// 远端桌面内常用的编辑快捷键：A(0)、Z(6)、X(7)、C(8)、V(9)。
+	/// 这些键与「是否被本机占用」无关，只要画面是第一响应者就应转发给被控端。
+	private static let remoteEditingKeyCodes: Set<UInt16> = [0, 6, 7, 8, 9]
+
 	func handleKey(event: NSEvent?) {
 		guard let event else { return }
 
@@ -592,14 +831,31 @@ extension VNCCAFramebufferView {
 	}
 
 	func handlePerformKeyEquivalent(with event: NSEvent) -> Bool {
-        // swiftlint:disable:next control_statement
-		guard (settings.inputMode == .forwardKeyboardShortcutsEvenIfInUseLocally || settings.inputMode == .forwardAllKeyboardShortcutsAndHotKeys),
+		guard connection != nil,
+			  settings.inputMode != .none,
 			  let window,
 			  (window.firstResponder == window || window.firstResponder == self) else {
 			return false
 		}
 
 		let flags = event.modifierFlags
+
+		// 编辑类快捷键（⌘A/⌘Z/⌘X/⌘C/⌘V）始终转发给远端（TF-VNC-CLIP-03）。
+		// 本机 Edit 菜单同样占用这些快捷键，如果按 inputMode 判断，
+		// 键会被本机菜单吞掉，被控端永远收不到复制/粘贴，表现为「远端剪贴板不可用」。
+		if flags.contains(.command),
+		   !flags.contains(.control),
+		   !flags.contains(.option),
+		   Self.remoteEditingKeyCodes.contains(event.keyCode) {
+			handleKeyDown(with: event)
+			handleKeyUp(with: event)
+			return true
+		}
+
+        // swiftlint:disable:next control_statement
+		guard (settings.inputMode == .forwardKeyboardShortcutsEvenIfInUseLocally || settings.inputMode == .forwardAllKeyboardShortcutsAndHotKeys) else {
+			return false
+		}
 
         guard flags.contains(.shift) ||
               flags.contains(.control) ||
@@ -697,6 +953,16 @@ private extension VNCCAFramebufferView {
     }
 
     func requestRender() {
+        // 系统窗口动画（最小化/恢复/隐藏/关闭）或拖动缩放期间：先记下“欠一帧”，
+        // 避免动画过程中新帧不断失效窗口快照，表现成逐层刷新。
+        renderSuspendLock.lock()
+        if isLiveResizing || isWindowAnimating {
+            needsRenderAfterSuspension = true
+            renderSuspendLock.unlock()
+            return
+        }
+        renderSuspendLock.unlock()
+
         guard self.isMetalActive else {
             updateImage(self.framebuffer?.cgImage)
 
@@ -712,6 +978,11 @@ private extension VNCCAFramebufferView {
         if isRenderQueued {
             // 已有一次渲染在排队；它会在结束时再次检查最新画面，足以覆盖这次更新。
             renderStateLock.unlock()
+
+            metricsLock.lock()
+            coalescedUpdateCount += 1
+            metricsLock.unlock()
+
             return
         }
         isRenderQueued = true
@@ -720,14 +991,33 @@ private extension VNCCAFramebufferView {
         self.renderQueue.async { [weak self] in
             guard let self else { return }
 
+            var lastSubmitStart: CFAbsoluteTime = 0
+
             while true {
                 self.renderStateLock.lock()
                 self.isRenderQueued = false
                 self.renderStateLock.unlock()
 
+                // 合并节流：两次提交至少间隔 minimumRenderInterval，
+                // 期间到达的更新只会让 isRenderQueued 重新置位，最终渲染的一定是最新画面。
+                if lastSubmitStart > 0 {
+                    let elapsed = CFAbsoluteTimeGetCurrent() - lastSubmitStart
+                    let remaining = Self.minimumRenderInterval - elapsed
+                    if remaining > 0 {
+                        Thread.sleep(forTimeInterval: remaining)
+                    }
+                }
+
                 // 每轮都读取最新 framebuffer：期间可能发生了尺寸变化或换帧。
+                let updateTimestamp = self.currentUpdateTimestamp
+                let submitStart = CFAbsoluteTimeGetCurrent()
+                lastSubmitStart = submitStart
+
                 self.renderIOSurface(framebuffer: self.framebuffer,
                                      framebufferSize: self.framebufferSize)
+
+                self.recordRenderSubmit(startedAt: submitStart,
+                                        updateTimestamp: updateTimestamp)
 
                 self.renderStateLock.lock()
                 let hasPendingRequest = self.isRenderQueued
@@ -738,6 +1028,12 @@ private extension VNCCAFramebufferView {
                 }
             }
         }
+    }
+
+    private var currentUpdateTimestamp: CFAbsoluteTime {
+        metricsLock.lock()
+        defer { metricsLock.unlock() }
+        return lastFramebufferUpdateTime
     }
 
     func renderIOSurface(framebuffer: VNCFramebuffer?,
@@ -785,44 +1081,124 @@ private extension VNCCAFramebufferView {
             return
         }
 
-        guard let drawable = metalLayer.nextDrawable() else {
-            return
-        }
-
-        guard let commandBuffer = commandQueue.makeCommandBuffer(),
-              let blitEncoder = commandBuffer.makeBlitCommandEncoder() else {
-            return
-        }
-        
-        let zeroOrigin = MTLOrigin(x: 0,
-                                   y: 0,
-                                   z: 0)
-        
-        let sourceSize = MTLSize(width: visibleWidth,
-                                 height: visibleHeight,
-                                 depth: 1)
-
-        // 单屏查看：只拷贝该屏幕矩形（含显示器间隙/负坐标时也不会错位）
+        // 单屏查看：只渲染该屏幕矩形（含显示器间隙/负坐标时也不会错位）
         guard visibleOrigin.x + visibleWidth <= width,
               visibleOrigin.y + visibleHeight <= height else {
             return
         }
 
-        blitEncoder.copy(from: ioSurfaceTexture,
-                         sourceSlice: 0,
-                         sourceLevel: 0,
-                         sourceOrigin: visibleOrigin,
-                         sourceSize: sourceSize,
-                         to: drawable.texture,
-                         destinationSlice: 0,
-                         destinationLevel: 0,
-                         destinationOrigin: zeroOrigin)
+        guard let drawable = metalLayer.nextDrawable(),
+              let commandBuffer = commandQueue.makeCommandBuffer() else {
+            return
+        }
 
-        blitEncoder.endEncoding()
-        
+        if let scaledRenderPipeline,
+           let boundsSampler {
+            let passDescriptor = MTLRenderPassDescriptor()
+            passDescriptor.colorAttachments[0].texture = drawable.texture
+            passDescriptor.colorAttachments[0].loadAction = .dontCare
+            passDescriptor.colorAttachments[0].storeAction = .store
+
+            guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDescriptor) else {
+                return
+            }
+
+            // uvRect = (offsetX, offsetY, scaleX, scaleY)，单位是 Framebuffer 比例
+            var uvRect = SIMD4<Float>(Float(visibleOrigin.x) / Float(width),
+                                      Float(visibleOrigin.y) / Float(height),
+                                      Float(visibleWidth) / Float(width),
+                                      Float(visibleHeight) / Float(height))
+
+            encoder.setRenderPipelineState(scaledRenderPipeline)
+            encoder.setFragmentTexture(ioSurfaceTexture, index: 0)
+            encoder.setFragmentSamplerState(boundsSampler, index: 0)
+            encoder.setFragmentBytes(&uvRect,
+                                     length: MemoryLayout<SIMD4<Float>>.stride,
+                                     index: 0)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            encoder.endEncoding()
+        } else {
+            // 兜底：1:1 blit（drawable 此时等于远端画面尺寸）
+            guard let blitEncoder = commandBuffer.makeBlitCommandEncoder() else {
+                return
+            }
+
+            blitEncoder.copy(from: ioSurfaceTexture,
+                             sourceSlice: 0,
+                             sourceLevel: 0,
+                             sourceOrigin: visibleOrigin,
+                             sourceSize: MTLSize(width: visibleWidth,
+                                                 height: visibleHeight,
+                                                 depth: 1),
+                             to: drawable.texture,
+                             destinationSlice: 0,
+                             destinationLevel: 0,
+                             destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+
+            blitEncoder.endEncoding()
+        }
+
         commandBuffer.present(drawable)
         commandBuffer.commit()
     }
+
+    /// 全屏三角形 + 纹理采样：把远端 Framebuffer 的可见区域缩放到与窗口等大的 drawable。
+    func configureScaledRenderer(device: MTLDevice) {
+        do {
+            let library = try device.makeLibrary(source: Self.scaledShaderSource, options: nil)
+
+            guard let vertexFunction = library.makeFunction(name: "tfFramebufferVertex"),
+                  let fragmentFunction = library.makeFunction(name: "tfFramebufferFragment") else {
+                return
+            }
+
+            let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.vertexFunction = vertexFunction
+            descriptor.fragmentFunction = fragmentFunction
+            descriptor.colorAttachments[0].pixelFormat = pixelFormat
+
+            let samplerDescriptor = MTLSamplerDescriptor()
+            samplerDescriptor.minFilter = .linear
+            samplerDescriptor.magFilter = .linear
+            samplerDescriptor.sAddressMode = .clampToEdge
+            samplerDescriptor.tAddressMode = .clampToEdge
+
+            self.scaledRenderPipeline = try device.makeRenderPipelineState(descriptor: descriptor)
+            self.boundsSampler = device.makeSamplerState(descriptor: samplerDescriptor)
+        } catch {
+            // 着色器编译失败时退回 1:1 blit（功能不受影响，只是没有缩放优化）
+            self.scaledRenderPipeline = nil
+            self.boundsSampler = nil
+        }
+    }
+
+    private static let scaledShaderSource = """
+    #include <metal_stdlib>
+    using namespace metal;
+
+    struct VertexOut {
+        float4 position [[position]];
+        float2 uv;
+    };
+
+    vertex VertexOut tfFramebufferVertex(uint vertexID [[vertex_id]]) {
+        float2 positions[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+        float2 uvs[3] = { float2(0.0, 1.0), float2(2.0, 1.0), float2(0.0, -1.0) };
+
+        VertexOut out;
+        out.position = float4(positions[vertexID], 0.0, 1.0);
+        out.uv = uvs[vertexID];
+        return out;
+    }
+
+    fragment float4 tfFramebufferFragment(VertexOut in [[stage_in]],
+                                          texture2d<float> framebuffer [[texture(0)]],
+                                          constant float4 &uvRect [[buffer(0)]],
+                                          sampler textureSampler [[sampler(0)]]) {
+        float2 uv = in.uv * uvRect.zw + uvRect.xy;
+        return framebuffer.sample(textureSampler, uv);
+    }
+    """
 
     func ensureIOSurfaceTexture(surface: IOSurface?,
                                 size: CGSize) -> MTLTexture? {
@@ -875,17 +1251,36 @@ private extension VNCCAFramebufferView {
             return
         }
 
-        // TF-VNC-D1：layer frame 始终使用逻辑点坐标的 contentRect；
-        // drawable 保持远端像素尺寸，由 CAMetalLayer 在设备像素空间做缩放。
-        // contentsScale 与屏幕一致时，actual/sharp 在 1:1 情况下不发生重采样。
+        // TF-VNC-D1：layer frame 始终使用逻辑点坐标的 contentRect。
+        // TF-VNC-PERF-04：drawable 与窗口像素尺寸一致，由采样着色器完成缩放，
+        // 不再每帧把整块远端画面（5K = 59 MB）拷进同尺寸 drawable。
         let targetFrame = contentRect
+        let scale = backingScale
+        let pixelWidth = max(1, Int((targetFrame.width * scale).rounded()))
+        let pixelHeight = max(1, Int((targetFrame.height * scale).rounded()))
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         
         metalLayer.frame = targetFrame
-        metalLayer.contentsScale = backingScale
-        metalLayer.drawableSize = displayedSourceSize
+        metalLayer.contentsScale = scale
+
+        if scaledRenderPipeline != nil {
+            // 拖动缩放期间保持旧 drawable：否则每帧重建 3 个 drawable 反而更卡。
+            renderSuspendLock.lock()
+            let resizing = isLiveResizing
+            renderSuspendLock.unlock()
+
+            if !resizing {
+                let targetDrawableSize = CGSize(width: pixelWidth, height: pixelHeight)
+                if metalLayer.drawableSize != targetDrawableSize {
+                    metalLayer.drawableSize = targetDrawableSize
+                }
+            }
+        } else {
+            // 没有着色器时只能做 1:1 blit，drawable 必须等于远端画面尺寸。
+            metalLayer.drawableSize = displayedSourceSize
+        }
         
         CATransaction.commit()
     }
@@ -938,6 +1333,8 @@ extension VNCCAFramebufferView: VNCConnectionDelegate {
         height: UInt16
     ) {
         // NOTE: If we ever take the updatedRegion into consideration, we will likely need to flip the coordinates on macOS
+
+        recordFramebufferUpdate()
 
         guard !settings.useDisplayLink,
               displayLink == nil else {

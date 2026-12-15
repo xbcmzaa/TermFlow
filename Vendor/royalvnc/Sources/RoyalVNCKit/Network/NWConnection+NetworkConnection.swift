@@ -12,6 +12,8 @@ extension NWConnection: NetworkConnection {
     convenience init(settings: NetworkConnectionSettings) {
         let tcpOptions = NWProtocolTCP.Options()
         tcpOptions.connectionTimeout = settings.connectionTimeout
+        // 交互式桌面：禁用 Nagle，避免小批量输入/请求被延迟合并（TF-VNC-PERF-09）
+        tcpOptions.noDelay = true
 
         let connectionParameters = NWParameters(tls: nil,
                                                 tcp: tcpOptions)

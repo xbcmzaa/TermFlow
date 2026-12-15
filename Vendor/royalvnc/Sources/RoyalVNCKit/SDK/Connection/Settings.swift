@@ -56,6 +56,18 @@ public extension VNCConnection {
 
 		public let frameEncodings: [VNCFrameEncodingType]
 
+		/// Tight JPEG 质量等级（0...9）；nil = 库默认 6。
+		/// 与 Netcatty 的画质预设一致：高质量 9 / 均衡 6 / 低带宽 3。
+		public let jpegQuality: Int?
+
+		/// Tight 压缩等级（1...9）；nil = 库默认 6（服务端侧 zlib 压缩强度）。
+		public let compressionLevel: Int?
+
+		/// 是否允许自动启用 Continuous Updates（RFB 扩展 -313）。
+		/// 默认 true 保持既有行为；关闭后回退为客户端逐帧 `FramebufferUpdateRequest` 拉取，
+		/// 与服务端之间不再出现“持续推送”造成的带宽突刺。
+		public let isContinuousUpdatesEnabled: Bool
+
 #if canImport(ObjectiveC)
 		@objc(frameEncodings)
 #endif
@@ -72,7 +84,10 @@ public extension VNCConnection {
 					inputMode: InputMode,
 					isClipboardRedirectionEnabled: Bool,
 					colorDepth: ColorDepth,
-					frameEncodings: [VNCFrameEncodingType]) {
+					frameEncodings: [VNCFrameEncodingType],
+					jpegQuality: Int? = nil,
+					compressionLevel: Int? = nil,
+					isContinuousUpdatesEnabled: Bool = true) {
 			self.isDebugLoggingEnabled = isDebugLoggingEnabled
 
 			self.hostname = hostname
@@ -89,6 +104,10 @@ public extension VNCConnection {
 
 			self.colorDepth = colorDepth
 			self.frameEncodings = frameEncodings
+
+			self.jpegQuality = jpegQuality
+			self.compressionLevel = compressionLevel
+			self.isContinuousUpdatesEnabled = isContinuousUpdatesEnabled
 		}
 
 #if canImport(ObjectiveC)

@@ -41,9 +41,9 @@ struct SFTPDualPaneWindow: View {
         }
         .frame(minWidth: 940, minHeight: 560)
         .background(TermFlowPalette.windowBackground)
-        // 原生标题栏标题：红绿灯右侧显示「SFTP 浏览器」（NSWindow.title，
-        // 非内容区自绘）。主窗融合逻辑会把 titleVisibility 置为 hidden，
-        // 这里在其后重新应用 visible（与设置窗口同一套原生形态）。
+        // 原生标题栏：标题文字隐藏、标题栏透明并与内容同色（v0.43.11），
+        // 红绿灯直接悬浮在内容背景上，不再有一条独立灰色标题条。
+        // 主窗融合逻辑会在 becoming key 时改动标题栏形态，这里随后重新应用。
         .background(WindowNativeTitle(title: "SFTP 浏览器"))
         .preferredColorScheme(settings.colorScheme)
         .task { await load() }
@@ -125,6 +125,10 @@ struct DualPaneContent: View {
     @State private var newFolderName = ""
     /// 「新建文件夹」实际作用的会话（双远程/远程在左时不能固定打到主会话）
     @State private var newFolderTarget: SFTPSession?
+    /// 「新建文件」同样按栏定位目标会话（Phase 3）
+    @State private var newFilePresented = false
+    @State private var newFileName = ""
+    @State private var newFileTarget: SFTPSession?
     @State private var renameText = ""
     @State private var previewEntry: RemoteEntry?
     @State private var chmodEntry: RemoteEntry?
@@ -138,12 +142,12 @@ struct DualPaneContent: View {
     @State private var conflictBatch: ConflictBatch?
 
     var body: some View {
-        VStack(spacing: 0) {
-            // 上方：双栏（各栏独立导航 / 选择 / 搜索 / 排序）
+        VStack(spacing: 10) {
+            // 上方：双栏（各栏独立导航 / 选择 / 搜索 / 排序）——截图里是两张白卡
             HSplitView {
-                leftPane
+                paneCard(leftPane)
                     .frame(minWidth: 300, idealWidth: derivedLayout == .localLocal ? 470 : 340)
-                rightPane
+                paneCard(rightPane)
                     .frame(minWidth: 340, idealWidth: 560)
             }
             .frame(maxHeight: .infinity)
@@ -151,6 +155,10 @@ struct DualPaneContent: View {
             // 下方：统一传输列表（可拖动调高、可收起；数据来自 TransferManager）
             WorkspaceTransferPanel(layout: $transferPanel, workspaceID: workspaceID)
         }
+        .padding(.horizontal, 12)
+        .padding(.top, 10)
+        .padding(.bottom, 8)
+        .background(TermFlowPalette.windowBackground)
         // Quick Look 加载/失败状态条（P8-E）：真实下载字节与可理解的错误，不覆盖面板
         .overlay(alignment: .bottom) { quickLookHUD }
         // 面板控制 responder（P8-E）：QLPreviewPanel 沿 responder 链找不到接受者会立刻
@@ -193,6 +201,18 @@ struct DualPaneContent: View {
                 newFolderTarget = nil
             }
             Button("取消", role: .cancel) { newFolderTarget = nil }
+        }
+        // 新建文件（底层 SFTPSession.createFile；失败原因回写到栏位状态条）
+        .alert("新建文件", isPresented: $newFilePresented) {
+            TextField("文件名称（含扩展名）", text: $newFileName)
+            Button("创建") {
+                let name = newFileName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !name.isEmpty { (newFileTarget ?? session).createFile(named: name) }
+                newFileTarget = nil
+            }
+            Button("取消", role: .cancel) { newFileTarget = nil }
+        } message: {
+            Text("在当前目录创建一个空文件。")
         }
         // 预览
         .sheet(item: $previewEntry) { entry in
@@ -351,7 +371,8 @@ struct DualPaneContent: View {
 
     /// 栏下拉的候选：本机 + 所有 SSH 配置（当前会话始终在列，即使列表尚未刷新）
     private var sourceCandidates: [(source: WorkspacePaneSource, title: String)] {
-        var items: [(WorkspacePaneSource, String)] = [(.local, "本机")]
+        // 本机用真实的电脑名（截图标题就是「某某的 MacBook Air」），取不到才退回「本机」
+        var items: [(WorkspacePaneSource, String)] = [(.local, Host.current().localizedName ?? "本机")]
         var seen: Set<UUID> = []
         for config in servers where config.proto == .ssh {
             guard seen.insert(config.id).inserted else { continue }
@@ -377,6 +398,17 @@ struct DualPaneContent: View {
 
     @ViewBuilder
     private var rightPane: some View { paneView(for: .right) }
+
+    /// 单栏卡片（截图版）：白色圆角面板 + 细边框；分隔由 HSplitView 负责
+    private func paneCard<V: View>(_ pane: V) -> some View {
+        pane
+            .background(TermFlowPalette.panelBackground)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(TermFlowPalette.divider, lineWidth: 0.5)
+            )
+    }
 
     /// 单栏渲染：来源决定本机/远程，对侧来源决定上传下载的落点
     @ViewBuilder
@@ -461,6 +493,11 @@ struct DualPaneContent: View {
                     newFolderName = ""
                     newFolderTarget = target
                     newFolderPresented = true
+                },
+                onNewFile: {
+                    newFileName = ""
+                    newFileTarget = target
+                    newFilePresented = true
                 },
                 onSelectionInfo: { infos in
                     if side == .left { leftSelectionInfos = infos } else { rightSelectionInfos = infos }
@@ -912,9 +949,12 @@ private struct LocalPane: View {
     @State private var history = FileNavigationHistory()
     @State private var pathEditing = false
     @FocusState private var listFocused: Bool
-    /// 窄窗口工具栏收纳（TF-NETCATTY-01）
-    @State private var paneWidth: CGFloat = 600
     @State private var searchFocusRequest = 0
+    /// 「筛选」行是否展开（截图版工具栏只留导航与路径）
+    @State private var showsFilter = false
+    /// 新建文件夹（本地栏直接用 FileManager 创建）
+    @State private var newFolderPresented = false
+    @State private var newFolderName = ""
 
     private var query: FilePaneQuery { display.query }
 
@@ -946,7 +986,14 @@ private struct LocalPane: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            pathBar
+            titleRow
+            toolbar
+            if showsFilter {
+                FilePaneSearchRow(query: $display.query,
+                                  matchCount: displayedEntries.count,
+                                  totalCount: browser.entries.count,
+                                  focusRequest: searchFocusRequest)
+            }
             if let sourceError {
                 Text(sourceError)
                     .font(.system(size: 10))
@@ -956,17 +1003,25 @@ private struct LocalPane: View {
                     .padding(.vertical, 4)
             }
             if selection.count > 1 { batchBar }
-            Divider().overlay(TermFlowPalette.divider)
-            if display.viewMode == .detail {
+            if showsTableColumns {
                 FileColumnHeader(query: $display.query,
-                                 columns: display.columns,
+                                 columns: $display.columns,
                                  density: display.density,
-                                 showsPermissions: false)
+                                 showsPermissions: false,
+                                 showsDetailColumns: display.viewMode == .detail,
+                                 allSelected: allSelected,
+                                 onToggleAll: toggleSelectAll)
             }
             entriesList
         }
         .background(TermFlowPalette.panelBackground)
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { paneWidth = $0 }
+        .alert("新建文件夹", isPresented: $newFolderPresented) {
+            TextField("文件夹名称", text: $newFolderName)
+            Button("创建") { createFolder() }
+            Button("取消", role: .cancel) { newFolderName = "" }
+        } message: {
+            Text("在当前目录 \(browser.currentURL.path) 下创建。")
+        }
         .onAppear {
             display = FilePaneSettings.load(side: sideKey)
             // 初始路径入历史（back 从这里开始）
@@ -1030,179 +1085,211 @@ private struct LocalPane: View {
         .background(TermFlowPalette.accent.opacity(0.08))
     }
 
-    private var pathBar: some View {
-        let compact = FileToolbarLayout.isCompact(width: paneWidth)
-        return HStack(spacing: 6) {
-            PaneSourceMenu(source: source, candidates: candidates, onPick: onPickSource)
-            // 导航历史（P8-C1）：后退 / 前进，仅在有可达历史时可用
-            TermFlowIconButton(systemImage: "chevron.left", size: .compact, help: "后退") {
-                if let target = history.backTarget() {
-                    browser.list(URL(fileURLWithPath: target))
-                }
-            }
-            .disabled(!history.canGoBack)
-            if !compact {
-                TermFlowIconButton(systemImage: "chevron.right", size: .compact, help: "前进") {
-                    if let target = history.forwardTarget() {
-                        browser.list(URL(fileURLWithPath: target))
-                    }
-                }
-                .disabled(!history.canGoForward)
-            }
-            TermFlowIconButton(systemImage: "chevron.up", size: .compact, help: "上一级") {
-                browser.goUp()
-            }
-            if !compact {
-                TermFlowIconButton(systemImage: "arrow.clockwise", size: .compact, help: "刷新") {
-                    browser.refresh()
-                }
+    // MARK: 标题行 / 工具栏（截图版）
 
-                Menu {
-                    ForEach(LocalBrowser.quickLocations, id: \.0) { pair in
-                        Button(pair.0) { browser.list(pair.1) }
-                    }
-                } label: {
-                    Image(systemName: "house")
-                        .font(.system(size: TermFlowControlTokens.iconInline))
-                        .frame(width: TermFlowControlTokens.hitCompact, height: TermFlowControlTokens.hitCompact)
-                        .contentShape(Rectangle())
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .menuIndicator(.hidden).clickableCursor()
-                .help("快捷位置")
-            }
-
-            // 路径区：面包屑 ⇄ 手动输入（P8-C1）
-            if pathEditing {
-                FilePathInputView(
-                    initialPath: browser.currentURL.path,
-                    validate: { input in
-                        let url = URL(fileURLWithPath: input)
-                        var isDir: ObjCBool = false
-                        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else {
-                            return "路径不存在"
-                        }
-                        guard isDir.boolValue else { return "不是目录" }
-                        return nil
-                    },
-                    onSubmit: { input in
-                        pathEditing = false
-                        browser.list(URL(fileURLWithPath: input))
-                    },
-                    onCancel: { pathEditing = false }
-                )
-            } else {
-                FileBreadcrumbView(path: browser.currentURL.path) { target in
-                    browser.list(URL(fileURLWithPath: target))
-                }
-                TermFlowIconButton(systemImage: "pencil.line", size: .compact, help: "输入路径") {
-                    pathEditing = true
-                }
-            }
-            if browser.listing {
-                ProgressView().controlSize(.small)
-            }
-
-            FilePaneQueryControls(query: $display.query,
-                                  viewMode: $display.viewMode,
-                                  columns: $display.columns,
-                                  density: $display.density,
-                                  matchCount: displayedEntries.count,
-                                  totalCount: browser.entries.count,
-                                  compact: compact,
-                                  focusRequest: searchFocusRequest)
-
-            Menu {
-                if let onPickUpload {
-                    Button("上传到对侧服务器…") { onPickUpload() }
-                }
-                Button("在 Finder 中打开") {
-                    NSWorkspace.shared.activateFileViewerSelecting([browser.currentURL])
-                }
-                if compact {
-                    Divider()
-                    Menu("排序") {
-                        ForEach(FileSortKey.allCases, id: \.self) { key in
-                            Button {
-                                if display.query.sortKey == key {
-                                    display.query.ascending.toggle()
-                                } else {
-                                    display.query.sortKey = key
-                                    display.query.ascending = true
-                                }
-                            } label: {
-                                if display.query.sortKey == key {
-                                    Label("\(key.label)（\(display.query.ascending ? "升序" : "降序")）",
-                                          systemImage: display.query.ascending ? "chevron.up" : "chevron.down")
-                                } else {
-                                    Label(key.label, systemImage: key.icon)
-                                }
-                            }
-                        }
-                    }
-                    Menu("显示") {
-                        Section("视图") {
-                            ForEach(PaneViewMode.allCases, id: \.self) { mode in
-                                Button(mode.label) { display.viewMode = mode }
-                            }
-                        }
-                        Section {
-                            Button(display.query.showsHidden ? "✓ 显示隐藏文件" : "显示隐藏文件") {
-                                display.query.showsHidden.toggle()
-                            }
-                            Button(display.query.groupByTime ? "✓ 按修改时间分组" : "按修改时间分组") {
-                                display.query.groupByTime.toggle()
-                            }
-                        }
-                        Section("列（详细模式）") {
-                            Button(display.columns.showsSize ? "✓ 大小" : "大小") {
-                                display.columns.showsSize.toggle()
-                            }
-                            Button(display.columns.showsModified ? "✓ 修改时间" : "修改时间") {
-                                display.columns.showsModified.toggle()
-                            }
-                            Button(display.columns.showsPermissions ? "✓ 权限" : "权限") {
-                                display.columns.showsPermissions.toggle()
-                            }
-                        }
-                    }
-                    Button("切换为\(display.density.opposite.label)列表") {
-                        display.density = display.density.opposite
-                    }
-                    Divider()
-                    Menu("快捷位置") {
-                        ForEach(LocalBrowser.quickLocations, id: \.0) { pair in
-                            Button(pair.0) { browser.list(pair.1) }
-                        }
-                    }
-                    Button("前进") {
-                        if let target = history.forwardTarget() {
-                            browser.list(URL(fileURLWithPath: target))
-                        }
-                    }
-                    .disabled(!history.canGoForward)
-                }
-                Button("刷新") { browser.refresh() }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: TermFlowControlTokens.iconInline))
-                    .frame(width: TermFlowControlTokens.hitCompact, height: TermFlowControlTokens.hitCompact)
-                    .contentShape(Rectangle())
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .menuIndicator(.hidden)
-            .clickableCursor()
-            .help("更多操作")
-        }
-        .foregroundStyle(TermFlowPalette.textSecondary)
-        .padding(.horizontal, 10)
-        .frame(height: 36)
-        .background(TermFlowPalette.panelSubBackground)
+    private var paneTitle: String {
+        candidates.first { $0.source == source }?.title ?? "本机"
     }
 
+    private var canSendSelected: Bool {
+        !selectedEntries.isEmpty && (peerIsLocal || allowsUpload)
+    }
+
+    private var sendHelp: String {
+        if selectedEntries.isEmpty { return "先在列表里勾选要发送的条目" }
+        return peerIsLocal ? "把选中项复制到对侧本机目录" : "把选中项上传到对侧服务器"
+    }
+
+    /// 标题行：主机名 + 本机徽标 + 发送按钮（截图的顶部一行）
+    private var titleRow: some View {
+        HStack(spacing: 8) {
+            FilePaneTitleLabel(title: paneTitle, badge: "本机")
+            Spacer(minLength: 8)
+            FilePaneSendButton(direction: .toRight, isEnabled: canSendSelected, help: sendHelp) {
+                let urls = selectedEntries.map(\.url)
+                guard !urls.isEmpty else { return }
+                if peerIsLocal {
+                    onCopyToPeer(urls)
+                } else {
+                    onUploadToRemote(urls)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 44)
+    }
+
+    private var toolbar: some View {
+        FilePaneToolbar(
+            path: browser.currentURL.path,
+            pathEditing: $pathEditing,
+            validate: { input in
+                let url = URL(fileURLWithPath: input)
+                var isDir: ObjCBool = false
+                guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else {
+                    return "路径不存在"
+                }
+                guard isDir.boolValue else { return "不是目录" }
+                return nil
+            },
+            onSubmit: { input in browser.list(URL(fileURLWithPath: input)) },
+            ancestors: parentPaths,
+            quickLocations: FileQuickLocations.local(),
+            canGoBack: history.canGoBack,
+            canGoForward: history.canGoForward,
+            isBusy: browser.listing,
+            onBack: {
+                if let target = history.backTarget() { browser.list(URL(fileURLWithPath: target)) }
+            },
+            onForward: {
+                if let target = history.forwardTarget() { browser.list(URL(fileURLWithPath: target)) }
+            },
+            onRefresh: { browser.refresh() },
+            onNewFolder: {
+                newFolderName = ""
+                newFolderPresented = true
+            }
+        ) {
+            searchToggleButton
+            FilePaneOverflowMenu(display: $display,
+                                 sources: candidates,
+                                 currentSource: source,
+                                 onPickSource: onPickSource,
+                                 onUp: { browser.goUp() },
+                                 onHome: { browser.list(LocalBrowser.quickLocations.last?.1 ?? browser.currentURL) },
+                                 onForward: {
+                                     if let target = history.forwardTarget() {
+                                         browser.list(URL(fileURLWithPath: target))
+                                     }
+                                 },
+                                 canGoForward: history.canGoForward,
+                                 onRefresh: { browser.refresh() },
+                                 onCopyPath: { FilePanePasteboard.copy(browser.currentURL.path) },
+                                 onUpload: onPickUpload,
+                                 onNewFolder: {
+                                     newFolderName = ""
+                                     newFolderPresented = true
+                                 },
+                                 onRevealInFinder: {
+                                     NSWorkspace.shared.activateFileViewerSelecting([browser.currentURL])
+                                 },
+                                 onInspect: onInspect)
+        }
+    }
+
+    private var searchToggleButton: some View {
+        Button {
+            showsFilter.toggle()
+            if showsFilter { searchFocusRequest += 1 }
+        } label: {
+            Image(systemName: showsFilter
+                  ? "line.3.horizontal.decrease.circle.fill"
+                  : "line.3.horizontal.decrease.circle")
+                .font(.system(size: TermFlowControlTokens.iconInline))
+                .frame(width: TermFlowControlTokens.hitCompact, height: TermFlowControlTokens.hitCompact)
+                .contentShape(Rectangle())
+                .termFlowIconHover(isActive: showsFilter, cornerRadius: 5)
+        }
+        .buttonStyle(.plain)
+        .clickableCursor()
+        .help(showsFilter ? "收起筛选" : "筛选当前目录（⌘F）")
+    }
+
+    /// 药丸路径右键可直达的上级路径（由浅到深，含根目录）
+    ///
+    /// 复用 `FileBreadcrumb` 的层级分解（不自己按 URL 上溯：相对基址的 URL
+    /// 做 deletingLastPathComponent 会产出 `file:///../../..` 这种不收敛结果）。
+    private var parentPaths: [String] {
+        FileBreadcrumb
+            .components(of: browser.currentURL.standardizedFileURL.path)
+            .dropLast()
+            .map(\.path)
+    }
+
+    /// 列表/详细信息视图展示列（图标与树形视图没有列）
+    private var showsTableColumns: Bool {
+        display.viewMode == .list || display.viewMode == .detail
+    }
+
+    private var allSelected: Bool {
+        !orderedIDs.isEmpty && orderedIDs.allSatisfy { selection.contains($0) }
+    }
+
+    private func toggleSelectAll() {
+        if allSelected {
+            selection.clear()
+        } else {
+            selection.selectAll(orderedIDs)
+        }
+    }
+
+    /// 行内复选框：等价于 Command 点击（切换单条，不动其他选中项）
+    private func toggleSelection(_ id: String) {
+        selection.click(id, in: orderedIDs, modifiers: .command)
+    }
+
+    private func createFolder() {
+        let name = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        let url = browser.currentURL.appendingPathComponent(name, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+            browser.refresh()
+        } catch {
+            showDragStatus("新建文件夹失败：\(error.localizedDescription)")
+        }
+        newFolderName = ""
+    }
+
+    @ViewBuilder
     private var entriesList: some View {
+        if display.viewMode == .tree {
+            localTree
+        } else {
+            localList
+        }
+    }
+
+    /// 树形视图：根 = 本栏当前目录，子目录展开时才读取（本地 FileManager，后台线程）
+    private var localTree: some View {
+        FileTreeBrowser(
+            rootPath: browser.currentURL.path,
+            loadChildren: { path in
+                try await LocalTreeReader.children(at: URL(fileURLWithPath: path))
+            },
+            density: display.density,
+            onOpenDirectory: { node in
+                browser.list(URL(fileURLWithPath: node.id))
+            },
+            onOpenFile: { node in
+                onQuickLook([QuickLookTarget(origin: .local(URL(fileURLWithPath: node.id)))], 0)
+            },
+            contextMenu: { node in
+                AnyView(localTreeMenu(node))
+            }
+        )
+    }
+
+    /// 树节点右键菜单（本地）：只提供本机语义的动作
+    private func localTreeMenu(_ node: FileTreeNode) -> some View {
+        Group {
+            if node.isDirectory {
+                Button("打开") { browser.list(URL(fileURLWithPath: node.id)) }
+            } else {
+                Button("快速查看") {
+                    onQuickLook([QuickLookTarget(origin: .local(URL(fileURLWithPath: node.id)))], 0)
+                }
+            }
+            Divider()
+            Button("复制名称") { FilePanePasteboard.copy(node.name) }
+            Button("复制路径") { FilePanePasteboard.copy(node.id) }
+            Button("在 Finder 中显示") {
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: node.id)])
+            }
+        }
+    }
+
+    private var localList: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 if browser.entries.isEmpty {
@@ -1346,35 +1433,61 @@ private struct LocalPane: View {
         [GridItem(.adaptive(minimum: 84))]
     }
 
-    /// 列表 / 详细信息行（detail 模式追加修改时间列）
+    /// 列表 / 详细信息行（Phase 2：类型 / 修改时间 / 大小按列宽口径对齐）
     private func row(_ entry: LocalEntry, detail: Bool) -> some View {
         let isSelected = selection.contains(entry.id)
-        let icon = FileIconResolver.resolve(name: entry.name, isDirectory: entry.isDirectory)
+        let metrics = FilePaneColumnMetrics(columns: display.columns, density: display.density)
         return interactions(
-            HStack(spacing: 6) {
-                Image(systemName: icon.symbol)
-                    .font(.system(size: display.density.iconFontSize))
-                    .foregroundStyle(icon.tint.color)
+            HStack(spacing: FilePaneColumnMetrics.spacing) {
+                // 选择框列（截图版）：与表头全选框对齐
+                Button {
+                    toggleSelection(entry.id)
+                } label: {
+                    Image(systemName: isSelected ? "checkmark.square.fill" : "square")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(isSelected ? TermFlowPalette.accent : TermFlowPalette.textTertiary)
+                        .frame(width: FilePaneColumnMetrics.selectionWidth)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .clickableCursor()
+
+                FileGlyph(name: entry.name,
+                          isDirectory: entry.isDirectory,
+                          isSymlink: entry.isSymlink,
+                          size: display.density.iconFontSize)
                     .frame(width: display.density.iconWidth)
                 Text(entry.name)
                     .font(.system(size: display.density.nameFontSize))
                     .foregroundStyle(TermFlowPalette.textPrimary)
                     .lineLimit(1)
-                Spacer(minLength: 0)
-                if detail, display.columns.showsModified {
-                    Text(FilePaneFormatting.modifiedLabel(entry.modificationDate))
-                        .font(.system(size: display.density.metaFontSize, design: .monospaced))
+                    .truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if display.columns.showsModified {
+                    Text(FilePaneFormatting.modifiedDateLabel(entry.modificationDate))
+                        .font(.system(size: display.density.metaFontSize))
                         .foregroundStyle(TermFlowPalette.textTertiary)
-                        .frame(width: 108, alignment: .trailing)
+                        .lineLimit(1)
+                        .frame(width: metrics.modified, alignment: .leading)
+                }
+                if display.columns.showsKind {
+                    Text(FilePaneFormatting.kindLabel(name: entry.name,
+                                                      isDirectory: entry.isDirectory,
+                                                      isSymlink: entry.isSymlink))
+                        .font(.system(size: display.density.metaFontSize))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(width: metrics.kind, alignment: .leading)
                 }
                 if display.columns.showsSize {
                     Text(entry.sizeLabel)
                         .font(.system(size: display.density.metaFontSize, design: .monospaced))
                         .foregroundStyle(TermFlowPalette.textTertiary)
-                        .frame(width: detail ? 62 : nil, alignment: .trailing)
+                        .frame(width: metrics.size, alignment: .trailing)
                 }
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, FilePaneColumnMetrics.horizontalPadding)
             .frame(height: display.density.rowHeight)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(isSelected ? TermFlowPalette.accent.opacity(0.16) : Color.clear)
@@ -1388,12 +1501,9 @@ private struct LocalPane: View {
     /// 图标视图单元（P8-B）
     private func iconCell(_ entry: LocalEntry) -> some View {
         let isSelected = selection.contains(entry.id)
-        let icon = FileIconResolver.resolve(name: entry.name, isDirectory: entry.isDirectory)
         return interactions(
             VStack(spacing: 3) {
-                Image(systemName: icon.symbol)
-                    .font(.system(size: display.density.gridIconSize, weight: .light))
-                    .foregroundStyle(icon.tint.color)
+                LocalFileGlyph(entry: entry, size: display.density.gridIconSize + 6)
                     .frame(height: 32)
                 Text(entry.name)
                     .font(.system(size: 10))
@@ -1578,9 +1688,7 @@ private struct PaneSourcePlaceholder: View {
                         .font(.system(size: 11))
                         .foregroundStyle(TermFlowPalette.textSecondary)
                         .multilineTextAlignment(.center)
-                    Button("重试") { onRetry() }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                    TermFlowSecondaryButton("重试") { onRetry() }
                 } else {
                     ProgressView().controlSize(.small)
                     Text("正在建立文件会话…")
@@ -1619,6 +1727,8 @@ private struct RemotePane: View {
     var onRelay: ([RemoteEntry]) -> Void
     var onUploadPanel: () -> Void
     var onNewFolder: () -> Void
+    /// 新建空文件（底层 `SFTPSession.createFile`；Phase 3）
+    var onNewFile: () -> Void = {}
     /// 选中项变化 → 上报属性信息给窗口检查器（P8-C3）
     var onSelectionInfo: ([FileInspectorInfo]) -> Void = { _ in }
     /// 本栏获得键盘/点击焦点（P8-C2/C3）
@@ -1641,11 +1751,24 @@ private struct RemotePane: View {
     @State private var history = FileNavigationHistory()
     @State private var pathEditing = false
     @FocusState private var listFocused: Bool
-    /// 窄窗口工具栏收纳（TF-NETCATTY-01）
-    @State private var paneWidth: CGFloat = 600
     @State private var searchFocusRequest = 0
+    /// 「筛选」行是否展开（截图版工具栏只留导航与路径）
+    @State private var showsFilter = false
+
+    // MARK: 远端递归搜索（Phase 2 §3.4：与列表内「筛选」严格区分）
+    @State private var searchOpen = false
+    @State private var searchKeyword = ""
+    @State private var searchRunning = false
+    @State private var searchOutcome: RemoteSearchOutcome?
+    @State private var searchTask: Task<Void, Never>?
 
     private var query: FilePaneQuery { display.query }
+
+    /// 当前目录是否允许写入：未连接或已确认只读时禁用写入动作。
+    /// 探测结果为 nil（未知）按允许处理，避免误禁。
+    private var writable: Bool {
+        session.phase == .connected && session.currentDirectoryWritable != false
+    }
 
     private var displayedEntries: [RemoteEntry] {
         query.apply(to: session.entries,
@@ -1675,28 +1798,38 @@ private struct RemotePane: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            pathBar
+            titleRow
+            toolbar
+            if showsFilter {
+                FilePaneSearchRow(query: $display.query,
+                                  matchCount: displayedEntries.count,
+                                  totalCount: session.entries.count,
+                                  focusRequest: searchFocusRequest)
+            }
             if selection.count > 1 { batchBar }
-            Divider().overlay(TermFlowPalette.divider)
-            if display.viewMode == .detail {
+            if showsTableColumns {
                 FileColumnHeader(query: $display.query,
-                                 columns: display.columns,
+                                 columns: $display.columns,
                                  density: display.density,
-                                 showsPermissions: true)
+                                 showsPermissions: true,
+                                 showsDetailColumns: display.viewMode == .detail,
+                                 allSelected: allSelected,
+                                 onToggleAll: toggleSelectAll)
             }
             entriesList
         }
         .background(TermFlowPalette.panelBackground)
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { paneWidth = $0 }
         .onAppear {
             display = FilePaneSettings.load(side: sideKey)
             history.visit(session.currentPath)
+            session.probeCurrentDirectoryWritability()
         }
         .onChange(of: display) { _, value in value.save(side: sideKey) }
         // 导航历史只在成功列举后推进（SFTPSession 的 list 已是「成功才更新 currentPath」）
         .onChange(of: session.currentPath) { _, new in
             history.visit(new)
             selection.clear()
+            session.probeCurrentDirectoryWritability()
         }
         .onChange(of: orderedIDs) { _, new in selection.prune(to: new) }
         .onChange(of: selection) { _, _ in
@@ -1716,7 +1849,159 @@ private struct RemotePane: View {
                 selection.clear()
                 // 会话关闭：历史里的路径不可再信任，直接清空，恢复后从当前路径重建
                 history.reset()
+                searchTask?.cancel()
             }
+        }
+        .sheet(isPresented: $searchOpen) {
+            remoteSearchSheet
+        }
+    }
+
+    // MARK: 远端递归搜索
+
+    /// 搜索面板：明确区分「远端递归搜索」与列表内的「筛选」，并如实报告扫描量与上限
+    private var remoteSearchSheet: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 12))
+                    .foregroundStyle(TermFlowPalette.accent)
+                Text("在远端递归搜索")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(TermFlowPalette.textPrimary)
+                Spacer()
+                Button("关闭") { searchOpen = false }
+                    .controlSize(.small)
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 42)
+
+            HStack(spacing: 6) {
+                TextField("文件或目录名称（不区分大小写）", text: $searchKeyword)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11))
+                    .onSubmit { runRemoteSearch() }
+                Button("搜索") { runRemoteSearch() }
+                    .controlSize(.small)
+                    .disabled(searchKeyword.trimmingCharacters(in: .whitespaces).isEmpty
+                              || session.phase != .connected)
+                if searchRunning {
+                    Button("取消") { searchTask?.cancel() }
+                        .controlSize(.small)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.bottom, 6)
+
+            Text("从 \(session.currentPath) 开始逐层读取远端目录（最多 3 层 / 240 个目录）。列表内的「筛选」只过滤已加载项，不发请求。")
+                .font(.system(size: 9.5))
+                .foregroundStyle(TermFlowPalette.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 8)
+
+            Divider().overlay(TermFlowPalette.divider)
+
+            if searchRunning {
+                VStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在扫描远端目录…")
+                        .font(.system(size: 10))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let outcome = searchOutcome {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(outcome.summary)
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(TermFlowPalette.textSecondary)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                    if outcome.entries.isEmpty {
+                        Text("没有匹配项")
+                            .font(.system(size: 10))
+                            .foregroundStyle(TermFlowPalette.textTertiary)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 0) {
+                                ForEach(outcome.entries) { entry in
+                                    searchResultRow(entry)
+                                }
+                            }
+                        }
+                    }
+                }
+                .frame(maxHeight: .infinity)
+            } else {
+                Text("输入名称后按回车开始搜索")
+                    .font(.system(size: 10))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .frame(width: 560, height: 440)
+        .background(TermFlowPalette.panelBackground)
+    }
+
+    private func searchResultRow(_ entry: RemoteEntry) -> some View {
+        HStack(spacing: 6) {
+            FileGlyph(name: entry.name,
+                      isDirectory: entry.isDirectory,
+                      isSymlink: entry.isSymlink,
+                      size: 10)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(entry.name)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(TermFlowPalette.textPrimary)
+                    .lineLimit(1)
+                Text((entry.absolutePath as NSString).deletingLastPathComponent)
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                    .lineLimit(1)
+                    .truncationMode(.head)
+            }
+            Spacer(minLength: 4)
+            if !entry.isDirectory {
+                Text(entry.sizeLabel)
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 34)
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) {
+            let parent = (entry.absolutePath as NSString).deletingLastPathComponent
+            session.list(parent.isEmpty ? "/" : parent)
+            searchOpen = false
+        }
+        .contextMenu {
+            Button("复制路径") { FilePanePasteboard.copy(entry.absolutePath) }
+        }
+        .help("双击跳转到所在目录：\(entry.absolutePath)")
+    }
+
+    private func runRemoteSearch() {
+        let keyword = searchKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !keyword.isEmpty, session.phase == .connected else { return }
+        searchTask?.cancel()
+        searchRunning = true
+        searchOutcome = nil
+        let root = session.currentPath
+        let target = session
+        searchTask = Task {
+            let outcome = await RemoteSearchService.search(session: target,
+                                                           root: root,
+                                                           keyword: keyword,
+                                                           isCancelled: { Task.isCancelled })
+            guard !Task.isCancelled else {
+                searchRunning = false
+                return
+            }
+            searchOutcome = outcome
+            searchRunning = false
         }
     }
 
@@ -1752,6 +2037,7 @@ private struct RemotePane: View {
                 .buttonStyle(.borderless)
                 .font(.system(size: 10))
                 .foregroundStyle(TermFlowPalette.statusError)
+                .disabled(!writable)
             Button("取消选择") { selection.clear() }
                 .buttonStyle(.borderless)
                 .font(.system(size: 10))
@@ -1761,160 +2047,204 @@ private struct RemotePane: View {
         .background(TermFlowPalette.accent.opacity(0.08))
     }
 
-    private var pathBar: some View {
-        let compact = FileToolbarLayout.isCompact(width: paneWidth)
-        return HStack(spacing: 6) {
-            PaneSourceMenu(source: source, candidates: candidates, onPick: onPickSource)
-            // 导航历史（P8-C1）
-            TermFlowIconButton(systemImage: "chevron.left", size: .compact, help: "后退") {
-                if let target = history.backTarget() {
-                    session.list(target)
-                }
-            }
-            .disabled(!history.canGoBack)
-            if !compact {
-                TermFlowIconButton(systemImage: "chevron.right", size: .compact, help: "前进") {
-                    if let target = history.forwardTarget() {
-                        session.list(target)
-                    }
-                }
-                .disabled(!history.canGoForward)
-            }
-            TermFlowIconButton(systemImage: "chevron.up", size: .compact, help: "上一级") {
-                session.goUp()
-            }
-            if !compact {
-                TermFlowIconButton(systemImage: "house", size: .compact, help: "主目录") {
-                    session.list(".")
-                }
-                TermFlowIconButton(systemImage: "arrow.clockwise", size: .compact, help: "刷新") {
-                    session.refresh()
-                }
-            }
+    // MARK: 标题行 / 工具栏（截图版）
 
-            // 路径区：面包屑 ⇄ 手动输入（P8-C1）；远程失败由会话报错且不污染历史
-            if pathEditing {
-                FilePathInputView(
-                    initialPath: session.currentPath,
-                    validate: { input in
-                        input.hasPrefix("/") ? nil : "远程路径须以 / 开头"
-                    },
-                    onSubmit: { input in
-                        pathEditing = false
-                        session.list(input)
-                    },
-                    onCancel: { pathEditing = false }
-                )
-            } else {
-                FileBreadcrumbView(path: session.currentPath) { target in
-                    session.list(target)
-                }
-                TermFlowIconButton(systemImage: "pencil.line", size: .compact, help: "输入路径") {
-                    pathEditing = true
-                }
-            }
-            if session.listing {
-                ProgressView().controlSize(.small)
-            }
-            if session.isShowingStaleDirectory {
-                Text("缓存")
-                    .font(.system(size: 9))
-                    .foregroundStyle(TermFlowPalette.textTertiary)
-                    .help("当前先显示缓存内容，正在后台刷新远端目录")
-            }
-
-            FilePaneQueryControls(query: $display.query,
-                                  viewMode: $display.viewMode,
-                                  columns: $display.columns,
-                                  density: $display.density,
-                                  matchCount: displayedEntries.count,
-                                  totalCount: session.entries.count,
-                                  compact: compact,
-                                  focusRequest: searchFocusRequest)
-
-            Menu {
-                Button("上传文件/目录…") { onUploadPanel() }
-                Button("新建文件夹…") { onNewFolder() }
-                if compact {
-                    Divider()
-                    Menu("排序") {
-                        ForEach(FileSortKey.allCases, id: \.self) { key in
-                            Button {
-                                if display.query.sortKey == key {
-                                    display.query.ascending.toggle()
-                                } else {
-                                    display.query.sortKey = key
-                                    display.query.ascending = true
-                                }
-                            } label: {
-                                if display.query.sortKey == key {
-                                    Label("\(key.label)（\(display.query.ascending ? "升序" : "降序")）",
-                                          systemImage: display.query.ascending ? "chevron.up" : "chevron.down")
-                                } else {
-                                    Label(key.label, systemImage: key.icon)
-                                }
-                            }
-                        }
-                    }
-                    Menu("显示") {
-                        Section("视图") {
-                            ForEach(PaneViewMode.allCases, id: \.self) { mode in
-                                Button(mode.label) { display.viewMode = mode }
-                            }
-                        }
-                        Section {
-                            Button(display.query.showsHidden ? "✓ 显示隐藏文件" : "显示隐藏文件") {
-                                display.query.showsHidden.toggle()
-                            }
-                            Button(display.query.groupByTime ? "✓ 按修改时间分组" : "按修改时间分组") {
-                                display.query.groupByTime.toggle()
-                            }
-                        }
-                        Section("列（详细模式）") {
-                            Button(display.columns.showsSize ? "✓ 大小" : "大小") {
-                                display.columns.showsSize.toggle()
-                            }
-                            Button(display.columns.showsModified ? "✓ 修改时间" : "修改时间") {
-                                display.columns.showsModified.toggle()
-                            }
-                            Button(display.columns.showsPermissions ? "✓ 权限" : "权限") {
-                                display.columns.showsPermissions.toggle()
-                            }
-                        }
-                    }
-                    Button("切换为\(display.density.opposite.label)列表") {
-                        display.density = display.density.opposite
-                    }
-                    Divider()
-                    Button("前进") {
-                        if let target = history.forwardTarget() { session.list(target) }
-                    }
-                    .disabled(!history.canGoForward)
-                    Button("主目录") { session.list(".") }
-                    Button("刷新") { session.refresh() }
-                } else {
-                    Divider()
-                    Button("刷新") { session.refresh() }
-                }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: TermFlowControlTokens.iconInline))
-                    .frame(width: TermFlowControlTokens.hitCompact, height: TermFlowControlTokens.hitCompact)
-                    .contentShape(Rectangle())
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .menuIndicator(.hidden)
-            .clickableCursor()
-            .help("更多操作")
-        }
-        .foregroundStyle(TermFlowPalette.textSecondary)
-        .padding(.horizontal, 10)
-        .frame(height: 36)
-        .background(TermFlowPalette.panelSubBackground)
+    private var canSendSelected: Bool {
+        !selectedEntries.isEmpty && session.phase == .connected
     }
 
+    private var sendHelp: String {
+        if selectedEntries.isEmpty { return "先在列表里勾选要发送的条目" }
+        return transferTitle
+    }
+
+    /// 标题行（右栏镜像截图）：发送按钮在左，徽标 + 主机名在右
+    private var titleRow: some View {
+        HStack(spacing: 8) {
+            FilePaneSendButton(direction: .toLeft, isEnabled: canSendSelected, help: sendHelp) {
+                let entries = selectedEntries
+                guard !entries.isEmpty else { return }
+                onTransfer(entries)
+            }
+            Spacer(minLength: 8)
+            FilePaneTitleLabel(title: session.config.displayName,
+                               badge: "远端",
+                               badgeLeading: true)
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 44)
+    }
+
+    private var toolbar: some View {
+        FilePaneToolbar(
+            path: session.currentPath,
+            pathEditing: $pathEditing,
+            validate: { input in
+                input.hasPrefix("/") ? nil : "远程路径须以 / 开头"
+            },
+            onSubmit: { input in session.list(input) },
+            ancestors: parentPaths,
+            quickLocations: FileQuickLocations.remote(),
+            canGoBack: history.canGoBack,
+            canGoForward: history.canGoForward,
+            isBusy: session.listing,
+            statusText: session.isShowingStaleDirectory ? "缓存" : nil,
+            onBack: {
+                if let target = history.backTarget() { session.list(target) }
+            },
+            onForward: {
+                if let target = history.forwardTarget() { session.list(target) }
+            },
+            onRefresh: { session.refresh() },
+            onNewFolder: {
+                guard writable else { return }
+                onNewFolder()
+            }
+        ) {
+            searchToggleButton
+            FilePaneOverflowMenu(display: $display,
+                                 sources: candidates,
+                                 currentSource: source,
+                                 onPickSource: onPickSource,
+                                 onUp: { session.goUp() },
+                                 onHome: { session.list(".") },
+                                 onForward: {
+                                     if let target = history.forwardTarget() { session.list(target) }
+                                 },
+                                 canGoForward: history.canGoForward,
+                                 onRefresh: { session.refresh() },
+                                 onCopyPath: { FilePanePasteboard.copy(session.currentPath) },
+                                 onUpload: onUploadPanel,
+                                 onNewFolder: onNewFolder,
+                                 onNewFile: onNewFile,
+                                 onRemoteSearch: { searchOpen = true },
+                                 onInspect: onInspect,
+                                 writesDisabled: !writable)
+        }
+    }
+
+    private var searchToggleButton: some View {
+        Button {
+            showsFilter.toggle()
+            if showsFilter { searchFocusRequest += 1 }
+        } label: {
+            Image(systemName: showsFilter
+                  ? "line.3.horizontal.decrease.circle.fill"
+                  : "line.3.horizontal.decrease.circle")
+                .font(.system(size: TermFlowControlTokens.iconInline))
+                .frame(width: TermFlowControlTokens.hitCompact, height: TermFlowControlTokens.hitCompact)
+                .contentShape(Rectangle())
+                .termFlowIconHover(isActive: showsFilter, cornerRadius: 5)
+        }
+        .buttonStyle(.plain)
+        .clickableCursor()
+        .help(showsFilter ? "收起筛选" : "筛选当前目录（⌘F）")
+    }
+
+    /// 药丸路径右键可直达的上级路径（由浅到深，含根目录）
+    private var parentPaths: [String] {
+        FileBreadcrumb
+            .components(of: session.currentPath)
+            .dropLast()
+            .map(\.path)
+    }
+
+    private var showsTableColumns: Bool {
+        display.viewMode == .list || display.viewMode == .detail
+    }
+
+    private var allSelected: Bool {
+        !orderedIDs.isEmpty && orderedIDs.allSatisfy { selection.contains($0) }
+    }
+
+    private func toggleSelectAll() {
+        if allSelected {
+            selection.clear()
+        } else {
+            selection.selectAll(orderedIDs)
+        }
+    }
+
+    private func toggleSelection(_ id: String) {
+        selection.click(id, in: orderedIDs, modifiers: .command)
+    }
+
+    @ViewBuilder
     private var entriesList: some View {
+        if display.viewMode == .tree {
+            remoteTree
+        } else {
+            remoteList
+        }
+    }
+
+    /// 树形视图：根 = 本栏当前远端目录，子目录展开时才请求，
+    /// 读取走本栏自己的 `SFTPSession`（不与其他栏/其他主机共享）
+    private var remoteTree: some View {
+        FileTreeBrowser(
+            rootPath: session.currentPath,
+            loadChildren: { path in
+                let result = try await session.directoryListing(path: path)
+                return result.entries.map(FileTreeNode.init(remote:))
+            },
+            density: display.density,
+            onOpenDirectory: { node in
+                session.list(node.id)
+            },
+            onOpenFile: { node in
+                guard let entry = remoteEntry(for: node) else { return }
+                onPreview(entry)
+            },
+            contextMenu: { node in
+                AnyView(remoteTreeMenu(node))
+            }
+        )
+    }
+
+    /// 树节点 → RemoteEntry（节点字段已包含类型/权限/大小/时间，无需额外请求）
+    private func remoteEntry(for node: FileTreeNode) -> RemoteEntry? {
+        guard let full = session.entries.first(where: { $0.absolutePath == node.id }) else {
+            return RemoteEntry(name: node.name,
+                               longname: node.name,
+                               isDirectory: node.isDirectory,
+                               isSymlink: node.isSymlink,
+                               size: node.size,
+                               permissions: node.permissions,
+                               modificationDate: node.modified,
+                               absolutePath: node.id)
+        }
+        return full
+    }
+
+    /// 树节点右键菜单（远程）：写入类动作遵循连接与目录写权限，不可写时不出现在菜单里
+    private func remoteTreeMenu(_ node: FileTreeNode) -> some View {
+        let canWrite = writable
+        return Group {
+            if node.isDirectory {
+                Button("进入目录") { session.list(node.id) }
+            } else if let entry = remoteEntry(for: node) {
+                Button(transferTitle) { onTransfer([entry]) }
+                Button("快速查看") {
+                    onQuickLook([QuickLookTarget(origin: .remote(connectionID: session.config.id,
+                                                                 entry: entry))], 0)
+                }
+                Button("预览") { onPreview(entry) }
+            }
+            Divider()
+            Button("复制名称") { FilePanePasteboard.copy(node.name) }
+            Button("复制路径") { FilePanePasteboard.copy(node.id) }
+            if canWrite, let entry = remoteEntry(for: node) {
+                Divider()
+                Button("重命名…") { session.pendingRename = entry }
+                Button("权限…（Chmod）") { onChmod(entry) }
+                Button("删除…", role: .destructive) {
+                    session.requestDeleteConfirmation([entry])
+                }
+            }
+        }
+    }
+
+    private var remoteList: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 if session.phase != .connected {
@@ -2080,43 +2410,75 @@ private struct RemotePane: View {
         [GridItem(.adaptive(minimum: 84))]
     }
 
-    /// 列表 / 详细信息行（detail 模式追加修改时间列）
+    /// 列表 / 详细信息行（Phase 2：类型 / 权限 / 所有者 / 修改时间 / 大小）
     private func row(_ entry: RemoteEntry, detail: Bool) -> some View {
         let isSelected = selection.contains(entry.id)
-        let icon = FileIconResolver.resolve(name: entry.name,
-                                           isDirectory: entry.isDirectory,
-                                           isSymlink: entry.isSymlink)
+        let metrics = FilePaneColumnMetrics(columns: display.columns, density: display.density)
         return interactions(
-            HStack(spacing: 6) {
-                Image(systemName: icon.symbol)
-                    .font(.system(size: display.density.iconFontSize))
-                    .foregroundStyle(icon.tint.color)
+            HStack(spacing: FilePaneColumnMetrics.spacing) {
+                Button {
+                    toggleSelection(entry.id)
+                } label: {
+                    Image(systemName: isSelected ? "checkmark.square.fill" : "square")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(isSelected ? TermFlowPalette.accent : TermFlowPalette.textTertiary)
+                        .frame(width: FilePaneColumnMetrics.selectionWidth)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .clickableCursor()
+
+                FileGlyph(name: entry.name,
+                          isDirectory: entry.isDirectory,
+                          isSymlink: entry.isSymlink,
+                          size: display.density.iconFontSize)
                     .frame(width: display.density.iconWidth)
                 Text(entry.name)
                     .font(.system(size: display.density.nameFontSize))
                     .foregroundStyle(TermFlowPalette.textPrimary)
                     .lineLimit(1)
-                Spacer(minLength: 0)
-                if display.columns.showsPermissions {
+                    .truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if display.columns.showsModified {
+                    Text(FilePaneFormatting.modifiedDateLabel(entry.modificationDate))
+                        .font(.system(size: display.density.metaFontSize))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                        .lineLimit(1)
+                        .frame(width: metrics.modified, alignment: .leading)
+                }
+                if display.columns.showsKind {
+                    Text(FilePaneFormatting.kindLabel(name: entry.name,
+                                                      isDirectory: entry.isDirectory,
+                                                      isSymlink: entry.isSymlink))
+                        .font(.system(size: display.density.metaFontSize))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(width: metrics.kind, alignment: .leading)
+                }
+                if detail, display.columns.showsPermissions {
                     Text(entry.permissionLabel)
                         .font(.system(size: display.density.metaFontSize, design: .monospaced))
                         .foregroundStyle(TermFlowPalette.textTertiary)
-                        .frame(width: 64, alignment: .trailing)
+                        .lineLimit(1)
+                        .frame(width: metrics.permissions, alignment: .trailing)
                 }
-                if detail, display.columns.showsModified {
-                    Text(FilePaneFormatting.modifiedLabel(entry.modificationDate))
+                if detail, display.columns.showsOwner {
+                    // SFTP v3 的目录列举不返回结构化 owner/group：如实显示「—」而不是编造
+                    Text("—")
                         .font(.system(size: display.density.metaFontSize, design: .monospaced))
                         .foregroundStyle(TermFlowPalette.textTertiary)
-                        .frame(width: 108, alignment: .trailing)
+                        .frame(width: metrics.owner, alignment: .trailing)
+                        .help("SFTP 目录列举不提供所有者字段")
                 }
                 if display.columns.showsSize {
                     Text(entry.sizeLabel)
                         .font(.system(size: display.density.metaFontSize, design: .monospaced))
                         .foregroundStyle(TermFlowPalette.textTertiary)
-                        .frame(width: 62, alignment: .trailing)
+                        .frame(width: metrics.size, alignment: .trailing)
                 }
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, FilePaneColumnMetrics.horizontalPadding)
             .frame(height: display.density.rowHeight)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(isSelected ? TermFlowPalette.accent.opacity(0.16) : Color.clear)
@@ -2130,14 +2492,9 @@ private struct RemotePane: View {
     /// 图标视图单元（P8-B）
     private func iconCell(_ entry: RemoteEntry) -> some View {
         let isSelected = selection.contains(entry.id)
-        let icon = FileIconResolver.resolve(name: entry.name,
-                                           isDirectory: entry.isDirectory,
-                                           isSymlink: entry.isSymlink)
         return interactions(
             VStack(spacing: 3) {
-                Image(systemName: icon.symbol)
-                    .font(.system(size: display.density.gridIconSize, weight: .light))
-                    .foregroundStyle(icon.tint.color)
+                RemoteFileGlyph(entry: entry, session: session, size: display.density.gridIconSize + 6)
                     .frame(height: 32)
                 Text(entry.name)
                     .font(.system(size: 10))
@@ -2187,9 +2544,11 @@ private struct RemotePane: View {
                 if selection.count > 1, isSelected {
                     Button("\(transferTitle)（\(selection.count) 项）") { onTransfer(selectedEntries) }
                     Button("发送到其他服务器…") { onRelay(selectedEntries) }
-                    Divider()
-                    Button("删除选中 \(selection.count) 项…", role: .destructive) {
-                        session.requestDeleteConfirmation(selectedEntries)
+                    if writable {
+                        Divider()
+                        Button("删除选中 \(selection.count) 项…", role: .destructive) {
+                            session.requestDeleteConfirmation(selectedEntries)
+                        }
                     }
                 } else {
                     Button(transferTitle) { onTransfer([entry]) }
@@ -2201,17 +2560,21 @@ private struct RemotePane: View {
                     Button("发送到其他服务器…") { onRelay([entry]) }
                     Divider()
                     Button("显示简介") { onInspect() }
-                    Button("重命名…") {
-                        session.pendingRename = entry
+                    if writable {
+                        Button("重命名…") {
+                            session.pendingRename = entry
+                        }
+                        Button("权限…（Chmod）") { onChmod(entry) }
                     }
-                    Button("权限…（Chmod）") { onChmod(entry) }
+                    Button("复制名称") { FilePanePasteboard.copy(entry.name) }
                     Button("复制路径") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(entry.absolutePath, forType: .string)
+                        FilePanePasteboard.copy(entry.absolutePath)
                     }
-                    Divider()
-                    Button("删除…", role: .destructive) {
-                        session.requestDeleteConfirmation([entry])
+                    if writable {
+                        Divider()
+                        Button("删除…", role: .destructive) {
+                            session.requestDeleteConfirmation([entry])
+                        }
                     }
                 }
             }
@@ -2425,6 +2788,12 @@ private struct PreviewSheet: View {
             Text(entry.sizeLabel)
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(TermFlowPalette.textTertiary)
+            if let dimensions = imageDimensions {
+                Text(dimensions)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                    .help("图片像素尺寸")
+            }
             if editor.hasUnsavedChanges {
                 Text("未保存")
                     .font(.system(size: 9, weight: .semibold))
@@ -2440,7 +2809,7 @@ private struct PreviewSheet: View {
                     .foregroundStyle(TermFlowPalette.textTertiary)
             }
             headerActions
-            Button("关闭") { requestClose() }
+            TermFlowSecondaryButton("关闭") { requestClose() }
                 .keyboardShortcut(.escape, modifiers: [])
         }
         .padding(.horizontal, 14)
@@ -2453,19 +2822,27 @@ private struct PreviewSheet: View {
         return isEditing ? "square.and.pencil" : "doc.text"
     }
 
+    /// 图片像素尺寸（优先取位图表示，位图缺失时退回 points 尺寸）
+    private var imageDimensions: String? {
+        guard let image else { return nil }
+        if let rep = image.representations.first, rep.pixelsWide > 0, rep.pixelsHigh > 0 {
+            return "\(rep.pixelsWide)×\(rep.pixelsHigh)"
+        }
+        let width = Int(image.size.width)
+        let height = Int(image.size.height)
+        guard width > 0, height > 0 else { return nil }
+        return "\(width)×\(height)"
+    }
+
     @ViewBuilder
     private var headerActions: some View {
         if canEdit {
             if isEditing {
-                Button("只读") {
+                TermFlowSecondaryButton("只读") {
                     if editor.hasUnsavedChanges { discardConfirm = true } else { isEditing = false }
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
             } else {
-                Button("编辑") { isEditing = true }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                TermFlowSecondaryButton("编辑") { isEditing = true }
             }
         }
     }
@@ -2491,11 +2868,8 @@ private struct PreviewSheet: View {
                 .padding(8)
         } else {
             ScrollView {
-                Text(editor.text)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(TermFlowPalette.textPrimary)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                HighlightedCodeView(text: editor.text,
+                                    language: FileIconResolver.language(for: entry.name))
                     .padding(12)
             }
         }
@@ -2521,15 +2895,10 @@ private struct PreviewSheet: View {
     private var footerActions: some View {
         if isEditing {
             if case .conflict = editor.phase {
-                Button("重新加载远端") { Task { await editor.discardChanges() } }
-                    .controlSize(.small)
-                Button("用我的版本覆盖") { Task { await editor.overwriteResolvingConflict() } }
-                    .controlSize(.small)
-                    .buttonStyle(.borderedProminent)
+                TermFlowSecondaryButton("重新加载远端") { Task { await editor.discardChanges() } }
+                TermFlowPrimaryButton("用我的版本覆盖") { Task { await editor.overwriteResolvingConflict() } }
             } else {
-                Button("保存") { Task { await editor.save() } }
-                    .controlSize(.small)
-                    .buttonStyle(.borderedProminent)
+                TermFlowPrimaryButton("保存") { Task { await editor.save() } }
                     .keyboardShortcut("s", modifiers: .command)
             }
         }
@@ -2567,17 +2936,42 @@ private struct ChmodSheet: View {
     var onApply: (UInt32) -> Void
     @Environment(\.dismiss) private var dismiss
 
+    /// 目标权限（八进制文本是唯一数据源，矩阵与输入框互相同步）
+    private var mode: UInt32? { UInt32(modeText, radix: 8) }
+
+    private var currentMode: UInt32? { entry.permissions.map { $0 & 0o777 } }
+
+    private struct Row {
+        let title: String
+        let ownerBit: UInt32
+        let groupBit: UInt32
+        let otherBit: UInt32
+    }
+
+    private let rows: [Row] = [
+        Row(title: "读取", ownerBit: 0o400, groupBit: 0o040, otherBit: 0o004),
+        Row(title: "写入", ownerBit: 0o200, groupBit: 0o020, otherBit: 0o002),
+        Row(title: "执行", ownerBit: 0o100, groupBit: 0o010, otherBit: 0o001),
+    ]
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("修改权限 · \(entry.name)")
                 .font(.system(size: 12, weight: .semibold))
-            Text("当前：\(entry.permissionLabel)（\(String(entry.permissions.map { $0 & 0o777 } ?? 0o644, radix: 8))）")
+            Text("当前：\(entry.permissionLabel)（\(currentMode.map { String($0, radix: 8) } ?? "不可用")）")
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(TermFlowPalette.textTertiary)
+
+            matrix
+
             HStack(spacing: 8) {
-                TextField("八进制，如 644", text: $modeText)
+                Text("八进制")
+                    .font(.system(size: 10))
+                    .foregroundStyle(TermFlowPalette.textSecondary)
+                TextField("如 644", text: $modeText)
                     .textFieldStyle(.roundedBorder)
-                    .frame(width: 130)
+                    .font(.system(size: 10, design: .monospaced))
+                    .frame(width: 90)
                 ForEach(["644", "755", "600", "700"], id: \.self) { preset in
                     Button(preset) { modeText = preset }
                         .buttonStyle(.borderless)
@@ -2585,24 +2979,96 @@ private struct ChmodSheet: View {
                         .font(.system(size: 10, design: .monospaced))
                         .clickableCursor()
                 }
+                Spacer(minLength: 0)
+                if let mode {
+                    Text(PermissionFormatter.rwx(mode))
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(TermFlowPalette.textTertiary)
+                } else {
+                    Text("八进制无效")
+                        .font(.system(size: 10))
+                        .foregroundStyle(TermFlowPalette.statusError)
+                }
             }
+
+            Text("只作用于当前条目，不会递归修改目录内容。应用后会重新读取远端权限并刷新列表。")
+                .font(.system(size: 9.5))
+                .foregroundStyle(TermFlowPalette.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
                     .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
-                    .controlSize(.regular)
                 TermFlowPrimaryButton("应用") {
-                    if let mode = UInt32(modeText, radix: 8) {
+                    if let mode {
                         onApply(mode & 0o7777)
                         dismiss()
                     }
                 }
+                .disabled(mode == nil)
                 .keyboardShortcut(.return, modifiers: [])
             }
         }
         .padding(20)
-        .frame(width: 360)
+        .frame(width: 420)
         .background(TermFlowPalette.panelBackground)
+    }
+
+    /// 权限矩阵：用户 / 组 / 其他 × 读取 / 写入 / 执行
+    private var matrix: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                Text("权限")
+                    .frame(width: 56, alignment: .leading)
+                ForEach(["用户", "组", "其他"], id: \.self) { title in
+                    Text(title)
+                        .frame(maxWidth: .infinity)
+                }
+            }
+            .font(.system(size: 9.5, weight: .semibold))
+            .foregroundStyle(TermFlowPalette.textTertiary)
+            .padding(.vertical, 4)
+
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                HStack(spacing: 0) {
+                    Text(row.title)
+                        .font(.system(size: 10))
+                        .foregroundStyle(TermFlowPalette.textSecondary)
+                        .frame(width: 56, alignment: .leading)
+                    checkbox(row.ownerBit)
+                    checkbox(row.groupBit)
+                    checkbox(row.otherBit)
+                }
+                .frame(height: 26)
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(TermFlowPalette.divider.opacity(0.5)).frame(height: 0.5)
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(RoundedRectangle(cornerRadius: 6).fill(TermFlowPalette.panelSubBackground.opacity(0.6)))
+    }
+
+    private func checkbox(_ bit: UInt32) -> some View {
+        Button {
+            guard let current = mode else { return }
+            modeText = String(current ^ bit, radix: 8)
+        } label: {
+            Image(systemName: isOn(bit) ? "checkmark.square.fill" : "square")
+                .font(.system(size: 12))
+                .foregroundStyle(isOn(bit) ? TermFlowPalette.accent : TermFlowPalette.textTertiary)
+                .frame(maxWidth: .infinity)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .clickableCursor()
+    }
+
+    private func isOn(_ bit: UInt32) -> Bool {
+        guard let mode else { return false }
+        return mode & bit != 0
     }
 }
 
@@ -2790,11 +3256,15 @@ final class WindowNativeTitleView: NSView {
     func applyTitle() {
         guard let window else { return }
         window.title = title
-        // 标准不透明标题栏：标题独占标题栏区域（不悬浮、不与内容重叠）
-        window.titleVisibility = .visible
-        window.titlebarAppearsTransparent = false
-        window.titlebarSeparatorStyle = .line
+        // v0.43.11：标题栏与内容融合（对齐 RDP/VNC 独立窗口的现代形态）——
+        // 隐藏标题文字、标题栏透明、去掉分隔线，窗口底色与内容一致，
+        // 红绿灯悬浮在同一块内容背景上，不再出现一条独立灰色标题条。
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.titlebarSeparatorStyle = .none
+        window.backgroundColor = NSColor(TermFlowPalette.windowBackground)
         window.styleMask.insert(.titled)
+        // 保持标准标题栏高度（内容不与红绿灯重叠），仅做视觉融合
         if window.styleMask.contains(.fullSizeContentView) {
             window.styleMask.remove(.fullSizeContentView)
         }

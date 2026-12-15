@@ -348,8 +348,9 @@ struct FilePaneViewAndSortTests {
 
     // MARK: 视图模式
 
-    @Test func 视图模式覆盖三种且可编解码() throws {
-        #expect(PaneViewMode.allCases == [.list, .icon, .detail])
+    @Test func 视图模式覆盖全部且可编解码() throws {
+        // TF-SFTP-REDESIGN-01 Phase 2 增加树形视图（.tree），因此这里是四种模式。
+        #expect(PaneViewMode.allCases == [.list, .icon, .detail, .tree])
         for mode in PaneViewMode.allCases {
             let data = try JSONEncoder().encode(mode)
             #expect(try JSONDecoder().decode(PaneViewMode.self, from: data) == mode)

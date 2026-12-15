@@ -180,7 +180,6 @@ struct SessionToolsPopover: View {
                     onClose()
                 }
                 .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
-                .controlSize(.small)
                 .clickableCursor()
                 Spacer()
             }
@@ -207,7 +206,6 @@ struct SessionToolsPopover: View {
                     onClose()
                 }
                 .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
-                .controlSize(.small)
                 .clickableCursor()
                 Spacer()
             }
@@ -247,7 +245,6 @@ struct SessionToolsPopover: View {
                 }
             }
             .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
-            .controlSize(.mini)
             .clickableCursor()
         }
     }

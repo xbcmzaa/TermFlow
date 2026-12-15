@@ -6,9 +6,9 @@ import Foundation
 // VNCConnection.keyDown/keyUp 成对发送按键事件，绝不伪装成终端命令。
 //
 // 按桌面环境过滤（修正 1）：
-// - Windows：通用动作 + Ctrl+Alt+Del
-// - Linux：通用动作 + Ctrl+Alt+F1 / F2（虚拟终端切换）
-// - macOS：仅通用动作（Ctrl+Alt+Del 与 VT 切换在 macOS 无对应语义，不展示）
+// - Windows：通用动作 + Ctrl+Alt+Del / Super(Win) / Alt+F4 / PrintScreen
+// - Linux：通用动作 + Ctrl+Alt+F1–F7 / Super / Alt+F4 / PrintScreen
+// - macOS：通用动作 + Cmd+Space（远端 Spotlight）
 // - unknown（未识别，默认）：仅跨平台通用动作（全屏 / Alt+Tab / Esc），保守过滤
 // 全屏为客户端窗口行为，走窗口 API，不发送远端按键。
 
@@ -16,15 +16,22 @@ import Foundation
 //
 // 与 RoyalVNCKit 的 VNCKeyCode 解耦，便于单测按键序列；执行层负责映射。
 
-enum VNCActionKey: String, Hashable, Sendable {
+enum VNCActionKey: String, CaseIterable, Hashable, Sendable {
     case control
     case option        // VNC 协议的 Alt
-    case command
+    case command       // X11 Super（Windows 键 / macOS Command）
     case delete        // 主键盘 Delete（X11 XK_Delete）
     case tab
     case escape
+    case space
+    case printScreen   // X11 XK_Print
     case f1
     case f2
+    case f3
+    case f4
+    case f5
+    case f6
+    case f7
 }
 
 // MARK: 桌面动作模型
@@ -71,6 +78,22 @@ enum VNCDesktopActionLibrary {
             detail: "发送 Escape 键",
             environments: universal, kind: .keyChord([.escape])),
         VNCDesktopAction(
+            id: "vnc.super", title: "Super/Win", symbol: "square.grid.2x2",
+            detail: "按下远端 Super/Win 键（Windows 开始菜单等）",
+            environments: [.windowsDesktop, .linuxDesktop], kind: .keyChord([.command])),
+        VNCDesktopAction(
+            id: "vnc.alt-f4", title: "Alt+F4", symbol: "xmark.rectangle",
+            detail: "关闭远端当前窗口",
+            environments: [.windowsDesktop, .linuxDesktop], kind: .keyChord([.option, .f4])),
+        VNCDesktopAction(
+            id: "vnc.print-screen", title: "PrintScreen", symbol: "camera.viewfinder",
+            detail: "截取远端屏幕（到远端剪贴板）",
+            environments: [.windowsDesktop, .linuxDesktop], kind: .keyChord([.printScreen])),
+        VNCDesktopAction(
+            id: "vnc.cmd-space", title: "Cmd+Space", symbol: "magnifyingglass",
+            detail: "远端 Spotlight 搜索",
+            environments: [.macosDesktop], kind: .keyChord([.command, .space])),
+        VNCDesktopAction(
             id: "vnc.ctrl-alt-f1", title: "Ctrl+Alt+F1", symbol: "textformat.1",
             detail: "切换到 Linux 虚拟终端 1",
             environments: [.linuxDesktop], kind: .keyChord([.control, .option, .f1])),
@@ -78,6 +101,26 @@ enum VNCDesktopActionLibrary {
             id: "vnc.ctrl-alt-f2", title: "Ctrl+Alt+F2", symbol: "textformat.2",
             detail: "切换到 Linux 虚拟终端 2",
             environments: [.linuxDesktop], kind: .keyChord([.control, .option, .f2])),
+        VNCDesktopAction(
+            id: "vnc.ctrl-alt-f3", title: "Ctrl+Alt+F3", symbol: "textformat.3",
+            detail: "切换到 Linux 虚拟终端 3",
+            environments: [.linuxDesktop], kind: .keyChord([.control, .option, .f3])),
+        VNCDesktopAction(
+            id: "vnc.ctrl-alt-f4", title: "Ctrl+Alt+F4", symbol: "textformat.4",
+            detail: "切换到 Linux 虚拟终端 4",
+            environments: [.linuxDesktop], kind: .keyChord([.control, .option, .f4])),
+        VNCDesktopAction(
+            id: "vnc.ctrl-alt-f5", title: "Ctrl+Alt+F5", symbol: "textformat.5",
+            detail: "切换到 Linux 虚拟终端 5",
+            environments: [.linuxDesktop], kind: .keyChord([.control, .option, .f5])),
+        VNCDesktopAction(
+            id: "vnc.ctrl-alt-f6", title: "Ctrl+Alt+F6", symbol: "textformat.6",
+            detail: "切换到 Linux 虚拟终端 6",
+            environments: [.linuxDesktop], kind: .keyChord([.control, .option, .f6])),
+        VNCDesktopAction(
+            id: "vnc.ctrl-alt-f7", title: "Ctrl+Alt+F7", symbol: "textformat.7",
+            detail: "切换到 Linux 虚拟终端 7（通常回到图形界面）",
+            environments: [.linuxDesktop], kind: .keyChord([.control, .option, .f7])),
     ]
 
     /// 按桌面环境过滤可见动作（未识别环境只保留跨平台通用动作）

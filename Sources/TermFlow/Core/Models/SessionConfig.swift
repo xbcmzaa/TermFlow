@@ -102,6 +102,12 @@ struct ProtocolSettings: Codable, Hashable, Sendable {
     var quality: String = "balanced"
     var viewOnly: Bool = false
     var shared: Bool = true
+    /// 剪贴板同步（Netcatty 默认开启）。nil = 旧配置未设置 → 按开启处理。
+    /// 必须是 Optional：ProtocolSettings 使用合成 Codable，缺失键会让旧配置解码失败。
+    var vncClipboardSync: Bool? = nil
+    /// 持续更新推送（RFB -313 Continuous Updates）。nil / false = 关闭，回退客户端逐帧拉取
+    /// （与 Netcatty 的 autoUpdate 模型一致，避免服务端持续推送造成卡顿）。
+    var vncContinuousUpdates: Bool? = nil
 
     // 文件传输备用连接（P8-G）
     /// VNC/RDP 自身不具备可用的文件通道时，用户显式指定的 SSH/SFTP 配置。
@@ -121,12 +127,71 @@ struct ProtocolSettings: Codable, Hashable, Sendable {
     /// 或用户手动指定；nil = 未探测（systemd 依赖命令被保守过滤，不凭发行版名称推断）
     var commandInit: String? = nil
 
+    /// 目标操作系统（TargetPlatform rawValue）；nil = 未指定（按协议/自动识别推断）
+    var targetPlatform: String? = nil
+
     // 终端补全（v0.32.0 Phase B 补充审计）
     /// 串口实时补全手动启用开关（默认 false = 禁用）。
     /// 串口半双工输入/输出可能发生不可分离混叠、9600 慢回显尚未实机验证——
     /// 按验收要求默认禁用网络设备实时补全；true = 用户明确启用（实验性）。
     /// Telnet 不走此开关（全双工回显经 Phase A 十类场景验证，默认启用）。
     var serialCommandSuggestionEnabled: Bool? = nil
+}
+
+/// 目标操作系统（TF-NETCATTY-02）
+///
+/// 与 Netcatty 的 `osOverride` 类似：用户显式声明被控/登录端是什么系统，
+/// 用于会话 logo、VNC 桌面动作集合与命令环境推断；对传输性能没有影响。
+enum TargetPlatform: String, Codable, CaseIterable, Hashable, Sendable {
+    case auto
+    case macos
+    case windows
+    case linux
+    case unix
+    case network
+
+    var label: String {
+        switch self {
+        case .auto: return "自动识别"
+        case .macos: return "macOS"
+        case .windows: return "Windows"
+        case .linux: return "Linux"
+        case .unix: return "Unix / BSD"
+        case .network: return "网络设备"
+        }
+    }
+
+    /// 会话 logo（SF Symbol）
+    var symbol: String {
+        switch self {
+        case .auto: return "questionmark.circle"
+        case .macos: return "apple.logo"
+        case .windows: return "pc"
+        case .linux: return "terminal"
+        case .unix: return "terminal.fill"
+        case .network: return "network"
+        }
+    }
+
+    /// 对应的桌面环境（VNC 动作集合）
+    var desktopEnvironment: TargetEnvironment? {
+        switch self {
+        case .macos: return .macosDesktop
+        case .windows: return .windowsDesktop
+        case .linux: return .linuxDesktop
+        default: return nil
+        }
+    }
+
+    /// 对应的命令环境（SSH 命令中心/补全过滤；无法确定时返回 nil）
+    var commandEnvironment: TargetEnvironment? {
+        switch self {
+        case .macos: return .macosDesktop
+        case .windows: return .windowsDesktop
+        case .linux: return .linuxPosix
+        default: return nil
+        }
+    }
 }
 
 /// 认证方式
@@ -278,6 +343,48 @@ struct SessionConfig: Codable, Identifiable, Hashable {
             return protoSettings.serialPath
         default:
             return port == (proto.defaultPort ?? 22) ? host : "\(host):\(port)"
+        }
+    }
+
+    // MARK: 目标系统（TF-NETCATTY-02）
+
+    /// 解析后的目标系统：显式指定优先，否则按协议/已有桌面环境推断。
+    var targetPlatform: TargetPlatform {
+        if let raw = protoSettings.targetPlatform,
+           let explicit = TargetPlatform(rawValue: raw) {
+            return explicit
+        }
+
+        switch proto {
+        case .rdp:
+            return .windows
+        case .vnc:
+            if let raw = protoSettings.commandEnvironment,
+               let environment = TargetEnvironment(rawValue: raw) {
+                switch environment {
+                case .macosDesktop: return .macos
+                case .windowsDesktop: return .windows
+                case .linuxDesktop: return .linux
+                default: break
+                }
+            }
+            return .auto
+        case .ssh, .telnet, .serial:
+            return .auto
+        }
+    }
+
+    /// 会话 / 标签 logo：显式目标系统优先，否则保持各协议默认图标。
+    var sessionIconSymbol: String {
+        let platform = targetPlatform
+        if platform != .auto { return platform.symbol }
+
+        switch proto {
+        case .ssh: return "terminal"
+        case .rdp: return "display"
+        case .vnc: return "rectangle.on.rectangle"
+        case .telnet: return "network"
+        case .serial: return "cable.connector"
         }
     }
 

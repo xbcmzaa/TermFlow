@@ -66,7 +66,13 @@ extension VNCProtocol.ZRLEEncoding {
 		let compressedData = try await VNCProtocol.ZlibEncoding.retrieveCompressedData(connection: connection,
 																					   logger: logger)
 
-		let decompressedData = try zStream.decompressedData(compressedData: compressedData)
+		// TF-VNC-PERF-10：ZRLE 解压后的字节数是确定的（宽 × 高 × 4）。
+		// 保留原有「读到输入耗尽」的解压流程（必须吃掉 sync flush 标记字节，
+		// 否则会污染下一个矩形），但按确定尺寸预分配，避免 33 MB 数据反复扩容拷贝。
+		let uncompressedSize = Int(rectangle.width) * Int(rectangle.height) * Int(currentBytesPerPixel)
+
+		let decompressedData = try zStream.decompressedData(compressedData: compressedData,
+														   reserveCapacity: uncompressedSize)
 
 		let stream = DataStream(data: decompressedData)
 
@@ -78,75 +84,76 @@ extension VNCProtocol.ZRLEEncoding {
 
 		let tileSize = Self.tileSize
 
-        var tileY = rectangleY
+		// TF-VNC-PERF-07：整块矩形只锁一次 IOSurface。
+		// 旧实现每个 64×64 tile 都要 lock/unlock 一次，5K 画面单帧可达 3600+ 次，
+		// 是 ZRLE 解码的主要固定开销。
+		try framebuffer.withWritableSurface {
+			var tileY = rectangleY
 
-        while tileY < rectangleY + rectangleHeight {
-			let tileHeight = min(tileSize, rectangleY + rectangleHeight - tileY)
+			while tileY < rectangleY + rectangleHeight {
+				let tileHeight = min(tileSize, rectangleY + rectangleHeight - tileY)
 
-            var tileX = rectangleX
+				var tileX = rectangleX
 
-            while tileX < rectangleX + rectangleWidth {
-				let tileWidth = min(tileSize, rectangleX + rectangleWidth - tileX)
+				while tileX < rectangleX + rectangleWidth {
+					let tileWidth = min(tileSize, rectangleX + rectangleWidth - tileX)
 
-				let actualTileSize = tileWidth * tileHeight
+					let actualTileSize = tileWidth * tileHeight
 
-				let tileRegion = VNCRegion(x: tileX,
-										   y: tileY,
-										   width: tileWidth,
-										   height: tileHeight)
+					let tileRegion = VNCRegion(x: tileX,
+											   y: tileY,
+											   width: tileWidth,
+											   height: tileHeight)
 
-//                logger.logDebug("Getting Subencoding of ZRLE Tile (Tile Region: \(tileRegion), Size: \(actualTileSize))")
+					let subencoding = try stream.readUInt8()
 
-				let subencoding = try stream.readUInt8()
+					if subencoding == 0 { // RAW data
+						var data = try readPixels(stream: stream,
+												  logger: logger,
+												  numberOfPixels: .init(actualTileSize))
 
-//				logger.logDebug("Parsing ZRLE Tile Subencoding: \(subencoding))")
+						framebuffer.applyDecodedPixels(&data, region: tileRegion)
+					} else if subencoding == 1 { // Solid
+						var background = try readPixels(stream: stream,
+														logger: logger,
+														numberOfPixels: 1)
 
-				if subencoding == 0 { // RAW data
-					var data = try readPixels(stream: stream,
-                                              logger: logger,
-                                              numberOfPixels: .init(actualTileSize))
+						framebuffer.fillDecodedPixel(&background, region: tileRegion)
+					} else if subencoding >= 2 && subencoding <= 16 {
+						var data = try decodePaletteTile(stream: stream,
+														 logger: logger,
+														 paletteSize: subencoding,
+														 tileSize: tileSize,
+														 tileWidth: tileWidth,
+														 tileHeight: tileHeight)
 
-					framebuffer.update(region: tileRegion, data: &data)
-				} else if subencoding == 1 { // Solid
-					var background = try readPixels(stream: stream,
-                                                    logger: logger,
-                                                    numberOfPixels: 1)
+						framebuffer.applyDecodedPixels(&data, region: tileRegion)
+					} else if subencoding == 128 {
+						var data = try decodeRLETile(stream: stream,
+													 logger: logger,
+													 tileSize: actualTileSize)
 
-					framebuffer.fill(region: tileRegion, withPixel: &background)
-				} else if subencoding >= 2 && subencoding <= 16 {
-					var data = try decodePaletteTile(stream: stream,
-                                                     logger: logger,
-													 paletteSize: subencoding,
-													 tileSize: tileSize,
-													 tileWidth: tileWidth,
-													 tileHeight: tileHeight)
+						framebuffer.applyDecodedPixels(&data, region: tileRegion)
+					} else if subencoding >= 130 && subencoding <= 255 {
+						let paletteSize = subencoding - 128
 
-					framebuffer.update(region: tileRegion, data: &data)
-				} else if subencoding == 128 {
-					var data = try decodeRLETile(stream: stream,
-                                                 logger: logger,
-												 tileSize: actualTileSize)
+						var data = try decodeRLEPaletteTile(stream: stream,
+															logger: logger,
+															paletteSize: paletteSize,
+															tileSize: actualTileSize)
 
-					framebuffer.update(region: tileRegion, data: &data)
-				} else if subencoding >= 130 && subencoding <= 255 {
-					let paletteSize = subencoding - 128
+						framebuffer.applyDecodedPixels(&data, region: tileRegion)
+					} else {
+						throw VNCError.protocol(.zrleInvalidSubencoding(subencoding: subencoding))
+					}
 
-					var data = try decodeRLEPaletteTile(stream: stream,
-                                                        logger: logger,
-														paletteSize: paletteSize,
-														tileSize: actualTileSize)
-
-					framebuffer.update(region: tileRegion, data: &data)
-				} else {
-					throw VNCError.protocol(.zrleInvalidSubencoding(subencoding: subencoding))
+					tileX += tileSize
 				}
 
-                tileX += tileSize
+				tileY += tileSize
 			}
-
-            tileY += tileSize
 		}
-        
+
         guard stream.offset == decompressedData.count else {
             throw VNCError.protocol(.invalidData)
         }

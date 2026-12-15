@@ -120,6 +120,23 @@ struct UIAuditSnapshotTests {
         }
     }
 
+    @Test("弹出层操作按钮 · 原生 bordered(small) 与页面按钮基准实测")
+    func renderPopoverActionButtonBaseline() throws {
+        try renderBoth(PopoverActionButtonGallery(),
+                       size: CGSize(width: 580, height: 400),
+                       name: "popover-action-buttons")
+    }
+
+    @Test("RDP 共享文件夹弹层头部 · 修复前 / 修复后")
+    func renderDrivePanelHeader() throws {
+        try renderBoth(DrivePanelHeaderDemo(usesPageButton: false),
+                       size: CGSize(width: 372, height: 132),
+                       name: "rdp-drive-header-before")
+        try renderBoth(DrivePanelHeaderDemo(usesPageButton: true),
+                       size: CGSize(width: 372, height: 132),
+                       name: "rdp-drive-header-after")
+    }
+
     private func makeConnectedRDPSession(host: String, size: CGSize) -> RDPNativeSession {
         var config = SessionConfig()
         config.proto = .rdp
@@ -301,5 +318,151 @@ private struct SegmentedInScrollView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(TermFlowPalette.windowBackground)
+    }
+}
+
+// MARK: - 弹层操作按钮基准（原生 bordered vs 页面按钮）
+
+private struct ButtonSizePreferenceKey: PreferenceKey {
+    static let defaultValue: CGSize = .zero
+    static func reduce(value: inout CGSize, nextValue: () -> CGSize) {
+        let next = nextValue()
+        if next != .zero { value = next }
+    }
+}
+
+/// 把按钮的实测尺寸标在右侧，用像素级数字支撑「上下内边距不一致」的结论。
+private struct MeasuredButtonRow<Content: View>: View {
+    let caption: String
+    private let content: Content
+    @State private var size: CGSize = .zero
+
+    init(_ caption: String, @ViewBuilder content: () -> Content) {
+        self.caption = caption
+        self.content = content()
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text(caption)
+                .font(.system(size: 10))
+                .foregroundStyle(TermFlowPalette.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(width: 214, alignment: .leading)
+            content
+                .background(
+                    GeometryReader { proxy in
+                        Color.clear.preference(key: ButtonSizePreferenceKey.self,
+                                               value: proxy.size)
+                    }
+                )
+            Spacer(minLength: 6)
+            Text(size == .zero ? "…" : String(format: "%.1f×%.1f", size.width, size.height))
+                .font(.system(size: 9, design: .monospaced))
+                .foregroundStyle(TermFlowPalette.textTertiary)
+        }
+        .onPreferenceChange(ButtonSizePreferenceKey.self) { size = $0 }
+    }
+}
+
+private struct PopoverActionButtonGallery: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("修复前：原生 bordered / borderedProminent + controlSize(.small)")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(TermFlowPalette.textPrimary)
+
+            MeasuredButtonRow("旧 · 标准（.bordered .small）") {
+                Button("添加文件夹") {}
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+            MeasuredButtonRow("旧 · 带图标（.bordered .small）") {
+                Button {} label: {
+                    Label("添加文件夹", systemImage: "folder.badge.plus")
+                        .font(.system(size: 11))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            MeasuredButtonRow("旧 · 主按钮（.borderedProminent）") {
+                Button("重新连接") {}
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+            }
+            MeasuredButtonRow("旧 · 禁用（.bordered .small）") {
+                Button("应用") {}
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(true)
+            }
+
+            Divider().overlay(TermFlowPalette.divider)
+                .padding(.vertical, 2)
+
+            Text("修复后：页面按钮基准（TermFlowControlTokens.pageButton*）")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(TermFlowPalette.textPrimary)
+
+            MeasuredButtonRow("新 · 标准（TermFlowPageButtonStyle）") {
+                Button("添加文件夹") {}
+                    .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
+            }
+            MeasuredButtonRow("新 · 带图标（TermFlowSecondaryButton）") {
+                TermFlowSecondaryButton("添加文件夹", systemImage: "folder.badge.plus") {}
+            }
+            MeasuredButtonRow("新 · 主按钮（TermFlowPrimaryButton）") {
+                TermFlowPrimaryButton("重新连接") {}
+            }
+            MeasuredButtonRow("新 · 禁用（TermFlowPageButtonStyle）") {
+                Button("应用") {}
+                    .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
+                    .disabled(true)
+            }
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(TermFlowPalette.windowBackground)
+    }
+}
+
+/// 复刻 RDP 共享文件夹弹层头部（`RDPPopoverSurface` 340pt + 16pt 内边距 + 标题行），
+/// 用于对比「添加文件夹」修复前后的高度基准；上下两种状态都直接使用真实控件。
+private struct DrivePanelHeaderDemo: View {
+    let usesPageButton: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: "laptopcomputer")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(TermFlowPalette.accent)
+                    .frame(width: 18, alignment: .leading)
+                Text("共享文件夹 (RDPDR)")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(TermFlowPalette.textPrimary)
+                Spacer(minLength: 8)
+                if usesPageButton {
+                    TermFlowSecondaryButton("添加文件夹", systemImage: "folder.badge.plus") {}
+                } else {
+                    Button {} label: {
+                        Label("添加文件夹", systemImage: "folder.badge.plus")
+                            .font(.system(size: 11))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+            Divider().overlay(TermFlowPalette.divider)
+            Text(usesPageButton
+                 ? "修复后：29pt 高 / 13pt 字 / 左右 11pt / 7.5 圆角 / 图标间距 5.5"
+                 : "修复前：原生 bordered + small，视觉高度约 20pt，上下内边距明显更窄")
+                .font(.system(size: 10))
+                .foregroundStyle(TermFlowPalette.textSecondary)
+        }
+        .padding(16)
+        .frame(width: 340, alignment: .leading)
+        .background(TermFlowPalette.windowBackground)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }

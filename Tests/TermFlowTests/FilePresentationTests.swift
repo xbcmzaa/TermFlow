@@ -15,9 +15,11 @@ struct FilePresentationTests {
         #expect(folder.symbol == "folder.fill")
         #expect(folder.tint == .folder)
 
-        let link = FileIconResolver.resolve(name: "current", isDirectory: false, isSymlink: true)
-        #expect(link.symbol == "arrow.turn.up.right")
-        #expect(link.tint == .cyan)
+        // 符号链接不再用箭头顶替类型：真实类型图标保留，链接标识由 FileGlyph 角标表达
+        let link = FileGlyphSpec.resolve(name: "config.yaml", isDirectory: false, isSymlink: true)
+        #expect(link.showsLinkBadge)
+        #expect(link.category == .config)
+        #expect(link.language == .yaml)
     }
 
     @Test func 已知扩展名映射到类别与配色() {

@@ -30,17 +30,30 @@ if [ ! -d "$UPDATES_DIR" ] || ! ls "$UPDATES_DIR"/*.zip >/dev/null 2>&1; then
     exit 1
 fi
 
-# 公钥一致性检查：Keychain 私钥对应的公钥必须与包内 SUPublicEDKey 完全一致，
+# 公钥一致性检查：签名私钥对应的公钥必须与包内 SUPublicEDKey 完全一致，
 # 否则签出的 Appcast 会被所有已安装版本拒绝。
-PUBLIC_KEY="$("$GENERATE_KEYS" --account "$SPARKLE_ACCOUNT" -p 2>/dev/null | tr -d '[:space:]')"
+# 本机开发：私钥在 Keychain（--account）；CI：用 --ed-key-file 从临时文件读取，
+# 此时通过 SPARKLE_EXPECTED_PUBLIC_KEY 传入已知公钥做校验，避免触碰 Keychain。
+SIGN_ARGS=()
+if [ -n "${SPARKLE_ED_KEY_FILE:-}" ]; then
+    if [ ! -f "$SPARKLE_ED_KEY_FILE" ]; then
+        echo "错误：SPARKLE_ED_KEY_FILE 不存在" >&2
+        exit 1
+    fi
+    PUBLIC_KEY="${SPARKLE_EXPECTED_PUBLIC_KEY:-}"
+    SIGN_ARGS=(--ed-key-file "$SPARKLE_ED_KEY_FILE")
+else
+    PUBLIC_KEY="$("$GENERATE_KEYS" --account "$SPARKLE_ACCOUNT" -p 2>/dev/null | tr -d '[:space:]')"
+    SIGN_ARGS=(--account "$SPARKLE_ACCOUNT")
+fi
 if [ -z "$PUBLIC_KEY" ]; then
-    echo "错误：Keychain 中找不到 EdDSA 私钥（account: $SPARKLE_ACCOUNT）" >&2
+    echo "错误：Keychain 中找不到 EdDSA 私钥（account: ${SPARKLE_ACCOUNT}）" >&2
     echo "修复方法：见 docs/audit/TF_AUTO_UPDATE_01_KEY_MANAGEMENT.md" >&2
     exit 1
 fi
 
 APP_PLIST=""
-for candidate in "$ROOT"/build/.app-*/TermFlow.app/Contents/Info.plist; do
+for candidate in "$ROOT"/build/.app-*/Contents/Info.plist "$ROOT"/build/.app-*/TermFlow.app/Contents/Info.plist; do
     [ -f "$candidate" ] && APP_PLIST="$candidate" && break
 done
 if [ -n "$APP_PLIST" ]; then
@@ -53,9 +66,9 @@ if [ -n "$APP_PLIST" ]; then
     fi
 fi
 
-echo "▸ 生成 Appcast（account: $SPARKLE_ACCOUNT）"
+echo "▸ 生成 Appcast（account: ${SPARKLE_ACCOUNT}）"
 "$GENERATE_APPCAST" \
-    --account "$SPARKLE_ACCOUNT" \
+    "${SIGN_ARGS[@]}" \
     --download-url-prefix "$SPARKLE_DOWNLOAD_PREFIX" \
     --link "$PROJECT_URL" \
     --embed-release-notes \
@@ -70,6 +83,8 @@ if [ ! -f "$APPCAST" ]; then
 fi
 
 # 结构校验：版本、构建号、下载地址、长度、EdDSA 签名缺一不可
+# 注意：Sparkle 生成的 Appcast 根节点不带默认命名空间（只有 sparkle 前缀），
+# 因此 channel/item 必须按无命名空间路径查找。
 python3 - "$APPCAST" <<'PY'
 import sys
 import xml.etree.ElementTree as ET
@@ -78,17 +93,15 @@ path = sys.argv[1]
 tree = ET.parse(path)
 root = tree.getroot()
 ns = {
-    "rss": "http://purl.org/rss/1.0/",
     "sparkle": "http://www.andymatuschak.org/xml-namespaces/sparkle",
-    "dc": "http://purl.org/dc/elements/1.1/",
 }
-items = root.findall("./rss:channel/rss:item", ns)
+items = root.findall("./channel/item")
 if not items:
     raise SystemExit("Appcast 校验失败：没有 item")
 for index, item in enumerate(items, start=1):
     version = item.findtext("sparkle:version", default="", namespaces=ns)
     short = item.findtext("sparkle:shortVersionString", default="", namespaces=ns)
-    enclosure = item.find("rss:enclosure", ns)
+    enclosure = item.find("enclosure")
     if not version:
         raise SystemExit(f"Appcast 校验失败：第 {index} 个 item 缺少 sparkle:version")
     if enclosure is None:

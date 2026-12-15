@@ -186,9 +186,7 @@ struct FileBroadcastView: View {
     private func localRow(_ entry: LocalEntry) -> some View {
         let isSelected = selectedFile?.url == entry.url
         return HStack(spacing: 8) {
-            Image(systemName: entry.isDirectory ? "folder.fill" : "doc.fill")
-                .font(.system(size: 12))
-                .foregroundStyle(entry.isDirectory ? TermFlowPalette.accent : TermFlowPalette.textSecondary)
+            FileGlyph(name: entry.name, isDirectory: entry.isDirectory, size: 12)
                 .frame(width: 16)
             Text(entry.name)
                 .font(.system(size: 11))
@@ -244,9 +242,10 @@ struct FileBroadcastView: View {
         VStack(spacing: 0) {
             if let remote = remoteSource {
                 HStack(spacing: 8) {
-                    Image(systemName: "folder.fill")
-                        .font(.system(size: 12))
-                        .foregroundStyle(TermFlowPalette.accent)
+                    FileGlyph(name: remote.entry.name,
+                              isDirectory: remote.entry.isDirectory,
+                              isSymlink: remote.entry.isSymlink,
+                              size: 12)
                     Text(remote.entry.name)
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(TermFlowPalette.textPrimary)
@@ -261,9 +260,7 @@ struct FileBroadcastView: View {
                 .frame(height: 38)
             } else if let file = selectedFile {
                 HStack(spacing: 8) {
-                    Image(systemName: "doc.fill")
-                        .font(.system(size: 12))
-                        .foregroundStyle(TermFlowPalette.accent)
+                    FileGlyph(name: file.name, isDirectory: file.isDirectory, size: 12)
                     Text(file.name)
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(TermFlowPalette.textPrimary)

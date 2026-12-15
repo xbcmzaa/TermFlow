@@ -1485,6 +1485,9 @@ struct SettingsView: View {
 
     private var updateStatusText: String {
         var text = updates.status.summary
+        if updates.status.availableVersion != nil {
+            text += "；安装会重启 TermFlow，SSH / SFTP / RDP / VNC 会话将断开"
+        }
         if let lastCheckDate = updates.lastCheckDate {
             text += "（上次检查：\(lastCheckDate.formatted(date: .abbreviated, time: .shortened))）"
         }

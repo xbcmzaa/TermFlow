@@ -40,14 +40,40 @@ enum VNCQualityProfile {
         }
     }
 
-    /// 建连日志/诊断文案：像素格式 + 实际编码优先级。
+    /// Tight JPEG 质量（0...9，对齐 Netcatty 的画质预设）：
+    /// 高质量 9 / 均衡 6 / 低带宽 3。只有服务端支持 Tight 且声明了 JPEG 质量伪编码时生效。
+    static func jpegQuality(for quality: String) -> Int {
+        switch normalized(quality) {
+        case "high": return 9
+        case "low": return 3
+        default: return 6
+        }
+    }
+
+    /// Tight 压缩等级（1...9）：高质量低压缩（2）、均衡 5、低带宽高压缩（7）。
+    static func compressionLevel(for quality: String) -> Int {
+        switch normalized(quality) {
+        case "high": return 2
+        case "low": return 7
+        default: return 5
+        }
+    }
+
+    /// 建连日志/诊断文案：像素格式 + 实际编码优先级 + Tight 画质参数。
     static func summary(for quality: String) -> String {
         let depth = colorDepth(for: quality)
         let encodings = frameEncodings(for: quality)
             .map({ $0.debugName })
             .joined(separator: ",")
 
-        return "\(depth.bitsPerPixel)bpp/depth \(depth.rawValue) · \(encodings) · Raw 兜底"
+        let tight: String
+        if frameEncodings(for: quality).contains(.tight) {
+            tight = " · Tight JPEG q\(jpegQuality(for: quality))/压缩 \(compressionLevel(for: quality))"
+        } else {
+            tight = ""
+        }
+
+        return "\(depth.bitsPerPixel)bpp/depth \(depth.rawValue) · \(encodings)\(tight) · Raw 兜底"
     }
 }
 

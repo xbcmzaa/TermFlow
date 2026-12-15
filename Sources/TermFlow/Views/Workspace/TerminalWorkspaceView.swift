@@ -1131,7 +1131,6 @@ struct ServerHubView: View {
                 Label("批量连接", systemImage: "square.stack.3d.up")
             }
             .buttonStyle(TermFlowPageButtonStyle(kind: .standard)).clickableCursor()
-            .controlSize(.regular)
             .disabled(selectedIDs.isEmpty)
             .help(selectedIDs.isEmpty
                   ? "勾选服务器后批量连接"

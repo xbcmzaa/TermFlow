@@ -62,7 +62,8 @@ struct SessionEditorView: View {
 
             footer
         }
-        .frame(width: 600)
+        // 宽度自适应 560–680（TF-UI-AUDIT-01）：窄屏不挤压字段，宽屏不显得空
+        .frame(minWidth: 560, idealWidth: 620, maxWidth: 680)
         // v0.28.133：私钥区块较长，弹窗高度跟随窗口自适应：
         // 大窗口下一屏显示全部字段；窗口较矮时收紧滚动区，保证底部按钮不被窗口裁掉
         .frame(minHeight: 600, maxHeight: .infinity)
@@ -177,6 +178,8 @@ struct SessionEditorView: View {
 
             hostPortRow(hostPlaceholder: "10.0.1.21 或 example.com",
                         portPlaceholder: "22（默认）")
+
+            targetPlatformRow
 
             VStack(alignment: .leading, spacing: 5) {
                 fieldLabel("用户名", required: true)
@@ -564,9 +567,7 @@ struct SessionEditorView: View {
                 Text("\(rdpShares.count)/\(RDPDriveMapping.maxShares)")
                     .font(.system(size: 10))
                     .foregroundStyle(TermFlowPalette.textSecondary)
-                Button("添加目录…") { addRDPDriveShares() }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                TermFlowSecondaryButton("添加目录…") { addRDPDriveShares() }
                     .disabled(rdpShares.count >= RDPDriveMapping.maxShares)
             }
 
@@ -589,10 +590,11 @@ struct SessionEditorView: View {
                     .controlSize(.small)
             }
 
-            hintText("共享名会显示在 Windows 资源管理器中（大小写不敏感重名自动加 -2）。"
-                     + "连接后由 rdpdr 按添加顺序分配 deviceID（0 起），运行时映射状态见会话状态条。"
-                     + "每个目录可单独勾选只读；只读在 Rust 文件操作层强制拦截写/删/改/锁，不是 UI 假开关。"
-                     + "断开连接即卸载。")
+            hintText("共享名会显示在 Windows 资源管理器；只读在 Rust 文件操作层强制拦截，断开即卸载。")
+                .help("共享名会显示在 Windows 资源管理器中（大小写不敏感重名自动加 -2）。"
+                      + "连接后由 rdpdr 按添加顺序分配 deviceID（0 起），运行时映射状态见会话状态条。"
+                      + "每个目录可单独勾选只读；只读在 Rust 文件操作层强制拦截写/删/改/锁，不是 UI 假开关。"
+                      + "断开连接即卸载。")
         }
     }
 
@@ -649,8 +651,9 @@ struct SessionEditorView: View {
 
             nameGroupRow()
 
-            HStack(alignment: .top, spacing: 12) {
-                VStack(alignment: .leading, spacing: 5) {
+            // 统一两列等宽：不再出现「画质固定 150、显示模式自适应」的错位
+            HStack(alignment: .top, spacing: EditorMetrics.rowSpacing) {
+                VStack(alignment: .leading, spacing: EditorMetrics.fieldSpacing) {
                     fieldLabel("显示模式")
                     Menu {
                         Button("适应窗口") { model.config.protoSettings.displayMode = "fit" }
@@ -662,7 +665,9 @@ struct SessionEditorView: View {
                     .menuStyle(.button).buttonStyle(.plain)
                     .menuIndicator(.hidden).clickableCursor()
                 }
-                VStack(alignment: .leading, spacing: 5) {
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                VStack(alignment: .leading, spacing: EditorMetrics.fieldSpacing) {
                     fieldLabel("画质")
                     Menu {
                         Button("高质量") { model.config.protoSettings.quality = "high" }
@@ -674,27 +679,54 @@ struct SessionEditorView: View {
                     .menuStyle(.button).buttonStyle(.plain)
                     .menuIndicator(.hidden).clickableCursor()
                 }
-                .frame(width: 150)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
 
             hostPortRow(hostPlaceholder: "192.168.1.100",
                         portPlaceholder: "5900（默认）")
 
+            targetPlatformRow
+
             VStack(alignment: .leading, spacing: 5) {
-                fieldLabel("VNC 密码（可选）")
-                passwordInput(placeholder: model.isNew ? "留空则连接时输入" : "留空保持原密码")
-                hintText("VNC 协议密码最多 8 位，超出部分无效。")
+                fieldLabel("登录账号（macOS 用户名）")
+                textInput("例如 xbcmz", text: $model.config.username, field: .username)
+                hintText("macOS 屏幕共享需填账号短名；第三方 VNC 可留空。")
+                    .help("macOS「屏幕共享」走账户登录（ARD）时必须填目标 Mac 的账号短名；"
+                          + "用 VNC 专用密码的第三方服务端（TigerVNC 等）可留空。")
             }
 
             VStack(alignment: .leading, spacing: 5) {
-                fieldLabel("连接模式")
-                Toggle(isOn: $model.config.protoSettings.viewOnly) {
-                    Text("只读观看（关闭为可交互）")
-                        .font(.system(size: 12))
-                }
-                .toggleStyle(.switch)
-                .controlSize(.small)
+                fieldLabel("VNC 密码（可选）")
+                passwordInput(placeholder: model.isNew ? "留空则连接时输入" : "留空保持原密码")
+                hintText("最多 8 位；ARD 账户登录时填该账户登录密码。")
+                    .help("VNC 协议密码（security type 2）最多 8 位；"
+                          + "macOS 账户登录（ARD）请填该账户的登录密码，不受 8 位限制。")
             }
+
+            VStack(alignment: .leading, spacing: 6) {
+                fieldLabel("连接模式")
+                // 与本页其它开关（收藏 / 只读映射 / 终端补全）统一为复选框，
+                // 不再混用系统 switch（TF-UI-AUDIT-02）
+                Toggle("只读观看（关闭为可交互）", isOn: $model.config.protoSettings.viewOnly)
+                    .font(.system(size: 11))
+                    .toggleStyle(.checkbox)
+                Toggle("剪贴板同步（本地 ↔ 远端）", isOn: Binding(
+                    get: { model.config.protoSettings.vncClipboardSync ?? true },
+                    set: { model.config.protoSettings.vncClipboardSync = $0 }
+                ))
+                .font(.system(size: 11))
+                .toggleStyle(.checkbox)
+                Toggle("持续更新推送（Continuous Updates）", isOn: Binding(
+                    get: { model.config.protoSettings.vncContinuousUpdates ?? true },
+                    set: { model.config.protoSettings.vncContinuousUpdates = $0 }
+                ))
+                .font(.system(size: 11))
+                .toggleStyle(.checkbox)
+            }
+            hintText("推送与剪贴板随连接生效；卡顿时可关闭推送改为逐帧拉取。")
+                .help("持续更新推送默认开启：服务端主动推送画面，减少逐帧请求的往返延迟；"
+                      + "若网络/解码跟不上出现卡顿可关闭，改回客户端逐帧拉取。"
+                      + "剪贴板同步随连接建立生效，服务端未提供剪贴板通道时不会生效。")
 
             hintText("目标机需运行 VNC 服务端（如 TigerVNC / TightVNC，默认端口 5900）。")
         }
@@ -787,12 +819,10 @@ struct SessionEditorView: View {
     // MARK: 命令上下文（快捷命令环境/厂商/Shell 手动指定）
 
     private var commandContextSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            fieldTitle("快捷命令环境", icon: "sparkles")
-            hintText(selectedProtocol == .vnc
-                     ? "未识别时只显示跨平台通用桌面动作；指定后按桌面系统过滤"
-                     : "未指定时按自动识别（SSH 依据系统探测）过滤；网络设备与精简环境建议手动指定")
-
+        advancedGroup("快捷命令环境", icon: "sparkles",
+                      hint: selectedProtocol == .vnc
+                      ? "未识别时只显示跨平台通用桌面动作；指定后按桌面系统过滤"
+                      : "未指定时按自动识别（SSH 依据系统探测）过滤；网络设备与精简环境建议手动指定") {
             HStack(spacing: 10) {
                 environmentMenu
                 if selectedProtocol != .vnc {
@@ -828,6 +858,10 @@ struct SessionEditorView: View {
         } label: {
             TermFlowMenuLabel(title: environmentMenuTitle(current))
         }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .clickableCursor()
         .fixedSize()
     }
 
@@ -857,6 +891,10 @@ struct SessionEditorView: View {
         } label: {
             TermFlowMenuLabel(title: current?.label ?? "厂商：自动")
         }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .clickableCursor()
         .fixedSize()
     }
 
@@ -879,6 +917,10 @@ struct SessionEditorView: View {
         } label: {
             TermFlowMenuLabel(title: "Shell：\(current?.label ?? "未识别")")
         }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .clickableCursor()
         .fixedSize()
     }
 
@@ -907,14 +949,18 @@ struct SessionEditorView: View {
             } ?? "自动识别"
             return TermFlowMenuLabel(title: "init：\(title)")
         }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .clickableCursor()
         .fixedSize()
         .help("systemd 相关命令（如服务状态、日志）只在实测到 systemd 或手动指定后显示")
     }
 
     @ViewBuilder
     private var sshOptionalContent: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            fieldTitle("跳板机", icon: "arrow.triangle.branch")
+        advancedGroup("跳板机", icon: "arrow.triangle.branch",
+                      hint: "按顺序经过跳板机连接目标服务器；跳板机自身可再设跳板，形成多级跳板链。") {
             TermFlowMenuPicker(
                 items: [UUID?.none] + availableJumpHosts.map { Optional($0.id) },
                 selection: $model.config.jumpSessionID,
@@ -924,11 +970,10 @@ struct SessionEditorView: View {
                     return host.displayName
                 }
             )
-            hintText("按顺序经过跳板机连接目标服务器；跳板机自身可再设跳板，形成多级跳板链。")
         }
 
-        VStack(alignment: .leading, spacing: 6) {
-            fieldTitle("代理", icon: "network.badge.shield.half.filled")
+        advancedGroup("代理", icon: "network.badge.shield.half.filled",
+                      hint: "代理只改变 SSH 的 TCP 到达路径；主机密钥仍按目标主机校验。存在跳板链时只有最外层跳板使用代理。") {
             Menu {
                 Button("直连（不使用代理）") {
                     model.config.proxyMode = .direct
@@ -952,8 +997,6 @@ struct SessionEditorView: View {
             .menuIndicator(.hidden)
             .clickableCursor()
 
-            hintText("代理只改变 SSH 的 TCP 到达路径；主机密钥仍按目标主机校验。存在跳板链时只有最外层跳板使用代理。")
-
             if let profile = selectedProxyProfile {
                 if !profile.enabled {
                     warningText("该代理配置已禁用，连接会明确报错（不会静默直连）。")
@@ -972,7 +1015,7 @@ struct SessionEditorView: View {
 
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                fieldTitle("登录后执行命令", icon: "terminal")
+                fieldLabel("登录后执行命令", icon: "terminal")
                 localOnlyBadge
                 Spacer(minLength: 4)
                 Text("\(model.config.loginCommand.count) / 8,192")
@@ -1011,23 +1054,21 @@ struct SessionEditorView: View {
             }
         }
 
-        VStack(alignment: .leading, spacing: 6) {
-            fieldTitle("连接超时", icon: "clock")
+        advancedGroup("连接超时", icon: "clock",
+                      hint: "SSH 建连等待上限，3–300 秒，默认 30 秒；网络较慢时可适当加大。") {
             HStack(spacing: 8) {
                 TextField("30", value: $model.config.connectTimeoutSeconds, format: .number)
                     .textFieldStyle(.roundedBorder)
                     .controlSize(.large)
-                    .frame(width: 110)
+                    .frame(width: EditorMetrics.portWidth)
                 Text("秒")
                     .font(.system(size: 11))
                     .foregroundStyle(TermFlowPalette.textSecondary)
                 Spacer(minLength: 0)
             }
-            hintText("SSH 建连等待上限，3–300 秒，默认 30 秒；网络较慢时可适当加大。")
         }
 
-        VStack(alignment: .leading, spacing: 6) {
-            fieldTitle("备注", icon: "note.text")
+        advancedGroup("备注", icon: "note.text") {
             noteEditor
         }
 
@@ -1042,7 +1083,7 @@ struct SessionEditorView: View {
         let rules = appState.tunnels.rules(for: model.config.id)
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                fieldTitle("端口转发", icon: "arrow.left.and.right.circle")
+                fieldLabel("端口转发", icon: "arrow.left.and.right.circle")
                 Spacer(minLength: 4)
                 Button("添加规则") { showForwardEditor = true }
                     .buttonStyle(TermFlowPageButtonStyle(kind: .standard))
@@ -1119,8 +1160,7 @@ struct SessionEditorView: View {
     @ViewBuilder
     private var telnetOptionalContent: some View {
         HStack(alignment: .top, spacing: 12) {
-            VStack(alignment: .leading, spacing: 6) {
-                fieldTitle("终端类型", icon: "terminal")
+            advancedGroup("终端类型", icon: "terminal") {
                 Menu {
                     ForEach(Self.terminalTypes, id: \.self) { type in
                         Button(type) { model.config.protoSettings.terminalType = type }
@@ -1131,11 +1171,10 @@ struct SessionEditorView: View {
                 .menuStyle(.button).buttonStyle(.plain)
                 .menuIndicator(.hidden).clickableCursor()
             }
-            VStack(alignment: .leading, spacing: 6) {
-                fieldTitle("连接超时（ms）", icon: "clock")
+            advancedGroup("连接超时（ms）", icon: "clock") {
                 timeoutField
             }
-            .frame(width: 160)
+            .frame(width: EditorMetrics.groupWidth)
         }
 
         Toggle("收藏（会话列表中置顶）", isOn: $model.config.isFavorite)
@@ -1146,8 +1185,7 @@ struct SessionEditorView: View {
     @ViewBuilder
     private var serialOptionalContent: some View {
         HStack(alignment: .top, spacing: 12) {
-            VStack(alignment: .leading, spacing: 6) {
-                fieldTitle("数据位", icon: "number")
+            advancedGroup("数据位", icon: "number") {
                 Menu {
                     ForEach([5, 6, 7, 8], id: \.self) { bits in
                         Button("\(bits)") { model.config.protoSettings.dataBits = bits }
@@ -1158,8 +1196,7 @@ struct SessionEditorView: View {
                 .menuStyle(.button).buttonStyle(.plain)
                 .menuIndicator(.hidden).clickableCursor()
             }
-            VStack(alignment: .leading, spacing: 6) {
-                fieldTitle("停止位", icon: "number")
+            advancedGroup("停止位", icon: "number") {
                 Menu {
                     ForEach([1, 2], id: \.self) { bits in
                         Button("\(bits)") { model.config.protoSettings.stopBits = bits }
@@ -1173,8 +1210,7 @@ struct SessionEditorView: View {
         }
 
         HStack(alignment: .top, spacing: 12) {
-            VStack(alignment: .leading, spacing: 6) {
-                fieldTitle("校验位", icon: "checkmark.shield")
+            advancedGroup("校验位", icon: "checkmark.shield") {
                 Menu {
                     ForEach(Self.parityOptions, id: \.value) { item in
                         Button(item.label) { model.config.protoSettings.parity = item.value }
@@ -1185,8 +1221,7 @@ struct SessionEditorView: View {
                 .menuStyle(.button).buttonStyle(.plain)
                 .menuIndicator(.hidden).clickableCursor()
             }
-            VStack(alignment: .leading, spacing: 6) {
-                fieldTitle("流控", icon: "arrow.left.arrow.right")
+            advancedGroup("流控", icon: "arrow.left.arrow.right") {
                 Menu {
                     ForEach(Self.flowOptions, id: \.value) { item in
                         Button(item.label) { model.config.protoSettings.flowControl = item.value }
@@ -1200,8 +1235,7 @@ struct SessionEditorView: View {
         }
 
         HStack(alignment: .top, spacing: 12) {
-            VStack(alignment: .leading, spacing: 6) {
-                fieldTitle("终端类型", icon: "terminal")
+            advancedGroup("终端类型", icon: "terminal") {
                 Menu {
                     ForEach(Self.terminalTypes, id: \.self) { type in
                         Button(type) { model.config.protoSettings.terminalType = type }
@@ -1212,11 +1246,10 @@ struct SessionEditorView: View {
                 .menuStyle(.button).buttonStyle(.plain)
                 .menuIndicator(.hidden).clickableCursor()
             }
-            VStack(alignment: .leading, spacing: 6) {
-                fieldTitle("连接超时（ms）", icon: "clock")
+            advancedGroup("连接超时（ms）", icon: "clock") {
                 timeoutField
             }
-            .frame(width: 160)
+            .frame(width: EditorMetrics.groupWidth)
         }
 
         Toggle("收藏（会话列表中置顶）", isOn: $model.config.isFavorite)
@@ -1227,20 +1260,18 @@ struct SessionEditorView: View {
     @ViewBuilder
     private var rdpOptionalContent: some View {
         HStack(alignment: .top, spacing: 12) {
-            VStack(alignment: .leading, spacing: 6) {
-                fieldTitle("连接超时（ms）", icon: "clock")
+            advancedGroup("连接超时（ms）", icon: "clock") {
                 timeoutField
             }
-            VStack(alignment: .leading, spacing: 6) {
-                fieldTitle("网关（预留）", icon: "network.badge.shield.half.filled")
+            .frame(width: EditorMetrics.groupWidth)
+            advancedGroup("网关（预留）", icon: "network.badge.shield.half.filled") {
                 textInput("rdp-gateway.example.com", text: $model.config.protoSettings.gateway, field: .domain)
             }
         }
 
         warningText("RDP 代理（HTTP / SOCKS5 / ProxyCommand）当前不可用：原生 RDP 引擎直连 TCP，没有代理通道。需要经代理访问时请改用 SSH 隧道或跳板机。")
 
-        VStack(alignment: .leading, spacing: 6) {
-            fieldTitle("备注", icon: "note.text")
+        advancedGroup("备注", icon: "note.text") {
             noteEditor
         }
 
@@ -1251,40 +1282,62 @@ struct SessionEditorView: View {
 
     @ViewBuilder
     private var vncOptionalContent: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            fieldTitle("连接超时（ms）", icon: "clock")
+        advancedGroup("连接超时（ms）", icon: "clock") {
             timeoutField
         }
+        .frame(width: EditorMetrics.groupWidth, alignment: .leading)
 
-        VStack(alignment: .leading, spacing: 6) {
-            fieldTitle("备注", icon: "note.text")
+        advancedGroup("备注", icon: "note.text") {
             noteEditor
         }
 
         // P8-G：VNC 没有标准文件传输通道，备用方案必须由用户显式指定
-        VStack(alignment: .leading, spacing: 6) {
-            fieldTitle("文件传输备用连接", icon: "folder.badge.gearshape")
-            Picker("", selection: Binding(
-                get: { model.config.protoSettings.fileFallbackSessionID },
-                set: { model.config.protoSettings.fileFallbackSessionID = $0 }
-            )) {
-                Text("不配置").tag(UUID?.none)
-                ForEach(fallbackCandidates) { session in
-                    Text("\(session.displayName)（\(session.host):\(String(session.port))）")
-                        .tag(Optional(session.id))
+        advancedGroup("文件传输备用连接", icon: "folder.badge.gearshape",
+                      hint: "VNC（RFB）没有标准文件传输通道，文件操作需经一台 SSH/SFTP 服务器完成；需显式选择，不按主机名自动匹配。") {
+            // 与页内其它下拉统一使用 TermFlowMenuLabel，不再用系统 popup（TF-UI-AUDIT-02）
+            Menu {
+                Button {
+                    model.config.protoSettings.fileFallbackSessionID = nil
+                } label: {
+                    if model.config.protoSettings.fileFallbackSessionID == nil {
+                        Label("不配置", systemImage: "checkmark")
+                    } else {
+                        Text("不配置")
+                    }
                 }
+                if !fallbackCandidates.isEmpty { Divider() }
+                ForEach(fallbackCandidates) { session in
+                    Button {
+                        model.config.protoSettings.fileFallbackSessionID = session.id
+                    } label: {
+                        let title = "\(session.displayName)（\(session.host):\(String(session.port))）"
+                        if model.config.protoSettings.fileFallbackSessionID == session.id {
+                            Label(title, systemImage: "checkmark")
+                        } else {
+                            Text(title)
+                        }
+                    }
+                }
+            } label: {
+                TermFlowMenuLabel(title: fallbackSessionTitle)
             }
-            .labelsHidden()
-            .pickerStyle(.menu)
-            Text("VNC（RFB）协议没有标准文件传输通道。文件操作请经一台 SSH/SFTP 服务器完成——这里需要你显式选择，不会按主机名自动匹配。")
-                .font(.system(size: 9))
-                .foregroundStyle(TermFlowPalette.textTertiary)
-                .fixedSize(horizontal: false, vertical: true)
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .clickableCursor()
         }
 
         Toggle("收藏（会话列表中置顶）", isOn: $model.config.isFavorite)
             .font(.system(size: 11))
             .toggleStyle(.checkbox)
+    }
+
+    /// 备用文件通道的菜单标题：未配置或引用的会话已删除时显示「不配置」
+    private var fallbackSessionTitle: String {
+        guard let id = model.config.protoSettings.fileFallbackSessionID,
+              let session = fallbackCandidates.first(where: { $0.id == id })
+        else { return "不配置" }
+        return session.displayName
     }
 
     /// 可作备用文件通道的 SSH 配置（排除自己）
@@ -1418,11 +1471,37 @@ struct SessionEditorView: View {
 
     // MARK: - 通用控件
 
+    /// 会话编辑器统一尺寸（TF-UI-AUDIT-01）：字段间距、标签宽度、卡片内边距集中在这里，
+    /// 避免各协议卡片各自写 spacing / width 导致基线不齐。
+    private enum EditorMetrics {
+        static let cardPadding: CGFloat = 14
+        static let cardSpacing: CGFloat = 12
+        static let fieldSpacing: CGFloat = 5
+        static let rowSpacing: CGFloat = 12
+        /// 行内菜单字段的标签宽度（目标系统 / 显示模式等）
+        static let labelWidth: CGFloat = 72
+        static let portWidth: CGFloat = 110
+        static let groupWidth: CGFloat = 170
+    }
+
+    /// 行内菜单字段：左标签定宽、右侧控件占满剩余宽度（不再出现各卡片控件宽度不一）
+    private func labeledRow<Content: View>(_ label: String,
+                                           @ViewBuilder content: () -> Content) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            Text(label)
+                .font(.system(size: 11))
+                .foregroundStyle(TermFlowPalette.textSecondary)
+                .frame(width: EditorMetrics.labelWidth, alignment: .leading)
+            content()
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
     private func card<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: EditorMetrics.cardSpacing) {
             content()
         }
-        .padding(14)
+        .padding(EditorMetrics.cardPadding)
         .background(
             RoundedRectangle(cornerRadius: 10)
                 .fill(TermFlowPalette.panelBackground)
@@ -1457,8 +1536,46 @@ struct SessionEditorView: View {
                 fieldLabel("分组")
                 textInput("如：生产环境", text: $model.config.group, field: .group)
             }
-            .frame(width: 170)
+            .frame(width: EditorMetrics.groupWidth)
         }
+    }
+
+    /// 目标系统（TF-NETCATTY-02）：显式声明被登录/被控端系统。
+    ///
+    /// 只影响会话 logo、VNC 桌面动作集合与命令环境推断，不影响传输性能。
+    /// 采用行内菜单（标签定宽 + 控件占满），与显示模式/画质保持同一基线。
+    private var targetPlatformRow: some View {
+        labeledRow("目标系统") {
+            Menu {
+                ForEach(TargetPlatform.allCases, id: \.self) { platform in
+                    Button {
+                        model.config.protoSettings.targetPlatform =
+                            platform == .auto ? nil : platform.rawValue
+                    } label: {
+                        if platform == selectedTargetPlatform {
+                            Label(platform.label, systemImage: "checkmark")
+                        } else {
+                            Text(platform.label)
+                        }
+                    }
+                }
+            } label: {
+                TermFlowMenuLabel(title: selectedTargetPlatform.label)
+            }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .clickableCursor()
+            .help("显式指定后，会话标签与工具栏显示对应系统图标，并据此确定 VNC 桌面动作集合")
+        }
+    }
+
+    private var selectedTargetPlatform: TargetPlatform {
+        if let raw = model.config.protoSettings.targetPlatform,
+           let platform = TargetPlatform(rawValue: raw) {
+            return platform
+        }
+        return .auto
     }
 
     private func hostPortRow(hostPlaceholder: String, portPlaceholder: String) -> some View {
@@ -1471,15 +1588,22 @@ struct SessionEditorView: View {
                 fieldLabel("端口")
                 textInput(portPlaceholder, text: $model.portText, field: .port)
             }
-            .frame(width: 110)
+            .frame(width: EditorMetrics.portWidth)
         }
     }
 
-    private func fieldLabel(_ text: String, required: Bool = false) -> some View {
-        HStack(spacing: 2) {
+    /// 唯一的字段标题实现：普通字段用 secondary 常规字重；
+    /// 传 icon 时表示分组标题（primary + semibold + 强调色图标），层级清晰但代码只有一份。
+    private func fieldLabel(_ text: String, required: Bool = false, icon: String? = nil) -> some View {
+        HStack(spacing: 4) {
+            if let icon {
+                Image(systemName: icon)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(TermFlowPalette.accent)
+            }
             Text(text)
-                .font(.system(size: 11))
-                .foregroundStyle(TermFlowPalette.textSecondary)
+                .font(.system(size: 11, weight: icon == nil ? .regular : .semibold))
+                .foregroundStyle(icon == nil ? TermFlowPalette.textSecondary : TermFlowPalette.textPrimary)
             if required {
                 Text("*")
                     .font(.system(size: 11, weight: .semibold))
@@ -1489,15 +1613,17 @@ struct SessionEditorView: View {
         }
     }
 
-    private func fieldTitle(_ title: String, icon: String) -> some View {
-        HStack(spacing: 5) {
-            Image(systemName: icon)
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(TermFlowPalette.textSecondary)
-            Text(title)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(TermFlowPalette.textPrimary)
-            Spacer(minLength: 0)
+    /// 高级项分组：统一「图标标题 + 说明 + 表单」结构（TF-UI-AUDIT-01）
+    private func advancedGroup<Content: View>(_ title: String,
+                                              icon: String,
+                                              hint: String? = nil,
+                                              @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            fieldLabel(title, icon: icon)
+            if let hint {
+                hintText(hint)
+            }
+            content()
         }
     }
 

@@ -152,9 +152,6 @@ struct MainWorkspaceView: View {
         }
         // 启动不恢复上次标签：直接进入服务器列表（连接页），避免带出未连接的旧会话
         .onAppear {
-            // TF-AUTO-UPDATE-01：工作台出现后再启动 Sparkle 更新器（后台调度检查，
-            // 不阻塞启动；开发构建无更新配置时该方法直接返回）。
-            UpdateManager.shared.startIfNeeded()
             // TF-CODE-QUALITY Phase 1：注册本窗口的广播状态机（Shell 枚举源限定为本 Workspace 占用）
             appState.registerWorkspaceBroadcast(broadcast, for: workspaceID)
 #if DEBUG
@@ -313,7 +310,9 @@ struct MainWorkspaceView: View {
                     // v0.39.1：中央面板底色与其他面板统一为纯白；终端区由 RealTerminalHostView 自绘
                     .background(TermFlowPalette.panelBackground)
                     // 沉浸全屏：去掉圆角裁切，画面铺满窗口
-                    .termFlowPanelCard(radius: rdpFullscreenActive ? 0 : 14)
+                    // VNC 桌面标签同理：裁切会给含 CAMetalLayer 的子树加离屏遮罩，
+                    // 窗口最小化/启动动画会逐层刷新（TF-VNC-PERF-05）
+                    .termFlowPanelCard(radius: (rdpFullscreenActive || isVNCTabActive) ? 0 : 14)
                     // 工作台页激活时保留终端视图实例（避免销毁分屏 / 终端状态），仅隐藏
                     .opacity(workbenchPage == nil ? 1 : 0)
                     .allowsHitTesting(workbenchPage == nil)
@@ -453,6 +452,16 @@ struct MainWorkspaceView: View {
             - 6
             - CGFloat(context.layout.rightPanelWidth)
         appState.rightSidebar.updateAvailableCenter(available, maximum: maximum)
+    }
+
+    /// 当前激活标签是否为 VNC 桌面：这类标签不套圆角裁切，避免离屏遮罩
+    /// 与 Metal 画面叠加后，窗口最小化/启动/退出动画逐层刷新。
+    private var isVNCTabActive: Bool {
+        guard let activeID = context.activeServerID else { return false }
+        return appState.openTabs.contains { tab in
+            if case .vnc(let model) = tab { return model.id == activeID }
+            return false
+        }
     }
 
     /// RDP 全屏进入：记录当前可见性后收起导航栏与左右侧栏。

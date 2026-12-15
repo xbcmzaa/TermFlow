@@ -69,6 +69,27 @@ final class VNCQualityProfileTests: XCTestCase {
         }
     }
 
+    // TF-VNC-PERF-01：Tight JPEG 质量 / 压缩等级按画质档位映射（对齐 Netcatty 预设）
+    func testTightQualityKnobsFollowQualityPresets() {
+        XCTAssertEqual(VNCQualityProfile.jpegQuality(for: "high"), 9)
+        XCTAssertEqual(VNCQualityProfile.jpegQuality(for: "balanced"), 6)
+        XCTAssertEqual(VNCQualityProfile.jpegQuality(for: "low"), 3)
+        XCTAssertEqual(VNCQualityProfile.jpegQuality(for: "weird"), 6, "未知档位按均衡处理")
+
+        XCTAssertEqual(VNCQualityProfile.compressionLevel(for: "high"), 2)
+        XCTAssertEqual(VNCQualityProfile.compressionLevel(for: "balanced"), 5)
+        XCTAssertEqual(VNCQualityProfile.compressionLevel(for: "low"), 7)
+
+        // 非法输入不再影响其它档位
+        XCTAssertEqual(VNCQualityProfile.compressionLevel(for: ""), 5)
+    }
+
+    func testQualitySummaryMentionsTightParametersOnlyWhenTightUsed() {
+        XCTAssertTrue(VNCQualityProfile.summary(for: "balanced").contains("Tight JPEG q6"))
+        XCTAssertFalse(VNCQualityProfile.summary(for: "low").contains("Tight JPEG"),
+                       "8bpp 档不声明 Tight，摘要不应出现 JPEG 质量")
+    }
+
     func testTightAndZRLEAreUnsupportedOn16Bit() {
         // 回归：16bpp（D0 的 Balanced 默认值）会让库移除 Tight/ZRLE。
         XCTAssertFalse(VNCEncodingSupport.isSupported(.tight, colorDepth: .depth16Bit))

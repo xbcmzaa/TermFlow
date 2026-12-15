@@ -44,6 +44,91 @@ public final class VNCConnection: NSObjectOrAnyObject {
     
     public let framebufferAllocator: VNCFramebufferAllocator?
 
+	/// 单帧解码耗时（指数滑动平均，秒）。只统计 FramebufferUpdate 消息的读取 + 解码，
+	/// 不含等待网络数据的时间（TF-VNC-ENGINE-02 · Phase 3）。
+	public var averageFramebufferDecodeDuration: TimeInterval {
+		decodeMetricLock.lock()
+		defer { decodeMetricLock.unlock() }
+		return _averageFramebufferDecodeDuration
+	}
+
+	private let decodeMetricLock = NSLock()
+	private var _averageFramebufferDecodeDuration: TimeInterval = 0
+	private var _peakFramebufferDecodeDuration: TimeInterval = 0
+	private var _averageFramebufferDecodeCPUDuration: TimeInterval = 0
+	private var _peakFramebufferDecodeCPUDuration: TimeInterval = 0
+	private var _averageFramebufferWaitDuration: TimeInterval = 0
+	private var _peakFramebufferWaitDuration: TimeInterval = 0
+
+	/// 单帧「读取 + 解码」的最差耗时（秒）；含等待网络数据的时间。
+	public var peakFramebufferDecodeDuration: TimeInterval {
+		decodeMetricLock.lock()
+		defer { decodeMetricLock.unlock() }
+		return _peakFramebufferDecodeDuration
+	}
+
+	/// 单帧纯本地解码（解压 + 写入 Framebuffer）平均耗时（秒）。
+	public var averageFramebufferDecodeCPUDuration: TimeInterval {
+		decodeMetricLock.lock()
+		defer { decodeMetricLock.unlock() }
+		return _averageFramebufferDecodeCPUDuration
+	}
+
+	public var peakFramebufferDecodeCPUDuration: TimeInterval {
+		decodeMetricLock.lock()
+		defer { decodeMetricLock.unlock() }
+		return _peakFramebufferDecodeCPUDuration
+	}
+
+	/// 单帧等待网络/服务端编码平均耗时（秒）。
+	public var averageFramebufferWaitDuration: TimeInterval {
+		decodeMetricLock.lock()
+		defer { decodeMetricLock.unlock() }
+		return _averageFramebufferWaitDuration
+	}
+
+	public var peakFramebufferWaitDuration: TimeInterval {
+		decodeMetricLock.lock()
+		defer { decodeMetricLock.unlock() }
+		return _peakFramebufferWaitDuration
+	}
+
+	/// 累计接收字节数（带宽遥测）。
+	public var receivedByteCount: UInt64 {
+		(connection as? BufferedNetworkConnection)?.totalBytesRead ?? 0
+	}
+
+	func noteFramebufferDecodeDuration(_ duration: TimeInterval,
+									   waitDuration: TimeInterval) {
+		let cpuDuration = max(0, duration - waitDuration)
+
+		decodeMetricLock.lock()
+		_averageFramebufferDecodeDuration = _averageFramebufferDecodeDuration == 0
+			? duration
+			: _averageFramebufferDecodeDuration * 0.8 + duration * 0.2
+		_peakFramebufferDecodeDuration = max(_peakFramebufferDecodeDuration, duration)
+
+		_averageFramebufferDecodeCPUDuration = _averageFramebufferDecodeCPUDuration == 0
+			? cpuDuration
+			: _averageFramebufferDecodeCPUDuration * 0.8 + cpuDuration * 0.2
+		_peakFramebufferDecodeCPUDuration = max(_peakFramebufferDecodeCPUDuration, cpuDuration)
+
+		_averageFramebufferWaitDuration = _averageFramebufferWaitDuration == 0
+			? waitDuration
+			: _averageFramebufferWaitDuration * 0.8 + waitDuration * 0.2
+		_peakFramebufferWaitDuration = max(_peakFramebufferWaitDuration, waitDuration)
+		decodeMetricLock.unlock()
+	}
+
+	/// 每 5 秒滚动一次：峰值只代表最近窗口。
+	public func resetPeakFramebufferDecodeDuration() {
+		decodeMetricLock.lock()
+		_peakFramebufferDecodeDuration = 0
+		_peakFramebufferDecodeCPUDuration = 0
+		_peakFramebufferWaitDuration = 0
+		decodeMetricLock.unlock()
+	}
+
 	// MARK: - Private Properties
 	private let queue = DispatchQueue(label: "com.royalapps.royalvnc.connectionqueue",
 									  attributes: .concurrent)
@@ -66,6 +151,9 @@ public final class VNCConnection: NSObjectOrAnyObject {
 	let clipboard: VNCClipboard
 	let clipboardMonitor: VNCClipboardMonitor
 
+	/// 最近一次从服务端收到的剪贴板文本；用于避免把它原样回发（回声）。
+	var lastRemoteClipboardText: String?
+
 	var clientToServerMessageQueue = Queue<VNCSendableMessage>()
 	/// UI 线程（键鼠/尺寸请求）与发送循环并发访问队列时的互斥保护
 	let clientToServerMessageQueueLock = NSLock()
@@ -79,7 +167,9 @@ public final class VNCConnection: NSObjectOrAnyObject {
 
         // NOTE: To test SocketNetworkConnection on Darwin (macOS, iOS, etc.), comment out the the #if
 #if canImport(Network)
-        let connection = NWConnection(settings: connectionSettings)
+        // 读缓冲包装：把「每个协议字段一次 NWConnection.receive 回调」收敛为按块读取，
+        // 明显降低大分辨率画面（5K）下接收循环的调度开销（TF-VNC-PERF-02）。
+        let connection = BufferedNetworkConnection(settings: connectionSettings)
 #else
 		let connection = SocketNetworkConnection(settings: connectionSettings)
 #endif
@@ -163,6 +253,12 @@ public final class VNCConnection: NSObjectOrAnyObject {
 		// Frame Encodings (Required)
 		encs.append(VNCFrameEncodingType.raw.rawValue)
 
+		// Tight 画质/压缩等级（TF-VNC-PERF-01）：由调用方按画质档位给出，
+		// 未配置时保持库既有默认（质量 6 / 压缩 6）。
+		// 伪编码取值：JPEG 质量 0...9 → -32...-23；压缩等级 1...9 → -256...-248。
+		let jpegQuality = min(max(settings.jpegQuality ?? 6, 0), 9)
+		let compressionLevel = min(max(settings.compressionLevel ?? 6, 1), 9)
+
 		// Pseudo Encodings
 		encs.append(contentsOf: [
 			VNCPseudoEncodingType.lastRect.rawValue,
@@ -173,14 +269,14 @@ public final class VNCConnection: NSObjectOrAnyObject {
 			VNCPseudoEncodingType.cursor.rawValue,
 			// TODO: Implement
 //			VNCPseudoEncodingType.extendedClipboard.rawValue,
-            
-            // TODO: Make configurable
-			VNCPseudoEncodingType.compressionLevel6.rawValue
+
+			// Tight 压缩等级：1 → -256，9 → -248
+			VNCEncodingType(Int32(-256 + (compressionLevel - 1)))
 		])
 
 		if usesTightEncoding {
-            // TODO: Make configurable
-			encs.append(VNCPseudoEncodingType.jpegQualityLevel6.rawValue)
+			// Tight JPEG 质量：0 → -32，9 → -23
+			encs.append(VNCEncodingType(Int32(-32 + jpegQuality)))
 		}
 
 		let uniqueEncs = encs.uniqued()

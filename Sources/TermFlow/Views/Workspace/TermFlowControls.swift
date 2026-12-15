@@ -1546,8 +1546,16 @@ struct TermFlowTab<MenuContent: View>: View {
 extension View {
     /// 四周 14pt 连续圆角、不描边。面板与窗口上/下边缘统留 10pt 间隙，
     /// 之前四角描边会在面板之间形成一条细线，已去掉。
+    ///
+    /// radius <= 0 时**不添加裁切**：`clipShape` 会为整棵子树建立离屏遮罩，
+    /// 子树里有 CAMetalLayer（VNC/RDP 画面）时，窗口最小化/启动动画会逐层刷新。
+    @ViewBuilder
     func termFlowPanelCard(radius: CGFloat = 14) -> some View {
-        clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        if radius > 0 {
+            clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        } else {
+            self
+        }
     }
 }
 
@@ -1680,6 +1688,11 @@ struct TermFlowSlider<Value: BinaryFloatingPoint>: View {
     let step: Value
     let label: String
     var trackWidth: CGFloat = 180
+    /// 在轨道上按 step 画出全部档位点（含未选中档位），用于档位含义需要外显的滑轨
+    var showsStepMarkers: Bool = false
+    /// 拖动开始/结束回调（与系统 Slider 的 `onEditingChanged` 语义一致）；
+    /// 用于“拖动时只回显、松手后再落地”的场景。
+    var onEditingChanged: ((Bool) -> Void)?
     let valueText: (Value) -> String
 
     /// 与系统 Slider 一致的 `in:` 参数名，调用点语义不变
@@ -1688,12 +1701,16 @@ struct TermFlowSlider<Value: BinaryFloatingPoint>: View {
          step: Value,
          label: String,
          trackWidth: CGFloat = 180,
+         showsStepMarkers: Bool = false,
+         onEditingChanged: ((Bool) -> Void)? = nil,
          valueText: @escaping (Value) -> String) {
         _value = value
         self.range = range
         self.step = step
         self.label = label
         self.trackWidth = trackWidth
+        self.showsStepMarkers = showsStepMarkers
+        self.onEditingChanged = onEditingChanged
         self.valueText = valueText
     }
 
@@ -1703,6 +1720,9 @@ struct TermFlowSlider<Value: BinaryFloatingPoint>: View {
     @Environment(\.colorScheme) private var colorScheme
     @FocusState private var isFocused: Bool
     @State private var isHovering = false
+    @State private var isDraggingThumb = false
+    /// 焦点是否由指针拖拽产生：鼠标交互结束后悬停/聚焦都不再让档位点常驻
+    @State private var focusCameFromPointer = false
 
     private let thumbSize: CGFloat = 18
 
@@ -1728,11 +1748,14 @@ struct TermFlowSlider<Value: BinaryFloatingPoint>: View {
                 .font(.system(size: 12, design: .monospaced))
                 .monospacedDigit()
                 .foregroundStyle(TermFlowPalette.textSecondary)
-                .frame(width: 52, alignment: .trailing)
+                .frame(minWidth: 52, alignment: .trailing)
         }
         .opacity(isEnabled ? 1 : 0.45)
         .focusable(isEnabled)
         .focused($isFocused)
+        .onChange(of: isFocused) { _, focused in
+            if !focused { focusCameFromPointer = false }
+        }
         .focusEffectDisabled()
         .onKeyPress(.leftArrow) { adjust(-1); return .handled }
         .onKeyPress(.downArrow) { adjust(-1); return .handled }
@@ -1766,6 +1789,12 @@ struct TermFlowSlider<Value: BinaryFloatingPoint>: View {
                 .fill(TermFlowPalette.accent.opacity(0.9))
                 .frame(width: thumbSize / 2 + offset, height: 4)
 
+            if showsStepMarkers {
+                stepMarkers(width: width)
+                    .opacity(isMarkerRowVisible ? 1 : 0)
+                    .animation(.easeOut(duration: 0.14), value: isMarkerRowVisible)
+            }
+
             thumb
                 .offset(x: offset)
         }
@@ -1776,10 +1805,49 @@ struct TermFlowSlider<Value: BinaryFloatingPoint>: View {
             DragGesture(minimumDistance: 0)
                 .onChanged { gesture in
                     guard isEnabled else { return }
+                    if !isDraggingThumb {
+                        isDraggingThumb = true
+                        focusCameFromPointer = true
+                        onEditingChanged?(true)
+                    }
                     isFocused = true
                     setValue(at: gesture.location.x, width: width)
                 }
+                .onEnded { _ in
+                    guard isDraggingThumb else { return }
+                    isDraggingThumb = false
+                    onEditingChanged?(false)
+                }
         )
+    }
+
+    /// 仅在拖动/点击选档或键盘聚焦时显示档位点；静止与单纯悬停不显示
+    private var isMarkerRowVisible: Bool {
+        isDraggingThumb || (isFocused && !focusCameFromPointer)
+    }
+
+    private var stepMarkerCount: Int {
+        guard showsStepMarkers, upper > lower, spacing > 0 else { return 0 }
+        let steps = ((upper - lower) / spacing).rounded()
+        guard steps >= 1, steps <= 30 else { return 0 }
+        return Int(steps) + 1
+    }
+
+    /// 叠在轨道上的档位点：未选中档位可见，选中档位由滑块圆钮覆盖
+    @ViewBuilder
+    private func stepMarkers(width: CGFloat) -> some View {
+        let count = stepMarkerCount
+        if count > 1 {
+            let usable = max(1, width - thumbSize)
+            ForEach(Array(0..<count), id: \.self) { index in
+                Circle()
+                    .fill(TermFlowPalette.textSecondary.opacity(0.8))
+                    .frame(width: 4, height: 4)
+                    .offset(x: thumbSize / 2
+                            + usable * CGFloat(index) / CGFloat(count - 1)
+                            - 2)
+            }
+        }
     }
 
     @ViewBuilder
@@ -1822,14 +1890,18 @@ struct TermFlowSlider<Value: BinaryFloatingPoint>: View {
 
     private func adjust(_ direction: Int) {
         guard isEnabled else { return }
-        setValue(current + Double(direction) * spacing)
+        if setValue(current + Double(direction) * spacing) {
+            onEditingChanged?(false)
+        }
     }
 
     /// 按原有 step 吸附并夹在范围内，保持设置语义不变
-    private func setValue(_ raw: Double) {
+    @discardableResult
+    private func setValue(_ raw: Double) -> Bool {
         let snapped = (raw / spacing).rounded() * spacing
         let clamped = min(max(snapped, lower), upper)
-        guard abs(clamped - current) > 1e-9 else { return }
+        guard abs(clamped - current) > 1e-9 else { return false }
         value = Value(clamped)
+        return true
     }
 }

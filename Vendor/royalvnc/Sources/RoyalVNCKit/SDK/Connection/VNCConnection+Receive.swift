@@ -4,6 +4,8 @@ import FoundationEssentials
 import Foundation
 #endif
 
+import Dispatch
+
 // MARK: - Server to Client Messages
 extension VNCConnection {
 	func startReceiveLoop() {
@@ -41,6 +43,14 @@ private extension VNCConnection {
 	func didReceive(messageType: UInt8) async throws {
 		switch messageType {
 			case VNCProtocol.FramebufferUpdate.messageType:
+				// TF-VNC-PERF-12：在开始读取/解码本帧之前，先把下一帧请求发出去。
+				// 服务端此时已经发完当前帧，收到请求后会立即开始编码下一帧；
+				// 于是「服务端编码 + 传输」与「本地解压解码」重叠，不再串行叠加。
+				// 持续推送模式下由服务端主动发送，不需要也不能叠加请求。
+				if !state.areContinuousUpdatesEnabled {
+					try await sendFramebufferUpdateRequest()
+				}
+
 				try await handleFramebufferUpdateMessage()
 
 			case VNCProtocol.SetColourMapEntries.messageType:
@@ -67,10 +77,23 @@ private extension VNCConnection {
 
 		logger.logDebug("Receiving Framebuffer Update")
 
+		let decodeStart = CFAbsoluteTimeGetCurrent()
+
+		// 这 100~130ms 里既有「等网络/等服务端编码」，也有「本地解压解码」。
+		// 分开计量才能判断优化方向（TF-VNC-PERF-11）。
+		let waitBefore = (connection as? BufferedNetworkConnection)?.totalReadWaitDuration ?? 0
+
 		let framebufferUpdate = try await VNCProtocol.FramebufferUpdate.receive(connection: connection,
 																				framebuffer: framebuffer,
 																				encodings: encodings,
 																				logger: logger)
+
+		let totalDuration = CFAbsoluteTimeGetCurrent() - decodeStart
+		let waitAfter = (connection as? BufferedNetworkConnection)?.totalReadWaitDuration ?? 0
+		let waitDuration = max(0, waitAfter - waitBefore)
+
+		noteFramebufferDecodeDuration(totalDuration,
+									  waitDuration: min(waitDuration, totalDuration))
 
 		logger.logDebug("Received Framebuffer Update: \(framebufferUpdate)")
 
@@ -79,7 +102,8 @@ private extension VNCConnection {
 		try framebuffer.writeSurface()
 		*/
 
-		try await sendFramebufferUpdateRequest()
+		// 注意：下一帧请求已在 didReceive(messageType:) 中提前发出（TF-VNC-PERF-12），
+		// 这里不再重复请求，避免堆积多个未完成的 FramebufferUpdateRequest。
 	}
 
 	func handleSetColourMapEntriesMessage() async throws {
@@ -109,7 +133,22 @@ private extension VNCConnection {
 
 		guard settings.isClipboardRedirectionEnabled else { return }
 
-		clipboard.text = text
+		lastRemoteClipboardText = text
+
+		// NSPasteboard 的读写放在主线程，避免后台接收线程与监控器定时器竞争。
+		DispatchQueue.main.async { [weak self] in
+			guard let self else { return }
+
+			// 内容相同就不要重写本地剪贴板：NSPasteboard 每次 clearContents 都会让
+			// changeCount 自增，从而触发监控器把同一段文本再发回服务端（回声循环）。
+			if self.clipboard.text != text {
+				self.clipboard.text = text
+			}
+
+			// 无论是否重写，都把变化标记为「已处理」，
+			// 否则监控器下一轮轮询会把它当作本地复制再发回服务端（TF-VNC-CLIP-02）。
+			self.clipboardMonitor.notePasteboardHandledExternally()
+		}
 	}
 
 	func handleBellMessage() async throws {
@@ -140,8 +179,11 @@ private extension VNCConnection {
 
 		let shouldEnable = state.continuousUpdates.noteServerSupportsContinuousUpdates()
 
+		// TF-VNC-PERF-01：允许调用方关闭持续推送，回退为客户端逐帧拉取
+		// （与服务端逐帧往返，避免持续推送造成的带宽突刺）。
 		if shouldEnable,
-		   framebuffer != nil {
+		   framebuffer != nil,
+		   settings.isContinuousUpdatesEnabled {
 			state.continuousUpdates.noteEnableRequested()
 
 			do {

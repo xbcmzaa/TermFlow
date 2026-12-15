@@ -47,6 +47,40 @@ enum VNCDisplayScaleMode: String, CaseIterable {
     }
 }
 
+// MARK: - 性能快照（TF-VNC-ENGINE-02 · Phase 3）
+
+/// VNC 会话的实时性能快照。
+///
+/// 数据来源：
+/// - `fps` / `updateIntervalMs` / `renderSubmitMs` / `updateToRenderMs` / 合并与渲染计数：
+///   `VNCCAFramebufferView.performanceMetrics`（真实回调时间戳）；
+/// - `decodeMs`：`VNCConnection.averageFramebufferDecodeDuration`（单帧读取 + 解码）；
+/// - `encodingName`：最近一个矩形实际使用的编码；
+/// - `rttText` / `bandwidthText`：RFB 协议没有 ping/统计通道，明确标记为不可测。
+struct VNCPerformanceSnapshot {
+    var engine: String
+    var phaseText: String
+    var fps: Double
+    var updateIntervalMs: Double
+    var peakUpdateIntervalMs: Double
+    var decodeMs: Double
+    var peakDecodeMs: Double
+    var waitMs: Double
+    var peakWaitMs: Double
+    var renderSubmitMs: Double
+    var updateToRenderMs: Double
+    var coalescedUpdates: UInt64
+    var renderedFrames: UInt64
+    var hasPendingRender: Bool
+    var encodingName: String
+    var continuousUpdatesText: String
+    var resolutionText: String
+    var scaleText: String
+    var qualityText: String
+    var rttText: String
+    var bandwidthText: String
+}
+
 // MARK: - 显示容器（Retina 感知；v0.33.0 起承载于主工作区标签）
 
 /// 承载 VNCCAFramebufferView 的容器。
@@ -88,7 +122,11 @@ final class VNCDisplayContainer: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.masksToBounds = true
+        // 不加 masksToBounds：裁切会给含 CAMetalLayer 的子树建立离屏遮罩，
+        // 窗口最小化/启动动画会逐层刷新（TF-VNC-PERF-05）。
+        // 原始大小模式由 NSScrollView 的 clip view 负责裁切，fit/sharp 下
+        // Framebuffer 视图与 bounds 等大，无需再裁。
+        layer?.masksToBounds = false
         layer?.backgroundColor = NSColor.black.cgColor
         configureScrollView()
     }
@@ -370,6 +408,54 @@ struct VNCDisplayRepresentable: NSViewRepresentable {
     }
 }
 
+// MARK: - RoyalVNCKit 日志出口
+
+/// 把 RoyalVNCKit 的连接状态机接进 TermFlow 诊断日志。
+///
+/// 为什么需要：库在自己的队列上把 `NWConnection` 的 `setup / preparing / waiting(error) /
+/// ready / failed(error)` 全部走 `logDebug`，而原来传的是 `VNCPrintLogger` 且关闭了 debug，
+/// 结果连接失败时只剩一句「15 秒后超时」，无法区分"网络不通 / 被策略拦截 / 协议卡住"。
+///
+/// 过滤策略：只放行与连接、握手、认证相关的行，并截断长度 —— 库的 debug 日志里混有
+/// 逐帧级别的信息，全量落盘会把日志刷爆。
+enum VNCConnectionDiagnostics {
+
+    /// 库会在后台线程回调；`VNCCustomLogger` 初始化后不可变，可安全共享。
+    nonisolated(unsafe) static let logger: VNCCustomLogger = {
+        let logger = VNCCustomLogger(
+            logDebugHandler: { message in
+                guard isConnectionRelevant(message) else { return }
+                DiagnosticLog.debug(.vnc, event: "vnc_library", message: truncate(message))
+            },
+            logInfoHandler: { message in
+                DiagnosticLog.info(.vnc, event: "vnc_library", message: truncate(message))
+            },
+            logWarningHandler: { message in
+                DiagnosticLog.warning(.vnc, event: "vnc_library_warning", message: truncate(message))
+            },
+            logErrorHandler: { message in
+                DiagnosticLog.error(.vnc, event: "vnc_library_error", message: truncate(message))
+            }
+        )
+        logger.isDebugLoggingEnabled = true
+        return logger
+    }()
+
+    private static let relevantKeywords = [
+        "Connection State", "Handshake", "handshake",
+        "Security", "security", "Auth", "auth",
+        "Protocol version", "Socket", "closed", "Timeout", "timeout",
+    ]
+
+    static func isConnectionRelevant(_ message: String) -> Bool {
+        relevantKeywords.contains { message.localizedCaseInsensitiveContains($0) }
+    }
+
+    static func truncate(_ message: String, limit: Int = 300) -> String {
+        message.count <= limit ? message : String(message.prefix(limit)) + "…"
+    }
+}
+
 // MARK: - 会话模型
 
 @MainActor
@@ -453,13 +539,32 @@ final class VNCWindowModel: NSObject, ObservableObject {
     private var connection: VNCConnection?
     private var currentFramebuffer: VNCFramebuffer?
     private let password: String
-    private let logger = VNCPrintLogger()
+    private let logger = VNCConnectionDiagnostics.logger
+
+    /// 画质档位（运行时切换；RoyalVNCKit 的 Settings 不可变，切换后需重连才生效）
+    @Published private(set) var quality: String
+    /// 画质回写；由 AppState 注入以持久化
+    var onQualityChange: ((String) -> Void)? = nil
+    /// 截图 / 重绘等一次性操作提示（状态栏短暂展示）
+    @Published private(set) var actionNotice: String?
+    private var actionNoticeTask: Task<Void, Never>?
+    /// 自动重连进度提示（网络类中断后指数退避重试）
+    @Published private(set) var autoReconnectNotice: String?
+    private var autoReconnectTask: Task<Void, Never>?
+    private var autoReconnectAttempt = 0
+    /// 用户主动断开/取消后不再自动重连
+    private var userStopped = false
+    /// 自动重连最多 3 次
+    private static let maxAutoReconnectAttempts = 3
 
     init(config: SessionConfig, password: String) {
         self.config = config
         self.password = password
-        self.desktopEnvironment = config.protoSettings.commandEnvironment
-            .flatMap(TargetEnvironment.init(rawValue:)) ?? .unknownDesktop
+        self.quality = VNCQualityProfile.normalized(config.protoSettings.quality)
+        // 目标系统显式声明优先（TF-NETCATTY-02），其次沿用命令环境
+        self.desktopEnvironment = config.targetPlatform.desktopEnvironment
+            ?? config.protoSettings.commandEnvironment.flatMap(TargetEnvironment.init(rawValue:))
+            ?? .unknownDesktop
         let mode = VNCDisplayScaleMode.normalized(config.protoSettings.displayMode).rawValue
         self.displayScaleMode = mode
         self.resolutionPolicy = VNCResolutionPolicy.fromPersistedValue(config.protoSettings.vncResolutionPolicy)
@@ -494,11 +599,182 @@ final class VNCWindowModel: NSObject, ObservableObject {
     }
 
     var qualityLabel: String {
-        switch config.protoSettings.quality {
+        switch VNCQualityProfile.normalized(quality) {
         case "high": return "高质量"
         case "low": return "低带宽"
         default: return "均衡"
         }
+    }
+
+    /// 切换画质（Netcatty 工具栏行为）。
+    /// RoyalVNCKit 的 `Settings` 全部是 `let`，编码/像素格式只能建连时确定；
+    /// 因此这里持久化新档位并立即重连，让新配置生效。
+    func setQuality(_ value: String) {
+        let normalized = VNCQualityProfile.normalized(value)
+        guard normalized != quality else { return }
+        quality = normalized
+        onQualityChange?(normalized)
+        connectLog.append(ConnectionProgressEntry("画质已切换为 \(qualityLabel)，重新连接以应用编码配置"))
+        // 会话尚未开始（或已停止）时只改配置，不主动建连
+        guard connection != nil else { return }
+        retry()
+    }
+
+    /// 剪贴板同步：旧配置没有该字段时按开启处理（与 Netcatty 默认值一致）
+    var isClipboardSyncEnabled: Bool {
+        config.protoSettings.vncClipboardSync ?? true
+    }
+
+    /// 持续更新推送：默认开启（服务端主动推送，省掉逐帧请求的往返延迟）。
+    /// 只有服务端明确声明 -313 扩展时才会真正启用；不支持时自动停留在逐帧拉取。
+    /// 网络/解码跟不上时可以按会话关闭，回退为客户端逐帧拉取。
+    var isContinuousUpdatesPreferred: Bool {
+        config.protoSettings.vncContinuousUpdates ?? true
+    }
+
+    // MARK: - 性能遥测（TF-VNC-ENGINE-02 · Phase 3）
+
+    /// 是否显示轻量性能面板（默认关闭，不产生任何额外渲染开销）。
+    @Published var isPerformancePanelVisible = false
+
+    /// 当前性能快照：全部来自真实时间戳；RFB 无法测量的项明确标注为不可测。
+    var performanceSnapshot: VNCPerformanceSnapshot {
+        let metrics = displayContainer.framebufferView?.performanceMetrics
+
+        return VNCPerformanceSnapshot(
+            engine: "RFB",
+            phaseText: statusPhaseText,
+            fps: metrics?.updatesPerSecond ?? 0,
+            updateIntervalMs: metrics?.averageUpdateIntervalMs ?? 0,
+            peakUpdateIntervalMs: metrics?.peakUpdateIntervalMs ?? 0,
+            decodeMs: (connection?.averageFramebufferDecodeCPUDuration ?? 0) * 1000,
+            peakDecodeMs: (connection?.peakFramebufferDecodeCPUDuration ?? 0) * 1000,
+            waitMs: (connection?.averageFramebufferWaitDuration ?? 0) * 1000,
+            peakWaitMs: (connection?.peakFramebufferWaitDuration ?? 0) * 1000,
+            renderSubmitMs: metrics?.averageRenderSubmitMs ?? 0,
+            updateToRenderMs: metrics?.averageUpdateToRenderMs ?? 0,
+            coalescedUpdates: metrics?.coalescedUpdates ?? 0,
+            renderedFrames: metrics?.renderedFrames ?? 0,
+            hasPendingRender: metrics?.hasPendingRender ?? false,
+            encodingName: currentFramebuffer?.lastFrameEncodingName ?? "—",
+            continuousUpdatesText: Self.continuousUpdatesText(connection?.continuousUpdatesStatus),
+            resolutionText: resolutionText,
+            scaleText: displayModeLabel,
+            qualityText: qualityLabel,
+            rttText: "不可测（RFB 无 ping）",
+            bandwidthText: bandwidthText
+        )
+    }
+
+    /// 最近一次采样得到的接收速率（字节/秒）
+    private var recentBytesPerSecond: Double = 0
+    private var lastBandwidthSampleBytes: UInt64 = 0
+    private var lastBandwidthSampleTime: CFAbsoluteTime = 0
+
+    private var bandwidthText: String {
+        guard recentBytesPerSecond > 0 else { return "测量中" }
+        return String(format: "%.0f KB/s", recentBytesPerSecond / 1024)
+    }
+
+    /// 用累计接收字节数计算真实带宽（RFB 没有带宽统计消息，这里按字节计数）。
+    private func sampleBandwidth() {
+        guard let connection else { return }
+
+        let bytes = connection.receivedByteCount
+        let now = CFAbsoluteTimeGetCurrent()
+
+        if lastBandwidthSampleTime > 0, now > lastBandwidthSampleTime {
+            let deltaBytes = bytes >= lastBandwidthSampleBytes
+                ? bytes - lastBandwidthSampleBytes
+                : bytes
+            recentBytesPerSecond = Double(deltaBytes) / (now - lastBandwidthSampleTime)
+        }
+
+        lastBandwidthSampleBytes = bytes
+        lastBandwidthSampleTime = now
+    }
+
+    private var statusPhaseText: String {
+        switch phase {
+        case .connecting: return "连接中"
+        case .connected: return "已连接"
+        case .failed: return "连接失败"
+        case .disconnected: return "已断开"
+        }
+    }
+
+    private static func continuousUpdatesText(_ status: VNCContinuousUpdatesStatus?) -> String {
+        guard let status else { return "未连接" }
+        switch status {
+        case .enabled: return "已启用（服务端推送）"
+        case .awaitingEnable: return "协商中"
+        case .unavailable: return "服务端未声明"
+        case .fellBack: return "已回退逐帧拉取"
+        case .stopped: return "已停止"
+        default: return "未知"
+        }
+    }
+
+    /// 连接期间每 5 秒把真实指标写进诊断日志（TF-VNC-ENGINE-02 · Phase 3）。
+    private var performanceLogTimer: Timer?
+
+    private func startPerformanceLogging() {
+        stopPerformanceLogging()
+
+        DiagnosticLog.info(.vnc, event: "vnc_performance_config",
+                           message: "画质=\(qualityLabel) · \(VNCQualityProfile.summary(for: quality)) · 显示=\(displayModeLabel) · 远端分辨率可调=\(canAdjustRemoteResolution) · 候选尺寸=\(availableResolutions.count) · 多屏=\(screenLayout.isMultiMonitor)",
+                           correlation: config.id)
+
+        let timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] timer in
+            guard let self, self.phase == .connected, self.connection != nil else {
+                // 模型已释放或已断开：停表，避免常驻空转
+                if self == nil { timer.invalidate() }
+                return
+            }
+            self.logPerformanceSnapshot()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        performanceLogTimer = timer
+    }
+
+    private func stopPerformanceLogging() {
+        performanceLogTimer?.invalidate()
+        performanceLogTimer = nil
+    }
+
+    private func logPerformanceSnapshot() {
+        sampleBandwidth()
+
+        let snapshot = performanceSnapshot
+
+        DiagnosticLog.info(
+            .vnc,
+            event: "vnc_performance",
+            message: String(
+                format: "fps=%.1f interval=%.0fms peakInterval=%.0fms decodeCpu=%.1fms peakDecodeCpu=%.1fms waitNet=%.1fms peakWaitNet=%.1fms renderSubmit=%.2fms updateToRender=%.0fms encoding=%@ push=%@ resolution=%@ coalesced=%llu rendered=%llu pending=%@ rx=%@",
+                snapshot.fps,
+                snapshot.updateIntervalMs,
+                snapshot.peakUpdateIntervalMs,
+                snapshot.decodeMs,
+                snapshot.peakDecodeMs,
+                snapshot.waitMs,
+                snapshot.peakWaitMs,
+                snapshot.renderSubmitMs,
+                snapshot.updateToRenderMs,
+                snapshot.encodingName,
+                snapshot.continuousUpdatesText,
+                snapshot.resolutionText,
+                snapshot.coalescedUpdates,
+                snapshot.renderedFrames,
+                snapshot.hasPendingRender ? "yes" : "no",
+                snapshot.bandwidthText
+            ),
+            correlation: config.id
+        )
+
+        // 峰值只代表最近 5 秒窗口
+        displayContainer.framebufferView?.resetPeaks()
+        connection?.resetPeakFramebufferDecodeDuration()
     }
 
     var displayModeLabel: String {
@@ -508,6 +784,7 @@ final class VNCWindowModel: NSObject, ObservableObject {
     /// 建连（标签首次出现时调用；已建连则幂等返回，标签切换不重连）
     func start() {
         guard connection == nil else { return }
+        userStopped = false
         phase = .connecting
         connectStage = 1
         connectStartedAt = Date()
@@ -533,23 +810,26 @@ final class VNCWindowModel: NSObject, ObservableObject {
         resolutionMode = .resolve(capabilities: VNCCapabilities(),
                                   policy: resolutionPolicy,
                                   disabledReason: nil)
-        connectLog.append(ConnectionProgressEntry("画质策略：\(VNCQualityProfile.summary(for: config.protoSettings.quality))"))
+        connectLog.append(ConnectionProgressEntry("画质策略：\(VNCQualityProfile.summary(for: quality))"))
         connectLog.append(ConnectionProgressEntry("开始 TCP 连接 \(config.host):\(config.port == 0 ? 5900 : config.port)"))
         DiagnosticLog.info(.vnc, event: "vnc_connect_started",
                            message: "VNC connection started",
                            correlation: config.id)
 
         let settings = VNCConnection.Settings(
-            isDebugLoggingEnabled: false,
+            isDebugLoggingEnabled: true,
             hostname: config.host,
             port: UInt16(clamping: config.port == 0 ? 5900 : config.port),
             isShared: config.protoSettings.shared,
             isScalingEnabled: displayScaleMode != "actual",
             useDisplayLink: false,
             inputMode: config.protoSettings.viewOnly ? .none : .forwardKeyboardShortcutsIfNotInUseLocally,
-            isClipboardRedirectionEnabled: true,
-            colorDepth: VNCQualityProfile.colorDepth(for: config.protoSettings.quality),
-            frameEncodings: VNCQualityProfile.frameEncodings(for: config.protoSettings.quality)
+            isClipboardRedirectionEnabled: isClipboardSyncEnabled,
+            colorDepth: VNCQualityProfile.colorDepth(for: quality),
+            frameEncodings: VNCQualityProfile.frameEncodings(for: quality),
+            jpegQuality: VNCQualityProfile.jpegQuality(for: quality),
+            compressionLevel: VNCQualityProfile.compressionLevel(for: quality),
+            isContinuousUpdatesEnabled: isContinuousUpdatesPreferred
         )
 
         let connection = VNCConnection(settings: settings, logger: logger)
@@ -565,6 +845,8 @@ final class VNCWindowModel: NSObject, ObservableObject {
     }
 
     func stop() {
+        userStopped = true
+        cancelAutoReconnect()
         firstFrameFallback?.cancel()
         firstFrameFallback = nil
         hasFirstFrame = false
@@ -585,6 +867,8 @@ final class VNCWindowModel: NSObject, ObservableObject {
     }
 
     func retry() {
+        cancelAutoReconnect()
+        userStopped = false
         connection?.disconnect()
         connection = nil
         displayContainer.clear()
@@ -595,6 +879,200 @@ final class VNCWindowModel: NSObject, ObservableObject {
     func cancelConnection() {
         stop()
         phase = .disconnected
+    }
+
+    // MARK: - 自动重连（网络类中断）
+
+    /// 只有网络层中断才值得重试；认证/协议错误重试只会重复失败并被服务端计数。
+    static func isTransientNetworkFailure(_ raw: String) -> Bool {
+        let lower = raw.lowercased()
+        let permanent = ["authent", "credential", "password", "username",
+                         "unsupported", "not supported", "protocol version",
+                         "security type", "no authentication"]
+        if permanent.contains(where: { lower.contains($0) }) { return false }
+        let transient = ["connection refused", "timed out", "timeout",
+                         "network is unreachable", "no route to host",
+                         "network connection was lost", "connection reset",
+                         "reset by peer", "socket is not connected",
+                         "connection closed", "closed by", "host is down",
+                         "broken pipe", "eof"]
+        return transient.contains { lower.contains($0) }
+    }
+
+    /// 退避：2s → 4s → 8s（最多 3 次）
+    private static func reconnectDelay(attempt: Int) -> TimeInterval {
+        pow(2, Double(max(0, attempt - 1))) * 2
+    }
+
+    private func scheduleAutoReconnect(reason: String) {
+        autoReconnectTask?.cancel()
+        autoReconnectAttempt += 1
+        let attempt = autoReconnectAttempt
+        let delay = Self.reconnectDelay(attempt: attempt)
+        let seconds = Int(delay.rounded())
+        autoReconnectNotice = "连接中断：\(seconds) 秒后自动重连（第 \(attempt)/\(Self.maxAutoReconnectAttempts) 次）"
+        connectLog.append(ConnectionProgressEntry(
+            "将在 \(seconds) 秒后自动重连（第 \(attempt)/\(Self.maxAutoReconnectAttempts) 次）"))
+        DiagnosticLog.notice(.vnc, event: "vnc_auto_reconnect_scheduled",
+                             message: "VNC auto reconnect scheduled: attempt \(attempt) in \(seconds)s"
+                                 + "（\(VNCConnectionDiagnostics.truncate(reason, limit: 120))）",
+                             correlation: config.id)
+        autoReconnectTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            guard let self, !self.userStopped else { return }
+            self.autoReconnectTask = nil
+            self.autoReconnectNotice = nil
+            DiagnosticLog.info(.vnc, event: "vnc_auto_reconnect_started",
+                               message: "VNC auto reconnect attempt \(attempt)",
+                               correlation: self.config.id)
+            self.connection?.disconnect()
+            self.connection = nil
+            self.displayContainer.clear()
+            self.start()
+        }
+    }
+
+    /// 取消自动重连（用户点「取消重连」或主动断开）
+    func cancelAutoReconnect() {
+        autoReconnectTask?.cancel()
+        autoReconnectTask = nil
+        autoReconnectAttempt = 0
+        autoReconnectNotice = nil
+    }
+
+    /// 状态栏里用户可见的「取消重连」动作：停止等待并回到已断开状态
+    func stopAutoReconnect() {
+        userStopped = true
+        cancelAutoReconnect()
+        connection?.disconnect()
+        connection = nil
+        displayContainer.clear()
+        phase = .disconnected
+        connectLog.append(ConnectionProgressEntry("已取消自动重连"))
+    }
+
+    // MARK: - 截图 / 重绘画面（Netcatty 工具栏行为）
+
+    var canTakeScreenshot: Bool {
+        phase == .connected && currentFramebuffer != nil
+    }
+
+    /// 从 Framebuffer 的 IOSurface 像素直接取图（32BGRA），
+    /// 单屏查看时只截当前显示的那块远端屏幕。
+    private func framebufferSnapshot() -> (data: Data, width: Int, height: Int, stride: Int)? {
+        guard let framebuffer = currentFramebuffer else { return nil }
+        let surfaceWidth = Int(framebuffer.size.width)
+        let surfaceHeight = Int(framebuffer.size.height)
+        guard surfaceWidth > 0, surfaceHeight > 0 else { return nil }
+
+        let region = displayContainer.screenRegion ?? CGRect(x: 0, y: 0,
+                                                             width: surfaceWidth,
+                                                             height: surfaceHeight)
+        let x = max(0, min(Int(region.minX.rounded()), surfaceWidth - 1))
+        let y = max(0, min(Int(region.minY.rounded()), surfaceHeight - 1))
+        let width = max(1, min(Int(region.width.rounded()), surfaceWidth - x))
+        let height = max(1, min(Int(region.height.rounded()), surfaceHeight - y))
+
+        let sourceStride = surfaceWidth * 4
+        framebuffer.allocator.lockReadOnly()
+        defer { framebuffer.allocator.unlockReadOnly() }
+
+        var data = Data(count: width * height * 4)
+        data.withUnsafeMutableBytes { destination in
+            guard let base = destination.baseAddress else { return }
+            let pixels = base.assumingMemoryBound(to: UInt8.self)
+            for row in 0..<height {
+                let source = framebuffer.surfaceAddress
+                    .advanced(by: (y + row) * sourceStride + x * 4)
+                let rowOffset = row * width * 4
+                memcpy(pixels + rowOffset, source, width * 4)
+                // 远端像素没有 Alpha 语义：截图强制不透明，避免产出一张全透明的 PNG
+                for index in stride(from: rowOffset + 3, to: rowOffset + width * 4, by: 4) {
+                    pixels[index] = 255
+                }
+            }
+        }
+        return (data, width, height, width * 4)
+    }
+
+    func copyScreenshotToPasteboard() {
+        guard let snapshot = framebufferSnapshot(), let png = Self.pngData(snapshot) else {
+            notice("截图失败：当前没有可捕获的远端画面")
+            return
+        }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        guard pasteboard.setData(png, forType: .png) else {
+            notice("截图失败：无法写入剪贴板")
+            return
+        }
+        notice("截图已复制到剪贴板（\(max(1, png.count / 1024)) KB）")
+        DiagnosticLog.info(.vnc, event: "vnc_screenshot_copied",
+                           message: "VNC screenshot copied to pasteboard (\(snapshot.width)x\(snapshot.height))",
+                           correlation: config.id)
+    }
+
+    func saveScreenshotWithPanel() {
+        guard let snapshot = framebufferSnapshot() else {
+            notice("截图失败：当前没有可捕获的远端画面")
+            return
+        }
+        let settings = TerminalSettings.shared
+        let isJPEG = settings.screenshotFormat == "jpeg"
+        guard let data = RDPFrameImage.encodedData(width: snapshot.width,
+                                                   height: snapshot.height,
+                                                   stride: snapshot.stride,
+                                                   data: snapshot.data,
+                                                   format: settings.screenshotFormat,
+                                                   quality: settings.screenshotQuality) else {
+            notice("截图编码失败")
+            return
+        }
+        let url = ConnectionLogStore.shared.screenshotURL(config: config)
+        try? ConnectionLogStore.shared.ensureDirectory(url.deletingLastPathComponent())
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [isJPEG ? .jpeg : .png]
+        panel.canCreateDirectories = true
+        panel.directoryURL = url.deletingLastPathComponent()
+        panel.nameFieldStringValue = url.lastPathComponent
+        panel.prompt = "保存"
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+        do {
+            try data.write(to: destination, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600],
+                                                   ofItemAtPath: destination.path)
+            notice("截图已保存：\(destination.lastPathComponent)")
+            DiagnosticLog.info(.vnc, event: "vnc_screenshot_saved",
+                               message: "VNC screenshot saved: \(destination.lastPathComponent)",
+                               correlation: config.id)
+        } catch {
+            notice("截图保存失败：\(error.localizedDescription)")
+        }
+    }
+
+    /// 重绘当前画面（对应 Netcatty 工具栏「刷新画面」）：不重连、不请求新帧，
+    /// 只是把最后一帧重新提交给渲染层。
+    func refreshScreen() {
+        guard connection != nil else { return }
+        refreshDisplayForHostChange()
+        notice("已重绘当前画面")
+    }
+
+    private static func pngData(_ snapshot: (data: Data, width: Int, height: Int, stride: Int)) -> Data? {
+        RDPFrameImage.pngData(width: snapshot.width, height: snapshot.height,
+                              stride: snapshot.stride, data: snapshot.data)
+    }
+
+    /// 状态栏一次性提示（4 秒后自动消失）
+    private func notice(_ text: String) {
+        actionNotice = text
+        actionNoticeTask?.cancel()
+        actionNoticeTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.actionNotice = nil
+        }
     }
 
     // MARK: - 动态分辨率（v0.35.0）
@@ -1216,13 +1694,43 @@ final class VNCWindowModel: NSObject, ObservableObject {
 
     fileprivate static func localizedError(_ raw: String) -> String {
         let lower = raw.lowercased()
+        if lower.contains("no authentication data was provided") {
+            return "VNC 认证方式不匹配：服务器要求账户登录（ARD），请在会话配置里填写「登录账号（macOS 用户名）」与该账户密码"
+        }
+        if lower.contains("apple remote desktop") {
+            return "账户登录（ARD）认证失败：请确认会话里的用户名是该 Mac 的账户名，密码为账户密码而不是 VNC 专用密码"
+        }
         if lower.contains("authentication") || lower.contains("auth") {
             return "VNC 认证失败，请检查密码"
+        }
+        if Self.diagnosticErrorCode(for: raw) == "tcp_timeout" {
+            // 15s 的 TCP 连接超时和认证无关，文案必须区分开，否则会被误判成密码问题。
+            return "TCP 连接超时：目标主机在 15 秒内没有完成握手（防火墙/网络策略/目标机未监听 5900 都可能）"
         }
         if lower.contains("connect") || lower.contains("refused") {
             return "无法连接到 VNC 服务器：\(raw)"
         }
         return raw
+    }
+
+    /// 把 `NWError` 文本归类成稳定的错误码，便于日志检索与判断失败位置。
+    static func diagnosticErrorCode(for raw: String) -> String {
+        let lower = raw.lowercased()
+        if lower.contains("60") || lower.contains("timed out") || lower.contains("timeout") {
+            return "tcp_timeout"
+        }
+        if lower.contains("61") || lower.contains("refused") { return "connection_refused" }
+        if lower.contains("65") || lower.contains("no route") { return "host_unreachable" }
+        if lower.contains("51") { return "network_unreachable" }
+        if lower.contains("54") || lower.contains("reset") { return "connection_reset" }
+        if lower.contains("denied") || lower.contains("prohibit") || lower.contains("policy") {
+            return "policy_denied"
+        }
+        // 认证相关的三类失败要分开：排查时「没给凭据」「ARD 账户认证失败」「VNC 密码错」完全不同
+        if lower.contains("no authentication data was provided") { return "auth_no_credential" }
+        if lower.contains("apple remote desktop") { return "ard_auth_failed" }
+        if lower.contains("authentication") || lower.contains("auth") { return "authentication_failed" }
+        return "connection_failed"
     }
 }
 
@@ -1237,22 +1745,33 @@ extension VNCWindowModel: VNCConnectionDelegate {
         nonisolated(unsafe) let unsafeConnection = connection
         Task { @MainActor [weak self] in
             guard let self else { return }
+            // 陈旧连接的回调（重连/重试后旧连接才报断开）不得改写当前会话状态，
+            // 否则会误排一次自动重连、把新连接的状态覆盖掉。
+            guard self.connection === unsafeConnection else { return }
             switch status {
             case .connecting:
                 self.phase = .connecting
-                self.connectStage = 2
+                // 注意：库在 `connection.start()` **之前**就把状态切成 `.connecting`，
+                // 此刻 TCP 尚未建立。所以这里必须停留在第 1 步（建立 TCP 连接），
+                // 不能提前宣称"TCP 已建立"——否则超时会被人误判成 RFB/认证问题。
+                self.connectStage = 1
                 self.updateDetectedEnvironment(from: unsafeConnection)
-                if !self.connectLog.contains(where: { $0.text.hasPrefix("TCP 已建立") }) {
-                    self.connectLog.append(ConnectionProgressEntry("TCP 已建立，开始 RFB 握手与认证", level: .success))
+                if !self.connectLog.contains(where: { $0.text.hasPrefix("正在建立 TCP 连接") }) {
+                    self.connectLog.append(ConnectionProgressEntry("正在建立 TCP 连接（RFC 超时 15s）…"))
                 }
             case .connected:
                 self.phase = .connected
                 self.connectStage = 3
+                self.autoReconnectAttempt = 0
+                self.autoReconnectTask?.cancel()
+                self.autoReconnectTask = nil
+                self.autoReconnectNotice = nil
                 self.updateDetectedEnvironment(from: unsafeConnection)
                 if !self.connectLog.contains(where: { $0.text.hasPrefix("RFB 认证完成") }) {
                     self.connectLog.append(ConnectionProgressEntry("RFB 认证完成，等待首帧画面", level: .success))
                 }
                 self.startFirstFrameFallback()
+                self.startPerformanceLogging()
                 DiagnosticLog.info(.vnc, event: "vnc_connected",
                                    message: "VNC authentication completed",
                                    correlation: self.config.id)
@@ -1261,15 +1780,27 @@ extension VNCWindowModel: VNCConnectionDelegate {
             case .disconnected:
                 // 连接断开：取消所有待执行的尺寸请求与待切换视图
                 self.cancelResolutionWork()
+                self.stopPerformanceLogging()
                 if let text = unsafeError, !text.isEmpty {
                     let message = Self.localizedError(text)
-                    self.connectStage = 2
+                    // 失败时不要强行把进度拨到「RFB 握手与认证」：连接在哪一步断的，
+                    // 进度就停在哪一步（TCP 都没连上时停在第 1 步才是实话）。
                     self.connectLog.append(ConnectionProgressEntry("连接失败：\(message)", level: .failure))
+                    // 原始错误单独一行，便于用户复制反馈（本地化文案会丢掉 NWError 码）。
+                    self.connectLog.append(ConnectionProgressEntry(
+                        "底层原因：\(VNCConnectionDiagnostics.truncate(text, limit: 400))",
+                        level: .failure))
                     self.phase = .failed(message)
                     DiagnosticLog.error(.vnc, event: "vnc_connection_failed",
-                                        message: "VNC connection failed",
-                                        errorCode: "connection_failed",
+                                        message: "VNC connection failed: \(VNCConnectionDiagnostics.truncate(text, limit: 400))",
+                                        errorCode: Self.diagnosticErrorCode(for: text),
                                         correlation: self.config.id)
+                    // 网络类中断才自动重连；用户主动断开或认证/协议错误不重试
+                    if !self.userStopped,
+                       Self.isTransientNetworkFailure(text),
+                       self.autoReconnectAttempt < Self.maxAutoReconnectAttempts {
+                        self.scheduleAutoReconnect(reason: message)
+                    }
                 } else {
                     self.phase = .disconnected
                     DiagnosticLog.notice(.vnc, event: "vnc_disconnected",
@@ -1284,7 +1815,43 @@ extension VNCWindowModel: VNCConnectionDelegate {
                                credentialFor authenticationType: VNCAuthenticationType,
                                completion: @escaping (VNCCredential?) -> Void) {
         nonisolated(unsafe) let password = password
-        completion(VNCPasswordCredential(password: password))
+        nonisolated(unsafe) let username = config.username
+        nonisolated(unsafe) let correlation = config.id
+        // macOS「屏幕共享」现在多半协商 ARD（security type 30，Diffie-Hellman），
+        // 它要的是「用户名 + 密码」；只回 VNCPasswordCredential 会被库判成
+        // 「No authentication data was provided」而立刻失败。按认证类型给对应凭据。
+        let accountName = username.trimmingCharacters(in: .whitespaces)
+        DiagnosticLog.info(.vnc, event: "vnc_auth_requested",
+                           message: "VNC 认证类型：\(Self.authTypeLabel(authenticationType))"
+                               + (authenticationType.requiresUsername ? "；账户：\(accountName.isEmpty ? "(未配置)" : accountName)" : ""),
+                           correlation: correlation)
+        if authenticationType.requiresUsername {
+            // 不猜账户名：宁可本地报「缺用户名」，也不要用错账号去失败登录（会被服务端计入失败次数）
+            guard !accountName.isEmpty else {
+                DiagnosticLog.error(.vnc, event: "vnc_auth_missing_username",
+                                    message: "服务器要求账户登录（ARD），但会话未配置用户名",
+                                    errorCode: "auth_missing_username",
+                                    correlation: correlation)
+                completion(nil)
+                return
+            }
+            completion(VNCUsernamePasswordCredential(username: accountName, password: password))
+        } else {
+            completion(VNCPasswordCredential(password: password))
+        }
+    }
+
+    nonisolated private static func authTypeLabel(_ type: VNCAuthenticationType) -> String {
+        switch type {
+        case .vnc:
+            return "VNC 密码（security type 2）"
+        case .appleRemoteDesktop:
+            return "Apple Remote Desktop / ARD（security type 30，需用户名 + 密码）"
+        case .ultraVNCMSLogonII:
+            return "UltraVNC MS-Logon II（需用户名 + 密码）"
+        @unknown default:
+            return "未知认证类型"
+        }
     }
 
     nonisolated func connection(_ connection: VNCConnection,
@@ -1358,8 +1925,17 @@ extension VNCWindowModel: VNCKeySender {
         case .delete: return .forwardDelete
         case .tab: return .tab
         case .escape: return .escape
+        case .space: return .space
+        // X11 XK_Print（0xff61）：RoyalVNCKit 未导出该具名常量，
+        // 但 VNCKeyCode(rawValue:) 是公开的，直接按 keysym 数值构造。
+        case .printScreen: return VNCKeyCode(0xFF61)
         case .f1: return .f1
         case .f2: return .f2
+        case .f3: return .f3
+        case .f4: return .f4
+        case .f5: return .f5
+        case .f6: return .f6
+        case .f7: return .f7
         }
     }
 }
@@ -1396,6 +1972,16 @@ struct VNCWorkspaceView: View {
             if isDetached {
                 detachedHeader
             }
+
+            // 工具栏置顶（与 RDP 一致）：桌面动作、系统键、刷新/截图、SFTP 关联、独立窗口
+            VNCQuickActionsBar(model: model,
+                               isDetached: isDetached,
+                               onToggleDetached: onToggleDetached,
+                               onToggleFullScreen: {
+                                   toggleFullScreen()
+                               },
+                               onOpenFallback: onOpenFallback)
+
             ZStack {
                 Color.black
                 VNCDisplayRepresentable(container: model.displayContainer)
@@ -1407,19 +1993,12 @@ struct VNCWorkspaceView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            // P8-G：VNC 没有可用文件通道时，明确告知并给出 SSH/SFTP 备用方案
-            fileTransferBar
-
-            // v0.31.0：桌面快捷动作栏（按环境过滤；全屏/按键成对发送）
-            VNCQuickActionsBar(model: model,
-                               isDetached: isDetached,
-                               onToggleDetached: onToggleDetached,
-                               onToggleFullScreen: {
-                                   toggleFullScreen()
-                               })
-
-            statusBar
+            .overlay(alignment: .topTrailing) {
+                if model.isPerformancePanelVisible {
+                    VNCPerformancePanel(model: model)
+                        .padding(10)
+                }
+            }
         }
         .background(Color.black)
         .modifier(DetachedSafeAreaModifier(enabled: isDetached))
@@ -1452,94 +2031,6 @@ struct VNCWorkspaceView: View {
             model.syncFileFallbackLink(from: newValue.first { $0.id == model.config.id })
         }
         // 标签切换不停止连接——关闭标签由 AppState.close 统一 model.stop()
-    }
-
-    // MARK: 文件传输（D5：VNC 负责桌面，SFTP 负责文件）
-
-    /// 能力检测输入：当前客户端未实现任何 VNC 文件通道（如实声明，不假装支持）
-    private var capability: VNCFileTransferCapability {
-        model.fileTransferCapability
-    }
-
-    private var fallback: VNCFallbackResolver.Resolution {
-        model.fileFallbackResolution
-    }
-
-    /// 只在连接成功时出现；入口明确标注 SFTP，不出现 VNC 原生传输或虚假进度
-    @ViewBuilder
-    private var fileTransferBar: some View {
-        if model.phase == .connected, capability.needsFallback {
-            HStack(spacing: 8) {
-                Image(systemName: "folder.badge.gearshape")
-                    .font(.system(size: 10))
-                    .foregroundStyle(TermFlowPalette.statusWarn)
-                Text("文件传输（SFTP）")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(TermFlowPalette.textPrimary)
-
-                if let session = fallback.session {
-                    Text("经关联的 SSH/SFTP：\(session.displayName)")
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(TermFlowPalette.textSecondary)
-                        .lineLimit(1)
-                    Spacer(minLength: 6)
-                    Button("打开文件传输（SFTP）") {
-                        onOpenFallback?(session.id)
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.system(size: 10))
-                    .foregroundStyle(TermFlowPalette.accent)
-                    .clickableCursor()
-                    fallbackLinkMenu(title: "更改关联")
-                } else {
-                    Text(fallback.brokenLink
-                         ? "已关联的 SSH/SFTP 配置不存在（可能已被删除），请重新选择"
-                         : "VNC（RFB）没有标准文件传输通道；选择一台已有 SSH/SFTP 配置即可传输文件")
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(TermFlowPalette.textTertiary)
-                        .lineLimit(2)
-                    Spacer(minLength: 6)
-                    fallbackLinkMenu(title: "选择关联的 SSH/SFTP…")
-                }
-            }
-            .padding(.horizontal, 10)
-            .frame(height: 28)
-            .background(TermFlowPalette.statusWarn.opacity(0.10))
-            .overlay(alignment: .top) {
-                Rectangle().fill(TermFlowPalette.divider).frame(height: 1)
-            }
-        }
-    }
-
-    /// 显式关联/取消关联：只列出用户已有 SSH 配置，绝按主机名自动匹配
-    @ViewBuilder
-    private func fallbackLinkMenu(title: String) -> some View {
-        Menu(title) {
-            if model.linkableFallbackSessions.isEmpty {
-                Text("没有可用的 SSH/SFTP 配置")
-            } else {
-                ForEach(model.linkableFallbackSessions) { session in
-                    Button {
-                        model.linkFileFallbackSession(session.id)
-                    } label: {
-                        if session.id == model.fileFallbackSessionID {
-                            Label("\(session.displayName)（\(session.host)）", systemImage: "checkmark")
-                        } else {
-                            Text("\(session.displayName)（\(session.host):\(String(session.port))）")
-                        }
-                    }
-                }
-            }
-            Divider()
-            Button("取消关联") {
-                model.linkFileFallbackSession(nil)
-            }
-            .disabled(model.fileFallbackSessionID == nil)
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .font(.system(size: 10))
-        .fixedSize()
     }
 
     /// 独立窗口使用与 RDP 一致的隐藏标题栏样式：38pt 顶部条 + 左侧会话胶囊
@@ -1645,189 +2136,81 @@ struct VNCWorkspaceView: View {
         }
     }
 
-    private var statusBar: some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(statusColor)
-                .frame(width: 6, height: 6)
-            Text(statusText)
-                .font(.system(size: 10))
-                .foregroundStyle(TermFlowPalette.textSecondary)
-            Spacer()
-            Text("\(model.config.host):\(String(model.config.port))")
-                .font(.system(size: 10))
-                .foregroundStyle(TermFlowPalette.textTertiary)
-            Text("· \(model.resolutionText)")
-                .font(.system(size: 10))
-                .foregroundStyle(TermFlowPalette.textTertiary)
-            Menu {
-                resolutionMenu
-            } label: {
-                Text("· \(model.resolutionModeLabel)")
-                    .font(.system(size: 10))
-                    .foregroundStyle(TermFlowPalette.textTertiary)
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .help(model.resolutionModeHelp)
-            Menu {
-                screenMenuContent
-            } label: {
-                Text("· \(model.screenMenuTitle)")
-                    .font(.system(size: 10))
-                    .foregroundStyle(TermFlowPalette.textTertiary)
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .help("远端显示器布局：只读取服务端协议数据；单屏查看不改变远端分辨率")
-            Menu {
-                ForEach(Self.displayModes, id: \.id) { option in
+}
+
+// MARK: - 性能面板（TF-VNC-ENGINE-02 · Phase 3）
+
+/// 轻量性能面板：默认不显示，打开后每秒采样一次，不参与画面渲染路径。
+/// 只展示可测量项；RFB 没有 RTT / 带宽通道的项明确标注为不可测。
+private struct VNCPerformancePanel: View {
+    @ObservedObject var model: VNCWindowModel
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { _ in
+            let snapshot = model.performanceSnapshot
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "speedometer")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(TermFlowPalette.accent)
+                    Text("性能 · \(snapshot.engine)")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(TermFlowPalette.textPrimary)
+                    Spacer(minLength: 8)
                     Button {
-                        model.setDisplayScaleMode(option.id)
+                        model.isPerformancePanelVisible = false
                     } label: {
-                        if option.id == model.displayScaleMode {
-                            Label(option.title, systemImage: "checkmark")
-                        } else {
-                            Text(option.title)
-                        }
+                        Image(systemName: "xmark")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(TermFlowPalette.textTertiary)
                     }
+                    .buttonStyle(.plain)
+                    .clickableCursor()
                 }
-            } label: {
-                Text("· \(model.displayModeLabel)")
-                    .font(.system(size: 10))
-                    .foregroundStyle(TermFlowPalette.textTertiary)
+
+                row("帧率", String(format: "%.1f FPS", snapshot.fps))
+                row("帧间隔", String(format: "%.0f ms（峰值 %.0f ms）",
+                                    snapshot.updateIntervalMs, snapshot.peakUpdateIntervalMs))
+                row("延迟", String(format: "更新→渲染 %.0f ms", snapshot.updateToRenderMs))
+                row("解码 CPU", String(format: "%.1f ms（峰值 %.1f ms）",
+                                      snapshot.decodeMs, snapshot.peakDecodeMs))
+                row("等待网络", String(format: "%.1f ms（峰值 %.1f ms）",
+                                      snapshot.waitMs, snapshot.peakWaitMs))
+                row("渲染提交", String(format: "%.2f ms", snapshot.renderSubmitMs))
+                row("画质", "\(snapshot.qualityText) · \(snapshot.encodingName)")
+                row("分辨率", "\(snapshot.resolutionText) · \(snapshot.scaleText)")
+
+                Divider().overlay(TermFlowPalette.divider)
+
+                row("推送", snapshot.continuousUpdatesText)
+                row("合并/渲染", "\(snapshot.coalescedUpdates) / \(snapshot.renderedFrames)"
+                    + (snapshot.hasPendingRender ? "（有排队）" : ""))
+                row("RTT", snapshot.rttText)
+                row("带宽", snapshot.bandwidthText)
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .help("本地缩放：VNC 远端分辨率不变，仅调整画面在窗口中的适配方式")
-            Text("· \(model.qualityLabel)")
-                .font(.system(size: 10))
+            .padding(10)
+            .frame(width: 250, alignment: .leading)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(TermFlowPalette.divider)
+            )
+        }
+        .allowsHitTesting(true)
+        .transition(.opacity)
+    }
+
+    private func row(_ title: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(title)
+                .font(.system(size: 9))
                 .foregroundStyle(TermFlowPalette.textTertiary)
-        }
-        .padding(.horizontal, 10)
-        .frame(height: 24)
-        .background(TermFlowPalette.bottomBarBackground)
-        .overlay(alignment: .top) {
-            Rectangle().fill(TermFlowPalette.divider).frame(height: 1)
-        }
-    }
-
-    /// 分辨率策略菜单（TF-VNC-D3：窗口尺寸不驱动远端；只有用户主动选择）
-    ///
-    /// 选项只来自协议证据（当前/初始 Framebuffer、服务端屏幕尺寸、上次选择），
-    /// RFB 没有模式列表，因此不展示凭空编造的预设分辨率。
-    @ViewBuilder
-    private var resolutionMenu: some View {
-        Button {
-            model.setResolutionPolicy(.keepRemote)
-        } label: {
-            if model.resolutionPolicy == .keepRemote {
-                Label("保持远端原始分辨率", systemImage: "checkmark")
-            } else {
-                Text("保持远端原始分辨率")
-            }
-        }
-        .help("窗口缩放只调整本地显示比例，不改变远端分辨率")
-
-        Divider()
-
-        if model.availableResolutions.isEmpty {
-            Text("尚无服务端尺寸信息")
-        } else {
-            ForEach(model.availableResolutions) { option in
-                Button {
-                    model.setResolutionPolicy(.fixed(width: option.width, height: option.height))
-                } label: {
-                    if model.resolutionPolicy == .fixed(width: option.width, height: option.height) {
-                        Label(option.title, systemImage: "checkmark")
-                    } else {
-                        Text(option.detail.map { "\(option.title)（\($0)）" } ?? option.title)
-                    }
-                }
-            }
-            .disabled(!model.canAdjustRemoteResolution)
-        }
-
-        if !model.canAdjustRemoteResolution {
-            Divider()
-            Text(model.screenLayout.isMultiMonitor
-                 ? "多屏布局下不提供单屏尺寸调整"
-                 : "当前服务端不支持主动调整分辨率")
-        }
-
-        if let notice = model.resolutionRequestNotice {
-            Divider()
-            Text(notice)
-        }
-    }
-
-    /// 多显示器（D4）：展示服务端真实布局，支持整屏/单屏查看
-    @ViewBuilder
-    private var screenMenuContent: some View {
-        Button {
-            model.selectScreen(nil)
-        } label: {
-            if model.selectedScreenID == nil {
-                Label("整个桌面", systemImage: "checkmark")
-            } else {
-                Text("整个桌面")
-            }
-        }
-
-        if let reason = model.screenLayout.untrustedReason {
-            Divider()
-            Text("布局不可信：\(reason)")
-            Text("已按单一 Framebuffer 显示")
-        } else if model.screenLayout.isMultiMonitor {
-            Divider()
-            ForEach(Array(model.screenLayout.screens.enumerated()), id: \.element.id) { index, screen in
-                Button {
-                    model.selectScreen(screen.id)
-                } label: {
-                    if model.selectedScreenID == screen.id {
-                        Label("屏幕 \(index + 1)：\(screen.sizeText) · \(screen.positionText)",
-                              systemImage: "checkmark")
-                    } else {
-                        Text("屏幕 \(index + 1)：\(screen.sizeText) · \(screen.positionText)")
-                    }
-                }
-            }
-            Divider()
-            Text("单屏查看只改变本地显示区域")
-            if model.screenLayout.hasGaps {
-                Text("服务端屏幕之间存在间隙")
-            }
-            Text("服务端未提供主屏标记")
-        } else {
-            Divider()
-            Text("服务端未声明多显示器布局")
-        }
-    }
-
-    private static let displayModes: [(id: String, title: String)] = [
-        ("fit", VNCDisplayScaleMode.fit.menuTitle),
-        ("sharp", VNCDisplayScaleMode.sharp.menuTitle),
-        ("actual", VNCDisplayScaleMode.actual.menuTitle),
-    ]
-
-    private var statusText: String {
-        switch model.phase {
-        case .connecting: return "连接中…"
-        case .connected: return "已连接"
-        case .failed: return "连接失败"
-        case .disconnected: return "已断开"
-        }
-    }
-
-    private var statusColor: SwiftUI.Color {
-        switch model.phase {
-        case .connected: return TermFlowPalette.statusOK
-        case .connecting: return TermFlowPalette.statusWarn
-        case .failed: return TermFlowPalette.statusError
-        case .disconnected: return TermFlowPalette.textTertiary
+            Spacer(minLength: 4)
+            Text(value)
+                .font(.system(size: 9, design: .monospaced))
+                .foregroundStyle(TermFlowPalette.textSecondary)
+                .lineLimit(1)
         }
     }
 }

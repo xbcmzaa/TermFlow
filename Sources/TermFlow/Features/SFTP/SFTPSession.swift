@@ -307,6 +307,10 @@ final class SFTPSession: ObservableObject, Identifiable {
     @Published private(set) var listing = false
     @Published private(set) var transfers: [TransferJob] = []
     @Published private(set) var statusMessage: String?
+    /// 当前目录是否可写（Phase 2：只读目录不再展示可执行的写入操作）。
+    /// `nil` = 尚未探测 / 服务端未返回属性，此时按「未知即允许」处理，避免误禁。
+    @Published private(set) var currentDirectoryWritable: Bool?
+    private var writabilityProbePath: String?
 
     /// 速率采样（jobId → 上次采样时间与字节数）
     private var speedSamples: [UUID: (Date, UInt64)] = [:]
@@ -684,9 +688,23 @@ final class SFTPSession: ObservableObject, Identifiable {
     /// 精确视口未接线，按展示顺序取前 N 个，见已知限制）
     private static let visiblePrefetchLimit = 8
 
+    /// 写操作统一前置校验：断开/已关闭的会话不再接受新的远端变更请求。
+    /// 返回 false 时已经写入可读的原因，调用方无需重复提示。
+    @discardableResult
+    private func requireWritableSession() -> Bool {
+        guard phase == .connected, !userClosed else {
+            statusMessage = phase == .connected
+                ? "会话已关闭，操作未执行"
+                : "当前未连接，操作未执行（请先重新连接）"
+            return false
+        }
+        return true
+    }
+
     func makeDirectory(named name: String, in parent: String? = nil) {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
+        guard requireWritableSession() else { return }
         let target = joinPath(parent ?? currentPath, clean)
         operationTask = Task {
             do {
@@ -710,6 +728,7 @@ final class SFTPSession: ObservableObject, Identifiable {
     func createFile(named name: String, in parent: String? = nil) {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
+        guard requireWritableSession() else { return }
         let target = joinPath(parent ?? currentPath, clean)
         operationTask = Task {
             do {
@@ -731,6 +750,7 @@ final class SFTPSession: ObservableObject, Identifiable {
 
     func delete(_ entries: [RemoteEntry]) {
         guard !entries.isEmpty else { return }
+        guard requireWritableSession() else { return }
         operationTask = Task {
             for entry in entries {
                 do {
@@ -760,6 +780,7 @@ final class SFTPSession: ObservableObject, Identifiable {
     func rename(_ entry: RemoteEntry, to newName: String) {
         let clean = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, clean != entry.name else { return }
+        guard requireWritableSession() else { return }
         let target = joinPath((entry.absolutePath as NSString).deletingLastPathComponent, clean)
         operationTask = Task {
             do {
@@ -949,6 +970,7 @@ final class SFTPSession: ObservableObject, Identifiable {
 
     /// 修改权限（Chmod，八进制 mode 如 0o644）
     func setPermissions(_ entry: RemoteEntry, mode: UInt32) {
+        guard requireWritableSession() else { return }
         operationTask = Task {
             do {
                 try await performChmod(entry.absolutePath, mode: mode)
@@ -1382,6 +1404,21 @@ extension SFTPSession: DirectoryListingSource {
     var directorySourceID: UUID { id }
 
     var isDirectorySourceConnected: Bool { phase == .connected && !userClosed }
+
+    /// 探测当前目录写权限（同一路径只探测一次；切目录自动重探）。
+    /// 单独一次属性读取，不参与目录列举缓存，避免影响首屏耗时。
+    func probeCurrentDirectoryWritability() {
+        let path = currentPath
+        guard phase == .connected, !userClosed, writabilityProbePath != path else { return }
+        writabilityProbePath = path
+        currentDirectoryWritable = nil
+        Task { [weak self] in
+            guard let self else { return }
+            let mode = await self.transferEndpointPermissions(path: path)
+            guard self.writabilityProbePath == path else { return }
+            self.currentDirectoryWritable = mode.map { ($0 & 0o200) != 0 }
+        }
+    }
 
     /// 有正在排队/传输中的任务时暂停后台预加载，优先保障用户主动发起的 SFTP 操作
     var allowsDirectoryPrefetch: Bool {

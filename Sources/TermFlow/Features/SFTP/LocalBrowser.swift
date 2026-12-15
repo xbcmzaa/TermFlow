@@ -11,6 +11,8 @@ struct LocalEntry: Identifiable, Hashable {
     let isDirectory: Bool
     let size: UInt64?
     let modificationDate: Date?
+    /// 是否为符号链接（TF-SFTP-REDESIGN-01 Phase 2：树形视图与链接角标用）
+    var isSymlink: Bool = false
 
     var id: String { url.path }
 
@@ -40,18 +42,22 @@ final class LocalBrowser: ObservableObject {
                 // 统一过滤（本地/远程同规则、每栏独立开关）
                 let children = try FileManager.default.contentsOfDirectory(
                     at: url,
-                    includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey],
+                    includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey,
+                                                .contentModificationDateKey, .isSymbolicLinkKey],
                     options: []
                 )
                 var items: [LocalEntry] = []
                 for child in children {
-                    let values = try? child.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey])
+                    let values = try? child.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey,
+                                                                    .contentModificationDateKey,
+                                                                    .isSymbolicLinkKey])
                     items.append(LocalEntry(
                         name: child.lastPathComponent,
                         url: child,
                         isDirectory: values?.isDirectory ?? false,
                         size: values?.fileSize.map(UInt64.init),
-                        modificationDate: values?.contentModificationDate
+                        modificationDate: values?.contentModificationDate,
+                        isSymlink: values?.isSymbolicLink ?? false
                     ))
                 }
                 entries = items.sorted { a, b in

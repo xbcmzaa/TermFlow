@@ -2278,231 +2278,19 @@ struct RDPMetalRepresentable: NSViewRepresentable {
     }
 }
 
-// MARK: - RDP 工具栏 / 浮层统一视觉
+// MARK: - RDP 工具栏 / 浮层统一视觉（TF-VNC-UI-01 起抽到共享组件）
 
-/// 工具栏图标按钮：与 SSH 会话工具行共用同一套语义（`termFlowIconHover`）：
-/// 26×26 命中区、圆角 8；悬停提亮前景，激活用强调色，禁用降透明度。
-private struct RDPToolbarIconButtonStyle: ButtonStyle {
-    var isActive: Bool = false
-    @State private var hovering = false
-    @Environment(\.isEnabled) private var isEnabled
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .foregroundStyle(foreground)
-            .frame(minWidth: 26, minHeight: 26)
-            .background(
-                RoundedRectangle(cornerRadius: TermFlowControlTokens.radiusMD, style: .continuous)
-                    .fill(fill(pressed: configuration.isPressed))
-            )
-            .contentShape(RoundedRectangle(cornerRadius: TermFlowControlTokens.radiusMD,
-                                          style: .continuous))
-            .opacity(isEnabled ? 1 : 0.45)
-            .onHover { hovering = $0 }
-            .animation(.easeOut(duration: 0.12), value: hovering)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
-    }
-
-    private var foreground: Color {
-        if isActive { return TermFlowPalette.accent }
-        return hovering ? TermFlowPalette.textPrimary : TermFlowPalette.textSecondary
-    }
-
-    private func fill(pressed: Bool) -> Color {
-        if pressed { return TermFlowPalette.textPrimary.opacity(0.14) }
-        if isActive { return TermFlowPalette.accent.opacity(0.14) }
-        return hovering ? TermFlowPalette.textPrimary.opacity(0.06) : .clear
-    }
-}
-
-private struct RDPToolbarIcon: View {
-    let systemName: String
-    /// 传 nil 时继承按钮样式的前景（悬停/激活自动变色）；
-    /// 状态色（音频 / 共享 / 录制）仍显式传入。
-    var color: Color? = nil
-
-    var body: some View {
-        if let color {
-            image.foregroundStyle(color)
-        } else {
-            image
-        }
-    }
-
-    private var image: some View {
-        Image(systemName: systemName)
-            .font(.system(size: 13, weight: .regular))
-            .symbolRenderingMode(.monochrome)
-    }
-}
-
-/// 浮层标题：14pt 强调色图标 + 13pt 半粗标题，可带右侧控件。
-private struct RDPPopoverHeader<Trailing: View>: View {
-    let title: String
-    let systemImage: String
-    var tint: Color
-    let trailing: Trailing
-
-    init(_ title: String, systemImage: String,
-         tint: Color = TermFlowPalette.accent,
-         @ViewBuilder trailing: () -> Trailing) {
-        self.title = title
-        self.systemImage = systemImage
-        self.tint = tint
-        self.trailing = trailing()
-    }
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: systemImage)
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(tint)
-                .frame(width: 18, alignment: .leading)
-            Text(title)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(TermFlowPalette.textPrimary)
-            Spacer(minLength: 8)
-            trailing
-        }
-    }
-}
-
-private extension RDPPopoverHeader where Trailing == EmptyView {
-    init(_ title: String, systemImage: String,
-         tint: Color = TermFlowPalette.accent) {
-        self.init(title, systemImage: systemImage, tint: tint) { EmptyView() }
-    }
-}
-
-/// 浮层统一容器：16pt 内边距 + 固定宽度。
-private struct RDPPopoverSurface: ViewModifier {
-    var width: CGFloat = 340
-
-    func body(content: Content) -> some View {
-        content
-            .padding(16)
-            .frame(width: width)
-            .background(TermFlowPalette.windowBackground)
-    }
-}
-
-/// 浮层分组：统一 8pt 圆角、半透明底色与内边距，避免各面板各写一套。
-private struct RDPPopoverGroup<Content: View>: View {
-    @ViewBuilder let content: Content
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            content
-        }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(TermFlowPalette.panelBackground.opacity(0.55))
-        )
-    }
-}
-
-/// 浮层分组标题：11pt 半粗 + 可选右侧说明，建立统一标题层级。
-private struct RDPPopoverSectionTitle<Trailing: View>: View {
-    let title: String
-    let trailing: Trailing
-
-    init(_ title: String, @ViewBuilder trailing: () -> Trailing) {
-        self.title = title
-        self.trailing = trailing()
-    }
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(title)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(TermFlowPalette.textPrimary)
-            Spacer(minLength: 8)
-            trailing
-        }
-    }
-}
-
-private extension RDPPopoverSectionTitle where Trailing == EmptyView {
-    init(_ title: String) { self.init(title) { EmptyView() } }
-}
-
-/// 浮层选择行：显示模式、多显示器等共用同一选中态与禁用样式。
-/// 浮层标签 + 右侧控件行：开关/下拉统一对齐方式与最小间距。
-private struct RDPPopoverControlRow<Control: View>: View {
-    let title: String
-    var systemImage: String?
-    let control: Control
-
-    init(_ title: String, systemImage: String? = nil,
-         @ViewBuilder control: () -> Control) {
-        self.title = title
-        self.systemImage = systemImage
-        self.control = control()
-    }
-
-    var body: some View {
-        HStack(spacing: 8) {
-            if let systemImage {
-                Label(title, systemImage: systemImage)
-                    .font(.system(size: 11))
-            } else {
-                Text(title).font(.system(size: 11))
-            }
-            Spacer(minLength: 8)
-            control
-        }
-    }
-}
-
-/// 浮层空态：统一图标/标题/说明与虚线容器，避免各面板重复手写。
-private struct RDPPopoverEmptyState: View {
-    let title: String
-    var systemImage: String = "tray"
-    let message: String
-
-    var body: some View {
-        VStack(spacing: 6) {
-            Image(systemName: systemImage)
-                .font(.system(size: 18, weight: .light))
-                .foregroundStyle(TermFlowPalette.textTertiary)
-            Text(title)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(TermFlowPalette.textSecondary)
-            Text(message)
-                .font(.system(size: 10))
-                .foregroundStyle(TermFlowPalette.textTertiary)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 20)
-        .padding(.horizontal, 14)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(TermFlowPalette.panelBackground.opacity(0.5))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(TermFlowPalette.divider,
-                                      style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
-                )
-        )
-    }
-}
-
-/// 浮层说明文字：10pt 次级色，统一行距。
-private struct RDPPopoverFooter: View {
-    let text: String
-
-    var body: some View {
-        Text(text)
-            .font(.system(size: 10))
-            .foregroundStyle(TermFlowPalette.textSecondary)
-            .fixedSize(horizontal: false, vertical: true)
-            .lineSpacing(2)
-    }
-}
+// 视觉实现见 `Views/Workspace/RemoteDesktopChrome.swift`，RDP 与 VNC 共用同一套
+// 按钮、分隔线与浮层组件；此处保留原有类型名，调用点与视觉完全不变。
+private typealias RDPToolbarIconButtonStyle = RemoteDesktopToolbarButtonStyle
+private typealias RDPToolbarIcon = RemoteDesktopToolbarIcon
+private typealias RDPPopoverHeader = RemoteDesktopPopoverHeader
+private typealias RDPPopoverSurface = RemoteDesktopPopoverSurface
+private typealias RDPPopoverGroup = RemoteDesktopPopoverGroup
+private typealias RDPPopoverSectionTitle = RemoteDesktopPopoverSectionTitle
+private typealias RDPPopoverControlRow = RemoteDesktopPopoverControlRow
+private typealias RDPPopoverEmptyState = RemoteDesktopPopoverEmptyState
+private typealias RDPPopoverFooter = RemoteDesktopPopoverFooter
 
 /// B5 兼容占位：TermFlowApp 中的 `WindowGroup(id: "rdp-window")` 仍引用此类型/// （B5 文件不可修改）。独立窗口入口已从工具栏移除，本视图不再可达，也不接入
 /// 任何会话/引擎；远程桌面统一在会话标签内显示，并可用顶部工具栏原生全屏。
@@ -2663,10 +2451,13 @@ enum RDPToolbarLayout {
         case wide, compact, narrow
     }
 
+    /// 阈值由共享 `RemoteDesktopToolbarDensity` 统一维护（RDP 与 VNC 同值）。
     static func density(for width: CGFloat) -> Density {
-        if width < 620 { return .narrow }
-        if width < 900 { return .compact }
-        return .wide
+        switch RemoteDesktopToolbarDensity.resolve(for: width) {
+        case .wide: return .wide
+        case .compact: return .compact
+        case .narrow: return .narrow
+        }
     }
 
     /// 状态条上的简短遥测（RTT 测不到就显示 N/A，不省略成 0）

@@ -79,6 +79,55 @@ struct VNCPerformanceSnapshot {
     var qualityText: String
     var rttText: String
     var bandwidthText: String
+
+    // MARK: - TF-VNC-PERF-13 分项指标（六分法 + 分位统计）
+    /// 每秒完成的 FramebufferUpdate 数
+    var updateFPS: Double
+    /// 每秒完成解码的更新数
+    var decodeFPS: Double
+    /// 每秒解码完成的 Rectangle 数
+    var rectanglePerSecond: Double
+    /// 每秒 commandBuffer.commit() 次数
+    var renderSubmitFPS: Double
+    /// 每秒 GPU 完成回调数
+    var gpuCompleteFPS: Double
+    /// 每秒真正上屏的帧数
+    var presentedFPS: Double
+    /// 已入队未开始的渲染请求数
+    var renderQueueDepth: Int
+    /// 已提交未完成 GPU 的 drawable 数
+    var inFlightDrawables: Int
+    /// nextDrawable() 等待分位（毫秒）
+    var drawableWaitP50Ms: Double
+    var drawableWaitP95Ms: Double
+    var drawableWaitP99Ms: Double
+    /// GPU 执行时间分位（毫秒）
+    var gpuP50Ms: Double
+    var gpuP95Ms: Double
+    var gpuP99Ms: Double
+    /// 提交到上屏延迟分位（毫秒）
+    var presentLatencyP50Ms: Double
+    var presentLatencyP95Ms: Double
+    /// 渲染提交 CPU 时间 P95（毫秒）
+    var renderCPUP95Ms: Double
+    /// 单矩形解码 P50/P95/P99（毫秒）
+    var decodeP50Ms: Double
+    var decodeP95Ms: Double
+    var decodeP99Ms: Double
+    /// 整帧解码 P95（毫秒）
+    var frameDecodeP95Ms: Double
+    /// 写 Framebuffer P95 与写锁等待 P95（毫秒）
+    var surfaceWriteP95Ms: Double
+    var surfaceLockWaitP95Ms: Double
+    /// 等待 socket 数据的平均/最差耗时（毫秒）
+    var socketWaitAverageMs: Double
+    var socketWaitMaxMs: Double
+    /// 阈值化诊断结论（客户端可测范围内）
+    var diagnosisText: String
+    /// 本进程近 5 秒平均 CPU 占用（%）
+    var cpuPercent: Double
+    /// GPU 占用：当前未接入系统 GPU 统计，固定标注不可测
+    var gpuText: String
 }
 
 // MARK: - 显示容器（Retina 感知；v0.33.0 起承载于主工作区标签）
@@ -640,11 +689,24 @@ final class VNCWindowModel: NSObject, ObservableObject {
     /// 当前性能快照：全部来自真实时间戳；RFB 无法测量的项明确标注为不可测。
     var performanceSnapshot: VNCPerformanceSnapshot {
         let metrics = displayContainer.framebufferView?.performanceMetrics
+        let pipeline = connection?.pipelineDiagnosticsSnapshot ?? .empty
+        let render = displayContainer.framebufferView?.renderDiagnosticsSnapshot ?? .empty
+
+        let updateFPS = pipeline.updateFPS
+        let diagnosis = Self.diagnosisText(updateFPS: pipeline.updateFPS,
+                                           presentedFPS: render.presentedFPS,
+                                           drawableWaitP95: render.drawableWait.p95Ms,
+                                           gpuP95: render.gpu.p95Ms,
+                                           renderCPUP95: render.renderCPU.p95Ms,
+                                           decodeP95: pipeline.rectangleDecode.p95Ms,
+                                           frameDecodeP95: pipeline.frameDecode.p95Ms,
+                                           socketWaitAverage: pipeline.socketWaitAverageMs,
+                                           renderQueueDepth: render.queueDepth)
 
         return VNCPerformanceSnapshot(
             engine: "RFB",
             phaseText: statusPhaseText,
-            fps: metrics?.updatesPerSecond ?? 0,
+            fps: updateFPS,
             updateIntervalMs: metrics?.averageUpdateIntervalMs ?? 0,
             peakUpdateIntervalMs: metrics?.peakUpdateIntervalMs ?? 0,
             decodeMs: (connection?.averageFramebufferDecodeCPUDuration ?? 0) * 1000,
@@ -662,8 +724,111 @@ final class VNCWindowModel: NSObject, ObservableObject {
             scaleText: displayModeLabel,
             qualityText: qualityLabel,
             rttText: "不可测（RFB 无 ping）",
-            bandwidthText: bandwidthText
+            bandwidthText: bandwidthText,
+            updateFPS: updateFPS,
+            decodeFPS: pipeline.decodeFPS,
+            rectanglePerSecond: pipeline.rectanglePerSecond,
+            renderSubmitFPS: render.renderSubmitFPS,
+            gpuCompleteFPS: render.gpuCompleteFPS,
+            presentedFPS: render.presentedFPS,
+            renderQueueDepth: render.queueDepth,
+            inFlightDrawables: render.inFlightDrawables,
+            drawableWaitP50Ms: render.drawableWait.p50Ms,
+            drawableWaitP95Ms: render.drawableWait.p95Ms,
+            drawableWaitP99Ms: render.drawableWait.p99Ms,
+            gpuP50Ms: render.gpu.p50Ms,
+            gpuP95Ms: render.gpu.p95Ms,
+            gpuP99Ms: render.gpu.p99Ms,
+            presentLatencyP50Ms: render.presentLatency.p50Ms,
+            presentLatencyP95Ms: render.presentLatency.p95Ms,
+            renderCPUP95Ms: render.renderCPU.p95Ms,
+            decodeP50Ms: pipeline.rectangleDecode.p50Ms,
+            decodeP95Ms: pipeline.rectangleDecode.p95Ms,
+            decodeP99Ms: pipeline.rectangleDecode.p99Ms,
+            frameDecodeP95Ms: pipeline.frameDecode.p95Ms,
+            surfaceWriteP95Ms: pipeline.surfaceWrite.p95Ms,
+            surfaceLockWaitP95Ms: pipeline.surfaceLockWait.p95Ms,
+            socketWaitAverageMs: pipeline.socketWaitAverageMs,
+            socketWaitMaxMs: pipeline.socketWaitMaxMs,
+            diagnosisText: diagnosis,
+            cpuPercent: cpuUsagePercent,
+            gpuText: "不可测（未接入系统 GPU 统计）"
         )
+    }
+
+    /// 进程 CPU 占用采样（rusage 累计 CPU 时间差分）。
+    ///
+    /// 只给「本进程」的 CPU 百分比，不区分 VNC 与其他模块；GPU 占用没有公开的
+    /// 低开销接口，因此面板中明确标注为不可测，不用别的数值替代。
+    private var cpuUsagePercent: Double = 0
+    private var lastCPUSampleTime: CFAbsoluteTime = 0
+    private var lastCPUSeconds: Double = 0
+
+    private func sampleProcessCPU() {
+        var usage = rusage()
+        guard getrusage(RUSAGE_SELF, &usage) == 0 else { return }
+
+        func seconds(_ value: timeval) -> Double {
+            Double(value.tv_sec) + Double(value.tv_usec) / 1_000_000
+        }
+
+        let cpuSeconds = seconds(usage.ru_utime) + seconds(usage.ru_stime)
+        let now = CFAbsoluteTimeGetCurrent()
+
+        if lastCPUSampleTime > 0, now > lastCPUSampleTime {
+            let deltaCPU = max(0, cpuSeconds - lastCPUSeconds)
+            let deltaWall = now - lastCPUSampleTime
+            cpuUsagePercent = deltaWall > 0 ? (deltaCPU / deltaWall) * 100 : 0
+        }
+
+        lastCPUSampleTime = now
+        lastCPUSeconds = cpuSeconds
+    }
+
+    /// 阈值化诊断：只在客户端可测范围内给结论，服务端捕获/编码不在其中。
+    ///
+    /// 阈值依据：60 Hz 显示的单帧预算约 16.7 ms；这里按「是否已经吃掉一半以上预算」
+    /// 作为告警线，避免把正常抖动误报为瓶颈。
+    private static func diagnosisText(updateFPS: Double,
+                                      presentedFPS: Double,
+                                      drawableWaitP95: Double,
+                                      gpuP95: Double,
+                                      renderCPUP95: Double,
+                                      decodeP95: Double,
+                                      frameDecodeP95: Double,
+                                      socketWaitAverage: Double,
+                                      renderQueueDepth: Int) -> String {
+        guard updateFPS > 0 || presentedFPS > 0 else {
+            return "采样中（尚无更新）"
+        }
+
+        if decodeP95 > 50 || frameDecodeP95 > 80 {
+            return "解码/写帧偏慢（单个矩形 P95 \(fmt(decodeP95)) ms）"
+        }
+        if drawableWaitP95 > 16 {
+            return "Drawable 获取受阻（P95 \(fmt(drawableWaitP95)) ms）"
+        }
+        if gpuP95 > 8 {
+            return "GPU 执行偏重（P95 \(fmt(gpuP95)) ms）"
+        }
+        if renderCPUP95 > 4 {
+            return "渲染提交开销偏高（P95 \(fmt(renderCPUP95)) ms）"
+        }
+        if socketWaitAverage > 30 {
+            return "等待服务端/网络数据（平均 \(fmt(socketWaitAverage)) ms）"
+        }
+        if updateFPS > 1, presentedFPS < updateFPS * 0.6 {
+            return "呈现跟不上更新（\(fmt(presentedFPS)) / \(fmt(updateFPS)) FPS）"
+        }
+        if renderQueueDepth > 0 {
+            return "渲染队列积压（深度 \(renderQueueDepth)）"
+        }
+
+        return "客户端侧未见明显瓶颈"
+    }
+
+    private static func fmt(_ value: Double) -> String {
+        String(format: "%.1f", value)
     }
 
     /// 最近一次采样得到的接收速率（字节/秒）
@@ -744,6 +909,7 @@ final class VNCWindowModel: NSObject, ObservableObject {
 
     private func logPerformanceSnapshot() {
         sampleBandwidth()
+        sampleProcessCPU()
 
         let snapshot = performanceSnapshot
 
@@ -772,9 +938,47 @@ final class VNCWindowModel: NSObject, ObservableObject {
             correlation: config.id
         )
 
+        // TF-VNC-PERF-13：六分法指标与分位统计单独一行，便于与面板逐项对照。
+        DiagnosticLog.info(
+            .vnc,
+            event: "vnc_performance_breakdown",
+            message: String(
+                format: "updateFps=%.1f decodeFps=%.1f rectPerSec=%.0f submitFps=%.1f gpuFps=%.1f presentFps=%.1f drawableP50=%.1f drawableP95=%.1f drawableP99=%.1f gpuP50=%.1f gpuP95=%.1f gpuP99=%.1f presentP50=%.1f presentP95=%.1f renderCpuP95=%.2f rectDecodeP50=%.1f rectDecodeP95=%.1f rectDecodeP99=%.1f frameDecodeP95=%.1f surfaceWriteP95=%.1f lockWaitP95=%.1f socketWaitAvg=%.1f socketWaitMax=%.1f queueDepth=%ld inFlightDrawables=%ld diagnosis=%@ cpu=%.0f%%",
+                snapshot.updateFPS,
+                snapshot.decodeFPS,
+                snapshot.rectanglePerSecond,
+                snapshot.renderSubmitFPS,
+                snapshot.gpuCompleteFPS,
+                snapshot.presentedFPS,
+                snapshot.drawableWaitP50Ms,
+                snapshot.drawableWaitP95Ms,
+                snapshot.drawableWaitP99Ms,
+                snapshot.gpuP50Ms,
+                snapshot.gpuP95Ms,
+                snapshot.gpuP99Ms,
+                snapshot.presentLatencyP50Ms,
+                snapshot.presentLatencyP95Ms,
+                snapshot.renderCPUP95Ms,
+                snapshot.decodeP50Ms,
+                snapshot.decodeP95Ms,
+                snapshot.decodeP99Ms,
+                snapshot.frameDecodeP95Ms,
+                snapshot.surfaceWriteP95Ms,
+                snapshot.surfaceLockWaitP95Ms,
+                snapshot.socketWaitAverageMs,
+                snapshot.socketWaitMaxMs,
+                snapshot.renderQueueDepth,
+                snapshot.inFlightDrawables,
+                snapshot.diagnosisText,
+                snapshot.cpuPercent
+            ),
+            correlation: config.id
+        )
+
         // 峰值只代表最近 5 秒窗口
         displayContainer.framebufferView?.resetPeaks()
         connection?.resetPeakFramebufferDecodeDuration()
+        connection?.diagnostics.resetPeaks()
     }
 
     var displayModeLabel: String {
@@ -1957,6 +2161,45 @@ private struct DetachedSafeAreaModifier: ViewModifier {
     }
 }
 
+/// 独立窗口顶部条（38pt）：隐藏系统标题栏后与 RDP 独立窗口保持一致，
+/// 左侧让开红绿灯并显示会话身份胶囊。
+struct VNCDetachedHeader: View {
+    let title: String
+
+    var body: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "rectangle.on.rectangle")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(TermFlowPalette.accent)
+                Text(title)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(TermFlowPalette.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .padding(.horizontal, 9)
+            .frame(height: 24)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(TermFlowPalette.panelBackground.opacity(0.92))
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(TermFlowPalette.divider)
+            )
+            .padding(.leading, 84) // 让开红绿灯
+
+            Spacer(minLength: 8)
+        }
+        .frame(height: 38)
+        .background(TermFlowPalette.panelBackground)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(TermFlowPalette.divider).frame(height: 1)
+        }
+    }
+}
+
 struct VNCWorkspaceView: View {
     @ObservedObject var model: VNCWindowModel
     var isDetached: Bool = false
@@ -2035,36 +2278,7 @@ struct VNCWorkspaceView: View {
 
     /// 独立窗口使用与 RDP 一致的隐藏标题栏样式：38pt 顶部条 + 左侧会话胶囊
     private var detachedHeader: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: "rectangle.on.rectangle")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(TermFlowPalette.accent)
-                Text(model.config.displayName)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(TermFlowPalette.textPrimary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            .padding(.horizontal, 9)
-            .frame(height: 24)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(TermFlowPalette.panelBackground.opacity(0.92))
-            )
-            .overlay(
-                Capsule(style: .continuous)
-                    .strokeBorder(TermFlowPalette.divider)
-            )
-            .padding(.leading, 84) // 让开红绿灯
-
-            Spacer(minLength: 8)
-        }
-        .frame(height: 38)
-        .background(TermFlowPalette.panelBackground)
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(TermFlowPalette.divider).frame(height: 1)
-        }
+        VNCDetachedHeader(title: model.config.displayName)
     }
 
     /// 独立窗口的“全屏”使用系统原生全屏（与 RDP 独立窗口一致），
@@ -2077,7 +2291,8 @@ struct VNCWorkspaceView: View {
         }
     }
 
-    private static let connectStages = ["建立 TCP 连接", "RFB 握手与认证", "首帧画面"]
+    /// 建连阶段文案与工具栏共用同一份（VNCToolbarLayout.connectStages）
+    private var connectStages: [String] { VNCToolbarLayout.connectStages }
 
     @ViewBuilder
     private var statusOverlay: some View {
@@ -2087,7 +2302,7 @@ struct VNCWorkspaceView: View {
                 icon: "rectangle.on.rectangle",
                 title: "正在连接 VNC",
                 target: "\(model.config.host):\(model.config.port == 0 ? 5900 : model.config.port)",
-                stages: Self.connectStages,
+                stages: connectStages,
                 activeStage: model.connectStage,
                 startedAt: model.connectStartedAt,
                 logs: model.connectLog,
@@ -2099,7 +2314,7 @@ struct VNCWorkspaceView: View {
                 icon: "rectangle.on.rectangle",
                 title: "正在连接 VNC",
                 target: "\(model.config.host):\(model.config.port == 0 ? 5900 : model.config.port)",
-                stages: Self.connectStages,
+                stages: connectStages,
                 activeStage: model.connectStage,
                 startedAt: model.connectStartedAt,
                 logs: model.connectLog,
@@ -2126,7 +2341,7 @@ struct VNCWorkspaceView: View {
                 icon: "rectangle.on.rectangle",
                 title: "正在准备 VNC 画面",
                 target: "\(model.config.host):\(model.config.port == 0 ? 5900 : model.config.port)",
-                stages: Self.connectStages,
+                stages: connectStages,
                 activeStage: 3,
                 startedAt: model.connectStartedAt,
                 logs: model.connectLog,
@@ -2138,12 +2353,21 @@ struct VNCWorkspaceView: View {
 
 }
 
-// MARK: - 性能面板（TF-VNC-ENGINE-02 · Phase 3）
+// MARK: - 性能面板（TF-VNC-PERF-13 · 三级视图）
 
 /// 轻量性能面板：默认不显示，打开后每秒采样一次，不参与画面渲染路径。
-/// 只展示可测量项；RFB 没有 RTT / 带宽通道的项明确标注为不可测。
-private struct VNCPerformancePanel: View {
+///
+/// 分三级（对齐任务书第十节）：
+/// - 基础：分辨率、编码、更新/呈现 FPS、P95 上屏延迟、帧积压、CPU；
+/// - 详细：各阶段耗时、Drawable/GPU、P50/P95/P99 与队列；
+/// - 诊断：基于阈值与实际采集数据给出结论。
+///
+/// 只展示可测量项；RFB 没有 RTT 通道、系统未暴露 GPU 占用的项明确标注为不可测。
+/// 性能面板（内部可见：离屏渲染验收与诊断复用）
+struct VNCPerformancePanel: View {
     @ObservedObject var model: VNCWindowModel
+
+    @State private var showsDetail = false
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { _ in
@@ -2152,50 +2376,102 @@ private struct VNCPerformancePanel: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
                     Image(systemName: "speedometer")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(TermFlowPalette.accent)
                     Text("性能 · \(snapshot.engine)")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(TermFlowPalette.textPrimary)
                     Spacer(minLength: 8)
+                    Button {
+                        showsDetail.toggle()
+                    } label: {
+                        Text(showsDetail ? "基础" : "详细")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(TermFlowPalette.textTertiary)
+                            .frame(minWidth: 24, minHeight: 18)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .clickableCursor()
+                    .help(showsDetail ? "切换为基础指标" : "展开详细指标")
                     Button {
                         model.isPerformancePanelVisible = false
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.system(size: 8, weight: .bold))
+                            .font(.system(size: 9, weight: .bold))
                             .foregroundStyle(TermFlowPalette.textTertiary)
+                            .frame(width: 18, height: 18)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .clickableCursor()
+                    .help("关闭性能面板")
                 }
 
-                row("帧率", String(format: "%.1f FPS", snapshot.fps))
-                row("帧间隔", String(format: "%.0f ms（峰值 %.0f ms）",
-                                    snapshot.updateIntervalMs, snapshot.peakUpdateIntervalMs))
-                row("延迟", String(format: "更新→渲染 %.0f ms", snapshot.updateToRenderMs))
-                row("解码 CPU", String(format: "%.1f ms（峰值 %.1f ms）",
-                                      snapshot.decodeMs, snapshot.peakDecodeMs))
-                row("等待网络", String(format: "%.1f ms（峰值 %.1f ms）",
-                                      snapshot.waitMs, snapshot.peakWaitMs))
-                row("渲染提交", String(format: "%.2f ms", snapshot.renderSubmitMs))
-                row("画质", "\(snapshot.qualityText) · \(snapshot.encodingName)")
+                // 基础视图：一眼判断「有没有跟上、卡在哪一段」
                 row("分辨率", "\(snapshot.resolutionText) · \(snapshot.scaleText)")
+                row("编码", "\(snapshot.qualityText) · \(snapshot.encodingName)")
+                row("更新/呈现", String(format: "%.1f / %.1f FPS",
+                                        snapshot.updateFPS, snapshot.presentedFPS))
+                row("上屏延迟", String(format: "P50 %.1f · P95 %.1f ms",
+                                      snapshot.presentLatencyP50Ms,
+                                      snapshot.presentLatencyP95Ms))
+                row("帧积压", "队列 \(snapshot.renderQueueDepth) · 在途 \(snapshot.inFlightDrawables)")
+                row("CPU/GPU", String(format: "%.0f%% · ", snapshot.cpuPercent) + snapshot.gpuText)
+
+                if showsDetail {
+                    Divider().overlay(TermFlowPalette.divider)
+
+                    row("更新/解码", String(format: "%.1f / %.1f FPS · 矩形 %.0f/s",
+                                              snapshot.updateFPS,
+                                              snapshot.decodeFPS,
+                                              snapshot.rectanglePerSecond))
+                    row("提交/GPU/上屏", String(format: "%.1f / %.1f / %.1f FPS",
+                                                snapshot.renderSubmitFPS,
+                                                snapshot.gpuCompleteFPS,
+                                                snapshot.presentedFPS))
+                    row("帧间隔", String(format: "%.0f ms（峰值 %.0f ms）",
+                                        snapshot.updateIntervalMs, snapshot.peakUpdateIntervalMs))
+                    row("延迟", String(format: "更新→渲染 %.0f ms", snapshot.updateToRenderMs))
+                    row("矩形解码", String(format: "P50 %.1f · P95 %.1f · P99 %.1f ms",
+                                          snapshot.decodeP50Ms, snapshot.decodeP95Ms, snapshot.decodeP99Ms))
+                    row("整帧解码", String(format: "P95 %.1f ms", snapshot.frameDecodeP95Ms))
+                    row("渲染 CPU", String(format: "P95 %.2f ms", snapshot.renderCPUP95Ms))
+                    row("Drawable", String(format: "P50 %.1f · P95 %.1f · P99 %.1f ms",
+                                           snapshot.drawableWaitP50Ms,
+                                           snapshot.drawableWaitP95Ms,
+                                           snapshot.drawableWaitP99Ms))
+                    row("GPU", String(format: "P50 %.1f · P95 %.1f · P99 %.1f ms",
+                                      snapshot.gpuP50Ms, snapshot.gpuP95Ms, snapshot.gpuP99Ms))
+                    row("写帧", String(format: "P95 %.1f ms · 锁等待 %.1f ms",
+                                      snapshot.surfaceWriteP95Ms, snapshot.surfaceLockWaitP95Ms))
+                    row("网络等待", String(format: "平均 %.1f · 峰值 %.1f ms",
+                                          snapshot.socketWaitAverageMs, snapshot.socketWaitMaxMs))
+
+                    Divider().overlay(TermFlowPalette.divider)
+
+                    row("推送", snapshot.continuousUpdatesText)
+                    row("合并/渲染", "\(snapshot.coalescedUpdates) / \(snapshot.renderedFrames)"
+                        + (snapshot.hasPendingRender ? "（有排队）" : ""))
+                    row("RTT", snapshot.rttText)
+                    row("带宽", snapshot.bandwidthText)
+                }
 
                 Divider().overlay(TermFlowPalette.divider)
 
-                row("推送", snapshot.continuousUpdatesText)
-                row("合并/渲染", "\(snapshot.coalescedUpdates) / \(snapshot.renderedFrames)"
-                    + (snapshot.hasPendingRender ? "（有排队）" : ""))
-                row("RTT", snapshot.rttText)
-                row("带宽", snapshot.bandwidthText)
+                row("诊断", snapshot.diagnosisText)
             }
             .padding(10)
-            .frame(width: 250, alignment: .leading)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .frame(width: showsDetail ? 320 : 264, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: TermFlowControlTokens.radiusMD, style: .continuous)
+                    .fill(TermFlowPalette.panelBackground.opacity(0.96))
+            )
             .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: TermFlowControlTokens.radiusMD, style: .continuous)
                     .strokeBorder(TermFlowPalette.divider)
             )
+            .shadow(color: .black.opacity(0.22), radius: 10, y: 4)
         }
         .allowsHitTesting(true)
         .transition(.opacity)
@@ -2204,11 +2480,11 @@ private struct VNCPerformancePanel: View {
     private func row(_ title: String, _ value: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(title)
-                .font(.system(size: 9))
+                .font(.system(size: 10))
                 .foregroundStyle(TermFlowPalette.textTertiary)
             Spacer(minLength: 4)
             Text(value)
-                .font(.system(size: 9, design: .monospaced))
+                .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(TermFlowPalette.textSecondary)
                 .lineLimit(1)
         }

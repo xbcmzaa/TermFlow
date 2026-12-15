@@ -120,6 +120,96 @@ struct UIAuditSnapshotTests {
         }
     }
 
+    @Test("VNC 工具栏 · 与 RDP 同尺寸并排对照（宽 / 紧凑 / 窄）")
+    func renderVNCToolbar() throws {
+        _ = NSApplication.shared
+        let model = makeVNCModel(host: "192.168.100.20", environment: "desktop.windows")
+        // 已连接态的真实展示数据（无 VNC 服务端时用等价状态离屏渲染）
+        let connected = VNCToolbarPresentation(
+            status: .connected,
+            endpoint: "192.168.100.20:5900",
+            resolutionText: "3840×2160",
+            platformSymbol: "pc",
+            platformHelp: "目标系统：Windows 桌面",
+            environmentTitle: "Windows 桌面",
+            environmentHelp: "桌面环境决定可见动作集合",
+            fileLink: .linked(name: "文件服务器", endpoint: "10.0.0.8:22"),
+            isPerformancePanelVisible: false,
+            canTakeScreenshot: true)
+
+        // 与 RDP 用例相同的窗口尺寸与主题，便于并排对比
+        for width in [1200.0, 900.0, 760.0, 620.0, 560.0] {
+            try renderBoth(
+                VStack(spacing: 0) {
+                    VNCQuickActionsBar(model: model, presentationOverride: connected)
+                    Color.black
+                },
+                size: CGSize(width: width, height: 220),
+                name: "vnc-toolbar-\(Int(width))")
+        }
+    }
+
+    @Test("VNC 工具栏 · 连接中 / 失败 / 已断开")
+    func renderVNCToolbarStates() throws {
+        _ = NSApplication.shared
+        let model = makeVNCModel(host: "vnc-lab.local", environment: "desktop.linux")
+        let states: [(name: String, status: VNCToolbarPresentation.Status)] = [
+            ("connecting", .connecting(stage: "RFB 握手与认证")),
+            ("failed", .failed("Authentication failed")),
+            ("disconnected", .disconnected)
+        ]
+        for state in states {
+            var presentation = VNCToolbarPresentation()
+            presentation.status = state.status
+            presentation.endpoint = "vnc-lab.local:5900"
+            presentation.platformSymbol = "terminal"
+            presentation.environmentTitle = "Linux 桌面"
+            try renderBoth(
+                VStack(spacing: 0) {
+                    VNCQuickActionsBar(model: model, presentationOverride: presentation)
+                    Color.black
+                },
+                size: CGSize(width: 900, height: 120),
+                name: "vnc-toolbar-\(state.name)")
+        }
+    }
+
+    @Test("VNC 浮层 · 显示与画质 / 文件传输")
+    func renderVNCPanels() throws {
+        _ = NSApplication.shared
+        let model = makeVNCModel(host: "192.168.100.20", environment: "desktop.windows")
+        // 浮层是内容驱动尺寸：按 fittingSize 渲染，避免固定高度裁剪造成误判
+        try renderFitted(VNCDisplaySettingsPanel(model: model),
+                         width: 340, name: "vnc-display-panel")
+        try renderFitted(VNCFileTransferPanel(model: model),
+                         width: 340, name: "vnc-file-panel")
+    }
+
+    @Test("VNC 独立窗口顶部条 / 性能面板")
+    func renderVNCChrome() throws {
+        _ = NSApplication.shared
+
+        // 独立窗口顶部条：38pt 隐藏标题栏规范（深浅色）
+        try renderBoth(VStack(spacing: 0) {
+            VNCDetachedHeader(title: "研发测试机 · Windows 11")
+            Color.black
+        }, size: CGSize(width: 900, height: 140), name: "vnc-detached-header")
+
+        // 性能面板：基础视图（真实采集指标，未连接时显示采样占位）
+        let model = makeVNCModel(host: "192.168.100.20", environment: "desktop.windows")
+        try renderFitted(VNCPerformancePanel(model: model), width: 264,
+                         name: "vnc-performance-panel")
+    }
+
+    private func makeVNCModel(host: String, environment: String) -> VNCWindowModel {
+        var config = SessionConfig()
+        config.proto = .vnc
+        config.host = host
+        config.port = 5900
+        config.protoSettings.commandEnvironment = environment
+        return VNCWindowModel(config: config, password: "")
+    }
+
     @Test("弹出层操作按钮 · 原生 bordered(small) 与页面按钮基准实测")
     func renderPopoverActionButtonBaseline() throws {
         try renderBoth(PopoverActionButtonGallery(),
@@ -170,6 +260,37 @@ struct UIAuditSnapshotTests {
         try FileManager.default.createDirectory(at: Self.outputDir, withIntermediateDirectories: true)
         try light.write(to: Self.outputDir.appendingPathComponent("\(name)-light.png"))
         try dark.write(to: Self.outputDir.appendingPathComponent("\(name)-dark.png"))
+    }
+
+    /// 内容驱动尺寸的视图（浮层）：按 NSHostingView.fittingSize 渲染，避免固定高度裁剪。
+    private func renderFitted<V: View>(_ view: V, width: CGFloat, name: String) throws {
+        let light = try #require(renderFittedPNG(view, width: width, scheme: .light), "浅色渲染失败")
+        let dark = try #require(renderFittedPNG(view, width: width, scheme: .dark), "深色渲染失败")
+        #expect(light.count > 3_000)
+        #expect(dark.count > 3_000)
+        try FileManager.default.createDirectory(at: Self.outputDir, withIntermediateDirectories: true)
+        try light.write(to: Self.outputDir.appendingPathComponent("\(name)-light.png"))
+        try dark.write(to: Self.outputDir.appendingPathComponent("\(name)-dark.png"))
+    }
+
+    private func renderFittedPNG<V: View>(_ view: V, width: CGFloat, scheme: ColorScheme) -> Data? {
+        _ = NSApplication.shared
+        #if DEBUG
+        let savedOverride = TerminalSettings.debugAppearanceOverride
+        TerminalSettings.debugAppearanceOverride = scheme == .dark ? "dark" : "light"
+        defer { TerminalSettings.debugAppearanceOverride = savedOverride }
+        #endif
+        // 浮层是内容驱动尺寸：ImageRenderer 按自然高度一次栅格化（真实窗口路径会只截到部分区域）；
+        // 因此浮层内不放 AppKit 支持的控件（开关用复选框样式，纯 SwiftUI 绘制）。
+        let renderer = ImageRenderer(content: view
+            .frame(width: width)
+            .environment(\.colorScheme, scheme))
+        renderer.scale = 2
+        renderer.proposedSize = ProposedViewSize(width: width, height: nil)
+        guard let image = renderer.nsImage,
+              let tiff = image.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff) else { return nil }
+        return rep.representation(using: .png, properties: [:])
     }
 
     private func renderPNG<V: View>(_ view: V, size: CGSize, scheme: ColorScheme) -> Data? {

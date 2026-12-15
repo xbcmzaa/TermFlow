@@ -120,7 +120,7 @@ assert_binary_symbols() {
     xcrun swift-demangle < "$dump" > "$demangled" 2>/dev/null || cp "$dump" "$demangled"
     for sym in TermFlowSlider OpticalSegmentedLens SessionToolsPopover \
                MonitorPanelWorkspaceView ITermColorsCodec TerminalThemeLivePreview \
-               RDPToolbarIcon DynamicRelayHandler SSHAgentClient; do
+               RemoteDesktopToolbarIcon DynamicRelayHandler SSHAgentClient; do
         if ! grep -q "$sym" "$demangled"; then
             missing+=("$sym")
         fi

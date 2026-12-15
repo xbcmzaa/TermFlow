@@ -1,10 +1,15 @@
 import SwiftUI
 
-// MARK: - VNC 工作区桌面快捷动作栏（v0.31.0；v0.33.0 随 VNC 迁入主工作区标签）
+// MARK: - VNC 工作区工具栏（TF-VNC-UI-01）
 //
-// 按桌面环境过滤动作（Windows/Linux/macOS/unknown 各自可见集合不同，未识别只显示
-// 跨平台通用项）；按键动作经 VNCActionExecutor 成对 keyDown/keyUp 发送，
-// 全屏为客户端窗口行为走窗口 API。仅连接建立后可发送按键。
+// 视觉与 RDP 会话工具栏同源（见 Views/Workspace/RemoteDesktopChrome.swift）：
+//   左：连接状态 + 目标系统 + 主机端口 + 远端分辨率
+//   中：桌面环境与桌面快捷操作（按桌面环境过滤）
+//   右：刷新 / 截图 / 文件传输 / 显示设置 / 性能 / 独立窗口 / 全屏 / 重连 / 断开
+// 宽度分档见 VNCToolbarLayout：宽屏平铺、紧凑收起文字型入口、窄屏只留核心 + 「更多」。
+//
+// 行为不变：按键动作仍经 VNCActionExecutor 成对 keyDown/keyUp 发送；
+// 全屏为客户端窗口行为（走窗口 API，不发远端按键）；被收起的入口全部保留在「更多」中。
 
 struct VNCQuickActionsBar: View {
     @ObservedObject var model: VNCWindowModel
@@ -14,56 +19,68 @@ struct VNCQuickActionsBar: View {
     var onToggleFullScreen: (() -> Void)? = nil
     /// 打开关联 SSH/SFTP 配置的文件工作区（VNC 无原生文件通道时的备用入口）
     var onOpenFallback: ((UUID) -> Void)? = nil
-    @ObservedObject private var settings = TerminalSettings.shared
+    /// 仅测试 / 离屏渲染使用：覆盖模型派生的展示状态（真实运行传 nil）
+    var presentationOverride: VNCToolbarPresentation? = nil
 
-    /// 桌面环境：会话内选择（未识别时可在本栏直接切换，选择结果会写回会话配置）
+    /// 工具栏实测宽度：初值取宽屏，避免首帧闪成窄屏布局
+    @State private var barWidth: CGFloat = 1200
+    @State private var showsDisplayPanel = false
+    @State private var showsFilePanel = false
+    @State private var showsDisconnectConfirm = false
+
+    // MARK: 派生状态
+
+    private var presentation: VNCToolbarPresentation {
+        presentationOverride ?? VNCToolbarPresentation(model: model)
+    }
+
+    private var density: RemoteDesktopToolbarDensity {
+        VNCToolbarLayout.density(for: barWidth)
+    }
+
+    private func shows(_ entry: VNCToolbarEntry) -> Bool {
+        VNCToolbarLayout.inlineEntries(for: density).contains(entry)
+    }
+
+    /// 桌面环境：会话内选择（未识别时可在本栏直接切换，选择结果回写会话配置）
     private var environment: TargetEnvironment { model.desktopEnvironment }
 
     private var actions: [VNCDesktopAction] {
         VNCDesktopActionLibrary.visible(in: environment)
     }
 
-    /// Linux 的 F1–F7 虚拟终端动作收进子菜单，避免动作栏在窄窗口下溢出
+    /// Linux 的 F1–F7 虚拟终端动作收进二级菜单
     private var virtualTerminalActions: [VNCDesktopAction] {
         actions.filter { $0.id.hasPrefix("vnc.ctrl-alt-f") }
     }
 
-    /// 系统组合键（Super/Win、Alt+F4、PrintScreen）收进子菜单
+    /// 系统组合键（Super/Win、Alt+F4、PrintScreen）收进二级菜单
     private var systemKeyActions: [VNCDesktopAction] {
         let ids: Set<String> = ["vnc.super", "vnc.alt-f4", "vnc.print-screen"]
         return actions.filter { ids.contains($0.id) }
     }
 
+    /// 平铺动作：排除全屏（右侧有独立入口）与已收进子菜单的动作
     private var inlineActions: [VNCDesktopAction] {
         let grouped = Set(virtualTerminalActions.map(\.id)).union(systemKeyActions.map(\.id))
-        return actions.filter { !grouped.contains($0.id) }
+        return actions.filter { $0.kind != .toggleFullScreen && !grouped.contains($0.id) }
     }
 
-    /// 工具栏实测宽度：与 RDP 会话工具栏同一套密度分档（宽屏全展开 / 窄屏收进溢出菜单）
-    @State private var barWidth: CGFloat = 1200
-    private var isWide: Bool { barWidth >= 1000 }
-    private var isNarrow: Bool { barWidth < 760 }
+    // MARK: 主体
 
     var body: some View {
-        HStack(spacing: 6) {
-            // 会话身份（对齐 RDP 工具栏）：状态点 + 阶段 + 主机端口 + 远端分辨率
-            statusSegment
+        HStack(spacing: RemoteDesktopToolbarMetrics.groupSpacing) {
+            identity
 
-            if model.phase == .connected {
-                hostSegment
-            }
-
-            if model.phase == .connected, isWide {
-                toolbarDivider
+            if presentation.isConnected, shows(.environment) {
+                RemoteDesktopToolbarDivider()
                 environmentMenu
-
-                if !systemKeyActions.isEmpty {
+                if !systemKeyActions.isEmpty, shows(.systemKeys) {
                     actionMenu(icon: "keyboard", title: "系统键",
                                help: "常用系统组合键：Super/Win、Alt+F4、PrintScreen",
                                items: systemKeyActions)
                 }
-
-                if !virtualTerminalActions.isEmpty {
+                if !virtualTerminalActions.isEmpty, shows(.virtualTerminal) {
                     actionMenu(icon: "terminal", title: "虚拟终端",
                                help: "Linux 虚拟终端切换（Ctrl+Alt+F1–F7）",
                                items: virtualTerminalActions)
@@ -72,340 +89,178 @@ struct VNCQuickActionsBar: View {
 
             Spacer(minLength: 6)
 
-            if model.phase == .connected, isWide {
+            // 中间：桌面快捷操作（普通动作用图标按钮，键盘动作仍走真实按键序列）
+            if presentation.isConnected, shows(.desktopActions) {
                 ForEach(inlineActions) { action in
                     actionButton(action)
                 }
-                toolbarDivider
             }
 
-            if model.phase == .connected {
-                smallButton(icon: "arrow.clockwise", title: isNarrow ? "" : "刷新",
-                            help: "重新绘制当前远端画面（不重连、不改变远端状态）",
-                            enabled: true) {
-                    model.refreshScreen()
+            // 右侧：会话功能入口（与 RDP 同一套紧凑图标按钮）
+            if presentation.isConnected {
+                if shows(.refresh) { refreshButton }
+                if shows(.screenshot) { screenshotMenu }
+                if shows(.fileTransfer) { fileTransferButton }
+                if shows(.displaySettings) { displaySettingsButton }
+                if shows(.performance) { performanceButton }
+                if shows(.detachWindow), let onToggleDetached {
+                    detachButton(onToggleDetached)
                 }
-
-                screenshotMenu
-                sftpMenu
-                sessionInfoMenu
             }
 
-            if let onToggleDetached, isWide {
-                toolbarDivider
-                detachedButton(onToggleDetached)
-            }
-
-            // 窄屏 / 未连接：其余入口统一收进溢出菜单，避免横向溢出
-            if isNarrow || model.phase != .connected {
+            if VNCToolbarLayout.showsOverflowButton(for: density) {
                 overflowMenu
             }
+
+            if shows(.fullscreen) {
+                if presentation.isConnected { RemoteDesktopToolbarDivider() }
+                fullscreenButton
+            }
+
+            if VNCToolbarLayout.showsSessionAction(.disconnect, density: density,
+                                                   status: presentation.status) {
+                if presentation.isConnecting { cancelButton } else { disconnectButton }
+            }
+            if VNCToolbarLayout.showsSessionAction(.reconnect, density: density,
+                                                   status: presentation.status) {
+                reconnectButton
+            }
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, RemoteDesktopToolbarMetrics.horizontalPadding)
+        // 关键：把行宽约束到可用宽度，否则溢出时 onGeometryChange 读到的是内容理想宽度，
+        // 密度分档永远停在「宽屏」。
         .frame(maxWidth: .infinity)
-        .frame(height: 30)
-        .background(TermFlowPalette.panelSubBackground)
+        .frame(height: RemoteDesktopToolbarMetrics.height)
+        .background(TermFlowPalette.panelBackground)
         .overlay(alignment: .bottom) {
             Rectangle().fill(TermFlowPalette.divider).frame(height: 1)
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { barWidth = $0 }
-    }
-
-    // MARK: - 左侧会话身份
-
-    /// 主机:端口（与 RDP 工具栏同样的 monospaced 展示）
-    private var endpointText: String {
-        let port = model.config.port == 0 ? 5900 : model.config.port
-        return "\(model.config.host):\(String(port))"
-    }
-
-    /// 按目标系统（或已识别桌面）给出的图标
-    private var platformSymbol: String {
-        switch model.desktopEnvironment {
-        case .macosDesktop: return "apple.logo"
-        case .windowsDesktop: return "pc"
-        case .linuxDesktop: return "terminal"
-        default: return model.config.targetPlatform.symbol
+        .alert("断开 VNC 连接？", isPresented: $showsDisconnectConfirm) {
+            Button("断开", role: .destructive) { disconnect() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("断开后标签保留，可随时重新连接。")
         }
     }
 
-    private var platformSymbolHelp: String {
-        switch model.desktopEnvironment {
-        case .macosDesktop: return "目标系统：macOS 桌面"
-        case .windowsDesktop: return "目标系统：Windows 桌面"
-        case .linuxDesktop: return "目标系统：Linux 桌面"
-        default: return "目标系统未识别：可在会话编辑器中指定，或在本栏下拉里选择桌面环境"
-        }
-    }
+    // MARK: - 左：会话身份与连接状态
 
-    /// 主机端口 + 远端分辨率：已连接时必须能在工具栏直接看到连的是哪台机器
-    private var hostSegment: some View {
-        HStack(spacing: 8) {
-            // 目标系统图标：让「连的是哪种桌面」在工具栏一眼可见
-            Image(systemName: platformSymbol)
+    private var identity: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(statusColor)
+                .frame(width: 7, height: 7)
+                .help(presentation.statusText)
+
+            Image(systemName: presentation.platformSymbol)
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(TermFlowPalette.accent)
-                .help(platformSymbolHelp)
+                .help(presentation.platformHelp)
 
-            Text(endpointText)
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(TermFlowPalette.textSecondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .help("当前连接：\(endpointText)")
+            if presentation.isConnected {
+                // 会话名称只在标签页展示一次，工具栏不重复
+                Text(presentation.endpoint)
+                    .font(.system(size: RemoteDesktopToolbarMetrics.metricsFont, design: .monospaced))
+                    .foregroundStyle(TermFlowPalette.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .layoutPriority(0)
+                    .help("当前连接：\(presentation.endpoint)")
+                Text(presentation.resolutionText)
+                    .font(.system(size: RemoteDesktopToolbarMetrics.metricsFont, design: .monospaced))
+                    .foregroundStyle(TermFlowPalette.textSecondary)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .layoutPriority(1)
+                    .help("远端画面分辨率（服务端实际生效值）")
+            } else {
+                Text(presentation.statusText)
+                    .font(.system(size: RemoteDesktopToolbarMetrics.metricsFont))
+                    .foregroundStyle(TermFlowPalette.textSecondary)
+                    .lineLimit(1)
+            }
 
-            Text(model.resolutionText)
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(TermFlowPalette.textSecondary)
-                .lineLimit(1)
-                .fixedSize()
-                .help("远端画面分辨率")
+            if let notice = presentation.autoReconnectNotice {
+                Text("· \(notice)")
+                    .font(.system(size: RemoteDesktopToolbarMetrics.auxiliaryFont))
+                    .foregroundStyle(TermFlowPalette.statusWarn)
+                    .lineLimit(1)
+                Button("取消") { model.stopAutoReconnect() }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: RemoteDesktopToolbarMetrics.auxiliaryFont))
+                    .foregroundStyle(TermFlowPalette.accent)
+                    .clickableCursor()
+                    .help("停止自动重连，保持当前已断开状态")
+            } else if let notice = presentation.actionNotice {
+                Text("· \(notice)")
+                    .font(.system(size: RemoteDesktopToolbarMetrics.auxiliaryFont))
+                    .foregroundStyle(TermFlowPalette.textTertiary)
+                    .lineLimit(1)
+                    .help(notice)
+            }
         }
         .fixedSize(horizontal: false, vertical: true)
+        .help(identityHelp)
     }
 
-    private var toolbarDivider: some View {
-        Rectangle()
-            .fill(TermFlowPalette.divider)
-            .frame(width: 1, height: 14)
+    private var identityHelp: String {
+        if let detail = presentation.failureDetail {
+            return "连接失败：\(detail)"
+        }
+        return presentation.endpoint
+            + " · \(presentation.resolutionText)"
+            + " · \(model.displayModeLabel)"
+            + " · \(model.qualityLabel)"
     }
 
-    /// 桌面环境下拉（决定可见动作集合）
+    private var statusColor: Color {
+        switch presentation.status {
+        case .connected: return TermFlowPalette.statusOK
+        case .connecting: return TermFlowPalette.statusWarn
+        case .failed: return TermFlowPalette.statusError
+        case .disconnected: return TermFlowPalette.textTertiary
+        }
+    }
+
+    // MARK: - 中：桌面快捷操作
+
     private var environmentMenu: some View {
         Menu {
-            ForEach(Self.environmentOptions, id: \.self) { option in
-                Button {
-                    model.setDesktopEnvironment(option)
-                } label: {
-                    if option == environment {
-                        Label(environmentTitle(option), systemImage: "checkmark")
-                    } else {
-                        Text(environmentTitle(option))
-                    }
-                }
-            }
+            environmentOptionsContent
         } label: {
             HStack(spacing: 3) {
-                Text(environment == .unknownDesktop ? "未识别（选择环境）" : environment.label)
-                    .font(.system(size: 10, weight: .medium))
+                Text(presentation.environmentTitle)
+                    .font(.system(size: 11))
                     .lineLimit(1)
                 Image(systemName: "chevron.down")
                     .font(.system(size: 7, weight: .bold))
             }
-            .foregroundStyle(TermFlowPalette.accent)
-            .padding(.horizontal, 8)
-            .frame(height: 24)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(TermFlowPalette.accent.opacity(0.10))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(TermFlowPalette.accent.opacity(0.22))
-            )
+            .padding(.horizontal, 5)
+            .frame(height: 22)
+            .termFlowIconHover(cornerRadius: 6)
+            .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
         .menuIndicator(.hidden)
-        .fixedSize()
-        .help(environmentHelp)
-    }
-
-    private var screenshotMenu: some View {
-        Menu {
-            Button("复制到剪贴板") { model.copyScreenshotToPasteboard() }
-            Button("保存 PNG…") { model.saveScreenshotWithPanel() }
-        } label: {
-            barLabel(icon: "camera", title: isNarrow ? "" : "截图")
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .disabled(!model.canTakeScreenshot)
-        .help("截取远端画面：复制到剪贴板或另存为图片")
-    }
-
-    private func detachedButton(_ action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 4) {
-                // 与 RDP 独立窗口保持同一套图标/文案
-                Image(systemName: isDetached ? "macwindow" : "macwindow.on.rectangle")
-                    .font(.system(size: 9))
-                Text(isDetached ? "返回工作区" : "独立窗口")
-                    .font(.system(size: 11))
-                    .lineLimit(1)
-            }
-            .foregroundStyle(TermFlowPalette.textSecondary)
-            .padding(.horizontal, 8)
-            .frame(height: 24)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(TermFlowPalette.accent.opacity(0.08))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(TermFlowPalette.accent.opacity(0.25))
-            )
-        }
         .buttonStyle(.plain)
         .clickableCursor()
-        .help(isDetached
-              ? "把远程桌面移回 TermFlow 主工作区标签（连接不中断）"
-              : "将远程桌面移到独立窗口（原标签页移除，连接不中断）")
-    }
-
-    /// 窄屏 / 未连接时的统一溢出入口（与 RDP 的 overflowMenu 行为一致）
-    private var overflowMenu: some View {
-        Menu {
-            if model.phase == .connected {
-                Section("桌面环境") {
-                    ForEach(Self.environmentOptions, id: \.self) { option in
-                        Button {
-                            model.setDesktopEnvironment(option)
-                        } label: {
-                            if option == environment {
-                                Label(environmentTitle(option), systemImage: "checkmark")
-                            } else {
-                                Text(environmentTitle(option))
-                            }
-                        }
-                    }
-                }
-
-                Section("操作") {
-                    ForEach(visibleMenuActions) { action in
-                        Button(action.title) { perform(action) }
-                    }
-                    Divider()
-                    Button("刷新画面") { model.refreshScreen() }
-                    Button("复制截图到剪贴板") { model.copyScreenshotToPasteboard() }
-                        .disabled(!model.canTakeScreenshot)
-                    Button("保存截图为 PNG…") { model.saveScreenshotWithPanel() }
-                        .disabled(!model.canTakeScreenshot)
-                }
-
-                Section("显示") {
-                    Button(model.isPerformancePanelVisible ? "隐藏性能信息" : "显示性能信息") {
-                        model.isPerformancePanelVisible.toggle()
-                    }
-                    Menu("远端分辨率") { resolutionMenuContent }
-                    Menu("显示器布局") { screenMenuContent }
-                    Menu("本地缩放") { displayModeMenuContent }
-                    Menu("画质") { qualityMenuContent }
-                }
-
-                if let onToggleDetached {
-                    Section {
-                        Button(isDetached ? "返回工作区" : "移到独立窗口") { onToggleDetached() }
-                    }
-                }
-            } else {
-                Text(model.phase == .connecting ? "正在连接…" : "未连接")
-            }
-        } label: {
-            Image(systemName: "ellipsis")
-                .font(.system(size: 11, weight: .semibold))
-                .frame(width: 24, height: 24)
-                .contentShape(Rectangle())
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
         .fixedSize()
-        .help("更多操作")
+        .help(presentation.environmentHelp)
     }
 
-    /// 溢出菜单里的桌面动作：窄屏收起的可执行动作
-    private var visibleMenuActions: [VNCDesktopAction] {
-        actions.filter { isActionAvailable($0) }
-    }
-
-    // MARK: - 文件传输（SFTP 备用入口）
-
-    /// 关联的 SSH/SFTP 配置（用户显式选择；nil = 未关联）
-    private var linkedFallback: SessionConfig? {
-        model.fileFallbackResolution.session
-    }
-
-    private var sftpMenuTitle: String {
-        guard model.phase == .connected else { return "文件传输" }
-        if linkedFallback != nil { return "文件传输" }
-        return model.fileFallbackResolution.brokenLink ? "文件传输（关联失效）" : "文件传输（未关联）"
-    }
-
-    private var sftpMenuHelp: String {
-        if let session = linkedFallback {
-            return "经关联的 SSH/SFTP「\(session.displayName)」传输文件；VNC 协议本身没有文件通道"
-        }
-        if model.fileFallbackResolution.brokenLink {
-            return "已关联的 SSH/SFTP 配置不存在（可能已被删除），请重新选择"
-        }
-        return "VNC（RFB）没有标准文件传输通道；选择一台已有 SSH/SFTP 配置即可传输文件"
-    }
-
-    /// 顶部工具栏的文件传输入口：不再单独占一行提示条
-    private var sftpMenu: some View {
-        Menu {
-            if let session = linkedFallback {
-                Button("打开文件传输（SFTP）") { onOpenFallback?(session.id) }
-                Divider()
-            } else {
-                Text(model.fileFallbackResolution.brokenLink
-                     ? "已关联的配置不存在，请重新选择"
-                     : "VNC 没有标准文件传输通道，请选择一台 SSH/SFTP 服务器")
-                Divider()
-            }
-
-            if model.linkableFallbackSessions.isEmpty {
-                Text("没有可用的 SSH/SFTP 配置")
-            } else {
-                ForEach(model.linkableFallbackSessions) { session in
-                    Button {
-                        model.linkFileFallbackSession(session.id)
-                    } label: {
-                        if session.id == model.fileFallbackSessionID {
-                            Label("\(session.displayName)（\(session.host)）", systemImage: "checkmark")
-                        } else {
-                            Text("\(session.displayName)（\(session.host):\(String(session.port))）")
-                        }
-                    }
+    @ViewBuilder
+    private var environmentOptionsContent: some View {
+        ForEach(Self.environmentOptions, id: \.self) { option in
+            Button {
+                model.setDesktopEnvironment(option)
+            } label: {
+                if option == environment {
+                    Label(environmentTitle(option), systemImage: "checkmark")
+                } else {
+                    Text(environmentTitle(option))
                 }
             }
-
-            Divider()
-            Button("取消关联") { model.linkFileFallbackSession(nil) }
-                .disabled(model.fileFallbackSessionID == nil)
-        } label: {
-            barLabel(icon: "folder.badge.gearshape",
-                     title: isNarrow ? "" : sftpMenuTitle,
-                     showsChevron: !isNarrow)
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .disabled(model.phase != .connected)
-        .help(sftpMenuHelp)
-    }
-
-    private static let environmentOptions: [TargetEnvironment] = [
-        .unknownDesktop, .windowsDesktop, .linuxDesktop, .macosDesktop
-    ]
-
-    private var environmentHelp: String {
-        var text = "桌面环境决定可见动作集合；未识别只显示跨平台通用动作"
-        if let name = model.detectedDesktopName, !name.isEmpty {
-            text += "。服务器桌面名：\(name)"
-        }
-        if environment != .unknownDesktop {
-            text += model.environmentIsManual ? "（手动选择）" : "（自动识别）"
-        }
-        return text
-    }
-
-    private func environmentTitle(_ option: TargetEnvironment) -> String {
-        switch option {
-        case .windowsDesktop: return "Windows 桌面"
-        case .linuxDesktop: return "Linux 桌面"
-        case .macosDesktop: return "macOS 桌面"
-        default: return "未识别（仅通用动作）"
         }
     }
 
@@ -413,29 +268,13 @@ struct VNCQuickActionsBar: View {
         Button {
             perform(action)
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: action.symbol)
-                    .font(.system(size: 9))
-                Text(action.title)
-                    .font(.system(size: 11))
-                    .lineLimit(1)
-            }
-            .foregroundStyle(TermFlowPalette.textSecondary)
-            .padding(.horizontal, 8)
-            .frame(height: 24)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(TermFlowPalette.accent.opacity(0.08))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(TermFlowPalette.accent.opacity(0.25))
-            )
+            RemoteDesktopToolbarIcon(systemName: action.symbol)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(RemoteDesktopToolbarButtonStyle())
         .clickableCursor()
-        .help(action.detail)
         .disabled(!isActionAvailable(action))
+        .help("\(action.title)：\(action.detail)")
+        .accessibilityLabel(action.title)
     }
 
     /// 动作子菜单（系统键 / 虚拟终端）：只在已连接时可发送
@@ -444,52 +283,29 @@ struct VNCQuickActionsBar: View {
         Menu {
             ForEach(items) { action in
                 Button(action.title) { perform(action) }
-                    .disabled(model.phase != .connected)
+                    .disabled(!presentation.isConnected)
             }
         } label: {
-            barLabel(icon: icon, title: title, showsChevron: true)
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .help(help)
-    }
-
-    /// 统一的小药丸标签（与动作按钮同一套视觉）
-    private func barLabel(icon: String, title: String, showsChevron: Bool = false) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: icon)
-                .font(.system(size: 9))
-            Text(title)
-                .font(.system(size: 11))
-                .lineLimit(1)
-            if showsChevron {
+            HStack(spacing: 3) {
+                Image(systemName: icon)
+                    .font(.system(size: 11))
+                Text(title)
+                    .font(.system(size: 11))
+                    .lineLimit(1)
                 Image(systemName: "chevron.down")
                     .font(.system(size: 7, weight: .bold))
             }
+            .padding(.horizontal, 5)
+            .frame(height: 22)
+            .termFlowIconHover(cornerRadius: 6)
+            .contentShape(Rectangle())
         }
-        .foregroundStyle(TermFlowPalette.textSecondary)
-        .padding(.horizontal, 8)
-        .frame(height: 24)
-        .background(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(TermFlowPalette.accent.opacity(0.08))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .strokeBorder(TermFlowPalette.accent.opacity(0.25))
-        )
-    }
-
-    private func smallButton(icon: String, title: String, help: String,
-                             enabled: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            barLabel(icon: icon, title: title)
-        }
+        .menuStyle(.button)
+        .menuIndicator(.hidden)
         .buttonStyle(.plain)
         .clickableCursor()
+        .fixedSize()
         .help(help)
-        .disabled(!enabled)
     }
 
     /// 全屏任何状态可用（客户端窗口行为）；按键动作需已连接
@@ -498,109 +314,315 @@ struct VNCQuickActionsBar: View {
         case .toggleFullScreen:
             return true
         case .keyChord:
-            return model.phase == .connected
+            return presentation.isConnected
         }
     }
 
     private func perform(_ action: VNCDesktopAction) {
         switch action.kind {
         case .toggleFullScreen:
-            (onToggleFullScreen ?? model.toggleFullScreenHandler)?()
+            performFullScreen()
         case .keyChord:
             guard model.phase == .connected else { return }
-            VNCActionExecutor.perform(action, sender: model) { [onToggleFullScreen] in
-                (onToggleFullScreen ?? model.toggleFullScreenHandler)?()
+            VNCActionExecutor.perform(action, sender: model) {
+                performFullScreen()
             }
         }
     }
 
-    // MARK: - 连接状态（原底部状态栏）
+    private func performFullScreen() {
+        (onToggleFullScreen ?? model.toggleFullScreenHandler)?()
+    }
 
-    private var statusText: String {
-        switch model.phase {
-        case .connecting: return "连接中…"
-        case .connected: return "已连接"
-        case .failed: return "连接失败"
-        case .disconnected: return "已断开"
+    // MARK: - 右：会话功能入口
+
+    private var refreshButton: some View {
+        iconButton(systemName: "arrow.clockwise",
+                   help: "重新绘制当前远端画面（不重连、不改变远端状态）") {
+            model.refreshScreen()
         }
     }
 
-    private var statusColor: SwiftUI.Color {
-        switch model.phase {
-        case .connected: return TermFlowPalette.statusOK
-        case .connecting: return TermFlowPalette.statusWarn
-        case .failed: return TermFlowPalette.statusError
-        case .disconnected: return TermFlowPalette.textTertiary
-        }
-    }
-
-    private var statusSegment: some View {
-        HStack(spacing: 5) {
-            Circle()
-                .fill(statusColor)
-                .frame(width: 6, height: 6)
-            Text(statusText)
-                .font(.system(size: 10))
-                .foregroundStyle(TermFlowPalette.textSecondary)
-                .lineLimit(1)
-            if let notice = model.autoReconnectNotice {
-                Text("· \(notice)")
-                    .font(.system(size: 10))
-                    .foregroundStyle(TermFlowPalette.statusWarn)
-                    .lineLimit(1)
-                Button("取消重连") { model.stopAutoReconnect() }
-                    .buttonStyle(.borderless)
-                    .font(.system(size: 10))
-                    .foregroundStyle(TermFlowPalette.accent)
-                    .clickableCursor()
-            } else if let notice = model.actionNotice {
-                Text("· \(notice)")
-                    .font(.system(size: 10))
-                    .foregroundStyle(TermFlowPalette.textTertiary)
-                    .lineLimit(1)
-            }
-        }
-        .frame(maxWidth: 240, alignment: .leading)
-        .help(statusHelp)
-    }
-
-    private var statusHelp: String {
-        "\(model.config.host):\(String(model.config.port == 0 ? 5900 : model.config.port))"
-            + " · \(model.resolutionText) · \(model.displayModeLabel) · \(model.qualityLabel)"
-    }
-
-    // MARK: - 会话信息（分辨率 / 显示器 / 缩放 / 画质）
-
-    /// 顶部工具栏的会话信息入口：连接信息（主机、分辨率、显示器、缩放、画质）都在这里，
-    /// 不再占用画面底部的状态栏高度。
-    private var sessionInfoMenu: some View {
+    private var screenshotMenu: some View {
         Menu {
-            Text("\(model.config.host):\(String(model.config.port == 0 ? 5900 : model.config.port))")
-            Text("远端分辨率：\(model.resolutionText)")
-            Text("显示器：\(model.screenMenuTitle)")
-            Text("本地缩放：\(model.displayModeLabel)")
-            Text("画质：\(model.qualityLabel)")
-            if model.autoReconnectNotice != nil {
-                Divider()
-                Button("取消自动重连") { model.stopAutoReconnect() }
-            }
-            Divider()
-            Menu("远端分辨率") { resolutionMenuContent }
-            Menu("显示器布局") { screenMenuContent }
-            Menu("本地缩放") { displayModeMenuContent }
-            Menu("画质") { qualityMenuContent }
-            Divider()
-            Button(model.isPerformancePanelVisible ? "隐藏性能信息" : "显示性能信息") {
-                model.isPerformancePanelVisible.toggle()
-            }
+            Button("复制到剪贴板") { model.copyScreenshotToPasteboard() }
+            Button("保存 PNG…") { model.saveScreenshotWithPanel() }
         } label: {
-            barLabel(icon: "info.circle", title: model.resolutionText, showsChevron: true)
+            menuIcon(systemName: "camera")
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .help("连接信息与显示设置")
+        .disabled(!presentation.canTakeScreenshot)
+        .help("截取远端画面：复制到剪贴板或另存为图片")
+        .accessibilityLabel("截图")
     }
+
+    private var fileTransferButton: some View {
+        Button {
+            showsFilePanel = true
+        } label: {
+            RemoteDesktopToolbarIcon(
+                systemName: "folder.badge.gearshape",
+                color: presentation.fileLink == .broken ? TermFlowPalette.statusWarn : nil)
+        }
+        .buttonStyle(RemoteDesktopToolbarButtonStyle(isActive: showsFilePanel))
+        .clickableCursor()
+        .help(presentation.fileLinkHelp)
+        .accessibilityLabel(presentation.fileLinkTitle)
+        .popover(isPresented: $showsFilePanel, arrowEdge: .bottom) {
+            VNCFileTransferPanel(model: model, onOpenFallback: onOpenFallback)
+        }
+    }
+
+    private var displaySettingsButton: some View {
+        Button {
+            showsDisplayPanel = true
+        } label: {
+            RemoteDesktopToolbarIcon(systemName: "display")
+        }
+        .buttonStyle(RemoteDesktopToolbarButtonStyle(isActive: showsDisplayPanel))
+        .clickableCursor()
+        .help("显示与画质：远端分辨率、显示器布局、本地缩放、画质")
+        .accessibilityLabel("显示与画质")
+        .popover(isPresented: $showsDisplayPanel, arrowEdge: .bottom) {
+            VNCDisplaySettingsPanel(model: model)
+        }
+    }
+
+    private var performanceButton: some View {
+        Button {
+            model.isPerformancePanelVisible.toggle()
+        } label: {
+            RemoteDesktopToolbarIcon(systemName: "speedometer")
+        }
+        .buttonStyle(RemoteDesktopToolbarButtonStyle(
+            isActive: presentation.isPerformancePanelVisible))
+        .clickableCursor()
+        .help(presentation.isPerformancePanelVisible ? "隐藏性能信息面板" : "显示性能信息面板")
+        .accessibilityLabel("性能信息")
+    }
+
+    private func detachButton(_ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            RemoteDesktopToolbarIcon(systemName: isDetached
+                                     ? "macwindow" : "macwindow.on.rectangle")
+        }
+        .buttonStyle(RemoteDesktopToolbarButtonStyle())
+        .clickableCursor()
+        .help(isDetached
+              ? "把远程桌面移回 TermFlow 主工作区标签（连接不中断）"
+              : "将远程桌面移到独立窗口（原标签页移除，连接不中断）")
+        .accessibilityLabel(isDetached ? "返回工作区" : "独立窗口")
+    }
+
+    private var fullscreenButton: some View {
+        Button {
+            performFullScreen()
+        } label: {
+            RemoteDesktopToolbarIcon(systemName: "arrow.up.left.and.arrow.down.right")
+        }
+        .buttonStyle(RemoteDesktopToolbarButtonStyle())
+        .clickableCursor()
+        .help("全屏：仅保留远端画面（⌃⌘F 或 Esc 退出沉浸全屏）")
+        .accessibilityLabel("全屏")
+    }
+
+    private var reconnectButton: some View {
+        Button {
+            model.retry()
+        } label: {
+            RemoteDesktopToolbarIcon(systemName: "arrow.triangle.2.circlepath")
+        }
+        .buttonStyle(RemoteDesktopToolbarButtonStyle())
+        .clickableCursor()
+        .help("重新连接（沿用当前画质与分辨率策略）")
+        .accessibilityLabel("重新连接")
+    }
+
+    private var disconnectButton: some View {
+        Button {
+            showsDisconnectConfirm = true
+        } label: {
+            RemoteDesktopToolbarIcon(systemName: "power")
+        }
+        .buttonStyle(RemoteDesktopToolbarButtonStyle())
+        .clickableCursor()
+        .help("断开 VNC 连接（标签保留，可重新连接）")
+        .accessibilityLabel("断开连接")
+    }
+
+    private var cancelButton: some View {
+        Button {
+            model.cancelConnection()
+        } label: {
+            RemoteDesktopToolbarIcon(systemName: "xmark")
+        }
+        .buttonStyle(RemoteDesktopToolbarButtonStyle())
+        .clickableCursor()
+        .help("取消正在进行的连接")
+        .accessibilityLabel("取消连接")
+    }
+
+    private func disconnect() {
+        model.cancelConnection()
+    }
+
+    // MARK: - 通用按钮构造
+
+    private func iconButton(systemName: String, help: String,
+                            isActive: Bool = false,
+                            action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            RemoteDesktopToolbarIcon(systemName: systemName)
+        }
+        .buttonStyle(RemoteDesktopToolbarButtonStyle(isActive: isActive))
+        .clickableCursor()
+        .help(help)
+        .accessibilityLabel(help)
+    }
+
+    private func menuIcon(systemName: String) -> some View {
+        RemoteDesktopToolbarIcon(systemName: systemName)
+            .frame(minWidth: RemoteDesktopToolbarMetrics.iconHitSize,
+                   minHeight: RemoteDesktopToolbarMetrics.iconHitSize)
+            .termFlowIconHover(cornerRadius: 6)
+            .contentShape(Rectangle())
+    }
+
+    // MARK: - 更多（紧凑 / 窄屏收纳，全部入口可达）
+
+    private var overflowMenu: some View {
+        Menu {
+            if presentation.isConnected {
+                // 只收纳当前密度下没有平铺的入口，避免同一个操作出现两次
+                if !shows(.environment) || !shows(.systemKeys)
+                    || !shows(.virtualTerminal) || !shows(.desktopActions) {
+                    Section("桌面") {
+                        if !shows(.environment) {
+                            Menu("桌面环境") { environmentOptionsContent }
+                        }
+                        if !shows(.systemKeys), !systemKeyActions.isEmpty {
+                            Menu("系统键") {
+                                ForEach(systemKeyActions) { action in
+                                    Button(action.title) { perform(action) }
+                                }
+                            }
+                        }
+                        if !shows(.virtualTerminal), !virtualTerminalActions.isEmpty {
+                            Menu("虚拟终端") {
+                                ForEach(virtualTerminalActions) { action in
+                                    Button(action.title) { perform(action) }
+                                }
+                            }
+                        }
+                        if !shows(.desktopActions), !inlineActions.isEmpty {
+                            Divider()
+                            ForEach(inlineActions) { action in
+                                Button(action.title) { perform(action) }
+                            }
+                        }
+                    }
+                }
+
+                if !shows(.refresh) || !shows(.screenshot) || !shows(.performance) {
+                    Section("画面") {
+                        if !shows(.refresh) {
+                            Button("刷新画面") { model.refreshScreen() }
+                        }
+                        if !shows(.screenshot) {
+                            Button("复制截图到剪贴板") { model.copyScreenshotToPasteboard() }
+                                .disabled(!presentation.canTakeScreenshot)
+                            Button("保存截图为 PNG…") { model.saveScreenshotWithPanel() }
+                                .disabled(!presentation.canTakeScreenshot)
+                        }
+                        if !shows(.performance) {
+                            Button(presentation.isPerformancePanelVisible
+                                   ? "隐藏性能信息" : "显示性能信息") {
+                                model.isPerformancePanelVisible.toggle()
+                            }
+                        }
+                    }
+                }
+
+                if !shows(.fileTransfer) {
+                    Section("文件传输") {
+                        if let session = model.fileFallbackResolution.session {
+                            Button("打开文件传输（\(session.displayName)）") {
+                                onOpenFallback?(session.id)
+                            }
+                            .disabled(onOpenFallback == nil)
+                        } else {
+                            Text(model.fileFallbackResolution.brokenLink
+                                 ? "已关联的配置不存在，请重新选择"
+                                 : "VNC 没有标准文件传输通道，请选择一台 SSH/SFTP 服务器")
+                        }
+                        if model.linkableFallbackSessions.isEmpty {
+                            Text("没有可用的 SSH/SFTP 配置")
+                        } else {
+                            Menu("关联 SSH/SFTP 配置") {
+                                ForEach(model.linkableFallbackSessions) { session in
+                                    Button {
+                                        model.linkFileFallbackSession(session.id)
+                                    } label: {
+                                        if session.id == model.fileFallbackSessionID {
+                                            Label(session.displayName, systemImage: "checkmark")
+                                        } else {
+                                            Text("\(session.displayName)（\(session.host)）")
+                                        }
+                                    }
+                                }
+                                Divider()
+                                Button("取消关联") { model.linkFileFallbackSession(nil) }
+                                    .disabled(model.fileFallbackSessionID == nil)
+                            }
+                        }
+                    }
+                }
+
+                if !shows(.displaySettings) {
+                    Section("显示") {
+                        Menu("远端分辨率") { resolutionMenuContent }
+                        Menu("显示器布局") { screenMenuContent }
+                        Menu("本地缩放") { displayModeMenuContent }
+                        Menu("画质") { qualityMenuContent }
+                    }
+                }
+
+                if !shows(.detachWindow), let onToggleDetached {
+                    Section("窗口") {
+                        Button(isDetached ? "返回工作区" : "移到独立窗口") { onToggleDetached() }
+                    }
+                }
+            } else if presentation.isConnecting {
+                Text("正在连接…")
+            } else {
+                Text("未连接")
+            }
+
+            // 全屏按钮始终平铺在工具栏右侧，这里不重复；仅补会话操作
+            if !presentation.isConnected {
+                Divider()
+                if presentation.isConnecting {
+                    Button("取消连接") { model.cancelConnection() }
+                } else {
+                    Button("重新连接") { model.retry() }
+                }
+            } else if !shows(.disconnect) {
+                Divider()
+                Button("断开连接") { model.cancelConnection() }
+            }
+        } label: {
+            menuIcon(systemName: "ellipsis")
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("更多：本宽度下未平铺的入口都收在这里（桌面 / 画面 / 文件 / 显示 / 窗口）")
+        .accessibilityLabel("更多")
+    }
+
+    // MARK: - 菜单内容（分辨率 / 显示器 / 缩放 / 画质）
 
     /// 画质菜单：切换后立即重连以应用编码配置
     @ViewBuilder
@@ -721,6 +743,21 @@ struct VNCQuickActionsBar: View {
         } else {
             Divider()
             Text("服务端未声明多显示器布局")
+        }
+    }
+
+    // MARK: - 常量
+
+    private static let environmentOptions: [TargetEnvironment] = [
+        .unknownDesktop, .windowsDesktop, .linuxDesktop, .macosDesktop
+    ]
+
+    private func environmentTitle(_ option: TargetEnvironment) -> String {
+        switch option {
+        case .windowsDesktop: return "Windows 桌面"
+        case .linuxDesktop: return "Linux 桌面"
+        case .macosDesktop: return "macOS 桌面"
+        default: return "未识别（仅通用动作）"
         }
     }
 

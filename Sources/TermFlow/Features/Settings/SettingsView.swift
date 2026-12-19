@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import CoreImage
 
 // MARK: - 设置页（参考 ArcZip 式分组卡片布局重做）
 // 视觉结构（对齐用户提供的参考截图）：
@@ -64,6 +65,56 @@ private enum SettingsWindowFrame {
     }
 }
 
+// MARK: - 居中弹层呈现
+
+@MainActor
+private final class SettingsPresentationModel: ObservableObject {
+    @Published var isOverlay = false
+    @Published var backgroundImage: NSImage?
+    weak var window: NSWindow?
+    var onBeforeClose: (() -> Void)?
+
+    func close() {
+        guard let window else { return }
+        onBeforeClose?()
+        if window.styleMask.contains(.closable) {
+            window.performClose(nil)
+        } else {
+            window.orderOut(nil)
+        }
+    }
+}
+
+/// 抓取主窗口画面并做高斯模糊，仅作为设置弹层背景；主窗口内容本身不做改动，关闭即恢复。
+private enum SettingsBackdropCapture {
+    static func blurredImage(of window: NSWindow, blurRadius: CGFloat = 8) -> NSImage? {
+        guard let cgImage = captureWindowImage(window) else { return nil }
+        let input = CIImage(cgImage: cgImage)
+        let scale = CGFloat(cgImage.width) / max(1, window.frame.width)
+        let output = input
+            .clampedToExtent()
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: blurRadius * scale])
+            .cropped(to: input.extent)
+        let context = CIContext(options: [.useSoftwareRenderer: false])
+        guard let blurred = context.createCGImage(output, from: input.extent) else { return nil }
+        return NSImage(cgImage: blurred, size: window.frame.size)
+    }
+
+    private static func captureWindowImage(_ window: NSWindow) -> CGImage? {
+        let windowNumber = window.windowNumber
+        guard windowNumber >= 0 else { return nil }
+        // CGWindowListCreateImage 在 macOS 15 SDK 起被标为 obsoleted，运行时符号仍可用。
+        typealias CreateImageFn = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+        guard let coreGraphics = dlopen(
+            "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY
+        ), let symbol = dlsym(coreGraphics, "CGWindowListCreateImage") else { return nil }
+        let createImage = unsafeBitCast(symbol, to: CreateImageFn.self)
+        // IncludingWindow = 1<<3；BoundsIgnoreFraming | BestResolution = (1<<0) | (1<<3)
+        return createImage(.null, 1 << 3, UInt32(windowNumber), (1 << 0) | (1 << 3))?
+            .takeRetainedValue()
+    }
+}
+
 struct SettingsView: View {
     @ObservedObject private var settings = TerminalSettings.shared
     @State private var monoFamilies: [String] = []
@@ -82,6 +133,8 @@ struct SettingsView: View {
     @State private var logCleanupNotice: String?
     /// 关于页应用内更新状态（Sparkle 2，TF-AUTO-UPDATE-01）
     @ObservedObject private var updates = UpdateManager.shared
+    /// 挂窗后切换为“主窗口居中弹层”呈现（离屏渲染/无主窗口时保持原整页布局）
+    @StateObject private var presentation = SettingsPresentationModel()
 
     /// App 菜单「关于 TermFlow」打开设置窗口时的目标分类（窗口尚未创建时先记录）
     static var pendingSection: SettingsSection?
@@ -316,19 +369,13 @@ struct SettingsView: View {
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            sidebar
-            Rectangle()
-                .fill(TermFlowPalette.divider)
-                .frame(width: 1)
-            detail
+        Group {
+            if presentation.isOverlay {
+                overlayPresentation
+            } else {
+                windowPresentation
+            }
         }
-        // 与主工作台完全相同的组合顺序（MainWorkspaceView）：
-        // 先 ignoresSafeArea 通顶，再由外层 background 铺满整个窗口。
-        // 最小尺寸不在本视图内设置——见 TermFlowApp 的场景根（与主窗口一致），
-        // 放在这里会让根视图先按标题栏安全区收敛，背景与分隔线被裁到 y=28 以下。
-        .ignoresSafeArea()
-        .background(TermFlowPalette.windowBackground)
         .preferredColorScheme(settings.colorScheme)
         .onAppear {
             loadFonts()
@@ -372,7 +419,83 @@ struct SettingsView: View {
         .onReceive(NotificationCenter.default.publisher(for: .termFlowShowAIService)) { _ in
             applyNavigation(to: .aiService)
         }
-        .background(SettingsWindowTreatment())
+        .background(SettingsWindowTreatment(presentation: presentation))
+    }
+
+    private var windowPresentation: some View {
+        settingsContent
+            .ignoresSafeArea()
+            .background(TermFlowPalette.windowBackground)
+    }
+
+    /// 主窗口居中弹层：背景虚化 + 压暗，设置卡片保持原双栏内容。
+    private var overlayPresentation: some View {
+        GeometryReader { geo in
+            let cardWidth = min(900, max(560, geo.size.width - 112))
+            let cardHeight = min(680, max(460, geo.size.height - 80))
+            ZStack {
+                if let backdrop = presentation.backgroundImage {
+                    Image(nsImage: backdrop)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .clipped()
+                }
+
+                Color.black
+                    .opacity(settings.colorScheme == .dark ? 0.12 : 0.08)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture { presentation.close() }
+
+                settingsContent
+                    .frame(width: cardWidth, height: cardHeight)
+                    .background(TermFlowPalette.windowBackground)
+                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .strokeBorder(
+                                settings.colorScheme == .dark
+                                    ? Color.white.opacity(0.14)
+                                    : Color.black.opacity(0.08),
+                                lineWidth: 1
+                            )
+                    }
+                    .shadow(color: Color.black.opacity(0.38), radius: 38, y: 20)
+                    .overlay(alignment: .topTrailing) {
+                        closeButton
+                            .padding(12)
+                    }
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+        }
+        .ignoresSafeArea()
+    }
+
+    private var settingsContent: some View {
+        HStack(spacing: 0) {
+            sidebar
+            Rectangle()
+                .fill(TermFlowPalette.divider)
+                .frame(width: 1)
+            detail
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var closeButton: some View {
+        Button(action: { presentation.close() }) {
+            Image(systemName: "xmark")
+                .font(.system(size: 11, weight: .semibold))
+                .frame(width: 28, height: 28)
+                .termFlowIconHover(tint: TermFlowPalette.textSecondary, cornerRadius: 7)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .clickableCursor()
+        .help("关闭设置（Esc）")
+        .accessibilityLabel("关闭设置")
+        .keyboardShortcut(.cancelAction)
     }
 
     /// 设置窗口形态挂接：视图挂到宿主窗口时直接回调应用，见
@@ -388,22 +511,290 @@ struct SettingsView: View {
     }
 
     private struct SettingsWindowTreatment: NSViewRepresentable {
-        func makeNSView(context: Context) -> NSView { TreatmentView() }
-        func updateNSView(_ view: NSView, context: Context) {}
+        let presentation: SettingsPresentationModel
+
+        func makeNSView(context: Context) -> NSView {
+            let view = TreatmentView()
+            view.presentation = presentation
+            return view
+        }
+
+        func updateNSView(_ view: NSView, context: Context) {
+            (view as? TreatmentView)?.presentation = presentation
+        }
 
         final class TreatmentView: NSView {
-            nonisolated(unsafe) private var keeper: NSObjectProtocol?
-            nonisolated(unsafe) private var keyObserver: NSObjectProtocol?
-            nonisolated(unsafe) private var closeObserver: NSObjectProtocol?
+            weak var presentation: SettingsPresentationModel?
+            nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
+            nonisolated(unsafe) private var retryWork: DispatchWorkItem?
+            weak var activeSettingsWindow: NSWindow?
+            weak var activeMainWindow: NSWindow?
+            private var isOverlayActive = false
+            private var isApplyingOverlay = false
+            private static let overlayMask: NSWindow.StyleMask = [.titled, .fullSizeContentView, .closable]
 
             override func viewDidMoveToWindow() {
                 super.viewDidMoveToWindow()
-                installKeeper()
-                guard let window else { return }
+                removeObservers()
+                retryWork?.cancel()
+                retryWork = nil
+                endOverlay(clearPresentation: true)
+                presentation?.onBeforeClose = nil
+                guard let window else {
+                    presentation?.window = nil
+                    presentation?.isOverlay = false
+                    presentation?.backgroundImage = nil
+                    return
+                }
+                presentation?.window = window
+                if usesLegacySnapshotPresentation {
+                    configureLegacy(window)
+                } else if let main = findMainWorkspaceWindow(excluding: window) {
+                    configureOverlay(window, main: main)
+                } else {
+                    configureLegacy(window)
+                    scheduleOverlayRetry(for: window, attempt: 0)
+                }
+            }
+
+            private var usesLegacySnapshotPresentation: Bool {
+                let env = ProcessInfo.processInfo.environment
+                return env["TERMFLOW_SETTINGS_WINDOW"] != nil || env["TERMFLOW_SETTINGS_SNAPSHOT"] != nil
+            }
+
+            private func findMainWorkspaceWindow(excluding settingsWindow: NSWindow) -> NSWindow? {
+                let candidates = NSApp.windows.filter { candidate in
+                    guard candidate !== settingsWindow,
+                          candidate.isVisible,
+                          candidate.sheetParent == nil else { return false }
+                    if candidate.title == TermFlowAppDelegate.settingsWindowTitle
+                        || candidate.title == "Settings"
+                        || candidate.title.hasSuffix("设置")
+                        || candidate.title.hasSuffix("Settings") {
+                        return false
+                    }
+                    return true
+                }
+                if let main = candidates.first(where: {
+                    $0.title == "TermFlow"
+                        || String(describing: type(of: $0.contentView)).contains("MainWorkspaceView")
+                }) {
+                    return main
+                }
+                return candidates
+                    .filter { $0.frame.width > 600 }
+                    .max { $0.frame.width < $1.frame.width }
+            }
+
+            private func scheduleOverlayRetry(for window: NSWindow, attempt: Int) {
+                guard attempt < 4 else { return }
+                let work = DispatchWorkItem { [weak self, weak window] in
+                    guard let self, let window else { return }
+                    if let main = self.findMainWorkspaceWindow(excluding: window) {
+                        self.removeObservers()
+                        self.configureOverlay(window, main: main)
+                    } else {
+                        self.scheduleOverlayRetry(for: window, attempt: attempt + 1)
+                    }
+                }
+                retryWork?.cancel()
+                retryWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + (attempt == 0 ? 0.15 : 0.3),
+                                              execute: work)
+            }
+
+            private func configureOverlay(_ window: NSWindow, main: NSWindow) {
+                removeObservers()
+                isOverlayActive = true
+                activeSettingsWindow = window
+                activeMainWindow = main
+                presentation?.window = window
+                presentation?.onBeforeClose = { [weak self, weak window] in
+                    guard let self, let window, self.activeSettingsWindow === window else { return }
+                    self.endOverlay(clearPresentation: true, matching: window)
+                }
+                if presentation?.isOverlay != true {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.presentation?.isOverlay = true
+                    }
+                }
+                presentation?.backgroundImage = SettingsBackdropCapture.blurredImage(of: main)
+                window.parent?.removeChildWindow(window)
+                main.addChildWindow(window, ordered: .above)
+                applyOverlayStyle(to: window)
+                syncFrame(window, to: main)
+                scheduleOverlayReinforcement(window, main: main)
+
+                let center = NotificationCenter.default
+                for name in [NSWindow.didResizeNotification,
+                             NSWindow.didMoveNotification,
+                             NSWindow.didChangeScreenNotification,
+                             NSWindow.didUpdateNotification] {
+                    observers.append(center.addObserver(forName: name, object: main, queue: .main) {
+                        [weak self, weak main] _ in
+                        guard let self, let main, self.isOverlayActive,
+                              let window = self.activeSettingsWindow, window.isVisible else { return }
+                        if window.parent !== main {
+                            main.addChildWindow(window, ordered: .above)
+                        }
+                        self.applyOverlayStyle(to: window)
+                        self.syncFrame(window, to: main)
+                    })
+                }
+                // 宿主窗口关闭时，设置弹层一并收起
+                observers.append(center.addObserver(forName: NSWindow.willCloseNotification,
+                                                    object: main, queue: .main) {
+                    [weak self] _ in
+                    guard let self, let window = self.activeSettingsWindow, window.isVisible else { return }
+                    window.performClose(nil)
+                })
+                // SwiftUI 场景/AppDelegate 会异步重设背景色与标题栏形态，漂移时立即拉回
+                observers.append(center.addObserver(forName: NSWindow.didUpdateNotification,
+                                                    object: window, queue: .main) {
+                    [weak self, weak window, weak main] _ in
+                    guard let self, let window, let main,
+                          self.isOverlayActive, self.activeSettingsWindow === window,
+                          window.isVisible else { return }
+                    if self.overlayStyleNeedsReset(window) {
+                        self.applyOverlayStyle(to: window)
+                    }
+                    self.syncFrame(window, to: main)
+                })
+                observers.append(center.addObserver(forName: NSWindow.didBecomeKeyNotification,
+                                                    object: window, queue: .main) {
+                    [weak self, weak window, weak main] _ in
+                    guard let self, let window, let main else { return }
+                    if !self.isOverlayActive || self.activeSettingsWindow !== window {
+                        self.reactivateOverlay(window, main: main)
+                        return
+                    }
+                    for delay in [0.0, 0.06, 0.32, 0.82, 1.0] {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                            [weak self, weak window, weak main] in
+                            guard let self, let window, let main, self.isOverlayActive,
+                                  self.activeSettingsWindow === window, window.isVisible else { return }
+                            if window.parent !== main {
+                                main.addChildWindow(window, ordered: .above)
+                            }
+                            self.applyOverlayStyle(to: window)
+                            self.syncFrame(window, to: main)
+                        }
+                    }
+                })
+                observers.append(center.addObserver(forName: NSWindow.willCloseNotification,
+                                                    object: window, queue: .main) {
+                    [weak self, weak window] _ in
+                    guard let self, let window else { return }
+                    self.endOverlay(clearPresentation: true, matching: window)
+                })
+                observers.append(center.addObserver(forName: NSWindow.didChangeOcclusionStateNotification,
+                                                    object: window, queue: .main) {
+                    [weak self, weak window] _ in
+                    guard let self, let window, !window.isVisible else { return }
+                    self.endOverlay(clearPresentation: true, matching: window)
+                })
+            }
+
+            private func reactivateOverlay(_ window: NSWindow, main: NSWindow) {
+                isOverlayActive = true
+                activeSettingsWindow = window
+                activeMainWindow = main
+                presentation?.window = window
+                presentation?.onBeforeClose = { [weak self, weak window] in
+                    guard let self, let window, self.activeSettingsWindow === window else { return }
+                    self.endOverlay(clearPresentation: true, matching: window)
+                }
+                if presentation?.isOverlay != true {
+                    presentation?.isOverlay = true
+                }
+                presentation?.backgroundImage = SettingsBackdropCapture.blurredImage(of: main)
+                window.parent?.removeChildWindow(window)
+                main.addChildWindow(window, ordered: .above)
+                applyOverlayStyle(to: window)
+                syncFrame(window, to: main)
+                scheduleOverlayReinforcement(window, main: main)
+            }
+
+            private func scheduleOverlayReinforcement(_ window: NSWindow, main: NSWindow) {
+                for delay in [0.05, 0.2, 0.5] {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                        [weak self, weak window, weak main] in
+                        guard let self, let window, let main, self.isOverlayActive,
+                              self.activeSettingsWindow === window, window.isVisible else { return }
+                        self.applyOverlayStyle(to: window)
+                        self.syncFrame(window, to: main)
+                    }
+                }
+            }
+
+            private func endOverlay(clearPresentation: Bool, matching window: NSWindow? = nil) {
+                if let window, activeSettingsWindow !== window { return }
+                isOverlayActive = false
+                if let main = activeMainWindow, let settings = activeSettingsWindow {
+                    main.removeChildWindow(settings)
+                }
+                activeMainWindow = nil
+                activeSettingsWindow = nil
+                if clearPresentation {
+                    presentation?.backgroundImage = nil
+                    presentation?.onBeforeClose = nil
+                }
+            }
+
+            private func applyOverlayStyle(to window: NSWindow) {
+                guard !isApplyingOverlay else { return }
+                isApplyingOverlay = true
+                defer { isApplyingOverlay = false }
+                if window.styleMask != Self.overlayMask {
+                    window.styleMask = Self.overlayMask
+                }
+                window.titlebarAppearsTransparent = true
+                window.titleVisibility = .hidden
+                window.titlebarSeparatorStyle = .none
+                window.isOpaque = false
+                window.backgroundColor = .clear
+                window.hasShadow = false
+                window.isMovable = false
+                window.isMovableByWindowBackground = false
+                for button in [NSWindow.ButtonType.closeButton,
+                               .miniaturizeButton,
+                               .zoomButton] {
+                    window.standardWindowButton(button)?.isHidden = true
+                }
+            }
+
+            private func overlayStyleNeedsReset(_ window: NSWindow) -> Bool {
+                window.isOpaque
+                    || (window.backgroundColor ?? .clear).alphaComponent > 0.001
+                    || window.styleMask != Self.overlayMask
+                    || window.hasShadow
+                    || window.isMovable
+                    || !window.titlebarAppearsTransparent
+                    || window.titleVisibility != .hidden
+                    || window.titlebarSeparatorStyle != .none
+                    || window.standardWindowButton(.closeButton)?.isHidden != true
+                    || window.standardWindowButton(.miniaturizeButton)?.isHidden != true
+                    || window.standardWindowButton(.zoomButton)?.isHidden != true
+            }
+
+            private func syncFrame(_ window: NSWindow, to main: NSWindow) {
+                guard !isApplyingOverlay else { return }
+                let frame = main.frame
+                if !window.frame.equalTo(frame) {
+                    window.setFrame(frame, display: true)
+                }
+            }
+
+            /// 调试快照通道与测试环境保留原独立整页窗口形态。
+            private func configureLegacy(_ window: NSWindow) {
+                removeObservers()
+                isOverlayActive = false
+                activeSettingsWindow = nil
+                activeMainWindow = nil
+                presentation?.onBeforeClose = nil
+                presentation?.backgroundImage = nil
                 TermFlowAppDelegate.applySettingsWindowForm(window)
                 SettingsWindowFrame.apply(to: window)
-                // SwiftUI 在场景再次上屏后会重设窗口形态（标题栏/安全区），
-                // 一次应用只在首开有效；这里按窗口生命周期补两次幂等重设。
                 for delay in [0.05, 0.35, 0.9] {
                     DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak window] in
                         guard let window else { return }
@@ -411,25 +802,7 @@ struct SettingsView: View {
                         SettingsWindowFrame.reinforceInitialCenter(for: window)
                     }
                 }
-            }
-
-            /// 持续守护：滚动、焦点变化、场景刷新都可能让 AppKit 重新加上标题栏底色/分隔线，
-            /// 每次窗口更新时只在形态发生漂移时才重设，避免滚动卡顿。
-            private func installKeeper() {
-                if let keeper {
-                    NotificationCenter.default.removeObserver(keeper)
-                    self.keeper = nil
-                }
-                if let keyObserver {
-                    NotificationCenter.default.removeObserver(keyObserver)
-                    self.keyObserver = nil
-                }
-                if let closeObserver {
-                    NotificationCenter.default.removeObserver(closeObserver)
-                    self.closeObserver = nil
-                }
-                guard let window else { return }
-                keeper = NotificationCenter.default.addObserver(
+                observers.append(NotificationCenter.default.addObserver(
                     forName: NSWindow.didUpdateNotification,
                     object: window,
                     queue: .main
@@ -440,10 +813,8 @@ struct SettingsView: View {
                         || window.titlebarSeparatorStyle != .none {
                         TermFlowAppDelegate.applySettingsWindowForm(window)
                     }
-                }
-                // 点击窗口顶部激活窗口时，AppKit 会重新加上标题栏分隔线；
-                // 激活后再补两次重设，确保浅色/深色下都不出现横线。
-                keyObserver = NotificationCenter.default.addObserver(
+                })
+                observers.append(NotificationCenter.default.addObserver(
                     forName: NSWindow.didBecomeKeyNotification,
                     object: window,
                     queue: .main
@@ -454,27 +825,27 @@ struct SettingsView: View {
                             TermFlowAppDelegate.applySettingsWindowForm(window)
                         }
                     }
-                }
-                // 关闭时显式保存 frame：关闭再打开保持同一位置
-                closeObserver = NotificationCenter.default.addObserver(
+                })
+                observers.append(NotificationCenter.default.addObserver(
                     forName: NSWindow.willCloseNotification,
                     object: window,
                     queue: .main
                 ) { [weak window] _ in
                     guard let window else { return }
                     SettingsWindowFrame.save(window)
+                })
+            }
+
+            private func removeObservers() {
+                for token in observers {
+                    NotificationCenter.default.removeObserver(token)
                 }
+                observers.removeAll()
             }
 
             deinit {
-                if let keeper {
-                    NotificationCenter.default.removeObserver(keeper)
-                }
-                if let keyObserver {
-                    NotificationCenter.default.removeObserver(keyObserver)
-                }
-                if let closeObserver {
-                    NotificationCenter.default.removeObserver(closeObserver)
+                for token in observers {
+                    NotificationCenter.default.removeObserver(token)
                 }
             }
         }
@@ -494,7 +865,7 @@ struct SettingsView: View {
                     .foregroundStyle(TermFlowPalette.textPrimary)
             }
             .padding(.leading, 20)
-            .padding(.top, 38)
+            .padding(.top, presentation.isOverlay ? 24 : 38)
             .padding(.bottom, 10)
 
             TermFlowSearchField("搜索设置项…", text: $settingsQuery, height: 28)
@@ -638,16 +1009,16 @@ struct SettingsView: View {
                     Text(section.navTitle)
                         .font(.system(size: 28, weight: .bold))
                         .foregroundStyle(TermFlowPalette.textPrimary)
-                        .padding(.top, 42)
+                        .padding(.top, presentation.isOverlay ? 30 : 42)
                         .padding(.bottom, 2)
                 }
                 pane
             }
-            .padding(.horizontal, 36)
+            .padding(.horizontal, presentation.isOverlay ? 32 : 36)
             .padding(.bottom, 40)
             .frame(maxWidth: 780, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, section == .about ? 44 : 0)
+            .padding(.top, section == .about ? (presentation.isOverlay ? 32 : 44) : 0)
         }
         .background(TermFlowPalette.windowBackground)
         // v0.28.79：内容通顶后，滚动边缘在窗口激活时会画一条横向分隔线/

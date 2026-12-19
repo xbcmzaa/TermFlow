@@ -24,17 +24,33 @@ public struct OpticalGlassLens: View {
     public var reduceTransparency: Bool
     /// 表面反射偏移（-1…1，跟随速度）
     public var sheenShift: CGFloat
+    /// 触点位置（0…1，相对透镜矩形）；为空则不画接触光
+    public var contactPoint: UnitPoint?
+    /// 触点光强度倍率（0…1，由按压弹簧驱动）
+    public var contactStrength: Double
+    /// 显现时机：交互显现时静止阶段不绘制玻璃，由宿主保留原状态
+    public var appearance: QyinGlassAppearance
+    /// 减少动态效果：不画接触光与方向高光
+    public var reduceMotion: Bool
 
     public init(geometry: OpticalGlassGeometry,
                 parameters: OpticalGlassParameters,
                 phase: OpticalGlassPhase = .resting,
                 reduceTransparency: Bool = false,
-                sheenShift: CGFloat = 0) {
+                sheenShift: CGFloat = 0,
+                contactPoint: UnitPoint? = nil,
+                contactStrength: Double = 1,
+                appearance: QyinGlassAppearance = .persistent,
+                reduceMotion: Bool = false) {
         self.geometry = geometry
         self.parameters = parameters
         self.phase = phase
         self.reduceTransparency = reduceTransparency
         self.sheenShift = sheenShift
+        self.contactPoint = contactPoint
+        self.contactStrength = contactStrength
+        self.appearance = appearance
+        self.reduceMotion = reduceMotion
     }
 
     private var resolved: OpticalGlassParameters {
@@ -45,13 +61,36 @@ public struct OpticalGlassLens: View {
         geometry.rect.width > 1 && geometry.rect.height > 1
     }
 
+    private var showsGlass: Bool {
+        appearance == .persistent || phase != .resting
+    }
+
+    private var surfaceOpacity: Double {
+        guard resolved.surfaceOpacity.isFinite else { return 1 }
+        return min(1, max(0, resolved.surfaceOpacity))
+    }
+
+    private var localShape: OpticalGlassShape {
+        let rect = geometry.rect
+        return OpticalGlassShape(
+            rect: CGRect(origin: .zero, size: rect.size),
+            cornerRadius: geometry.cornerRadius)
+    }
+
     public var body: some View {
         ZStack(alignment: .topLeading) {
-            if isVisible && !reduceTransparency {
+            if isVisible && !reduceTransparency && showsGlass {
                 shadowLayer
-                glassLayer
-                rimLayer
-                sheenLayer
+                    .opacity(surfaceOpacity)
+                Group {
+                    glassLayer
+                    ambientTintLayer
+                    rimLayer
+                    sheenLayer
+                    glintLayer
+                    contactLayer
+                }
+                .opacity(surfaceOpacity)
             }
         }
         .allowsHitTesting(false)
@@ -106,15 +145,22 @@ public struct OpticalGlassLens: View {
         }
     }
 
+    // MARK: 环境色（青音反光档位）
+
+    @ViewBuilder
+    private var ambientTintLayer: some View {
+        if resolved.ambientTintOpacity > 0.0001 {
+            OpticalGlassShape(geometry: geometry)
+                .fill(resolved.ambientTintColor.opacity(resolved.ambientTintOpacity))
+        }
+    }
+
     // MARK: 表面反射
 
     @ViewBuilder
     private var sheenLayer: some View {
         if resolved.sheenOpacity > 0.0001 {
             let rect = geometry.rect
-            let localShape = OpticalGlassShape(
-                rect: CGRect(origin: .zero, size: rect.size),
-                cornerRadius: geometry.cornerRadius)
             sheenGradient
                 .frame(width: rect.width, height: rect.height)
                 .clipShape(localShape)
@@ -138,6 +184,67 @@ public struct OpticalGlassLens: View {
             startPoint: UnitPoint(x: startX, y: 0),
             endPoint: UnitPoint(x: endX, y: 1)
         )
+    }
+
+    // MARK: 方向性高光（crystal 档位）
+
+    @ViewBuilder
+    private var glintLayer: some View {
+        if !reduceMotion && resolved.glintOpacity > 0.0001 && resolved.glintWidth > 0.01 {
+            let rect = geometry.rect
+            glintGradient
+                .frame(width: rect.width, height: rect.height)
+                .clipShape(localShape)
+                .offset(x: rect.minX, y: rect.minY)
+        }
+    }
+
+    private var glintGradient: some View {
+        let parameters = resolved
+        let peak = max(0, min(0.5, parameters.glintOpacity))
+        let shift = max(min(sheenShift, 1), -1)
+        let half = max(0.04, parameters.glintWidth) * 0.5
+        let center = min(1 - half, max(half, 0.46 + 0.10 * shift))
+        let outer = min(1, center + half * 2)
+        let outerStart = max(0, center - half * 2)
+        return LinearGradient(
+            stops: [
+                .init(color: .white.opacity(0), location: outerStart),
+                .init(color: .white.opacity(peak * 0.28), location: max(outerStart, center - half)),
+                .init(color: .white.opacity(peak), location: center),
+                .init(color: .white.opacity(peak * 0.28), location: min(outer, center + half)),
+                .init(color: .white.opacity(0), location: outer)
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+    }
+
+    // MARK: 接触光（soft / subtle / crystal 的触点局部提亮）
+
+    @ViewBuilder
+    private var contactLayer: some View {
+        if !reduceMotion,
+           let point = contactPoint,
+           resolved.contactHighlight > 0.0001,
+           contactStrength > 0.0001 {
+            let rect = geometry.rect
+            let peak = max(0, min(1, resolved.contactHighlight * contactStrength))
+            let radius = max(8, min(rect.width, rect.height) * max(0.1, resolved.contactRadius))
+            RadialGradient(
+                stops: [
+                    .init(color: .white.opacity(peak), location: 0),
+                    .init(color: .white.opacity(peak * 0.35), location: 0.45),
+                    .init(color: .white.opacity(0), location: 1)
+                ],
+                center: UnitPoint(x: min(1, max(0, point.x)), y: min(1, max(0, point.y))),
+                startRadius: 0,
+                endRadius: radius
+            )
+            .frame(width: rect.width, height: rect.height)
+            .clipShape(localShape)
+            .offset(x: rect.minX, y: rect.minY)
+        }
     }
 }
 

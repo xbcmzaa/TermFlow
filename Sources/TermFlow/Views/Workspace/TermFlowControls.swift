@@ -458,10 +458,10 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
     /// 靠它判定拖动已失效，否则 isDraggingLens 永久为真、点页签透镜再也不动
     @State private var lastDragUpdate = Date.distantPast
     private static var staleDragInterval: TimeInterval { 1.0 }
-    /// 按住不放（仅按住、未拖动）：超时后出现玻璃泡
+    /// 青音液态玻璃：按下 / 拖动轨迹（只预览，松手确认一次）
     @State private var isPressingLens = false
-    @State private var holdGlass = false
-    @State private var holdTask: Task<Void, Never>?
+    @State private var dragStartPointerX: CGFloat?
+    @State private var pointerLocation: CGPoint?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
@@ -570,35 +570,33 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
                     simpleSelection = liquidSelection.geometry
                 }
                 .contentShape(Rectangle())
-                // 与页签按钮的点击并行：普通点击只做滑动切换；按住不放 / 横向拖动才出现玻璃
+                // 与页签按钮的点击并行：轻点由按钮提交一次；按住 / 横向拖动只预览玻璃泡，
+                // 松手在有效范围内找最近可用项确认一次（青音 tabs 语义）
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
                             if !isPressingLens {
-                                isPressingLens = true
-                                scheduleHoldGlass()
+                                beginLensPress(at: value.startLocation)
                             }
+                            pointerLocation = value.location
+                            lastDragUpdate = Date()
                             let dx = value.translation.width
                             let dy = value.translation.height
                             // 横向拖动超过阈值才进入拖动
                             if !isDraggingLens, abs(dx) >= 6, abs(dx) > abs(dy) {
-                                holdTask?.cancel()
-                                holdGlass = true
                                 isDraggingLens = true
-                                dragStartIndex = selectedIndex
-                                // 从透镜当前位置起步：拖动时透镜跟着指针位移，
-                                // 而不是在指针所在的页签上重新冒出来
                                 let geometry = liquidSelection.geometry
                                 dragStartCenterX = geometry.width >= 4
                                     ? geometry.midX
                                     : (tabFrames[selectedIndex]?.midX ?? value.startLocation.x)
+                                dragStartPointerX = value.location.x
                             }
                             guard isDraggingLens else { return }
-                            updateLensDrag(pointerX: value.location.x,
-                                           startPointerX: value.startLocation.x)
+                            updateLensDrag(pointerX: value.location.x)
                         }
-                        .onEnded { _ in
-                            endPress()
+                        .onEnded { value in
+                            endPress(at: value.location,
+                                     startLocation: value.startLocation)
                         }
                 )
         }
@@ -621,12 +619,19 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
                      : liquidSelection.advance(parameters: opticalParameters)
     }
 
-    /// 明暗两套光学参数（TF-LIQUID-GLASS-02：参数集中在 TermFlowOpticalGlass 模块）
-    private var opticalParameters: OpticalGlassParameters {
-        colorScheme == .dark ? .dark : .light
+    /// 青音 2.0 项目配置（单一事实来源：自然融合 / 柔和反光 / 页签常驻）
+    private var qyinConfiguration: QyinGlassConfiguration {
+        QyinGlassProject.resolve(component: .tabs, isDark: colorScheme == .dark)
     }
 
-    /// 当前形变量：速度驱动的拉伸 / 回弹；Reduce Motion 时不形变
+    /// 明暗两套光学参数 + 青音反光档位映射
+    private var opticalParameters: OpticalGlassParameters {
+        let isDark = colorScheme == .dark
+        return (isDark ? OpticalGlassParameters.dark : OpticalGlassParameters.light)
+            .applying(qyin: qyinConfiguration, isDark: isDark)
+    }
+
+    /// 当前形变量：速度驱动的拉伸 / 回弹；青音 tabs 走独立引擎，不再叠加旧形变
     private var currentStretch: OpticalGlassStretch {
         reduceMotion ? .neutral : liquidSelection.stretch
     }
@@ -634,18 +639,31 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
     /// 玻璃所处状态
     private var opticalPhase: OpticalGlassPhase {
         if isDraggingLens { return .dragging }
-        if holdGlass { return .pressed }
+        if isPressingLens || liquidSelection.qyinPressAmount > 0.05 { return .pressed }
         return .resting
     }
 
-    /// 一帧的玻璃几何：操作中外扩成玻璃泡，闲置贴合页签；形变量落在矩形上，
+    /// 一帧的玻璃几何：青音引擎直接给出含按压鼓起与速度拉伸的视觉矩形；
     /// 圆角与着色器的 SDF 共用同一个比例，保证轮廓与光学严格对齐。
     private func lensGeometry(for geometry: LiquidSelectionGeometry) -> OpticalGlassGeometry {
+        if !reduceMotion, let visualRect = liquidSelection.qyinVisualRect, visualRect.width > 1 {
+            return OpticalGlassGeometry(rect: visualRect,
+                                        cornerRadius: termFlowLensCornerRadius(for: visualRect))
+        }
         let base = isGlassActive
             ? geometry.expanded(dx: termFlowLensBubbleGrow, dy: termFlowLensBubbleGrow)
             : geometry
         let rect = currentStretch.applied(to: base.cgRect)
         return OpticalGlassGeometry(rect: rect, cornerRadius: termFlowLensCornerRadius(for: rect))
+    }
+
+    /// 触点（0…1，相对透镜矩形）：按住时用于柔和反光的局部提亮
+    private func contactPoint(for lens: OpticalGlassGeometry) -> UnitPoint? {
+        guard isPressingLens, !reduceMotion, let location = pointerLocation,
+              lens.rect.width > 1, lens.rect.height > 1 else { return nil }
+        let x = min(1, max(0, (location.x - lens.rect.minX) / lens.rect.width))
+        let y = min(1, max(0, (location.y - lens.rect.minY) / lens.rect.height))
+        return UnitPoint(x: x, y: y)
     }
 
     /// 内容层 + 选中玻璃。
@@ -700,11 +718,18 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
     @ViewBuilder
     private func liquidGlassChrome(lens: OpticalGlassGeometry) -> some View {
         if glassEnabled {
+            let sheenShift = liquidSelection.qyinVisualRect != nil && !reduceMotion
+                ? liquidSelection.qyinSheenShiftValue
+                : currentStretch.sheenShift
             OpticalGlassLens(geometry: lens,
                              parameters: opticalParameters,
                              phase: opticalPhase,
                              reduceTransparency: reduceTransparency,
-                             sheenShift: currentStretch.sheenShift)
+                             sheenShift: sheenShift,
+                             contactPoint: contactPoint(for: lens),
+                             contactStrength: Double(liquidSelection.qyinPressAmount),
+                             appearance: qyinConfiguration.appearance,
+                             reduceMotion: reduceMotion)
         } else {
             // 降低透明度 / 提高对比度：退回实心选中块，保证可读性
             OpticalGlassShape(geometry: lens)
@@ -712,30 +737,9 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
         }
     }
 
-    /// 是否处于"操作中"（按住不放或拖动）
+    /// 是否处于"操作中"（按住或拖动）
     private var isGlassActive: Bool {
-        isDraggingLens || holdGlass
-    }
-
-    /// 按住 0.2s 后才进入操作态：直接点击切换不应触发玻璃形变
-    private func scheduleHoldGlass() {
-        holdTask?.cancel()
-        holdTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(200))
-            guard !Task.isCancelled else { return }
-            holdGlass = true
-        }
-    }
-
-    /// 松手：结束按住/拖动状态
-    private func endPress() {
-        holdTask?.cancel()
-        holdTask = nil
-        if isDraggingLens {
-            finishLensDrag()
-        }
-        isPressingLens = false
-        holdGlass = false
+        isDraggingLens || isPressingLens
     }
 
     /// Reduce Motion：不改变形态，只用胶囊做简化的位置/尺寸过渡
@@ -763,7 +767,9 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
                                  parameters: opticalParameters,
                                  phase: opticalPhase,
                                  reduceTransparency: reduceTransparency,
-                                 sheenShift: 0)
+                                 sheenShift: 0,
+                                 appearance: qyinConfiguration.appearance,
+                                 reduceMotion: reduceMotion)
             } else {
                 Capsule(style: .continuous).fill(solidSelectionFill)
             }
@@ -785,7 +791,36 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
     /// 闲置态：透镜比页签略收 2.5pt（参考图里灰块小于底栏高度）
     private var lensInset: CGFloat { 2.5 }
 
-    /// 把选中区指向当前页签（位置滑动，尺寸始终一致）
+    /// 全部页签的右缘 + 内边距：透镜轨道的右边界
+    private var globalTrackRight: CGFloat {
+        (tabFrames.values.map(\.maxX).max() ?? 0) + lensInset
+    }
+
+    /// 某个页签对应的透镜目标（实测 frame + 真实内容宽度）
+    private func target(for index: Int, trackRight: CGFloat? = nil) -> LiquidSelectionTarget? {
+        guard items.indices.contains(index), let frame = tabFrames[index], frame.width > 1 else {
+            return nil
+        }
+        let inset = lensInset
+        // 透镜宽度以**真实内容**为准：长文案（"SSH 密钥"）在窄面板下会比
+        // 「页签矩形内缩 2.5pt」更宽，用固定内缩就会出现文字溢出胶囊。
+        let bounds = OpticalSegmentedLens.horizontalBounds(
+            itemRect: frame,
+            contentRect: tabContentFrames[index],
+            inset: inset
+        )
+        let right = trackRight ?? ((tabFrames.values.map(\.maxX).max() ?? frame.maxX) + inset)
+        return LiquidSelectionTarget(
+            left: bounds.left,
+            right: bounds.right,
+            top: frame.minY + inset,
+            height: max(frame.height - inset * 2, 2),
+            trackLeft: 0,
+            trackRight: right
+        )
+    }
+
+    /// 把选中区指向当前页签（青音 tabs：松手弹簧滑入，按压缩放由引擎驱动）
     private func applySelection(animated: Bool) {
         // 拖动中由指针接管位置，不能被选中项变化拉回某个页签的矩形。
         // 但手势被打断时 onEnded 不会来：超过 1s 没有任何拖动事件就当拖动已结束，
@@ -794,36 +829,17 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
             abortStaleDrag()
         }
         guard !isDraggingLens else { return }
-        guard let frame = tabFrames[selectedIndex], frame.width > 1 else { return }
-        let inset = lensInset
-        // 透镜宽度以**真实内容**为准：长文案（"SSH 密钥"）在窄面板下会比
-        // 「页签矩形内缩 2.5pt」更宽，用固定内缩就会出现文字溢出胶囊。
-        let bounds = OpticalSegmentedLens.horizontalBounds(
-            itemRect: frame,
-            contentRect: tabContentFrames[selectedIndex],
-            inset: inset
-        )
-        let target = LiquidSelectionTarget(
-            left: bounds.left,
-            right: bounds.right,
-            top: frame.minY + inset,
-            height: max(frame.height - inset * 2, 2),
-            trackLeft: 0,
-            // 轨道右缘 = 最后一个页签的右缘 + 内边距
-            trackRight: (tabFrames.values.map(\.maxX).max() ?? frame.maxX) + inset
-        )
-        guard animated else {
-            liquidSelection.snap(to: target)
+        guard let target = target(for: selectedIndex) else { return }
+        guard animated, !reduceMotion else {
+            liquidSelection.qyinSnap(to: target,
+                                     configuration: qyinConfiguration,
+                                     reduceMotion: reduceMotion)
             simpleSelection = liquidSelection.geometry
             return
         }
-        guard !reduceMotion else {
-            // 同步动画器状态，避免稍后关闭 Reduce Motion 时从旧位置开始
-            liquidSelection.snap(to: target)
-            simpleSelection = liquidSelection.geometry
-            return
-        }
-        liquidSelection.glide(to: target)
+        liquidSelection.qyinGlide(to: target,
+                                  configuration: qyinConfiguration,
+                                  reduceMotion: false)
     }
 
     /// 页签栏底：白底 + 极轻渐变 + 发丝描边（不放玻璃，也没有灰色轨道）。
@@ -851,63 +867,133 @@ struct TermFlowSegmentedPicker<Item: Hashable>: View {
             .first { x >= $0.value.minX && x <= $0.value.maxX }?.key
     }
 
-    // MARK: - 拖动玻璃透镜
+    // MARK: - 青音 tabs 手势（按压 / 拖动预览 / 松手确认）
 
-    /// 拖动：透镜尺寸完全不变，只按指针位移横向平移，并被夹在页签栏轨道内。
-    /// 选中项跟随透镜中心所在的页签（拖过哪个页签就选中哪个）。
-    private func updateLensDrag(pointerX: CGFloat, startPointerX: CGFloat) {
-        lastDragUpdate = Date()
-        guard let startIndex = dragStartIndex ?? Optional(selectedIndex),
-              let startFrame = tabFrames[startIndex] else { return }
-        let trackRight = (tabFrames.values.map(\.maxX).max() ?? startFrame.maxX) + lensInset
-        let startRect = startFrame.insetBy(dx: lensInset, dy: lensInset)
-        let half = startRect.width / 2
-
-        let originCenter = dragStartCenterX ?? startRect.midX
-        let center = min(max(originCenter + (pointerX - startPointerX), half),
-                         max(trackRight - half, half))
-
-        if let index = hitIndex(at: center), items.indices.contains(index),
-           items[index] != selection, !disabled(items[index]) {
-            selection = items[index]
-        }
-
-        let geometry = LiquidSelectionGeometry(left: center - half, right: center + half,
-                                               top: startRect.minY, height: startRect.height)
-
-        guard !reduceMotion else {
-            // 减弱动态效果：不做逐帧跟随，胶囊直接落到中心所在页签
-            if let index = hitIndex(at: center), let frame = tabFrames[index] {
-                let rect = frame.insetBy(dx: lensInset, dy: lensInset)
-                simpleSelection = LiquidSelectionGeometry(left: rect.minX, right: rect.maxX,
-                                                          top: rect.minY, height: rect.height)
+    /// 指针 x 最近的可启用页签（距离相同优先当前选中项）
+    private func nearestEnabledIndex(to x: CGFloat) -> Int? {
+        var best: Int?
+        var bestDistance = CGFloat.greatestFiniteMagnitude
+        for index in items.indices where !disabled(items[index]) {
+            guard let frame = tabFrames[index] else { continue }
+            let distance = abs(frame.midX - x)
+            if distance < bestDistance - 0.01
+                || (abs(distance - bestDistance) <= 0.01 && index == selectedIndex) {
+                best = index
+                bestDistance = distance
             }
-            return
         }
-
-        liquidSelection.drag(to: LiquidSelectionTarget(
-            left: geometry.left, right: geometry.right,
-            top: geometry.top, height: geometry.height,
-            trackLeft: 0, trackRight: trackRight
-        ))
+        return best
     }
 
-    private func finishLensDrag() {
+    /// 按下：玻璃泡朝按下位置最近的可用页签起步并鼓起（不提交选中）
+    private func beginLensPress(at location: CGPoint) {
+        isPressingLens = true
+        pointerLocation = location
+        lastDragUpdate = Date()
+        dragStartIndex = nearestEnabledIndex(to: location.x) ?? selectedIndex
+        guard let index = dragStartIndex, let preview = target(for: index) else { return }
+        if reduceMotion {
+            simpleSelection = LiquidSelectionGeometry(left: preview.left, right: preview.right,
+                                                      top: preview.top, height: preview.height)
+            return
+        }
+        liquidSelection.qyinPress(from: liquidSelection.geometry,
+                                  to: preview,
+                                  configuration: qyinConfiguration,
+                                  reduceMotion: false)
+    }
+
+    /// 拖动：玻璃泡只预览指针位置（可折返），松手才确认选中
+    private func updateLensDrag(pointerX: CGFloat) {
+        lastDragUpdate = Date()
+        let trackRight = max(globalTrackRight, 2)
+        let originCenter = dragStartCenterX ?? liquidSelection.geometry.midX
+        let startPointer = dragStartPointerX ?? pointerX
+        let rawCenter = originCenter + (pointerX - startPointer)
+        // 青音 tabs：宽度目标跟随最近可用页签，拖动中按速度拉伸
+        let previewIndex = nearestEnabledIndex(to: rawCenter) ?? selectedIndex
+        guard let preview = target(for: previewIndex, trackRight: trackRight) else { return }
+        let previewWidth = max(preview.right - preview.left, 2)
+        let center = QyinTabsMotion.resistedCenter(rawCenter: rawCenter,
+                                                   width: previewWidth,
+                                                   trackLeft: 0,
+                                                   trackRight: trackRight)
+        let left = center - previewWidth / 2
+        let geometry = LiquidSelectionGeometry(left: left,
+                                               right: left + previewWidth,
+                                               top: preview.top,
+                                               height: preview.height)
+        guard !reduceMotion else {
+            simpleSelection = geometry
+            return
+        }
+        liquidSelection.qyinDrag(to: LiquidSelectionTarget(left: geometry.left, right: geometry.right,
+                                                           top: geometry.top, height: geometry.height,
+                                                           trackLeft: 0, trackRight: trackRight),
+                                 configuration: qyinConfiguration,
+                                 reduceMotion: false)
+    }
+
+    /// 松手：有效范围内找最近可用项确认一次；无效 / 取消用 tabsCancel 回弹
+    private func endPress(at location: CGPoint, startLocation: CGPoint) {
+        let wasDragging = isDraggingLens
+        let wasPressing = isPressingLens
+        let verticalLimit: CGFloat = 72
+        let releasedInside = location.y >= -verticalLimit && location.y <= barHeight + verticalLimit
+        var acceptedIndex: Int?
+        if wasDragging {
+            if releasedInside {
+                let originCenter = dragStartCenterX ?? liquidSelection.geometry.midX
+                let startPointer = dragStartPointerX ?? location.x
+                let rawCenter = originCenter + (location.x - startPointer)
+                acceptedIndex = nearestEnabledIndex(to: rawCenter)
+            }
+        } else if wasPressing, releasedInside,
+                  let startHit = hitIndex(at: startLocation.x),
+                  items.indices.contains(startHit), !disabled(items[startHit]) {
+            acceptedIndex = startHit
+        }
+        let accepted = acceptedIndex != nil
+        let finalIndex = acceptedIndex ?? selectedIndex
+        let trackRight = globalTrackRight
+        let releaseTarget = target(for: finalIndex, trackRight: trackRight)
+        if let index = acceptedIndex, items.indices.contains(index), items[index] != selection {
+            selection = items[index]
+        }
+        if let releaseTarget {
+            if reduceMotion {
+                simpleSelection = LiquidSelectionGeometry(left: releaseTarget.left,
+                                                          right: releaseTarget.right,
+                                                          top: releaseTarget.top,
+                                                          height: releaseTarget.height)
+                liquidSelection.qyinSnap(to: releaseTarget,
+                                         configuration: qyinConfiguration,
+                                         reduceMotion: true)
+            } else if wasPressing || wasDragging {
+                liquidSelection.qyinRelease(to: releaseTarget,
+                                            accepted: accepted,
+                                            configuration: qyinConfiguration,
+                                            reduceMotion: false)
+            } else {
+                applySelection(animated: true)
+            }
+        }
         isDraggingLens = false
+        isPressingLens = false
         dragStartIndex = nil
         dragStartCenterX = nil
-        applySelection(animated: true)
+        dragStartPointerX = nil
+        pointerLocation = nil
     }
 
     /// 手势被打断后的恢复：清掉整套按压/拖动状态，让下一条路径（点击切页签）重新生效
     private func abortStaleDrag() {
-        holdTask?.cancel()
-        holdTask = nil
         isDraggingLens = false
+        isPressingLens = false
         dragStartIndex = nil
         dragStartCenterX = nil
-        isPressingLens = false
-        holdGlass = false
+        dragStartPointerX = nil
+        pointerLocation = nil
     }
 
     private struct SegmentButton: View {
@@ -1716,6 +1802,7 @@ struct TermFlowSlider<Value: BinaryFloatingPoint>: View {
 
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.colorScheme) private var colorScheme
     @FocusState private var isFocused: Bool
@@ -1723,6 +1810,9 @@ struct TermFlowSlider<Value: BinaryFloatingPoint>: View {
     @State private var isDraggingThumb = false
     /// 焦点是否由指针拖拽产生：鼠标交互结束后悬停/聚焦都不再让档位点常驻
     @State private var focusCameFromPointer = false
+    /// 青音滑块：按压鼓起 / 速度拉伸的逐帧驱动（纯逻辑在 TermFlowOpticalGlass）
+    @StateObject private var thumbMotion = QyinSliderAnimator()
+    @State private var pointerLocation: CGPoint?
 
     private let thumbSize: CGFloat = 18
 
@@ -1740,7 +1830,7 @@ struct TermFlowSlider<Value: BinaryFloatingPoint>: View {
     var body: some View {
         HStack(spacing: 10) {
             GeometryReader { proxy in
-                track(width: max(1, proxy.size.width))
+                trackTimeline(width: max(1, proxy.size.width))
             }
             .frame(width: trackWidth, height: 22)
 
@@ -1753,6 +1843,26 @@ struct TermFlowSlider<Value: BinaryFloatingPoint>: View {
         .opacity(isEnabled ? 1 : 0.45)
         .focusable(isEnabled)
         .focused($isFocused)
+        .onAppear {
+            thumbMotion.sync(fraction: fraction,
+                             configuration: qyinConfiguration,
+                             reduceMotion: reduceMotion,
+                             animated: false)
+        }
+        .onChange(of: value) { _, _ in
+            thumbMotion.sync(fraction: fraction,
+                             configuration: qyinConfiguration,
+                             reduceMotion: reduceMotion,
+                             animated: true)
+        }
+        .onChange(of: reduceMotion) { _, on in
+            if on {
+                thumbMotion.sync(fraction: fraction,
+                                 configuration: qyinConfiguration,
+                                 reduceMotion: true,
+                                 animated: false)
+            }
+        }
         .onChange(of: isFocused) { _, focused in
             if !focused { focusCameFromPointer = false }
         }
@@ -1773,9 +1883,61 @@ struct TermFlowSlider<Value: BinaryFloatingPoint>: View {
         }
     }
 
+    /// 青音 2.0 项目配置（自然融合 / 柔和反光 / 滑块常驻）
+    private var qyinConfiguration: QyinGlassConfiguration {
+        QyinGlassProject.resolve(component: .slider, isDark: colorScheme == .dark)
+    }
+
+    /// 滑块透镜光学参数：沿用明暗两套基准 + 青音映射，
+    /// 仅把阴影收小到 18pt 圆钮的尺度（不改反光、折射、厚度）。
+    private var sliderOpticalParameters: OpticalGlassParameters {
+        let isDark = colorScheme == .dark
+        var params = (isDark ? OpticalGlassParameters.dark : OpticalGlassParameters.light)
+            .applying(qyin: qyinConfiguration, isDark: isDark)
+        params.shadowOpacity = isDark ? 0.28 : 0.18
+        params.shadowRadius = 3
+        params.shadowOffsetY = 1
+        return params
+    }
+
+    private var sliderGlassEnabled: Bool {
+        if #available(macOS 26.0, *) {
+            return !reduceTransparency && colorSchemeContrast == .standard
+        }
+        return false
+    }
+
+    /// 当前屏幕的刷新上限（60…120Hz）
+    private var glassFrameInterval: Double {
+        let fps = min(120, max(60, NSScreen.main?.maximumFramesPerSecond ?? 60))
+        return 1.0 / Double(fps)
+    }
+
+    private func trackTimeline(width: CGFloat) -> some View {
+        TimelineView(.animation(minimumInterval: glassFrameInterval,
+                                paused: reduceMotion || !thumbMotion.isAnimating)) { _ in
+            track(width: width)
+        }
+    }
+
+    /// 当前帧圆钮位置与按压/速度几何
+    private func currentThumbState(width: CGFloat) -> (offset: CGFloat, geometry: QyinThumbGeometry) {
+        let usable = max(1, width - thumbSize)
+        if reduceMotion || !thumbMotion.isReady {
+            return (usable * fraction,
+                    QyinThumbGeometry(press: 0, scaleX: 1, scaleY: 1, stretch: 0))
+        }
+        if !thumbMotion.isAnimating {
+            return (usable * thumbMotion.fraction, thumbMotion.thumbGeometry)
+        }
+        let state = thumbMotion.advance()
+        return (usable * state.fraction, state.geometry)
+    }
+
     private func track(width: CGFloat) -> some View {
         let usable = max(1, width - thumbSize)
-        let offset = usable * fraction
+        let state = currentThumbState(width: width)
+        let offset = state.offset
         return ZStack(alignment: .leading) {
             Capsule()
                 .fill(TermFlowPalette.gaugeTrack.opacity(colorScheme == .dark ? 0.7 : 0.65))
@@ -1795,7 +1957,7 @@ struct TermFlowSlider<Value: BinaryFloatingPoint>: View {
                     .animation(.easeOut(duration: 0.14), value: isMarkerRowVisible)
             }
 
-            thumb
+            thumb(offset: offset, geometry: state.geometry)
                 .offset(x: offset)
         }
         .frame(width: width, height: 22)
@@ -1805,17 +1967,30 @@ struct TermFlowSlider<Value: BinaryFloatingPoint>: View {
             DragGesture(minimumDistance: 0)
                 .onChanged { gesture in
                     guard isEnabled else { return }
-                    if !isDraggingThumb {
+                    let started = !isDraggingThumb
+                    if started {
                         isDraggingThumb = true
                         focusCameFromPointer = true
                         onEditingChanged?(true)
                     }
                     isFocused = true
+                    pointerLocation = gesture.location
                     setValue(at: gesture.location.x, width: width)
+                    let newFraction = fractionForLocation(gesture.location.x, width: width)
+                    if started {
+                        thumbMotion.beginDrag(fraction: newFraction,
+                                              configuration: qyinConfiguration,
+                                              reduceMotion: reduceMotion)
+                    } else {
+                        thumbMotion.drag(fraction: newFraction)
+                    }
                 }
-                .onEnded { _ in
+                .onEnded { gesture in
                     guard isDraggingThumb else { return }
                     isDraggingThumb = false
+                    pointerLocation = nil
+                    setValue(at: gesture.location.x, width: width)
+                    thumbMotion.endDrag(fraction: fractionForLocation(gesture.location.x, width: width))
                     onEditingChanged?(false)
                 }
         )
@@ -1851,35 +2026,64 @@ struct TermFlowSlider<Value: BinaryFloatingPoint>: View {
     }
 
     @ViewBuilder
-    private var thumb: some View {
+    private func thumb(offset: CGFloat, geometry: QyinThumbGeometry) -> some View {
         let borderColor: Color = isFocused
             ? TermFlowPalette.accent.opacity(0.9)
             : Color.black.opacity(colorSchemeContrast == .increased ? 0.28 : 0.12)
         let borderWidth: CGFloat = isFocused ? 2 : 0.8
+        let hoverScale: CGFloat = isHovering ? 1.04 : 1
+        let scaleX = CGFloat(geometry.scaleX) * hoverScale
+        let scaleY = CGFloat(geometry.scaleY) * hoverScale
 
-        if #available(macOS 26.0, *), !reduceTransparency {
-            Circle()
-                .fill(.white.opacity(0.62))
-                .glassEffect(.regular.interactive(), in: Circle())
-                .overlay(Circle().strokeBorder(borderColor, lineWidth: borderWidth))
-                .overlay(
-                    Circle()
-                        .strokeBorder(Color.white.opacity(0.55), lineWidth: 0.5)
-                        .padding(1)
-                )
-                .shadow(color: .black.opacity(0.18), radius: 2.5, y: 0.8)
-                .frame(width: thumbSize, height: thumbSize)
-                .scaleEffect(isHovering ? 1.06 : 1)
-                .animation(.easeOut(duration: 0.12), value: isHovering)
-        } else {
-            Circle()
-                .fill(TermFlowPalette.controlBackground)
-                .overlay(Circle().strokeBorder(borderColor, lineWidth: borderWidth))
-                .shadow(color: .black.opacity(0.16), radius: 2, y: 0.7)
-                .frame(width: thumbSize, height: thumbSize)
-                .scaleEffect(isHovering ? 1.06 : 1)
-                .animation(.easeOut(duration: 0.12), value: isHovering)
+        ZStack {
+            if sliderGlassEnabled && !reduceMotion {
+                // 极淡底衬保证浅色设置页上仍读得清圆钮；光学与反光由共享透镜承担
+                Circle()
+                    .fill(Color.white.opacity(colorScheme == .dark ? 0.10 : 0.38))
+                OpticalGlassLens(geometry: OpticalGlassGeometry(
+                                    rect: CGRect(x: 0, y: 0, width: thumbSize, height: thumbSize),
+                                    cornerRadius: thumbSize / 2),
+                                 parameters: sliderOpticalParameters,
+                                 phase: isDraggingThumb ? .dragging : (isHovering ? .hovering : .resting),
+                                 reduceTransparency: reduceTransparency,
+                                 sheenShift: 0,
+                                 contactPoint: sliderContactPoint(offset: offset),
+                                 contactStrength: Double(geometry.press),
+                                 appearance: qyinConfiguration.appearance,
+                                 reduceMotion: reduceMotion)
+            } else {
+                Circle()
+                    .fill(TermFlowPalette.controlBackground)
+                    .overlay(Circle().strokeBorder(borderColor, lineWidth: borderWidth))
+                    .shadow(color: .black.opacity(0.16), radius: 2, y: 0.7)
+            }
         }
+        .frame(width: thumbSize, height: thumbSize)
+        .overlay {
+            if sliderGlassEnabled && !reduceMotion {
+                Circle().strokeBorder(borderColor, lineWidth: borderWidth)
+            }
+        }
+        .scaleEffect(x: scaleX, y: scaleY)
+    }
+
+    private func sliderContactPoint(offset: CGFloat) -> UnitPoint? {
+        guard isDraggingThumb, !reduceMotion, let location = pointerLocation else { return nil }
+        let rect = CGRect(x: offset, y: (22 - thumbSize) / 2, width: thumbSize, height: thumbSize)
+        let x = min(1, max(0, (location.x - rect.minX) / rect.width))
+        let y = min(1, max(0, (location.y - rect.minY) / rect.height))
+        return UnitPoint(x: x, y: y)
+    }
+
+    private func fractionForLocation(_ x: CGFloat, width: CGFloat) -> CGFloat {
+        let usable = max(1, width - thumbSize)
+        let position = min(max((x - thumbSize / 2) / usable, 0), 1)
+        let raw = lower + Double(position) * (upper - lower)
+        let snapped = (raw / spacing).rounded() * spacing
+        let clamped = min(max(snapped, lower), upper)
+        let span = upper - lower
+        guard span > 0 else { return 0 }
+        return CGFloat(min(max((clamped - lower) / span, 0), 1))
     }
 
     private func setValue(at x: CGFloat, width: CGFloat) {

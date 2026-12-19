@@ -239,6 +239,14 @@ final class LiquidSelectionAnimator: ObservableObject {
     /// 是否处于运动状态（驱动 TimelineView 的 paused）
     @Published private(set) var isAnimating = false
     private(set) var motion: LiquidSelectionMotion
+    /// 青音液态玻璃 2.0：页签栏专用弹簧引擎（按压鼓起 / 抓取偏移 / 边缘阻力 / 松手最近项）
+    private var qyinTabs: QyinTabsMotion?
+    private var qyinTarget: LiquidSelectionTarget?
+    /// 当前帧的视觉矩形（含按压缩放与速度拉伸；静止时为几何矩形）
+    private(set) var qyinVisualRect: CGRect?
+    private(set) var qyinPressAmount: CGFloat = 0
+    private(set) var qyinStretchAmount: CGFloat = 0
+    private(set) var qyinSheenShiftValue: CGFloat = 0
     /// TF-LIQUID-GLASS-02：速度驱动的形变（拉伸 / 收缩 / 回弹），只输出形变量，不改位置策略
     private var deformer = OpticalGlassDeformer()
     private var lastTick: Date?
@@ -264,7 +272,14 @@ final class LiquidSelectionAnimator: ObservableObject {
     private var frameDeltas: [Double] = []
 #endif
 
-    var geometry: LiquidSelectionGeometry { motion.geometry }
+    var geometry: LiquidSelectionGeometry {
+        if let qyin = qyinTabs {
+            let rect = qyin.rect
+            return LiquidSelectionGeometry(left: rect.minX, right: rect.maxX,
+                                           top: rect.minY, height: rect.height)
+        }
+        return motion.geometry
+    }
 
     /// 当前形变量（拉伸量 + 表面反射偏移）
     var stretch: OpticalGlassStretch { deformer.stretch }
@@ -278,6 +293,7 @@ final class LiquidSelectionAnimator: ObservableObject {
         let token = epoch
         watchdog?.cancel()
         watchdog = nil
+        clearQyinState()
         motion.snap(to: target)
         deformer.reset(anchor: motion.geometry.midX,
                        at: Date().timeIntervalSinceReferenceDate)
@@ -296,6 +312,7 @@ final class LiquidSelectionAnimator: ObservableObject {
     /// 点击切换：平滑滑入，无回弹
     func glide(to target: LiquidSelectionTarget) {
         epoch &+= 1
+        clearQyinState()
         motion.glide(to: target)
         // 只在从静止启动时重置计时基准：重新瞄准不该让 dt 缩水，否则动画会被拖慢
         if !isAnimating {
@@ -310,6 +327,7 @@ final class LiquidSelectionAnimator: ObservableObject {
     /// 拖动中：目标直接跟随指针
     func drag(to target: LiquidSelectionTarget) {
         epoch &+= 1
+        clearQyinState()
         motion.drag(to: target)
         if !isAnimating {
             lastTick = Date()
@@ -318,6 +336,191 @@ final class LiquidSelectionAnimator: ObservableObject {
         lastFrameAt = Date()
         isSettleScheduled = false
         armWatchdog(token: epoch)
+    }
+
+    // MARK: - 青音液态玻璃（tabs）
+
+    /// 无动画落位到目标（首帧 / 窗口缩放 / Reduce Motion）
+    func qyinSnap(to target: LiquidSelectionTarget,
+                  configuration: QyinGlassConfiguration,
+                  reduceMotion: Bool) {
+        epoch &+= 1
+        let token = epoch
+        watchdog?.cancel()
+        watchdog = nil
+        let rect = Self.rect(for: target)
+        var engine = QyinTabsMotion(rect: rect,
+                                    trackLeft: target.trackLeft,
+                                    trackRight: target.trackRight,
+                                    configuration: configuration,
+                                    reduceMotion: reduceMotion)
+        engine.snap(to: rect, trackLeft: target.trackLeft, trackRight: target.trackRight)
+        qyinTabs = engine
+        qyinTarget = target
+        motion.snap(to: target)
+        deformer.reset(anchor: rect.midX, at: Date().timeIntervalSinceReferenceDate)
+        updateQyinVisual()
+        lastTick = Date()
+        isSettleScheduled = false
+        isAnimating = true
+        Task { @MainActor [weak self] in
+            guard let self, self.epoch == token else { return }
+            self.isSettleScheduled = false
+            self.isAnimating = false
+        }
+    }
+
+    /// 程序/键盘切换：用青音松手弹簧滑到新目标（不臆造按压）
+    func qyinGlide(to target: LiquidSelectionTarget,
+                   configuration: QyinGlassConfiguration,
+                   reduceMotion: Bool) {
+        epoch &+= 1
+        let destinationRect = Self.rect(for: target)
+        if qyinTabs == nil {
+            let current = self.rect(for: geometry, track: target)
+            qyinTabs = QyinTabsMotion(rect: current,
+                                      trackLeft: target.trackLeft,
+                                      trackRight: target.trackRight,
+                                      configuration: configuration,
+                                      reduceMotion: reduceMotion)
+        }
+        qyinTabs?.configure(configuration, reduceMotion: reduceMotion)
+        qyinTabs?.glide(to: destinationRect, trackLeft: target.trackLeft, trackRight: target.trackRight)
+        qyinTarget = target
+        updateQyinVisual()
+        if !isAnimating {
+            lastTick = Date()
+            isAnimating = true
+        }
+        lastFrameAt = Date()
+        isSettleScheduled = false
+        armWatchdog(token: epoch)
+    }
+
+    /// 按下：玻璃泡朝按下位置的页签起步并鼓起（只预览，不提交选中）
+    func qyinPress(from geometry: LiquidSelectionGeometry,
+                   to previewTarget: LiquidSelectionTarget,
+                   configuration: QyinGlassConfiguration,
+                   reduceMotion: Bool) {
+        epoch &+= 1
+        let destinationRect = Self.rect(for: previewTarget)
+        if qyinTabs == nil {
+            let current = self.rect(for: geometry, track: previewTarget)
+            qyinTabs = QyinTabsMotion(rect: current,
+                                      trackLeft: previewTarget.trackLeft,
+                                      trackRight: previewTarget.trackRight,
+                                      configuration: configuration,
+                                      reduceMotion: reduceMotion)
+        }
+        qyinTabs?.configure(configuration, reduceMotion: reduceMotion)
+        qyinTabs?.press(to: destinationRect,
+                        trackLeft: previewTarget.trackLeft,
+                        trackRight: previewTarget.trackRight)
+        qyinTarget = previewTarget
+        updateQyinVisual()
+        if !isAnimating {
+            lastTick = Date()
+            isAnimating = true
+        }
+        lastFrameAt = Date()
+        isSettleScheduled = false
+        armWatchdog(token: epoch)
+    }
+
+    /// 拖动中：预览目标跟随指针（可折返，不提交选中）
+    func qyinDrag(to target: LiquidSelectionTarget,
+                  configuration: QyinGlassConfiguration,
+                  reduceMotion: Bool) {
+        epoch &+= 1
+        let destinationRect = Self.rect(for: target)
+        if qyinTabs == nil {
+            let current = self.rect(for: geometry, track: target)
+            qyinTabs = QyinTabsMotion(rect: current,
+                                      trackLeft: target.trackLeft,
+                                      trackRight: target.trackRight,
+                                      configuration: configuration,
+                                      reduceMotion: reduceMotion)
+        }
+        qyinTabs?.configure(configuration, reduceMotion: reduceMotion)
+        qyinTabs?.move(to: destinationRect, trackLeft: target.trackLeft, trackRight: target.trackRight)
+        qyinTarget = target
+        updateQyinVisual()
+        if !isAnimating {
+            lastTick = Date()
+            isAnimating = true
+        }
+        lastFrameAt = Date()
+        isSettleScheduled = false
+        armWatchdog(token: epoch)
+    }
+
+    /// 松手：有效目标用 tabsRelease；取消/无效用 tabsCancel 回弹且不提交
+    func qyinRelease(to target: LiquidSelectionTarget,
+                     accepted: Bool,
+                     configuration: QyinGlassConfiguration,
+                     reduceMotion: Bool) {
+        epoch &+= 1
+        let destinationRect = Self.rect(for: target)
+        if qyinTabs == nil {
+            let current = self.rect(for: geometry, track: target)
+            qyinTabs = QyinTabsMotion(rect: current,
+                                      trackLeft: target.trackLeft,
+                                      trackRight: target.trackRight,
+                                      configuration: configuration,
+                                      reduceMotion: reduceMotion)
+        }
+        qyinTabs?.configure(configuration, reduceMotion: reduceMotion)
+        qyinTabs?.release(to: destinationRect,
+                          accepted: accepted,
+                          trackLeft: target.trackLeft,
+                          trackRight: target.trackRight)
+        qyinTarget = target
+        updateQyinVisual()
+        if !isAnimating {
+            lastTick = Date()
+            isAnimating = true
+        }
+        lastFrameAt = Date()
+        isSettleScheduled = false
+        armWatchdog(token: epoch)
+    }
+
+    private static func rect(for target: LiquidSelectionTarget) -> CGRect {
+        CGRect(x: target.left,
+               y: target.top,
+               width: max(target.right - target.left, 2),
+               height: max(target.height, 2))
+    }
+
+    private func rect(for geometry: LiquidSelectionGeometry,
+                      track: LiquidSelectionTarget) -> CGRect {
+        let left = min(max(geometry.left, track.trackLeft), max(track.trackRight, track.trackLeft + 2) - 2)
+        let right = min(max(geometry.right, left + 2), max(track.trackRight, left + 2))
+        return CGRect(x: left, y: geometry.top,
+                      width: max(right - left, 2), height: max(geometry.height, 2))
+    }
+
+    private func clearQyinState() {
+        qyinTabs = nil
+        qyinTarget = nil
+        qyinVisualRect = nil
+        qyinPressAmount = 0
+        qyinStretchAmount = 0
+        qyinSheenShiftValue = 0
+    }
+
+    private func updateQyinVisual() {
+        guard let qyin = qyinTabs else {
+            qyinVisualRect = nil
+            qyinPressAmount = 0
+            qyinStretchAmount = 0
+            qyinSheenShiftValue = 0
+            return
+        }
+        qyinVisualRect = qyin.visualRect
+        qyinPressAmount = qyin.pressAmount
+        qyinStretchAmount = qyin.stretchAmount
+        qyinSheenShiftValue = qyin.sheenShift
     }
 
     /// 守候时间线：只要帧在推进就一直续命；连续 `watchdogStall` 没有帧才认定停摆，
@@ -330,9 +533,15 @@ final class LiquidSelectionAnimator: ObservableObject {
                 try? await Task.sleep(for: Self.watchdogTick)
                 guard !Task.isCancelled else { return }
                 // 世代变了说明用户又换了目标，交给新的守候，不在旧目标上落位
-                guard self.epoch == token, self.motion.isAnimating else { return }
+                let movingHere: Bool = self.qyinTabs != nil
+                    ? (self.qyinTabs?.isAnimating ?? false)
+                    : self.motion.isAnimating
+                guard self.epoch == token, movingHere else { return }
                 if Date().timeIntervalSince(self.lastFrameAt) < Self.watchdogStall { continue }
-                self.snap(to: self.motion.target)
+                let fallback = self.qyinTabs != nil
+                    ? (self.qyinTarget ?? self.motion.target)
+                    : self.motion.target
+                self.snap(to: fallback)
                 return
             }
         }
@@ -343,6 +552,38 @@ final class LiquidSelectionAnimator: ObservableObject {
     @discardableResult
     func advance(now: Date = Date(),
                  parameters: OpticalGlassParameters = .dark) -> LiquidSelectionGeometry {
+        if qyinTabs != nil {
+            if let last = lastTick {
+                let raw = max(now.timeIntervalSince(last), 0)
+                qyinTabs?.step(dt: min(raw, 1.0 / 30))
+                updateQyinVisual()
+                if qyinTabs?.isAnimating == true { lastFrameAt = now }
+#if DEBUG
+                if Self.statsPath != nil, qyinTabs?.isAnimating == true || isAnimating {
+                    frameDeltas.append(raw)
+                }
+#endif
+            }
+            lastTick = now
+            if qyinTabs?.isAnimating != true, isAnimating, !isSettleScheduled {
+                isSettleScheduled = true
+                let token = epoch
+#if DEBUG
+                if Self.statsPath != nil {
+                    printStats()
+                }
+#endif
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.isSettleScheduled = false
+                    guard self.epoch == token, self.qyinTabs?.isAnimating != true else { return }
+                    self.watchdog?.cancel()
+                    self.watchdog = nil
+                    self.isAnimating = false
+                }
+            }
+            return geometry
+        }
         if let last = lastTick {
             let raw = max(now.timeIntervalSince(last), 0)
             motion.step(dt: CGFloat(min(raw, 1.0 / 30)))

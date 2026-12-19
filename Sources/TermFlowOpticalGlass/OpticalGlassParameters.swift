@@ -95,6 +95,23 @@ public struct OpticalGlassParameters: Sendable, Equatable {
     /// 速度平滑时间常数（s）
     public var velocityTau: CGFloat = 0.045
 
+    // MARK: 青音接入（环境色 / 接触光 / 方向高光 / 表面不透明度）
+
+    /// 贴合背景的环境色（仅极淡染色，默认不启用）
+    public var ambientTintColor: Color = .white
+    /// 环境色不透明度（青音按反光档位给出，上限 0.08）
+    public var ambientTintOpacity: Double = 0
+    /// 接触点附近的局部提亮强度（0…1）
+    public var contactHighlight: Double = 0
+    /// 接触光半径（相对短边的比例）
+    public var contactRadius: CGFloat = 0.62
+    /// 方向性高光强度（0…1，crystal 档位使用）
+    public var glintOpacity: Double = 0
+    /// 方向性高光宽度（占横向比例）
+    public var glintWidth: CGFloat = 0.16
+    /// 玻璃表面层不透明度（只作用于玻璃，不淡出文字与图标）
+    public var surfaceOpacity: Double = 1
+
     public init() {}
 
     public init(material: OpticalGlassMaterial,
@@ -121,7 +138,14 @@ public struct OpticalGlassParameters: Sendable, Equatable {
                 squashRatio: CGFloat,
                 stretchFrequency: CGFloat,
                 stretchDamping: CGFloat,
-                velocityTau: CGFloat) {
+                velocityTau: CGFloat,
+                ambientTintColor: Color = .white,
+                ambientTintOpacity: Double = 0,
+                contactHighlight: Double = 0,
+                contactRadius: CGFloat = 0.62,
+                glintOpacity: Double = 0,
+                glintWidth: CGFloat = 0.16,
+                surfaceOpacity: Double = 1) {
         self.material = material
         self.tintColor = tintColor
         self.tintOpacity = tintOpacity
@@ -147,6 +171,13 @@ public struct OpticalGlassParameters: Sendable, Equatable {
         self.stretchFrequency = stretchFrequency
         self.stretchDamping = stretchDamping
         self.velocityTau = velocityTau
+        self.ambientTintColor = ambientTintColor
+        self.ambientTintOpacity = ambientTintOpacity
+        self.contactHighlight = contactHighlight
+        self.contactRadius = contactRadius
+        self.glintOpacity = glintOpacity
+        self.glintWidth = glintWidth
+        self.surfaceOpacity = surfaceOpacity
     }
 
     // MARK: 明暗两套
@@ -224,6 +255,8 @@ public struct OpticalGlassParameters: Sendable, Equatable {
         result.refractionBend = refractionBend * 1.15
         result.shadowOpacity = min(0.6, shadowOpacity * 1.15)
         result.shadowRadius = shadowRadius + 1
+        result.contactHighlight = min(1, contactHighlight * 1.25)
+        result.glintOpacity = min(0.35, glintOpacity * 1.2)
         return result
     }
 
@@ -232,6 +265,8 @@ public struct OpticalGlassParameters: Sendable, Equatable {
         var result = self
         result.rimHighlight = min(1, rimHighlight * 1.1)
         result.sheenOpacity = min(0.35, sheenOpacity * 1.12)
+        result.contactHighlight = min(1, contactHighlight * 1.08)
+        result.glintOpacity = min(0.35, glintOpacity * 1.05)
         return result
     }
 

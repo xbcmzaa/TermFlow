@@ -11,6 +11,17 @@ RDP、VNC 与 AI 辅助整合在同一窗口中，面向开发者、运维与网
 
 ---
 
+## 致谢与跨平台选择
+
+TermFlow 的产品与交互思路借鉴了 [TermX](https://termx.cn/)（[GitHub](https://github.com/termx-dev/termx)）。
+TermX 是一款永久免费、跨平台（Windows / macOS / Linux）的 SSH 客户端，集成 SSH 终端多分屏、
+SFTP 双栏文件传输、服务器监控、命令片段管理与命令面板。在此向 TermX 及其作者致谢。
+
+TermFlow **仅面向 macOS**。如果你需要 Windows、Linux 或其他跨平台客户端，欢迎前往
+[termx.cn](https://termx.cn/) 了解并使用 TermX。
+
+---
+
 ## 主要功能
 
 | 模块 | 能力 | 状态说明 |

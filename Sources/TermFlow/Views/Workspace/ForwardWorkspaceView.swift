@@ -36,7 +36,6 @@ struct ForwardWorkspaceView: View {
             } detail: {
                 workspace
             }
-            footer
         }
         .sheet(item: $editor) { target in
             ForwardEditorSheet(manager: manager, store: store, keyStore: keyStore, rule: target.rule,
@@ -325,20 +324,6 @@ struct ForwardWorkspaceView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 8)
             .fill(TermFlowPalette.statusWarn.opacity(0.10)))
-    }
-
-    private var footer: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "info.circle")
-                .font(.system(size: 9))
-            Text("自动启动的规则在 App 启动后尝试连接；开启自动恢复的规则会在断线后重试。")
-                .font(.system(size: 10))
-            Spacer()
-        }
-        .foregroundStyle(TermFlowPalette.textTertiary)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 9)
-        .background(TermFlowPalette.panelSubBackground.opacity(0.6))
     }
 
     private func statusDot(state: TunnelSession.ForwardState?, enabled: Bool) -> some View {

@@ -64,7 +64,6 @@ struct KeychainWorkspaceView: View {
             } detail: {
                 workspace
             }
-            footer
         }
         .sheet(item: $editor) { target in
             switch target {
@@ -734,20 +733,6 @@ struct KeychainWorkspaceView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 8)
             .fill(TermFlowPalette.statusWarn.opacity(0.10)))
-    }
-
-    private var footer: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "lock.fill")
-                .font(.system(size: 9))
-            Text("私钥、密码与口令均存储于本地加密库；SQLite 不保存秘密内容。")
-                .font(.system(size: 10))
-            Spacer()
-        }
-        .foregroundStyle(TermFlowPalette.textTertiary)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 9)
-        .background(TermFlowPalette.panelSubBackground.opacity(0.6))
     }
 
     private func listEmpty(_ title: String, icon: String) -> some View {

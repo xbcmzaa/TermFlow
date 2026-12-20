@@ -35,7 +35,6 @@ struct ProxyWorkspaceView: View {
             } detail: {
                 workspace
             }
-            footer
         }
         .sheet(item: $editor) { target in
             ProxyEditorSheet(store: store,
@@ -332,20 +331,6 @@ struct ProxyWorkspaceView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 8)
             .fill(TermFlowPalette.statusWarn.opacity(0.10)))
-    }
-
-    private var footer: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "lock.fill")
-                .font(.system(size: 9))
-            Text("代理密码存储于本地加密库；RDP 会话暂不支持代理（引擎无代理通道）。")
-                .font(.system(size: 10))
-            Spacer()
-        }
-        .foregroundStyle(TermFlowPalette.textTertiary)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 9)
-        .background(TermFlowPalette.panelSubBackground.opacity(0.6))
     }
 
     private func icon(for kind: OpsProxyKind) -> String {

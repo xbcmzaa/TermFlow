@@ -17,8 +17,8 @@ if [ ! -f "$VERSION_FILE" ]; then
     exit 1
 fi
 VERSION="$(tr -d '[:space:]' < "$VERSION_FILE")"
-if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    echo "错误：VERSION 内容「$VERSION」不是 x.y.z 形式" >&2
+if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+$ ]]; then
+    echo "错误：VERSION 内容「$VERSION」不是 x.xx 两段式（如 0.44、1.10），不再使用第三位" >&2
     exit 1
 fi
 echo "版本号：${VERSION}"
@@ -321,6 +321,10 @@ EOF
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP/Contents/Info.plist" >/dev/null
 # 发布流水线可用 TERMFLOW_VERSION 覆盖版本号（不传时保持 Info.plist 中的当前版本）
 if [ -n "${TERMFLOW_VERSION:-}" ]; then
+    if [[ ! "$TERMFLOW_VERSION" =~ ^[0-9]+\.[0-9]+$ ]]; then
+        echo "错误：TERMFLOW_VERSION「$TERMFLOW_VERSION」不是 x.xx 两段式（如 0.44、1.10）" >&2
+        exit 1
+    fi
     /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $TERMFLOW_VERSION" "$APP/Contents/Info.plist" >/dev/null
 fi
 # 更新源与公钥由脚本变量注入，避免多处手写漂移

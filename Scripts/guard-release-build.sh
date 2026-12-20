@@ -16,7 +16,7 @@ set +e
 swift build --disable-sandbox -c release --product TermFlow > /tmp/termflow-release-build.log 2>&1
 BUILD_STATUS=$?
 set -e
-if [ "$BUILD_STATUS" -eq 0 ] && grep -qE "^Build complete!" /tmp/termflow-release-build.log; then
+if [ "$BUILD_STATUS" -eq 0 ] && grep -qE "Build (of product 'TermFlow' )?complete!" /tmp/termflow-release-build.log; then
     echo "✅ Release 构建通过"
 else
     echo "❌ Release 构建失败，详见 /tmp/termflow-release-build.log"

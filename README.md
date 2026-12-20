@@ -105,7 +105,6 @@ Scripts/package-app.sh release
   在 TSAL 条款下免费；**商业使用需另行书面授权**，详见
   [COMMERCIAL-LICENSING.md](COMMERCIAL-LICENSING.md)。
 - 中文说明见 [docs/licensing/TSAL-中文说明.md](docs/licensing/TSAL-中文说明.md)。
-- 当前 `LICENSE` 为 **TSAL 1.1 候选文本**，适用法律与管辖尚待法律审查确认。
 
 ---
 

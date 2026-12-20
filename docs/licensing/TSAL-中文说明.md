@@ -2,7 +2,7 @@
 
 > 本说明是根目录 `LICENSE`（TermFlow Source Available License 1.1，候选版）的非正式中文解读，
 > **不构成法律意见**，也不能替代英文许可证文本。若中英文表述不一致，以经法律审查后的正式许可证为准。
-> 版权署名已确定为 `Copyright (c) 2026 xbcmzaa`；适用法律与管辖仍为待法律确认项。
+> 版权署名已确定为 `Copyright (c) 2026 xbcmzaa`。
 
 ---
 
@@ -93,7 +93,6 @@ TSAL 是 TermFlow 自有代码的**自定义 Source Available 许可证**：
 |---|---|
 | 版权主体 | `xbcmzaa` |
 | 年份 | `2026` |
-| 适用法律 / 管辖 | **待法律确认**（`[GOVERNING LAW / JURISDICTION]`） |
 | 商业授权联系方式 | `https://github.com/xbcmzaa/TermFlow` |
 | 安全报告联系方式 | `https://github.com/xbcmzaa/TermFlow`（优先使用仓库 Security / Issues 入口） |
 | 法律审查 | **未完成** |

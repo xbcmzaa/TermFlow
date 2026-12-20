@@ -13,7 +13,7 @@ RDP、VNC 与 AI 辅助整合在同一窗口中，面向开发者、运维与网
 
 ## 致谢与跨平台选择
 
-TermFlow 的产品与交互思路借鉴了 [TermX](https://termx.cn/)（[GitHub](https://github.com/termx-dev/termx)）。
+TermFlow 的产品与交互思路借鉴了 [TermX](https://termx.cn/)。
 TermX 是一款永久免费、跨平台（Windows / macOS / Linux）的 SSH 客户端，集成 SSH 终端多分屏、
 SFTP 双栏文件传输、服务器监控、命令片段管理与命令面板。在此向 TermX 及其作者致谢。
 
@@ -105,7 +105,6 @@ Scripts/package-app.sh release
   在 TSAL 条款下免费；**商业使用需另行书面授权**，详见
   [COMMERCIAL-LICENSING.md](COMMERCIAL-LICENSING.md)。
 - 中文说明见 [docs/licensing/TSAL-中文说明.md](docs/licensing/TSAL-中文说明.md)。
-- 当前 `LICENSE` 为 **TSAL 1.1 候选文本**，适用法律与管辖尚待法律审查确认。
 
 ---
 

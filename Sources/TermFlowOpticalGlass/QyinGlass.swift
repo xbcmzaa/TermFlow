@@ -14,7 +14,7 @@ import Foundation
 //   · 项目默认：soft + persistent，所有倍率 1
 //   · 组件默认：tabs / slider / button / switch 常驻；compactButton 交互显现
 //   · 接入点：TermFlowSegmentedPicker（tabs）、TermFlowSlider（slider）、
-//             ServerConnectButton（button）、TermFlowOpticalGlassLab（展示用）
+//             TermFlowOpticalGlassLab（展示用）
 //   · 原样式来源：TF-LIQUID-GLASS-02 的 OpticalGlassParameters.dark/.light 与
 //               system glassEffect 直接调用；移除时回退系统材质 + .thinMaterial / 实心底色
 

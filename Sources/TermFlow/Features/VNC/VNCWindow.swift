@@ -2305,7 +2305,6 @@ struct VNCWorkspaceView: View {
                 stages: connectStages,
                 activeStage: model.connectStage,
                 startedAt: model.connectStartedAt,
-                logs: model.connectLog,
                 failure: nil,
                 onCancel: { model.cancelConnection() }
             )
@@ -2317,7 +2316,6 @@ struct VNCWorkspaceView: View {
                 stages: connectStages,
                 activeStage: model.connectStage,
                 startedAt: model.connectStartedAt,
-                logs: model.connectLog,
                 failure: message,
                 onRetry: { model.retry() }
             )
@@ -2344,7 +2342,6 @@ struct VNCWorkspaceView: View {
                 stages: connectStages,
                 activeStage: 3,
                 startedAt: model.connectStartedAt,
-                logs: model.connectLog,
                 failure: nil,
                 onCancel: { model.cancelConnection() }
             )

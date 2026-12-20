@@ -1,0 +1,40 @@
+name: TermFlow CI
+
+# PR 门禁：Debug 构建 + Release 构建门禁（guard-release-build.sh）。
+# 全量 swift test 存在既有失败/无头环境不稳定用例，暂不作为门禁；后续可按需补充稳定子集。
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: termflow-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust targets (IronRDP universal)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Build IronRDP core
+        run: Scripts/build-ironrdp.sh release
+
+      - name: Resolve Swift packages
+        run: swift package resolve
+
+      - name: Debug build
+        run: swift build --disable-sandbox --product TermFlow
+
+      - name: Release build gate
+        run: Scripts/guard-release-build.sh

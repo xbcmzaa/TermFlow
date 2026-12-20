@@ -20,6 +20,17 @@
 4. **Sign-off.** Commits should include a `Signed-off-by:` line (DCO-style)
    certifying you have the right to submit the code.
 
+## 分支与合并流程
+
+`main` 为受保护分支，所有改动必须通过 Pull Request 合入：
+
+1. 从最新 `main` 切出功能分支，命名如 `feat/<主题>`、`fix/<主题>`、`chore/<主题>`。
+2. 提交并推送到远端，创建 PR，按 PR 模板填写变更与验证。
+3. 等待 CI（`.github/workflows/ci.yml`：Debug 构建 + Release 构建门禁）通过。
+4. 使用 Squash merge 合并，合并后删除功能分支。
+
+禁止直接向 `main` 推送、强推或删除 `main`。
+
 ## Coding expectations
 
 - macOS 15+, Swift 6.2+, SwiftPM, and Xcode (the `metal` compiler is required for

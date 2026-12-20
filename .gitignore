@@ -15,6 +15,9 @@ docs/*
 !docs/licensing/
 !docs/licensing/**
 
+# 根目录任务交付/审计报告：仅本地保留
+/TF_*.md
+
 # agent 本地工作日志：纯本地数据，不上源码仓库
 .workbuddy/
 

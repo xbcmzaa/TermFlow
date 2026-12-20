@@ -12,10 +12,15 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 echo "▸ Release 构建门禁（swift build -c release）"
-if swift build --disable-sandbox -c release --product TermFlow 2>&1 | tee /tmp/termflow-release-build.log | grep -qE "^Build complete!"; then
+set +e
+swift build --disable-sandbox -c release --product TermFlow > /tmp/termflow-release-build.log 2>&1
+BUILD_STATUS=$?
+set -e
+if [ "$BUILD_STATUS" -eq 0 ] && grep -qE "Build (of product 'TermFlow' )?complete!" /tmp/termflow-release-build.log; then
     echo "✅ Release 构建通过"
 else
     echo "❌ Release 构建失败，详见 /tmp/termflow-release-build.log"
-    grep -E "error:" /tmp/termflow-release-build.log | head -20
+    grep -E "error:" /tmp/termflow-release-build.log | head -20 || true
+    tail -n 30 /tmp/termflow-release-build.log
     exit 1
 fi

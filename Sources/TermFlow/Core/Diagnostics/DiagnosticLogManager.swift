@@ -81,7 +81,7 @@ final class DiagnosticLogManager: @unchecked Sendable {
              correlationKey: UUID? = nil,
              fields: [DiagnosticField] = []) {
         guard level >= currentMinimumLevel else { return }
-        let correlationID = correlationKey.map { correlationID(for: $0) } ?? "-"
+        let correlationID = correlationKey.map { self.correlationID(for: $0) } ?? "-"
         let record = DiagnosticRecord(timestamp: Date(),
                                       level: level,
                                       module: module,

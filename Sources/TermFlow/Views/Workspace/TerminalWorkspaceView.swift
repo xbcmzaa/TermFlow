@@ -318,9 +318,14 @@ struct TerminalWorkspaceView: View {
 
     /// 在活跃 SSH 终端执行 cd（SFTP 双击目录同步；路径按 POSIX 单引号转义）
     private func sendCD(_ path: String, for configID: UUID?) -> Bool {
-        let target = appState.openTabs
-            .compactMap { if case .terminal(let t) = $0 { return t } else { return nil } }
-            .first { $0.config.id == configID && $0.phase == .connected }
+        var target: TerminalSession?
+        for tab in appState.openTabs {
+            guard case .terminal(let session) = tab else { continue }
+            if session.config.id == configID && session.phase == .connected {
+                target = session
+                break
+            }
+        }
         guard let target else { return false }
         let escaped = path.replacingOccurrences(of: "'", with: "'\\''")
         target.send(Array("cd '\(escaped)'\n".utf8))

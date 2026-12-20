@@ -93,7 +93,6 @@ TSAL 是 TermFlow 自有代码的**自定义 Source Available 许可证**：
 |---|---|
 | 版权主体 | `xbcmzaa` |
 | 年份 | `2026` |
-| 适用法律 / 管辖 | **待法律确认**（`[GOVERNING LAW / JURISDICTION]`） |
 | 商业授权联系方式 | `https://github.com/xbcmzaa/TermFlow` |
 | 安全报告联系方式 | `https://github.com/xbcmzaa/TermFlow`（优先使用仓库 Security / Issues 入口） |
 | 法律审查 | **未完成** |

@@ -26,8 +26,11 @@
 
 1. 从最新 `main` 切出功能分支，命名如 `feat/<主题>`、`fix/<主题>`、`chore/<主题>`。
 2. 提交并推送到远端，创建 PR，按 PR 模板填写变更与验证。
-3. 等待 CI（`.github/workflows/ci.yml`：Debug 构建 + Release 构建门禁）通过。
+3. 等待 CI（`.github/workflows/ci.yml`：敏感数据检查 + Debug 构建 + Release 构建门禁）通过。
 4. 使用 Squash merge 合并，合并后删除功能分支。
+
+提交前建议本地运行 `Scripts/check-sensitive-data.sh`（依赖 `brew install gitleaks`），
+确保不包含密钥、令牌、个人家目录路径等敏感信息。
 
 禁止直接向 `main` 推送、强推或删除 `main`。
 

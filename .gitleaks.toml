@@ -1,0 +1,42 @@
+title = "TermFlow gitleaks config"
+
+[extend]
+useDefault = true
+
+# 已知测试夹具 / 公开信息的误报
+[[allowlists]]
+description = "TermFlow known test fixtures (line placeholders)"
+regexTarget = "line"
+regexes = [
+    '''C/NjjuZzGsKYN6ROCwNSAVqVKTtp6w5HPQF1UwtginM=''', # Sparkle EdDSA public key (public, not secret)
+    '''AKIAABCDEFGHIJKLMNOP''',
+    '''sk-live-(?:abcdefghijklmnop1234567890|1234567890)''',
+    '''abcd1234efgh5678''',
+    '''abcdef0123456789''',
+    '''abcdefghijklmnop''',
+    '''dXNlcjpwYXNz''',
+    '''admin:secretpass''',
+    '''abc123456789''',
+    '''P2-stdin-7f3a''',
+    '''X11KeySymbols\.XK_''',
+]
+
+[[allowlists]]
+description = "TermFlow known fake PEM fixtures"
+regexTarget = "secret"
+regexes = [
+    '''b3BlbnNzaC1rZXkt''',
+    '''not base64!!!''',
+]
+
+[[rules]]
+id = "personal-home-path"
+description = "Personal macOS home directory path"
+regex = '''/Users/[A-Za-z0-9._-]+/'''
+keywords = ["/Users/"]
+[[rules.allowlists]]
+# 测试与上游注释中的占位用户名
+regexTarget = "secret"
+regexes = [
+    '''/Users/(?:alice|bob|t|tester|example|user|demo|dev|Shared|shared|miguel)/''',
+]

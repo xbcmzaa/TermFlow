@@ -316,7 +316,6 @@ struct RawTerminalHostView<Session: RawTerminalSession & ObservableObject>: View
             stages: connectStages,
             activeStage: session.connectStage,
             startedAt: session.connectStartedAt,
-            logs: session.connectLog,
             failure: connectFailure,
             isCompleted: session.connectionPhase == .connected,
             onCancel: { session.disconnect() },

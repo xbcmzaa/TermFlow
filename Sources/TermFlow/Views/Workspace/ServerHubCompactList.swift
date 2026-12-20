@@ -323,174 +323,51 @@ private struct MiniGauge: View {
 
 // MARK: - 连接按钮（列表 / 卡片共用）
 
-/// 服务器「连接」主操作：青音 2.0 常驻柔和胶囊玻璃 + 按压/拖动弹簧；
-/// 保留原生 Button 的键盘、读屏与单次动作语义，拖出或明显拖动时取消点击。
+/// 服务器「连接」主操作：普通胶囊按钮，不使用玻璃材质；
+/// 列表行与卡片右下角共用同一实现。
 struct ServerConnectButton: View {
     var action: () -> Void
     var help: String
 
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @StateObject private var pressAnimator = QyinPressAnimator()
-    @State private var buttonWidth: CGFloat = 44
-    @State private var pointerLocation: CGPoint?
-    @State private var isPressing = false
-    @State private var didDrag = false
-    @State private var suppressClickUntil = Date.distantPast
-
-    private var qyinConfiguration: QyinGlassConfiguration {
-        QyinGlassProject.resolve(component: .button, isDark: colorScheme == .dark)
-    }
-
-    private var connectOpticalParameters: OpticalGlassParameters {
-        let isDark = colorScheme == .dark
-        var params = (isDark ? OpticalGlassParameters.dark : OpticalGlassParameters.light)
-            .applying(qyin: qyinConfiguration, isDark: isDark)
-        params.shadowOpacity = isDark ? 0.26 : 0.15
-        params.shadowRadius = 3
-        params.shadowOffsetY = 1
-        return params
-    }
-
-    private var glassEnabled: Bool {
-        if #available(macOS 26.0, *) {
-            return !reduceTransparency && colorSchemeContrast == .standard
-        }
-        return false
-    }
-
-    private var frameInterval: Double {
-        let fps = min(120, max(60, NSScreen.main?.maximumFramesPerSecond ?? 60))
-        return 1.0 / Double(fps)
-    }
-
     var body: some View {
-        Button(action: performAction) {
-            TimelineView(.animation(minimumInterval: frameInterval,
-                                    paused: reduceMotion || !pressAnimator.isAnimating)) { _ in
-                connectLabel
-            }
+        Button(action: action) {
+            Text("连接")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(TermFlowPalette.accent)
+                .padding(.horizontal, 7)
+                .frame(height: 22)
+                .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ServerConnectButtonStyle())
         .clickableCursor()
         .help(help)
         .accessibilityLabel(Text(help))
-        .simultaneousGesture(pressGesture)
-    }
-
-    private func performAction() {
-        if didDrag || Date() < suppressClickUntil { return }
-        action()
-    }
-
-    private var connectLabel: some View {
-        let geometry = pressAnimator.currentGeometry()
-        let width = max(buttonWidth, 1)
-        let phase: OpticalGlassPhase = isPressing ? (didDrag ? .dragging : .pressed) : .resting
-        let sheenShift = min(1, max(-1, geometry.offsetX * 5.26))
-        return Text("连接")
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(TermFlowPalette.accent)
-            .padding(.horizontal, 7)
-            .frame(height: 22)
-            .background {
-                GeometryReader { proxy in
-                    let rect = CGRect(origin: .zero, size: proxy.size)
-                    connectBackground(rect: rect,
-                                      geometry: geometry,
-                                      phase: phase,
-                                      sheenShift: sheenShift)
-                        .preference(key: ServerConnectWidthKey.self, value: proxy.size.width)
-                }
-            }
-            .contentShape(Capsule())
-            .offset(x: geometry.offsetX * width, y: geometry.offsetY * width)
-            .scaleEffect(x: geometry.scaleX, y: geometry.scaleY)
-    }
-
-    @ViewBuilder
-    private func connectBackground(rect: CGRect,
-                                   geometry: QyinSpring.PressGeometry,
-                                   phase: OpticalGlassPhase,
-                                   sheenShift: CGFloat) -> some View {
-        if glassEnabled {
-            OpticalGlassLens(
-                geometry: OpticalGlassGeometry(rect: rect, cornerRadius: rect.height / 2),
-                parameters: connectOpticalParameters,
-                phase: phase,
-                reduceTransparency: reduceTransparency,
-                sheenShift: sheenShift,
-                contactPoint: contactPoint(in: rect),
-                contactStrength: Double(geometry.press),
-                appearance: qyinConfiguration.appearance,
-                reduceMotion: reduceMotion
-            )
-        } else {
-            Capsule().fill(TermFlowPalette.segmentTrack)
-            Capsule().strokeBorder(TermFlowPalette.divider, lineWidth: 0.5)
-        }
-    }
-
-    private func contactPoint(in rect: CGRect) -> UnitPoint? {
-        guard isPressing, !reduceMotion,
-              let location = pointerLocation,
-              rect.width > 1, rect.height > 1 else { return nil }
-        let x = min(1, max(0, (location.x - rect.minX) / rect.width))
-        let y = min(1, max(0, (location.y - rect.minY) / rect.height))
-        return UnitPoint(x: x, y: y)
-    }
-
-    private var pressGesture: some Gesture {
-        DragGesture(minimumDistance: 0, coordinateSpace: .local)
-            .onChanged { value in
-                let width = max(buttonWidth, 1)
-                if !isPressing {
-                    isPressing = true
-                    didDrag = false
-                    suppressClickUntil = .distantPast
-                    pressAnimator.touch(configuration: qyinConfiguration,
-                                        reduceMotion: reduceMotion)
-                }
-                pointerLocation = value.location
-                if !reduceMotion {
-                    pressAnimator.move(dx: value.translation.width,
-                                       dy: value.translation.height,
-                                       width: width)
-                }
-                if abs(value.translation.width) > 5 || abs(value.translation.height) > 5 {
-                    didDrag = true
-                }
-            }
-            .onEnded { value in
-                let width = max(buttonWidth, 1)
-                let inside = value.location.x >= 0 && value.location.x <= width
-                    && value.location.y >= 0 && value.location.y <= 22
-                let tap = inside && !didDrag
-                pointerLocation = nil
-                isPressing = false
-                pressAnimator.lift(tap: tap)
-                if tap {
-                    didDrag = false
-                } else {
-                    suppressClickUntil = Date().addingTimeInterval(0.12)
-                    let resetToken = Date()
-                    Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(160))
-                        if !isPressing, suppressClickUntil <= resetToken {
-                            didDrag = false
-                        }
-                    }
-                }
-            }
     }
 }
 
-private struct ServerConnectWidthKey: PreferenceKey {
-    static var defaultValue: CGFloat { 0 }
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = max(value, nextValue())
+private struct ServerConnectButtonStyle: ButtonStyle {
+    @Environment(\.colorSchemeContrast) private var contrast
+    @State private var hovering = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background {
+                ZStack {
+                    Capsule().fill(TermFlowPalette.segmentTrack)
+                    if hovering && !configuration.isPressed {
+                        Capsule().fill(TermFlowPalette.textPrimary.opacity(0.06))
+                    }
+                }
+            }
+            .overlay {
+                Capsule().strokeBorder(
+                    contrast == .increased ? TermFlowPalette.textPrimary : TermFlowPalette.divider,
+                    lineWidth: contrast == .increased ? 1 : 0.5
+                )
+            }
+            .opacity(configuration.isPressed ? 0.72 : 1)
+            .onHover { hovering = $0 }
+            .animation(.easeOut(duration: 0.1), value: hovering)
     }
 }
 
